@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { GET as zeroSalesRoute } from "../../api/ads/zero-sales.js";
 import { normalizeRows, refreshSbProducts, reportSpec, storeWindow, syncAds } from "../../server/ads/sync.js";
 import { ZERO_DEFAULTS } from "../../server/ads/insight-settings.js";
-import { zeroSales } from "../../server/ads/zero-sales.js";
+import { matchesAsins, parseAsinFilter, zeroSales } from "../../server/ads/zero-sales.js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
 import { migrate } from "../../server/db.js";
 import { addDays, todayIn } from "../../server/http.js";
@@ -22,6 +22,13 @@ const sbAd = (adGroupId, asins, { state = "ENABLED", created = "2026-09-01", upd
 const scanOn = (db, date, ...list) => refreshSbProducts(db, { request: async () => ({ status: 200, data: { ads: list } }) }, profileId, { now: () => at(date) });
 
 describe("search term reports", () => {
+  it("parses ASIN filters and matches comma-separated advertised sets", () => {
+    expect(parseAsinFilter("b0abc12345, bad, B0XYZ98765")).toEqual(["B0ABC12345", "B0XYZ98765"]);
+    expect(matchesAsins("B0ONE,B0TWO", ["B0TWO"])).toBe(true);
+    expect(matchesAsins("B0ONE", ["B0TWO"])).toBe(false);
+    expect(matchesAsins("B0ONE", [])).toBe(true);
+  });
+
   it("requires sign-in before returning account search terms", async () => {
     vi.stubEnv("SESSION_SECRET", "test-session-secret");
     try {
@@ -55,6 +62,9 @@ describe("search term reports", () => {
     await scanOn(db, "2026-11-22", sbAd("2", ["B0PRODUCTA"]));
     const first = await zeroSales(db, { profileId, from, to });
     expect(first.total).toBe(9);
+    const oneProduct = await zeroSales(db, { profileId, from, to, asins: ["B0PRODUCTA"] });
+    expect(oneProduct.total).toBeGreaterThan(0);
+    expect(oneProduct.rows.every(r => r.asin.includes("B0PRODUCTA"))).toBe(true);
     expect(first.rows).toHaveLength(7);
     expect(first.rows[0]).toMatchObject({ term: "term 0", sponsored: "Products", impressions: 200, pl: -35 });
     expect(first.rows.every(r => r.term !== "B0ABC12345" && r.term !== "term with a sale")).toBe(true);

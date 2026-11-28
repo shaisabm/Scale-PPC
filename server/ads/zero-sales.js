@@ -16,7 +16,21 @@ export function insightQuery(params, timeZone = process.env.AMAZON_ADS_TIME_ZONE
   const badRange = !from || !to || from > to || to > today || to > addDays(from, 399);
   const pageSize = params.has("pageSize") ? Number(params.get("pageSize")) : null;
   if (badRange || !Number.isSafeInteger(page) || page < 0 || page > 10000 || (pageSize !== null && !PAGE_SIZES.includes(pageSize))) return null;
-  return { from, to, today, page, ...(pageSize ? { pageSize } : {}) };
+  const asins = parseAsinFilter(params.get("asin"));
+  return { from, to, today, page, ...(pageSize ? { pageSize } : {}), ...(asins.length ? { asins } : {}) };
+}
+
+/** Valid ASINs from a comma-separated filter parameter, or an empty list meaning every product. */
+export function parseAsinFilter(raw) {
+  if (!raw) return [];
+  return [...new Set(String(raw).split(",").map(a => a.trim().toUpperCase()).filter(a => asinPattern.test(a)))];
+}
+
+/** A row whose advertised products are sorted, comma-separated ASINs matches when any are chosen. */
+export function matchesAsins(rowAsin, asins) {
+  if (!asins?.length) return true;
+  const set = new Set(String(rowAsin || "").split(","));
+  return asins.some(a => set.has(a));
 }
 
 export const cents = value => Math.round(Number(value || 0) * 100) / 100;
@@ -61,7 +75,7 @@ export const productList = (products, asins) => asins.split(",").map(asin => {
  * card's filters, sort and pagination. `today` marks Amazon's available dates. `withCounts` keeps
  * each row's summed counts (`counts`, unrounded) and its last date with activity (`lastSeen`).
  */
-export async function zeroSales(db, { profileId, from, to, today, page = 0, pageSize: asked, settings = ZERO_DEFAULTS, includeDetails = false, withCounts = false }) {
+export async function zeroSales(db, { profileId, from, to, today, page = 0, pageSize: asked, settings = ZERO_DEFAULTS, includeDetails = false, withCounts = false, asins = [] }) {
   // Rows per page: as asked, else the card's saved choice, else 7.
   const pageSize = asked ?? settings.pageSize ?? 7;
   await migrate(db);
@@ -136,7 +150,7 @@ export async function zeroSales(db, { profileId, from, to, today, page = 0, page
     grouped.set(key, row);
   }
   const all = [...grouped.values()].map(r => ({ adProduct: r.adProduct, ...(includeDetails ? { details: r.details } : {}), asin: r.asin, term: r.term, counts: r, ...metrics(r) }));
-  const matched = all.filter(r => Object.entries(settings.filters).every(([k, f]) => within(r[k], f))
+  const matched = all.filter(r => matchesAsins(r.asin, asins) && Object.entries(settings.filters).every(([k, f]) => within(r[k], f))
     && !(settings.hideAsins && asinPattern.test(r.term)) && !(settings.hideKeywords && !asinPattern.test(r.term)));
   // Unknown values sort last either way.
   const sign = settings.dir === "asc" ? 1 : -1;

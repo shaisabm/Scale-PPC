@@ -318,6 +318,52 @@
     return pop;
   };
 
+  const PRODUCT_PICK_LIMIT = 170;
+  const syncProductLabel = pb => {
+    const lab = SP.$(".plabel", pb);
+    lab.textContent = pb._sel.size ? `${pb._sel.size} product${pb._sel.size > 1 ? "s" : ""} selected` : "Select products";
+    pb.classList.toggle("has", pb._sel.size > 0);
+  };
+  SP.productPicker = anchor => {
+    SP.closePops();
+    const pb = anchor.matches("[data-products]") ? anchor : anchor.closest("[data-products]");
+    if (!pb) return null;
+    pb._sel = pb._sel || new Set();
+    const pop = document.createElement("div");
+    pop.className = "popover multi products-pop";
+    pop.innerHTML = `<label class="instant product-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" data-product-search aria-label="Instant search"></label>`
+      + `<p class="product-pick-hd">Select products (up to ${PRODUCT_PICK_LIMIT}): <span class="info-ico" title="A row counts when any selected product is advertised in that ad group.">${SP.svg(I.info)}</span></p>`
+      + `<div class="product-pick-list"></div>`;
+    const host = anchor.parentElement || anchor;
+    host.appendChild(pop);
+    pop.style.top = `${anchor.offsetTop + anchor.offsetHeight + 6}px`;
+    pop.style.left = `${anchor.offsetLeft}px`;
+    pop.style.minWidth = `${Math.max(anchor.offsetWidth, 320)}px`;
+    const list = SP.$(".product-pick-list", pop);
+    const paint = q => {
+      const query = q.trim().toLowerCase();
+      const items = SP.PRODUCTS.filter(p => !query || [p.asin, p.sku, p.title, p.short].some(v => String(v).toLowerCase().includes(query)));
+      list.innerHTML = items.length ? items.map(p => `<label class="product-pick-row"><input type="checkbox" data-asin="${SP.esc(p.asin)}" ${pb._sel.has(p.asin) ? "checked" : ""}>${SP.thumb(p, "sm")}<span class="product-pick-txt"><span class="clamp2">[${SP.esc(p.asin)}] [${SP.esc(p.sku)}] ${SP.esc(p.title)}</span></span></label>`).join("")
+        : `<p class="product-pick-empty">No products match.</p>`;
+    };
+    paint("");
+    pop.addEventListener("click", e => e.stopPropagation());
+    list.addEventListener("change", e => {
+      const c = e.target.closest("input[type=checkbox][data-asin]");
+      if (!c) return;
+      const asin = c.dataset.asin;
+      if (c.checked) {
+        if (pb._sel.size >= PRODUCT_PICK_LIMIT && !pb._sel.has(asin)) { c.checked = false; SP.toast(`Select up to ${PRODUCT_PICK_LIMIT} products.`); return; }
+        pb._sel.add(asin);
+      } else pb._sel.delete(asin);
+      syncProductLabel(pb);
+    });
+    const search = SP.$("[data-product-search]", pop);
+    search.addEventListener("input", () => paint(search.value));
+    search.focus();
+    return pop;
+  };
+
   // ---------- Data grid ----------
   // cols: {key,label,align('l'|'r'|'c'),muted,sort,filter,fmt(v,row),w,group}
   // With `reorder`, headers can be dragged left or right; a drop fires a bubbling "gridreorder"
@@ -539,13 +585,7 @@
       const pb = t.closest("[data-products]");
       if (pb) {
         e.stopPropagation();
-        pb._sel = pb._sel || new Set();
-        SP.popover(pb, SP.PRODUCTS.map(p => ({ label: `${p.short} <small>${p.asin}</small>`, p, on: pb._sel.has(p.asin) })), (it, on) => {
-          on ? pb._sel.add(it.p.asin) : pb._sel.delete(it.p.asin);
-          const lab = SP.$(".plabel", pb);
-          lab.textContent = pb._sel.size ? `${pb._sel.size} product${pb._sel.size > 1 ? "s" : ""} selected` : "Select products";
-          pb.classList.toggle("has", pb._sel.size > 0);
-        }, { multi: true });
+        SP.productPicker(pb);
         return;
       }
       const sb = t.closest("[data-select]");

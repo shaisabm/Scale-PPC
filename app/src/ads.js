@@ -188,9 +188,11 @@
   const keywordHidden = s => r => (s.hideProductTargets && r.kind === "target") || (s.hideKeywordTargets && r.kind === "keyword") || (s.hideAutoTargets && r.kind === "auto")
     || (s.hideExact && r.matchType === "exact") || (s.hidePhrase && r.matchType === "phrase") || (s.hideBroad && r.matchType === "broad")
     || (r.state === "paused" && (r.kind === "keyword" ? s.hidePausedKeywords : s.hidePausedTargets));
-  function sampleInsight(rows, settings, page, hidden = searchHidden(settings)) {
+  const sampleRowAsins = r => (r.asin ? String(r.asin).split(",") : r.p?.asin ? [r.p.asin] : []);
+  const matchesSampleAsins = (r, asins) => !asins?.length || asins.some(a => sampleRowAsins(r).includes(a));
+  function sampleInsight(rows, settings, page, hidden = searchHidden(settings), asins = []) {
     const all = rows
-      .filter(r => Object.entries(settings.filters).every(([k, f]) => r[k] != null && (f.min == null || r[k] >= f.min) && (f.max == null || r[k] <= f.max)) && !hidden(r))
+      .filter(r => matchesSampleAsins(r, asins) && Object.entries(settings.filters).every(([k, f]) => r[k] != null && (f.min == null || r[k] >= f.min) && (f.max == null || r[k] <= f.max)) && !hidden(r))
       .sort((a, b) => {
         const x = a[settings.sort], y = b[settings.sort];
         return x == null || y == null ? Number(x == null) - Number(y == null) : (Number(x) - Number(y)) * (settings.dir === "asc" ? 1 : -1);
@@ -205,11 +207,11 @@
       coverage: { SP_SEARCH: { days: 30, expectedDays: 30 }, SB_SEARCH: { days: 30, expectedDays: 30 } },
     };
   }
-  const sampleZero = (settings = zeroDefaults(), page = 0) => sampleInsight(TERMS.map(zeroRow), settings, page);
-  const sampleAcos = (settings = acosDefaults(), page = 0) => sampleInsight(ACOS_TERMS.map(acosRow), settings, page);
-  const samplePerf = (settings = performingDefaults(), page = 0) => sampleInsight(PERFORMING_TERMS.map(acosRow), settings, page);
-  const sampleKeywords = (settings = keywordDefaults(), page = 0) => sampleInsight(KEYWORDS.map(keywordRow), settings, page, keywordHidden(settings));
-  const sampleKeywordAcos = (settings = keywordAcosDefaults(), page = 0) => sampleInsight(ACOS_KEYWORDS.map(keywordRow), settings, page, keywordHidden(settings));
+  const sampleZero = (settings = zeroDefaults(), page = 0, asins = []) => sampleInsight(TERMS.map(zeroRow), settings, page, searchHidden(settings), asins);
+  const sampleAcos = (settings = acosDefaults(), page = 0, asins = []) => sampleInsight(ACOS_TERMS.map(acosRow), settings, page, searchHidden(settings), asins);
+  const samplePerf = (settings = performingDefaults(), page = 0, asins = []) => sampleInsight(PERFORMING_TERMS.map(acosRow), settings, page, searchHidden(settings), asins);
+  const sampleKeywords = (settings = keywordDefaults(), page = 0, asins = []) => sampleInsight(KEYWORDS.map(keywordRow), settings, page, keywordHidden(settings), asins);
+  const sampleKeywordAcos = (settings = keywordAcosDefaults(), page = 0, asins = []) => sampleInsight(ACOS_KEYWORDS.map(keywordRow), settings, page, keywordHidden(settings), asins);
   const zeroRows = data => data.rows.map(r => ({ ...r, p: r.p || null, asin: r.asin || "", image: r.image || null, title: r.title || "", products: r.products || [], sp: r.sponsored }));
   // The product's own image (served by this site's /api), else the sample thumbnail or a placeholder.
   // A row naming several products (an ad group advertising them all) shows the first one's photo with
@@ -334,7 +336,7 @@
       const c5 = keywordBody(data.kwa, ka, "i5");
       const c6 = wordBody(data.mw, ws, "i6");
       const c7 = wordBody(data.uw, us, "i7");
-      const insights = `${SP.panel(`<div class="frow">${ctl.range("", 30, "Last 30 Days")}${ctl.apply()}</div>`, "")}
+      const insights = `${SP.panel(`<div class="frow">${ctl.range("", 30, "Last 30 Days")}${ctl.products()}${ctl.apply()}</div>`, "")}
         ${card(SP.esc(zs.name), c1, SP.esc(zs.description), "st0", data.st0)}
         ${card(SP.esc(as.name), c2, SP.esc(as.description), "acos", data.acos)}
         ${card(SP.esc(ps.name), c3, SP.esc(ps.description), "perf", data.perf)}
@@ -348,6 +350,12 @@
     wire(root, data) {
       const initial = SP.rangeFor("Last 30 Days");
       let range = { from: data.st0.from || SP.iso(initial.from), to: data.st0.to || SP.iso(initial.to) };
+      const productBtn = $("[data-products]", root);
+      const selectedAsins = () => [...(productBtn?._sel || [])];
+      const asinParams = () => {
+        const asins = selectedAsins();
+        return asins.length ? { asin: asins.join(",") } : {};
+      };
       // The three search term cards, the two keyword cards and the word card run the same machinery
       // against their own endpoint and settings; keyword and word cards have their own columns and dialog.
       const searchCard = { body: zeroBody, spec: SEARCH_SPEC, params: {} };
@@ -412,9 +420,9 @@
       const fetchPage = (c, page) => {
         const id = ++c.latest, changes = c.changes, saving = c.pending > 0;
         c.page = page;
-        if (!SP.usesRealData()) return update(c, c.sample(c.settings, page));
+        if (!SP.usesRealData()) return update(c, c.sample(c.settings, page, selectedAsins()));
         const size = c.settings.pageSize || 7;
-        const query = new URLSearchParams({ ...c.params, from: range.from, to: range.to, page: String(page), pageSize: String(size) });
+        const query = new URLSearchParams({ ...c.params, ...asinParams(), from: range.from, to: range.to, page: String(page), pageSize: String(size) });
         return SP.api.get(`${c.api}?${query}`).then(next => {
           if (id !== c.latest) return;
           c.page = next.page;
@@ -774,13 +782,13 @@
     return [...words.values()].map(w => ({ ...w, ...searchSum(w.searchTerms), terms: w.searchTerms.length, lastSeen: query.to,
       inTitle: w.products.every(p => { const set = titleWords(p.title); return set.has(w.word) || set.has(trimWord(w.word)); }) }));
   };
-  const sampleWords = (settings = missingTitleDefaults(), page = 0) => {
+  const sampleWords = (settings = missingTitleDefaults(), page = 0, asins = []) => {
     const r = SP.rangeFor("Last 30 Days");
-    return sampleInsight(sampleWordRows({ from: SP.iso(r.from), to: SP.iso(r.to) }), settings, page, wordHidden(settings));
+    return sampleInsight(sampleWordRows({ from: SP.iso(r.from), to: SP.iso(r.to) }), settings, page, wordHidden(settings), asins);
   };
-  const sampleUniqueWords = (settings = uniqueWordZeroDefaults(), page = 0) => {
+  const sampleUniqueWords = (settings = uniqueWordZeroDefaults(), page = 0, asins = []) => {
     const r = SP.rangeFor("Last 30 Days");
-    return sampleInsight(sampleWordRows({ from: SP.iso(r.from), to: SP.iso(r.to) }), settings, page, wordHidden(settings));
+    return sampleInsight(sampleWordRows({ from: SP.iso(r.from), to: SP.iso(r.to) }), settings, page, wordHidden(settings), asins);
   };
   const wordFilters = { "": "No filter", "missing-title-words": "Missing good Word In Title", "unique-word-zero-sales": "Unique Word with 0 Sales" };
   const wordSettings = id => {

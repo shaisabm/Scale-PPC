@@ -75,9 +75,9 @@ const wordRow = r => ({ ...r, counts: undefined, searchTerms: undefined });
  * cards' responses: the words its settings keep, their page's totals and the search reports'
  * coverage.
  */
-export async function wordInsight(db, { profileId, from, to, today, page = 0, pageSize: asked, settings }) {
+export async function wordInsight(db, { profileId, from, to, today, page = 0, pageSize: asked, settings, asins = [] }) {
   const pageSize = asked ?? settings.pageSize ?? 7;
-  const { all, rows } = await everyWord(db, { profileId, from, to, today });
+  const { all, rows } = await everyWord(db, { profileId, from, to, today, asins });
   const matched = keep(rows, settings), total = matched.length;
   // A page past the end (the results shrank since it was asked for) gives the last page instead.
   const at = Math.min(page, Math.max(0, Math.ceil(total / pageSize) - 1));

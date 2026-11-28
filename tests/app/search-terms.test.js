@@ -118,6 +118,30 @@ describe("Search terms report", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it("deletes a custom filter after confirmation and returns to unfiltered results", async () => {
+    stubFetch({});
+    const id = "custom-a4d29917-bd02-477d-8f2e-18d841383b14";
+    localStorage.setItem("sp-ad-filters-search", JSON.stringify({ [id]: { name: "Temporary filter", description: "", filters: { clicks: { min: 999999 } }, hideAsins: false, hideKeywords: false, sort: "clicks", dir: "desc", track: [] } }));
+    openApp(`/Ads/SearchTerms?filterId=${id}`, { env: "preview", realData: false });
+    await loaded();
+    const click = selector => document.querySelector(selector).click();
+    click("[data-filter-edit]");
+    click("[data-filter-delete]");
+    click(".modal-foot [data-close]");
+    expect(document.querySelector("[data-filter-label]").textContent).toBe("Temporary filter");
+    click("[data-filter-edit]");
+    click("[data-filter-delete]");
+    click(".modal-foot [data-ok]");
+    await vi.waitFor(() => expect(new URLSearchParams(location.search).get("filterId")).toBe(""));
+    expect(JSON.parse(localStorage.getItem("sp-ad-filters-search"))).toEqual({});
+    expect(document.querySelectorAll('[data-grid="search-products"] > tbody > tr[data-k]')).toHaveLength(3);
+    click("[data-filter-open]");
+    expect(document.querySelector(`[data-filter-id="${id}"]`)).toBeNull();
+    click('[data-filter-id="zero-sales"]');
+    click("[data-filter-edit]");
+    expect(document.querySelector("[data-filter-delete]")).toBeNull();
+  });
+
   it("provides the three product groups and functional drilldowns in sample mode without requests", async () => {
     const fetch = stubFetch({});
     openApp("/Ads/SearchTerms", { env: "preview", realData: false }); await loaded();

@@ -369,6 +369,29 @@
       onSelect(id);
     };
     const close = SP.closePops;
+    const confirmDelete = id => {
+      SP.modal("Delete filter", `<p>Delete “${SP.esc(filters[id].name)}”?</p><p data-filter-error role="alert" hidden></p>`, m => {
+        const button = $("[data-ok]", m), message = $("[data-filter-error]", m);
+        button.disabled = true;
+        const remove = async () => {
+          if (live) await SP.api.delete(`${endpoint}&filterId=${encodeURIComponent(id)}`);
+          else {
+            const saved = localFilters(kind);
+            delete saved[id];
+            localStorage.setItem(`sp-ad-filters-${kind}`, JSON.stringify(saved));
+          }
+          delete filters[id];
+          m.remove();
+          if (root.isConnected && selected === id) { select(""); open.focus(); }
+        };
+        remove().catch(err => {
+          message.textContent = err.message;
+          message.hidden = false;
+          button.disabled = false;
+        });
+        return false;
+      }, "Delete");
+    };
     const editor = id => {
       const original = id ? filters[id] : {
         ...Object.values(defaults)[0], name: "", description: "", filters: {}, track: [], order: [],
@@ -376,8 +399,10 @@
       };
       const key = id || `custom-${crypto.randomUUID()}`;
       close();
+      const canDelete = id && !Object.hasOwn(defaults, id);
       const modal = SP.modal(id ? "Edit filter" : "Create new filter",
-        zeroEdit(original, spec) + '<p data-filter-error role="alert" hidden></p>', m => {
+        zeroEdit(original, spec) + '<p data-filter-error role="alert" hidden></p>'
+          + (canDelete ? '<button type="button" class="btn-outline" data-filter-delete>Delete filter</button>' : ""), m => {
           const button = $("[data-ok]", m), message = $("[data-filter-error]", m);
           const showError = msg => { message.hidden = false; message.textContent = msg; };
           const result = readZeroEdit(m, spec);
@@ -389,14 +414,17 @@
             select(key);
             return;
           }
+          const deleteButton = $("[data-filter-delete]", m);
+          if (deleteButton) deleteButton.disabled = true;
           button.disabled = true;
           SP.api.put(`${endpoint}&filterId=${encodeURIComponent(key)}`, settings).then(saved => {
             filters[key] = saved.settings;
             m.remove();
             if (root.isConnected) select(key);
-          }).catch(err => { showError(err.message); button.disabled = false; });
+          }).catch(err => { showError(err.message); button.disabled = false; if (deleteButton) deleteButton.disabled = false; });
           return false;
         });
+      $("[data-filter-delete]", modal)?.addEventListener("click", () => { modal.remove(); confirmDelete(id); });
       $("[data-z=name]", modal).focus();
     };
     open.addEventListener("click", e => {
@@ -659,9 +687,7 @@
         range = { from: e.detail.from, to: e.detail.to };
         if (productBtn) {
           productBtn._catalogRange = { from: range.from, to: range.to };
-          delete productBtn._catalog;
-          delete SP._adsCatalog;
-          SP._adsCatalogPromise = null;
+          if (SP.usesRealData()) delete productBtn._catalog;
         }
         Object.values(cards).forEach(c => { $("a.see", c.el).href = insightLink(c.key, range, appliedAsins()); });
         Object.values(cards).forEach(c => fetchPage(c, 0));

@@ -63,7 +63,7 @@
     if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (HTTP ${res.status})`), { status: res.status });
     return data;
   };
-  SP.api = { get: path => apiCall("GET", path), post: (path, body = {}) => apiCall("POST", path, body), put: (path, body = {}) => apiCall("PUT", path, body) };
+  SP.api = { get: path => apiCall("GET", path), post: (path, body = {}) => apiCall("POST", path, body), put: (path, body = {}) => apiCall("PUT", path, body), delete: path => apiCall("DELETE", path) };
 
   // ---------- Data source ----------
   // Production always shows the real account. Preview deployments and local development start on
@@ -353,12 +353,15 @@
     if (!SP.usesRealData()) return Promise.resolve((pb._catalog = SP.PRODUCTS));
     const key = catalogQuery(pb);
     if (SP._adsCatalog && SP._adsCatalogKey === key) return Promise.resolve((pb._catalog = SP._adsCatalog));
-    SP._adsCatalogPromise = SP.api.get(`/api/ads/search-terms?view=catalog${key}`).then(d => {
-      SP._adsCatalog = d.products || [];
-      SP._adsCatalogKey = key;
-      return SP._adsCatalog;
-    }).catch(() => (SP._adsCatalog = []));
-    return SP._adsCatalogPromise.then(c => { if (catalogQuery(pb) === key) pb._catalog = c; return c; });
+    SP._adsCatalogKey = key;
+    delete SP._adsCatalog;
+    const request = SP.api.get(`/api/ads/search-terms?view=catalog${key}`);
+    SP._adsCatalogPromise = request;
+    const current = () => SP._adsCatalogPromise === request && SP._adsCatalogKey === key && catalogQuery(pb) === key;
+    return request.then(d => {
+      if (!current()) return;
+      return (pb._catalog = SP._adsCatalog = d.products || []);
+    }, () => current() ? [] : undefined);
   };
   SP.placeProductDetails = e => {
     const multi = e.target.closest?.("[data-zero-multi]"), pop = multi && SP.$(".zero-pop", multi);
@@ -396,7 +399,7 @@
     if (pb._catalog?.length || !SP.usesRealData()) show();
     else {
       list.innerHTML = `<p class="product-pick-empty">Loading products…</p>`;
-      loadProductCatalog(pb).then(c => { catalog = c; if (pop.isConnected) show(); });
+      loadProductCatalog(pb).then(c => { if (c && pop.isConnected) { catalog = c; show(); } });
     }
     pop.addEventListener("click", e => { e.stopPropagation(); if (e.target.closest("[data-zero-multi]")) e.preventDefault(); });
     list.addEventListener("mouseover", SP.placeProductDetails);

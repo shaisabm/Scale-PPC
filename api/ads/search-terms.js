@@ -1,4 +1,4 @@
-import { SEARCH_INSIGHT_DEFAULTS as INSIGHT_DEFAULTS, WORD_INSIGHT_DEFAULTS, cleanInsightSettings, customFilterId, listReportFilters, loadZeroSettings, saveReportFilter } from "../../server/ads/insight-settings.js";
+import { SEARCH_INSIGHT_DEFAULTS as INSIGHT_DEFAULTS, WORD_INSIGHT_DEFAULTS, cleanInsightSettings, customFilterId, deleteReportFilter, listReportFilters, loadZeroSettings, saveReportFilter } from "../../server/ads/insight-settings.js";
 import { listAdsProductCatalog } from "../../server/ads/products.js";
 import { searchTerms, ALL_TERMS } from "../../server/ads/search-terms.js";
 import { ALL_WORDS, mainWords, wordInsight } from "../../server/ads/words.js";
@@ -11,7 +11,7 @@ import { json } from "../../server/http.js";
 // Search terms page. With view=words, the words of those search terms by product for the Main words
 // page, optionally with a word filterId; with view=word-insight, one page (page, pageSize) of a word
 // insight card's words, which needs its filterId. With view=catalog, the advertised products for
-// pickers (optionally scoped to dates). With view=filters, list or save report filters.
+// pickers (optionally scoped to dates). With view=filters, list, save or delete report filters.
 export async function GET(request) {
   const denied = requireUser(request);
   if (denied) return denied;
@@ -67,4 +67,18 @@ export async function PUT(request) {
   if (error) return json({ error }, 400);
   await saveReportFilter(getDb(), profileId, kind, id, settings, defaults);
   return json({ settings });
+}
+
+export async function DELETE(request) {
+  const denied = requireUser(request);
+  if (denied) return denied;
+  const params = new URL(request.url).searchParams;
+  const kind = params.get("kind"), id = params.get("filterId") || "";
+  if (params.get("view") !== "filters" || !reportDefaults(kind) || !customFilterId(id)) {
+    return json({ error: "Only custom report filters can be deleted." }, 400);
+  }
+  const profileId = process.env.AMAZON_ADS_PROFILE_ID;
+  if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
+  await deleteReportFilter(getDb(), profileId, kind, id);
+  return json({ deleted: true });
 }

@@ -101,6 +101,40 @@ describe("Insights overview product filter", () => {
     expect(document.querySelector(".product-pick-row .zero-pop figure")).not.toBeNull();
   });
 
+  it("keeps the combined sample product after changing dates", async () => {
+    openApp("/Ads", { env: "development", realData: false });
+    await vi.waitFor(() => expect(document.querySelector("[data-products]")).toBeTruthy());
+    document.querySelector(".page-ads").dispatchEvent(new CustomEvent("rangechange", { detail: { from: "2026-11-01", to: "2026-11-06" } }));
+    document.querySelector("[data-products]").click();
+    expect(document.querySelector(".product-pick-row [data-asin*=',']")).not.toBeNull();
+  });
+
+  it("keeps the newer catalog when requests complete out of order", async () => {
+    const pending = new Map();
+    const json = body => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+    vi.stubGlobal("fetch", vi.fn(async url => {
+      const q = new URL(url, location.origin).searchParams;
+      if (q.get("view") !== "catalog") return json(response(0));
+      const from = q.get("from");
+      if (!["2026-11-01", "2026-11-02"].includes(from)) return json({ products: [] });
+      return new Promise(resolve => pending.set(from, asin => resolve(json({ products: [{ asin, title: asin }] }))));
+    }));
+    openApp("/Ads");
+    await vi.waitFor(() => expect(document.querySelector("[data-products]")).toBeTruthy());
+    const pickRange = from => {
+      document.querySelector(".page-ads").dispatchEvent(new CustomEvent("rangechange", { detail: { from, to: "2026-11-06" } }));
+      document.querySelector("[data-products]").click();
+    };
+    pickRange("2026-11-01");
+    pickRange("2026-11-02");
+    pending.get("2026-11-02")("B0NEW00001");
+    await vi.waitFor(() => expect(document.querySelector(".products-pop [data-asin]").dataset.asin).toBe("B0NEW00001"));
+    pending.get("2026-11-01")("B0OLD00001");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    pickRange("2026-11-02");
+    await vi.waitFor(() => expect(document.querySelector(".products-pop [data-asin]")?.dataset.asin).toBe("B0NEW00001"));
+  });
+
   it("filters sample data when a product is selected", async () => {
     stubNavigation();
     openApp("/Ads", { env: "development", realData: false });

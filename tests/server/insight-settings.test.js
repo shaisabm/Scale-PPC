@@ -1,6 +1,6 @@
 import { createClient } from "@libsql/client";
 import { describe, expect, it, vi } from "vitest";
-import { GET as searchTermsRoute, PUT as saveReportRoute } from "../../api/ads/search-terms.js";
+import { DELETE as deleteReportRoute, GET as searchTermsRoute, PUT as saveReportRoute } from "../../api/ads/search-terms.js";
 import { GET as zeroSalesRoute } from "../../api/ads/zero-sales.js";
 import { PUT as saveRoute } from "../../api/ads/[settings].js";
 import { ZERO_DEFAULTS, cleanZeroSettings, loadZeroSettings, saveZeroSettings } from "../../server/ads/insight-settings.js";
@@ -124,8 +124,20 @@ describe("saved report filters", () => {
       const report = await searchTermsRoute(request(`filterId=${id}`));
       expect(report.status).toBe(200);
       expect(await report.json()).toMatchObject({ filterId: id, settings: edited });
+      const remove = (kind, filterId = id, options = {}) => deleteReportRoute(request(
+        `view=filters&kind=${kind}&filterId=${filterId}`, { method: "DELETE", ...options }));
+      expect((await remove("search", id, { headers: {} })).status).toBe(401);
+      expect((await remove("search", "zero-sales")).status).toBe(400);
+      expect((await remove("words")).status).toBe(200);
       vi.stubEnv("AMAZON_ADS_PROFILE_ID", "other-report-profile");
       expect((await list())[id]).toBeUndefined();
+      expect((await remove("search")).status).toBe(200);
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", "report-filter-test");
+      expect((await list())[id]).toEqual(edited);
+      expect((await remove("search")).status).toBe(200);
+      expect((await list())[id]).toBeUndefined();
+      expect((await searchTermsRoute(request(`filterId=${id}`))).status).toBe(404);
+      expect((await list())["zero-sales"]).toBeDefined();
     } finally {
       vi.unstubAllEnvs();
     }

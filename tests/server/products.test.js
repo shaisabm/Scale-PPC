@@ -61,6 +61,28 @@ describe("listAdsProductCatalog", () => {
     expect(rows.map(r => r.asin).sort()).toEqual(["B0AAAAAAAA,B0BBBBBBBB", "B0CCCCCCCC"]);
     expect(rows[0].products).toHaveLength(2);
   });
+
+  it("keeps SB historical sets, adds the range union, and uses enabled SD products with a fallback", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      ...[
+        ["B0AAAAAAAA", "2026-11-01", "2026-11-03"],
+        ["B0BBBBBBBB", "2026-11-04", "2026-11-06"],
+        ["B0CCCCCCCC", "2026-11-07", "2026-11-09"],
+      ].map(args => ({ sql: "INSERT INTO ads_search_product_history VALUES (?, 'SB_SEARCH', 'sb', 'group', ?, ?, ?, 't')", args: [profileId, ...args] })),
+      ...[
+        ["1", "enabled-group", "B0DDDDDDDD", "enabled"],
+        ["2", "enabled-group", "B0EEEEEEEE", "enabled"],
+        ["3", "enabled-group", "B0FFFFFFFF", "paused"],
+        ["4", "fallback-group", "B0GGGGGGGG", "paused"],
+        ["5", "fallback-group", "B0HHHHHHHH", "archived"],
+      ].map(args => ({ sql: "INSERT INTO ads_sd_product_ads VALUES (?, ?, 'sd', ?, ?, ?, 't')", args: [profileId, ...args] })),
+    ], "write");
+    const rows = await listAdsProductCatalog(db, profileId, { from: "2026-11-02", to: "2026-11-05" });
+    expect(rows.map(r => r.asin)).toEqual([
+      "B0AAAAAAAA", "B0AAAAAAAA,B0BBBBBBBB", "B0BBBBBBBB", "B0DDDDDDDD,B0EEEEEEEE", "B0GGGGGGGG,B0HHHHHHHH",
+    ]);
+  });
 });
 
 describe("GET /api/ads/search-terms?view=catalog", () => {

@@ -259,3 +259,8 @@ export async function saveReportFilter(db, profileId, kind, id, settings, defaul
     args: [profileId, reportKey(kind, id), JSON.stringify(settings), new Date().toISOString()],
   });
 }
+
+export async function deleteReportFilter(db, profileId, kind, id) {
+  await migrate(db);
+  await db.execute({ sql: "DELETE FROM ads_insight_settings WHERE profile_id = ? AND insight = ?", args: [profileId, reportKey(kind, id)] });
+}

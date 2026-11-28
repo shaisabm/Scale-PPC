@@ -326,12 +326,15 @@
     pb.classList.toggle("has", applied.size > 0);
   };
   SP.syncProductLabel = syncProductLabel;
+  const pickPhoto = (x, cls) => (x.image ? `<img class="${cls}" src="${SP.esc(x.image)}" alt="" loading="lazy">` : `<span class="${cls} zero-none" aria-hidden="true">▣</span>`);
   const productPickThumb = p => {
     const list = p.products?.length ? p.products : [p];
     if (list.length > 1) {
-      return `<span class="product-pick-multi">${list.map(x => (x.image ? `<img class="thumb sm product-pick-img" src="${SP.esc(x.image)}" alt="" loading="lazy">` : SP.thumb(x, "sm"))).join("")}</span>`;
+      const names = list.map(x => (x.title ? `${x.title} (${x.asin})` : x.asin)).join(" + ");
+      const panel = list.map(x => `<figure>${pickPhoto(x, "zero-pop-img")}<figcaption>${x.title ? `<span class="clamp2">${SP.esc(x.title)}</span>` : ""}<small>${SP.esc(x.asin)}</small></figcaption></figure>`).join("");
+      return `<span class="zero-multi product-pick-visual" data-zero-multi tabindex="0" role="img" aria-label="${SP.esc(names)}">${pickPhoto(list[0], "product-pick-img")}<span class="zero-count" aria-hidden="true">+${list.length - 1}</span><span class="zero-pop" aria-hidden="true">${panel}</span></span>`;
     }
-    return list[0].image ? `<img class="thumb sm product-pick-img" src="${SP.esc(list[0].image)}" alt="" loading="lazy">` : SP.thumb(list[0], "sm");
+    return pickPhoto(list[0], "product-pick-img");
   };
   const productPickLabel = p => {
     const list = p.products?.length ? p.products : [p];
@@ -383,7 +386,7 @@
       list.innerHTML = `<p class="product-pick-empty">Loading products…</p>`;
       loadProductCatalog(pb).then(c => { catalog = c; if (pop.isConnected) show(); });
     }
-    pop.addEventListener("click", e => e.stopPropagation());
+    pop.addEventListener("click", e => { e.stopPropagation(); if (e.target.closest("[data-zero-multi]")) e.preventDefault(); });
     list.addEventListener("change", e => {
       const c = e.target.closest("input[type=checkbox][data-asin]");
       if (!c) return;
@@ -670,6 +673,15 @@
       table.dispatchEvent(new CustomEvent("gridreorder", { bubbles: true, detail: { id: g.id, keys } }));
     });
     root.addEventListener("dragend", () => { dragged = null; clearMarks(); });
+    const placeMultiPop = e => {
+      const multi = e.target.closest?.("[data-zero-multi]"), panel = multi && SP.$(".zero-pop", multi);
+      if (!panel) return;
+      const at = multi.getBoundingClientRect(), w = panel.offsetWidth, h = panel.offsetHeight;
+      panel.style.left = `${at.right + 8 + w <= innerWidth - 8 ? at.right + 8 : Math.max(8, at.left - 8 - w)}px`;
+      panel.style.top = `${Math.max(8, Math.min(at.top + at.height / 2 - h / 2, innerHeight - h - 8))}px`;
+    };
+    root.addEventListener("mouseover", placeMultiPop);
+    root.addEventListener("focusin", placeMultiPop);
     root.addEventListener("input", e => {
       const s = e.target.closest("[data-gsearch]");
       if (s) { const g = grids[s.dataset.gsearch]; g.q = s.value; g.page = 0; SP.refreshGrid(g.id); }

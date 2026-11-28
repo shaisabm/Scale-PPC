@@ -91,6 +91,16 @@ describe("Insights overview product filter", () => {
     expect(document.querySelector(".product-pick-img")?.getAttribute("src")).toContain("B0REAL0001");
   });
 
+  it("shows a +N badge and hover panel for multi-asin catalog rows", async () => {
+    stubNavigation();
+    openApp("/Ads", { env: "development", realData: false });
+    await vi.waitFor(() => expect(document.querySelector("[data-products]")).not.toBeNull());
+    document.querySelector("[data-products]").click();
+    await vi.waitFor(() => expect(document.querySelector(".products-pop")).not.toBeNull());
+    expect(document.querySelector(".product-pick-row .zero-count")?.textContent).toBe("+1");
+    expect(document.querySelector(".product-pick-row .zero-pop figure")).not.toBeNull();
+  });
+
   it("filters sample data when a product is selected", async () => {
     stubNavigation();
     openApp("/Ads", { env: "development", realData: false });

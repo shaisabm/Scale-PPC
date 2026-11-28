@@ -354,10 +354,15 @@
       const initial = SP.rangeFor("Last 30 Days");
       let range = { from: data.st0.from || SP.iso(initial.from), to: data.st0.to || SP.iso(initial.to) };
       const productBtn = $("[data-products]", root);
-      if (productBtn) productBtn._catalog = data.products || SP.PRODUCTS;
-      const selectedAsins = () => [...(productBtn?._sel || [])];
+      if (productBtn) {
+        if (data.products?.length) productBtn._catalog = data.products;
+        productBtn._applied = new Set();
+        productBtn._sel = new Set();
+        SP.syncProductLabel(productBtn);
+      }
+      const appliedAsins = () => [...(productBtn?._applied || [])];
       const asinParams = () => {
-        const asins = selectedAsins();
+        const asins = appliedAsins();
         return asins.length ? { asin: asins.join(",") } : {};
       };
       // The three search term cards, the two keyword cards and the word card run the same machinery
@@ -424,7 +429,7 @@
       const fetchPage = (c, page) => {
         const id = ++c.latest, changes = c.changes, saving = c.pending > 0;
         c.page = page;
-        if (!SP.usesRealData()) return update(c, c.sample(c.settings, page, selectedAsins()));
+        if (!SP.usesRealData()) return update(c, c.sample(c.settings, page, appliedAsins()));
         const size = c.settings.pageSize || 7;
         const query = new URLSearchParams({ ...c.params, ...asinParams(), from: range.from, to: range.to, page: String(page), pageSize: String(size) });
         return SP.api.get(`${c.api}?${query}`).then(next => {
@@ -491,7 +496,13 @@
           if (e.target.closest("[data-zero-prev]")) fetchPage(c, Math.max(0, c.page - 1));
           if (e.target.closest("[data-zero-sync]")) sync();
         }
-        if (e.target.closest("[data-apply]")) Object.values(cards).forEach(x => fetchPage(x, 0));
+        if (e.target.closest("[data-apply]")) {
+          if (productBtn) {
+            productBtn._applied = new Set(productBtn._sel || []);
+            SP.syncProductLabel(productBtn);
+          }
+          Object.values(cards).forEach(x => fetchPage(x, 0));
+        }
       });
       root.addEventListener("rangechange", e => {
         range = { from: e.detail.from, to: e.detail.to };

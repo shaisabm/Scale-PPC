@@ -1,3 +1,5 @@
+import { normalizeProductSet, productList } from "./zero-sales.js";
+
 const METADATA_REQUEST = "application/vnd.productmetadatarequest.v1+json";
 const METADATA_RESPONSE = "application/vnd.productmetadataresponse.v1+json";
 const PAGE = 300;
@@ -67,22 +69,38 @@ export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, 
 // at other servers.
 const IMAGE_HOSTS = new Set(["m.media-amazon.com", "images-na.ssl-images-amazon.com", "images-eu.ssl-images-amazon.com", "images-fe.ssl-images-amazon.com"]);
 
-/** Advertised products stored for the profile, for filters and pickers. */
-export async function listAdsProducts(db, profileId) {
-  const { rows } = await db.execute({
-    sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ? ORDER BY title, asin",
-    args: [profileId],
+/** Advertised product sets (one or more ASINs) for pickers, optionally limited to a date range. */
+export async function listAdsProductCatalog(db, profileId, { from, to } = {}) {
+  const sets = new Set();
+  const dated = from && to;
+  const history = await db.execute({
+    sql: dated
+      ? "SELECT DISTINCT asins FROM ads_search_product_history WHERE profile_id = ? AND asins <> '' AND valid_from <= ? AND valid_to >= ?"
+      : "SELECT DISTINCT asins FROM ads_search_product_history WHERE profile_id = ? AND asins <> ''",
+    args: dated ? [profileId, to, from] : [profileId],
   });
-  return rows.map(r => {
-    const asin = String(r.asin);
-    const title = String(r.title || "");
+  for (const r of history.rows) sets.add(normalizeProductSet(r.asins));
+  const sp = await db.execute({
+    sql: dated
+      ? `SELECT GROUP_CONCAT(DISTINCT asin) AS asins FROM ads_daily WHERE profile_id = ? AND ad_product = 'SP' AND asin <> '' AND date BETWEEN ? AND ? GROUP BY campaign_id, ad_group_id`
+      : `SELECT GROUP_CONCAT(DISTINCT asin) AS asins FROM ads_daily WHERE profile_id = ? AND ad_product = 'SP' AND asin <> '' GROUP BY campaign_id, ad_group_id`,
+    args: dated ? [profileId, from, to] : [profileId],
+  });
+  for (const r of sp.rows) if (r.asins) sets.add(normalizeProductSet(r.asins));
+  const { rows: productRows } = await db.execute({ sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] });
+  const products = new Map(productRows.map(r => [String(r.asin), r]));
+  const hue = asin => [...asin].reduce((n, c) => n + c.charCodeAt(0), 0) % 360;
+  return [...sets].filter(Boolean).sort().map(asin => {
+    const list = productList(products, asin);
+    const title = list.map(p => p.title).filter(Boolean).join(" + ") || asin.replaceAll(",", " + ");
     return {
       asin,
       sku: "",
-      title: title || asin,
-      short: title || asin,
-      image: r.image_url ? `/api/ads/product-image?asin=${encodeURIComponent(asin)}` : null,
-      hue: [...asin].reduce((n, c) => n + c.charCodeAt(0), 0) % 360,
+      title,
+      short: asin.replaceAll(",", " + "),
+      products: list,
+      image: list[0]?.image || null,
+      hue: hue(asin),
     };
   });
 }

@@ -326,13 +326,32 @@
     pb.classList.toggle("has", applied.size > 0);
   };
   SP.syncProductLabel = syncProductLabel;
-  const productPickThumb = p => (p.image ? `<img class="thumb sm product-pick-img" src="${SP.esc(p.image)}" alt="" loading="lazy">` : SP.thumb(p, "sm"));
-  const productPickLabel = p => `[${SP.esc(p.asin)}]${p.sku ? ` [${SP.esc(p.sku)}]` : ""} ${SP.esc(p.title)}`;
+  const productPickThumb = p => {
+    const list = p.products?.length ? p.products : [p];
+    if (list.length > 1) {
+      return `<span class="product-pick-multi">${list.map(x => (x.image ? `<img class="thumb sm product-pick-img" src="${SP.esc(x.image)}" alt="" loading="lazy">` : SP.thumb(x, "sm"))).join("")}</span>`;
+    }
+    return list[0].image ? `<img class="thumb sm product-pick-img" src="${SP.esc(list[0].image)}" alt="" loading="lazy">` : SP.thumb(list[0], "sm");
+  };
+  const productPickLabel = p => {
+    const list = p.products?.length ? p.products : [p];
+    if (list.length > 1) return list.map(x => `[${SP.esc(x.asin)}] ${SP.esc(x.title || x.asin)}`).join('<span class="sub"> + </span>');
+    return `[${SP.esc(p.asin)}]${p.sku ? ` [${SP.esc(p.sku)}]` : ""} ${SP.esc(p.title)}`;
+  };
+  const catalogQuery = pb => {
+    const r = pb._catalogRange;
+    return r?.from && r?.to ? `&from=${encodeURIComponent(r.from)}&to=${encodeURIComponent(r.to)}` : "";
+  };
   const loadProductCatalog = pb => {
     if (pb._catalog?.length) return Promise.resolve(pb._catalog);
     if (!SP.usesRealData()) return Promise.resolve((pb._catalog = SP.PRODUCTS));
-    if (SP._adsCatalog) return Promise.resolve((pb._catalog = SP._adsCatalog));
-    SP._adsCatalogPromise ||= SP.api.get("/api/ads/search-terms?view=catalog").then(d => (SP._adsCatalog = d.products || [])).catch(() => (SP._adsCatalog = []));
+    const key = catalogQuery(pb);
+    if (SP._adsCatalog && SP._adsCatalogKey === key) return Promise.resolve((pb._catalog = SP._adsCatalog));
+    SP._adsCatalogPromise = SP.api.get(`/api/ads/search-terms?view=catalog${key}`).then(d => {
+      SP._adsCatalog = d.products || [];
+      SP._adsCatalogKey = key;
+      return SP._adsCatalog;
+    }).catch(() => (SP._adsCatalog = []));
     return SP._adsCatalogPromise.then(c => (pb._catalog = c));
   };
   SP.productPicker = anchor => {
@@ -343,7 +362,7 @@
     const pop = document.createElement("div");
     pop.className = "popover multi products-pop";
     pop.innerHTML = `<label class="instant product-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" data-product-search aria-label="Instant search"></label>`
-      + `<p class="product-pick-hd">Select products (up to ${PRODUCT_PICK_LIMIT}): <span class="info-ico" title="A row counts when any selected product is advertised in that ad group.">${SP.svg(I.info)}</span></p>`
+      + `<p class="product-pick-hd">Select products (up to ${PRODUCT_PICK_LIMIT}): <span class="info-ico" title="Each choice is an advertised product set (one ASIN or several together). Rows must match a selected set exactly.">${SP.svg(I.info)}</span></p>`
       + `<div class="product-pick-list"></div>`;
     const host = anchor.parentElement || anchor;
     host.appendChild(pop);

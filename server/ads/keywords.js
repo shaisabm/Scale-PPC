@@ -2,7 +2,7 @@ import { migrate } from "../db.js";
 import { addDays } from "../http.js";
 import { KEYWORD_ZERO_DEFAULTS } from "./insight-settings.js";
 import { TARGETING_PRODUCTS } from "./sync.js";
-import { cents, dayCount, firstAvailable, matchesAsins, metrics, productList, retentionQuery, within } from "./zero-sales.js";
+import { cents, dayCount, firstAvailable, matchesProductSets, metrics, productList, retentionQuery, within } from "./zero-sales.js";
 
 const SPONSORED = { SP_TARGETING: "Products", SB_TARGETING: "Brands", SD_TARGETING: "Display" };
 // ads_keyword_states keeps Sponsored Products and Brands entities under their search report's name.
@@ -35,7 +35,7 @@ function keywordMetrics(r) {
  * Keywords in ad groups advertising several products are listed like any other. `today` marks
  * Amazon's available dates.
  */
-export async function keywordInsight(db, { profileId, from, to, today, page = 0, pageSize: asked, settings = KEYWORD_ZERO_DEFAULTS, asins = [] }) {
+export async function keywordInsight(db, { profileId, from, to, today, page = 0, pageSize: asked, settings = KEYWORD_ZERO_DEFAULTS, productSets = [], asins = productSets }) {
   // Rows per page: as asked, else the card's saved choice, else 7.
   const pageSize = asked ?? settings.pageSize ?? 7;
   await migrate(db);
@@ -101,7 +101,7 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
       currentBid: entity?.bid ?? (r.bid == null ? null : Number(r.bid)),
     };
   });
-  const matched = all.filter(r => matchesAsins(r.asin, asins) && Object.entries(settings.filters).every(([k, f]) => within(r[k], f)) && !hiddenKeyword(settings, r));
+  const matched = all.filter(r => matchesProductSets(r.asin, asins) && Object.entries(settings.filters).every(([k, f]) => within(r[k], f)) && !hiddenKeyword(settings, r));
   // Unknown values sort last either way.
   const sign = settings.dir === "asc" ? 1 : -1;
   const byMetric = (a, b) => {

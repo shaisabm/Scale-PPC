@@ -188,8 +188,17 @@
   const keywordHidden = s => r => (s.hideProductTargets && r.kind === "target") || (s.hideKeywordTargets && r.kind === "keyword") || (s.hideAutoTargets && r.kind === "auto")
     || (s.hideExact && r.matchType === "exact") || (s.hidePhrase && r.matchType === "phrase") || (s.hideBroad && r.matchType === "broad")
     || (r.state === "paused" && (r.kind === "keyword" ? s.hidePausedKeywords : s.hidePausedTargets));
-  const sampleRowAsins = r => (r.asin ? String(r.asin).split(",") : r.p?.asin ? [r.p.asin] : []);
-  const matchesSampleAsins = (r, asins) => !asins?.length || asins.some(a => sampleRowAsins(r).includes(a));
+  const normalizeSampleSet = raw => [...new Set(String(raw || "").split(",").map(a => a.trim().toUpperCase()).filter(Boolean))].sort().join(",");
+  const sampleRowSet = r => (r.asin ? normalizeSampleSet(r.asin) : r.p?.asin ? normalizeSampleSet(r.p.asin) : "");
+  const matchesSampleAsins = (r, sets) => !sets?.length || sets.some(s => sampleRowSet(r) === normalizeSampleSet(s));
+  const sampleProductCatalog = () => {
+    const [a, b] = SP.PRODUCTS;
+    const duo = `${a.asin},${b.asin}`;
+    return [
+      ...SP.PRODUCTS.map(p => ({ ...p, products: [p] })),
+      { asin: duo, sku: "", title: `${a.title} + ${b.title}`, short: `${a.short} + ${b.short}`, products: [a, b], image: null, hue: 180 },
+    ];
+  };
   function sampleInsight(rows, settings, page, hidden = searchHidden(settings), asins = []) {
     const all = rows
       .filter(r => matchesSampleAsins(r, asins) && Object.entries(settings.filters).every(([k, f]) => r[k] != null && (f.min == null || r[k] >= f.min) && (f.max == null || r[k] <= f.max)) && !hidden(r))
@@ -318,11 +327,12 @@
   SP.pages["/Ads"] = {
     title: "Insights overview",
     load: () => {
-      const catalog = SP.usesRealData() ? SP.api.get("/api/ads/search-terms?view=catalog").then(d => d.products).catch(() => []) : Promise.resolve(SP.PRODUCTS);
+      const r = SP.rangeFor("Last 30 Days"), rangeQ = `from=${SP.iso(r.from)}&to=${SP.iso(r.to)}`;
+      const catalog = SP.usesRealData() ? SP.api.get(`/api/ads/search-terms?view=catalog&${rangeQ}`).then(d => d.products).catch(() => []) : Promise.resolve(sampleProductCatalog());
       if (!SP.usesRealData()) {
         return catalog.then(products => ({ products, st0: sampleZero(), acos: sampleAcos(), perf: samplePerf(), kw0: sampleKeywords(), kwa: sampleKeywordAcos(), mw: sampleWords(), uw: sampleUniqueWords() }));
       }
-      const r = SP.rangeFor("Last 30 Days"), q = new URLSearchParams({ from: SP.iso(r.from), to: SP.iso(r.to), page: "0" });
+      const q = new URLSearchParams({ from: SP.iso(r.from), to: SP.iso(r.to), page: "0" });
       // The keyword and word cards load on their own, so if one fails the other cards still show.
       const keywords = filterId => SP.api.get(`/api/ads/keywords?filterId=${filterId}&${q}`).catch(err => ({ error: err.message }));
       const words = filterId => SP.api.get(`/api/ads/search-terms?view=word-insight&filterId=${filterId}&${q}`).catch(err => ({ error: err.message }));
@@ -356,6 +366,7 @@
       const productBtn = $("[data-products]", root);
       if (productBtn) {
         if (data.products?.length) productBtn._catalog = data.products;
+        productBtn._catalogRange = { from: range.from, to: range.to };
         productBtn._applied = new Set();
         productBtn._sel = new Set();
         SP.syncProductLabel(productBtn);
@@ -363,7 +374,7 @@
       const appliedAsins = () => [...(productBtn?._applied || [])];
       const asinParams = () => {
         const asins = appliedAsins();
-        return asins.length ? { asin: asins.join(",") } : {};
+        return asins.length ? { asin: asins.join("|") } : {};
       };
       // The three search term cards, the two keyword cards and the word card run the same machinery
       // against their own endpoint and settings; keyword and word cards have their own columns and dialog.
@@ -506,6 +517,12 @@
       });
       root.addEventListener("rangechange", e => {
         range = { from: e.detail.from, to: e.detail.to };
+        if (productBtn) {
+          productBtn._catalogRange = { from: range.from, to: range.to };
+          delete productBtn._catalog;
+          delete SP._adsCatalog;
+          SP._adsCatalogPromise = null;
+        }
         Object.values(cards).forEach(c => { $("a.see", c.el).href = insightLink(c.key, range); });
         Object.values(cards).forEach(c => fetchPage(c, 0));
       });

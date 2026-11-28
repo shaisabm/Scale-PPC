@@ -47,7 +47,7 @@ describe("Insights overview product filter", () => {
     await vi.waitFor(() => expect(fetch.mock.calls.length).toBeGreaterThanOrEqual(7));
     const applied = fetch.mock.calls.map(([url]) => new URL(String(url), location.origin));
     for (const match of insightUrls) {
-      expect(applied.some(u => match(u) && u.searchParams.get("asin") === ASIN)).toBe(true);
+      expect(applied.some(u => match(u) && u.searchParams.get("asin") === ASIN)).toBe(true); // one product set, not split ASINs
     }
     const card = document.querySelector("[data-zero-card]");
     await vi.waitFor(() => expect(card.querySelectorAll("tbody tr[data-k]").length).toBe(2));

@@ -370,6 +370,8 @@ body.hero .topbar { padding: 0 24px; }
 .product-pick-row:first-child { border-top: 0; }
 .product-pick-row input { margin-top: 6px; flex: 0 0 auto; }
 .product-pick-img { object-fit: cover; flex: 0 0 auto; }
+.product-pick-multi { display: inline-flex; gap: 4px; flex: 0 0 auto; }
+.product-pick-multi .thumb, .product-pick-multi .product-pick-img { width: 32px; height: 32px; }
 .product-pick-txt { font-size: .875rem; line-height: 1.35; min-width: 0; }
 .product-pick-empty { margin: 8px; font-size: .875rem; color: var(--muted); }
 

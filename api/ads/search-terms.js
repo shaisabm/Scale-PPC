@@ -1,5 +1,5 @@
 import { SEARCH_INSIGHT_DEFAULTS as INSIGHT_DEFAULTS, WORD_INSIGHT_DEFAULTS, loadZeroSettings } from "../../server/ads/insight-settings.js";
-import { listAdsProducts } from "../../server/ads/products.js";
+import { listAdsProductCatalog } from "../../server/ads/products.js";
 import { searchTerms, ALL_TERMS } from "../../server/ads/search-terms.js";
 import { ALL_WORDS, mainWords, wordInsight } from "../../server/ads/words.js";
 import { insightQuery } from "../../server/ads/zero-sales.js";
@@ -19,7 +19,9 @@ export async function GET(request) {
   const view = params.get("view") || "";
   if (view === "catalog") {
     if (!process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Amazon Ads is not configured." }, 500);
-    return json({ products: await listAdsProducts(getDb(), process.env.AMAZON_ADS_PROFILE_ID) });
+    const query = insightQuery(params);
+    const range = query ? { from: query.from, to: query.to } : {};
+    return json({ products: await listAdsProductCatalog(getDb(), process.env.AMAZON_ADS_PROFILE_ID, range) });
   }
   const query = insightQuery(params);
   const filterId = params.get("filterId") || "";

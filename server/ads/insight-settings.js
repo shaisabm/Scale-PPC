@@ -255,7 +255,14 @@ export async function listReportFilters(db, profileId, kind, defaults) {
 }
 
 export async function saveReportFilter(db, profileId, kind, id, settings, defaults) {
-  if (Object.hasOwn(defaults, id)) return saveZeroSettings(db, profileId, settings, undefined, defaults[id]);
+  if (Object.hasOwn(defaults, id)) {
+    await saveZeroSettings(db, profileId, settings, undefined, defaults[id]);
+    await db.execute({
+      sql: "DELETE FROM ads_insight_settings WHERE profile_id = ? AND insight = ? AND settings = 'null'",
+      args: [profileId, reportKey(kind, id)],
+    });
+    return;
+  }
   await migrate(db);
   await db.execute({
     sql: "INSERT OR REPLACE INTO ads_insight_settings (profile_id, insight, settings, updated_at) VALUES (?, ?, ?, ?)",

@@ -135,6 +135,30 @@ describe("Insights overview product filter", () => {
     await vi.waitFor(() => expect(document.querySelector(".products-pop [data-asin]")?.dataset.asin).toBe("B0NEW00001"));
   });
 
+  it("preserves the previous cached range after a catalog failure and caches an empty success", async () => {
+    const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+    const fetch = vi.fn(async url => {
+      const q = new URL(url, location.origin).searchParams;
+      if (q.get("view") !== "catalog") return json(response(0));
+      if (q.get("from") === "2026-11-01") return json({ products: [] });
+      if (q.get("from") === "2026-11-02") return json({ error: "Catalog unavailable" }, 500);
+      return json({ products: [] });
+    });
+    vi.stubGlobal("fetch", fetch);
+    openApp("/Ads");
+    await vi.waitFor(() => expect(document.querySelector("[data-products]")).toBeTruthy());
+    const pickRange = async from => {
+      document.querySelector(".page-ads").dispatchEvent(new CustomEvent("rangechange", { detail: { from, to: "2026-11-06" } }));
+      document.querySelector("[data-products]").click();
+      await vi.waitFor(() => expect(document.querySelector(".product-pick-list").textContent).toContain("No advertised products"));
+    };
+    await pickRange("2026-11-01");
+    await pickRange("2026-11-02");
+    await pickRange("2026-11-01");
+    const requested = fetch.mock.calls.filter(([url]) => String(url).includes("view=catalog&from=2026-11-01"));
+    expect(requested).toHaveLength(1);
+  });
+
   it("filters sample data when a product is selected", async () => {
     stubNavigation();
     openApp("/Ads", { env: "development", realData: false });

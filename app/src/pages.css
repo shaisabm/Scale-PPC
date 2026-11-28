@@ -466,3 +466,4 @@ body.hero .topbar { padding: 0 24px; }
 }
 .modal-foot [data-filter-delete] { border-color: #d62c3b; color: #c92836; }
 .modal-foot [data-filter-delete] + [data-ok] { min-width: min(200px, 40%); }
+.products-pop [data-product-clear][hidden] { display: none; }

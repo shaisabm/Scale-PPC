@@ -483,14 +483,19 @@
     });
   }
 
-  function renderTable() {
-    const grid = $("#grid"); if (!grid) return;
+  function dashboardRows() {
     let rows = rowsFor(state.tab);
     const q = state.query.trim().toLowerCase();
     if (state.products.length) rows = rows.filter(r => state.products.includes(r.id));
     if (q) rows = rows.filter(r => `${r.title} ${r.id} ${r.sku}`.toLowerCase().includes(q));
     const { key, dir } = state.sort;
-    rows.sort((a, b) => (a[key] - b[key]) * dir);
+    return rows.sort((a, b) => (a[key] - b[key]) * dir);
+  }
+
+  function renderTable() {
+    const grid = $("#grid"); if (!grid) return;
+    const rows = dashboardRows();
+    const { key, dir } = state.sort;
     const sum = {};
     for (const [k] of COLS) sum[k] = rows.reduce((a, r) => a + r[k], 0);
     if (rows.length) {
@@ -583,7 +588,7 @@
     });
     $("#instant").addEventListener("input", e => { state.query = e.target.value; renderTable(); });
     $("#download").addEventListener("click", () => {
-      const rows = rowsFor(state.tab);
+      const rows = dashboardRows();
       const csv = [["Product", "Title", ...COLS.map(c => c[1])].join(","), ...rows.map(r => [r.id, `"${r.title}"`, ...COLS.map(([k]) => r[k])].join(","))].join("\n");
       const a = document.createElement("a");
       a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));

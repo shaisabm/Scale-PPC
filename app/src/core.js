@@ -344,6 +344,8 @@
     if (list.length > 1) return list.map(x => `[${SP.esc(x.asin)}] ${SP.esc(x.title || x.asin)}`).join('<span class="sub"> + </span>');
     return `[${SP.esc(p.asin)}]${p.sku ? ` [${SP.esc(p.sku)}]` : ""} ${SP.esc(p.title)}`;
   };
+  SP.productSetKey = value => [...new Set(String(value || "").split(",").map(asin => asin.trim().toUpperCase()).filter(Boolean))].sort().join(",");
+  SP.productSetSelection = value => [...new Set(String(value || "").split("|").map(SP.productSetKey).filter(Boolean))];
   const catalogQuery = pb => {
     const r = pb._catalogRange;
     return r?.from && r?.to ? `&from=${encodeURIComponent(r.from)}&to=${encodeURIComponent(r.to)}` : "";
@@ -353,13 +355,12 @@
     if (!SP.usesRealData()) return Promise.resolve((pb._catalog = SP.PRODUCTS));
     const key = catalogQuery(pb);
     if (SP._adsCatalog && SP._adsCatalogKey === key) return Promise.resolve((pb._catalog = SP._adsCatalog));
-    SP._adsCatalogKey = key;
-    delete SP._adsCatalog;
     const request = SP.api.get(`/api/ads/search-terms?view=catalog${key}`);
     SP._adsCatalogPromise = request;
-    const current = () => SP._adsCatalogPromise === request && SP._adsCatalogKey === key && catalogQuery(pb) === key;
+    const current = () => SP._adsCatalogPromise === request && catalogQuery(pb) === key;
     return request.then(d => {
       if (!current()) return;
+      SP._adsCatalogKey = key;
       return (pb._catalog = SP._adsCatalog = d.products || []);
     }, () => current() ? [] : undefined);
   };
@@ -379,7 +380,7 @@
     pop.className = "popover multi products-pop";
     pop.innerHTML = `<label class="instant product-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" data-product-search aria-label="Instant search"></label>`
       + `<p class="product-pick-hd">Select products (up to ${PRODUCT_PICK_LIMIT}): <span class="info-ico" title="Each choice is an advertised product set (one ASIN or several together). Rows must match a selected set exactly.">${SP.svg(I.info)}</span></p>`
-      + `<div class="product-pick-list"></div>`;
+      + `<button type="button" data-product-clear>Clear product selection</button><div class="product-pick-list"></div>`;
     const host = anchor.parentElement || anchor;
     host.appendChild(pop);
     pop.style.top = `${anchor.offsetTop + anchor.offsetHeight + 6}px`;
@@ -388,15 +389,18 @@
     pop.style.minWidth = `${width}px`;
     pop.style.left = `${anchor.offsetLeft + Math.min(0, innerWidth - pop.getBoundingClientRect().right - 12)}px`;
     const list = SP.$(".product-pick-list", pop);
+    const clear = SP.$("[data-product-clear]", pop);
+    clear.hidden = !pb._sel.size;
     let catalog = pb._catalog || (SP.usesRealData() ? [] : SP.PRODUCTS);
     const paint = q => {
       const query = q.trim().toLowerCase();
       const items = catalog.filter(p => !query || [p.asin, p.sku, p.title, p.short].some(v => v && String(v).toLowerCase().includes(query)));
-      list.innerHTML = items.length ? items.map(p => `<label class="product-pick-row"><input type="checkbox" data-asin="${SP.esc(p.asin)}" ${pb._sel.has(p.asin) ? "checked" : ""}>${productPickThumb(p)}<span class="product-pick-txt"><span class="clamp2">${productPickLabel(p)}</span></span></label>`).join("")
+      list.innerHTML = items.length ? items.map(p => `<label class="product-pick-row"><input type="checkbox" data-asin="${SP.esc(SP.productSetKey(p.asin))}" ${pb._sel.has(SP.productSetKey(p.asin)) ? "checked" : ""}>${productPickThumb(p)}<span class="product-pick-txt"><span class="clamp2">${productPickLabel(p)}</span></span></label>`).join("")
         : `<p class="product-pick-empty">${SP.usesRealData() && !catalog.length ? "No advertised products yet. Run an Ads sync first." : "No products match."}</p>`;
     };
     const show = () => paint(SP.$("[data-product-search]", pop)?.value || "");
-    if (pb._catalog?.length || !SP.usesRealData()) show();
+    clear.addEventListener("click", () => { pb._sel.clear(); clear.hidden = true; show(); });
+    if (pb._catalog || !SP.usesRealData()) show();
     else {
       list.innerHTML = `<p class="product-pick-empty">Loading products…</p>`;
       loadProductCatalog(pb).then(c => { if (c && pop.isConnected) { catalog = c; show(); } });
@@ -412,6 +416,7 @@
         if (pb._sel.size >= PRODUCT_PICK_LIMIT && !pb._sel.has(asin)) { c.checked = false; SP.toast(`Select up to ${PRODUCT_PICK_LIMIT} products.`); return; }
         pb._sel.add(asin);
       } else pb._sel.delete(asin);
+      clear.hidden = !pb._sel.size;
     });
     const search = SP.$("[data-product-search]", pop);
     search.addEventListener("input", show);

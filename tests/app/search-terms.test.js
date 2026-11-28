@@ -79,10 +79,13 @@ describe("Search terms report", () => {
     document.querySelector("[data-filter-open]").click();
     document.querySelector('[data-filter-id="high-acos"]').click();
     await vi.waitFor(() => expect(url().get("filterId")).toBe("high-acos"));
-    expect(Object.fromEntries(url())).toEqual({ from, to, filterId: "high-acos", asin: "B0PRODUCTA,B0PRODUCTB" });
+    expect(Object.fromEntries(url())).toEqual({ from, to, filterId: "high-acos", asin: "B0PRODUCTA,B0PRODUCTB", tab: "search-terms" });
     expect(fetch.mock.lastCall[0]).toContain("asin=B0PRODUCTA%2CB0PRODUCTB");
     expect(document.querySelector('[data-panels="search-report"] [data-panel="1"]').hidden).toBe(false);
     expect(document.querySelectorAll('[data-grid="search-flat"] > tbody > tr[data-k]')).toHaveLength(1);
+    openApp(location.pathname + location.search);
+    await loaded();
+    expect(document.querySelector('[data-panels="search-report"] [data-panel="1"]').hidden).toBe(false);
   });
 
   it("creates, finds, edits, reloads and clears a sample filter", async () => {
@@ -116,6 +119,34 @@ describe("Search terms report", () => {
     await vi.waitFor(() => expect(filterId()).toBe(""));
     expect(field("[data-filter-edit]").hidden).toBe(true);
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("keeps the filter editor open when local storage refuses a save", async () => {
+    stubFetch({});
+    openApp("/Ads/SearchTerms", { env: "preview", realData: false }); await loaded();
+    document.querySelector("[data-filter-open]").click();
+    document.querySelector("[data-filter-create]").click();
+    document.querySelector('[data-z="name"]').value = "Unsaved filter";
+    vi.stubGlobal("localStorage", { getItem: localStorage.getItem.bind(localStorage), setItem() { throw new Error("Storage full"); } });
+    try {
+      document.querySelector("[data-ok]").click();
+      expect(document.querySelector("[data-filter-error]").textContent).toContain("Could not save");
+      expect(document.querySelector("[data-filter-label]").textContent).toBe("Select filter");
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("clears the selected report filter when the live list no longer contains it", async () => {
+    const fetch = vi.fn(async input => {
+      const q = new URL(input, location.origin).searchParams;
+      const result = q.get("view") === "filters" ? { filters: {} } : fixture(q.get("filterId"));
+      return new Response(JSON.stringify(result), { headers: { "Content-Type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetch);
+    openApp(`/Ads/SearchTerms?filterId=performing&from=${from}&to=${to}`); await loaded();
+    document.querySelector("[data-filter-open]").click();
+    await vi.waitFor(() => expect(new URLSearchParams(location.search).get("filterId")).toBe(""));
+    expect(document.querySelector("[data-filter-label]").textContent).toBe("Select filter");
+    expect(new URL(fetch.mock.lastCall[0], location.origin).searchParams.get("filterId")).toBe("");
   });
 
   it("deletes a custom filter after confirmation and returns to unfiltered results", async () => {

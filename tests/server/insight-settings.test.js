@@ -147,6 +147,11 @@ describe("saved report filters", () => {
       expect(await fallback.json()).toMatchObject({ filterId: "", settings: { filters: {} } });
       const card = await zeroSalesRoute(new Request("https://app.test/api/ads/zero-sales", { headers: { cookie } }));
       expect((await card.json()).settings).toEqual(builtin);
+      const restored = { ...builtin, name: "Saved again" };
+      expect((await saveReportRoute(request("view=filters&kind=search&filterId=zero-sales", {
+        method: "PUT", body: JSON.stringify(restored),
+      }))).status).toBe(200);
+      expect((await list())["zero-sales"]).toEqual(restored);
     } finally {
       vi.unstubAllEnvs();
     }

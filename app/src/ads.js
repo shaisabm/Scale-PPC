@@ -188,9 +188,8 @@
   const keywordHidden = s => r => (s.hideProductTargets && r.kind === "target") || (s.hideKeywordTargets && r.kind === "keyword") || (s.hideAutoTargets && r.kind === "auto")
     || (s.hideExact && r.matchType === "exact") || (s.hidePhrase && r.matchType === "phrase") || (s.hideBroad && r.matchType === "broad")
     || (r.state === "paused" && (r.kind === "keyword" ? s.hidePausedKeywords : s.hidePausedTargets));
-  const normalizeSampleSet = raw => [...new Set(String(raw || "").split(",").map(a => a.trim().toUpperCase()).filter(Boolean))].sort().join(",");
-  const sampleRowSet = r => (r.asin ? normalizeSampleSet(r.asin) : r.p?.asin ? normalizeSampleSet(r.p.asin) : "");
-  const matchesSampleAsins = (r, sets) => !sets?.length || sets.some(s => sampleRowSet(r) === normalizeSampleSet(s));
+  const sampleRowSet = r => (r.asin ? SP.productSetKey(r.asin) : r.p?.asin ? SP.productSetKey(r.p.asin) : "");
+  const matchesSampleAsins = (r, sets) => !sets?.length || sets.some(s => sampleRowSet(r) === SP.productSetKey(s));
   const sampleProductCatalog = () => {
     const [a, b] = SP.PRODUCTS;
     const duo = `${a.asin},${b.asin}`;
@@ -408,7 +407,12 @@
           if (result.error) { showError(result.error.replace("card", "filter")); return false; }
           const settings = { ...original, ...result.settings };
           if (!live) {
-            localStorage.setItem(`sp-ad-filters-${kind}`, JSON.stringify({ ...localFilters(kind), [key]: settings }));
+            try {
+              localStorage.setItem(`sp-ad-filters-${kind}`, JSON.stringify({ ...localFilters(kind), [key]: settings }));
+            } catch {
+              showError("Could not save the filter in this browser.");
+              return false;
+            }
             filters[key] = settings;
             select(key);
             return;
@@ -465,7 +469,8 @@
         if (!pop.isConnected) return;
         for (const id of Object.keys(filters)) if (!Object.hasOwn(data.filters || {}, id)) delete filters[id];
         Object.assign(filters, data.filters);
-        paint();
+        if (selected && !Object.hasOwn(filters, selected)) select("");
+        else paint();
         draw();
       }).catch(err => {
         if (!pop.isConnected) return;
@@ -483,12 +488,12 @@
     };
   }
 
-  const wireReportProducts = (root, query, sample = !SP.usesRealData()) => {
+  const wireReportProducts = (root, query) => {
     const button = $("[data-products]", root);
-    button._applied = new Set(query.asin ? query.asin.split("|") : []);
+    button._applied = new Set(SP.productSetSelection(query.asin));
     button._sel = new Set(button._applied);
     button._catalogRange = { from: query.from, to: query.to };
-    if (sample) button._catalog = sampleProductCatalog();
+    if (!SP.usesRealData()) button._catalog = sampleProductCatalog();
     SP.syncProductLabel(button);
     return button;
   };
@@ -749,16 +754,25 @@
     "high-acos-keywords": keywordAcosDefaults(),
   };
   const PERFORMANCE_SPEC = { metrics: WORD_METRICS, hides: [] };
+  const PERF_KEYWORD_IDS = new Set(["zero-sales-keywords", "high-acos-keywords"]);
+  const perfKeywordCols = [{ key: "campaign", label: "Campaign", filter: true }, { key: "adGroup", label: "Ad group", filter: true },
+    { key: "name", label: "Keyword", filter: true }, ...perfCols.slice(2)];
+  const perfKeywordRows = rows => rows.map(k => ({ ...k, name: k.keyword, imp: k.impressions, conv: k.conversion }));
+  const perfRatios = r => ({ ...r, ctr: r.imp ? r.clicks / r.imp * 100 : null, roas: r.spend ? r.sales / r.spend : null });
+  const perfMatches = (r, settings) => Object.entries(settings?.filters || {}).every(([k, f]) => {
+    const value = r[perfMetric(k)];
+    return Number.isFinite(value) && !(k === "acos" && !r.sales) && (f.min == null || value >= f.min) && (f.max == null || value <= f.max);
+  });
   const perfMetric = key => ({ impressions: "imp", conversion: "conv" }[key] || key);
   const perfView = (i, filterId, asins) => {
     const settings = sampleFilter("performance", filterId, performanceFilters, null);
     const dim = PERF_DIMS[i];
     let cols = perfCols, rows = perfRows;
-    if (dim === "Keywords" && ["zero-sales-keywords", "high-acos-keywords"].includes(filterId)) {
+    if (dim === "Keywords" && PERF_KEYWORD_IDS.has(filterId)) {
       const source = filterId === "zero-sales-keywords" ? KEYWORDS : ACOS_KEYWORDS;
       const kept = sampleInsight(source.map(keywordRow), { ...settings, pageSize: source.length }, 0, keywordHidden(settings), asins);
-      cols = [{ key: "campaign", label: "Campaign", filter: true }, { key: "adGroup", label: "Ad group", filter: true }, { key: "name", label: "Keyword", filter: true }, ...perfCols.slice(2)];
-      rows = kept.rows.map(k => ({ ...k, name: k.keyword, imp: k.impressions, conv: k.conversion }));
+      cols = perfKeywordCols;
+      rows = perfKeywordRows(kept.rows);
     } else {
       if (i !== 0) {
         const names = { "Ad types": ["Sponsored Products", "Sponsored Brands", "Sponsored Display"], Portfolios: ["Main portfolio", "No portfolio"], Campaigns: ["SP-AUTO-RANK", "SP-EXACT-RANK", "SB-VIDEO-BRAND", "SD-BROAD-VIDEO"], "Ad groups": ["Auto", "Exact", "Broad", "Video"], "Product ads": P.slice(0, 2).map(p => p.sku), Keywords: ["training rope", "jump rope for women", "home gym equipment", "cordless battle rope"], "Match types": ["Exact", "Phrase", "Broad", "Auto"], Placements: ["Top of search", "Detail pages", "Rest of search"] }[dim];
@@ -770,20 +784,29 @@
           return { name, p: P[index % 2], imp, clicks, orders, units: orders, sales, conv: clicks ? orders / clicks * 100 : 0, spend, acos: sales ? spend / sales * 100 : null, cpc: spend / clicks };
         });
       }
-      rows = rows.filter(r => matchesSampleAsins(r, asins) && (!settings || Object.entries(settings.filters).every(([k, f]) => {
-        const value = k === "ctr" ? r.clicks / r.imp * 100 : k === "roas" ? r.sales / r.spend : r[perfMetric(k)];
-        return Number.isFinite(value) && !(k === "acos" && !r.sales) && (f.min == null || value >= f.min) && (f.max == null || value <= f.max);
-      })));
+      rows = rows.map(perfRatios).filter(r => matchesSampleAsins(r, asins) && perfMatches(r, settings));
     }
-    const sortKey = settings && perfMetric(settings.sort);
-    return { cols, rows, sortKey: cols.some(c => c.key === sortKey) ? sortKey : null, dir: settings?.dir === "asc" ? 1 : -1 };
+    return { cols, rows, sortKey: settings ? perfMetric(settings.sort) : null, dir: settings?.dir === "asc" ? 1 : -1 };
+  };
+
+  const livePerformanceKeywords = i => PERF_DIMS[i] === "Keywords" && SP.usesRealData();
+  const loadPerformanceKeywords = (filterId, asin, range) => {
+    const builtin = PERF_KEYWORD_IDS.has(filterId);
+    const override = builtin && localFilters("performance")[filterId];
+    const useSavedInsight = builtin && !override;
+    const query = new URLSearchParams({ view: "performance", ...range, ...(useSavedInsight ? { filterId } : {}), ...(asin ? { asin } : {}) });
+    return SP.api.get(`/api/ads/keywords?${query}`).then(data => {
+      const settings = useSavedInsight ? data.settings : sampleFilter("performance", filterId, performanceFilters, null);
+      const rows = perfKeywordRows(data.rows).filter(r => useSavedInsight || (perfMatches(r, settings) && (!override || !keywordHidden(override)(r))));
+      return { cols: perfKeywordCols, rows, sortKey: settings ? perfMetric(settings.sort) : null, dir: settings?.dir === "asc" ? 1 : -1 };
+    });
   };
 
   const performanceQuery = () => {
     const params = new URLSearchParams(location.search);
-    const id = params.get("filterId") || "";
+    const id = params.get("filterId") || "", range = SP.rangeFor("Last 30 Days");
     return { filterId: sampleFilter("performance", id, performanceFilters, null) ? id : "",
-      asin: params.get("asin") || "" };
+      asin: params.get("asin") || "", from: params.get("from") || SP.iso(range.from), to: params.get("to") || SP.iso(range.to) };
   };
 
   // The report opens on the tab its address names (/Ads/Performance/Keywords opens Keywords), and a
@@ -791,24 +814,54 @@
   const performancePage = tab => ({
     title: "Performance",
     render() {
-      const { filterId, asin } = performanceQuery(), view = perfView(tab, filterId, asin ? asin.split("|") : []);
+      const { filterId, asin } = performanceQuery();
+      const view = livePerformanceKeywords(tab) ? { cols: perfKeywordCols, rows: [] } : perfView(tab, filterId, SP.productSetSelection(asin));
       return `${learnFilters()}
         ${SP.panel(`<div class="frow">${ctl.range("", 30)}${ctl.products()}${reportFilterControl()}${ctl.apply("Update")}</div>`)}
         <div class="scrolltabs"><button class="st-arrow" data-st="-1" aria-label="Scroll tabs left">◂</button>${SP.tabs("perf", PERF_DIMS, tab)}<button class="st-arrow" data-st="1" aria-label="Scroll tabs right">▸</button></div>
-        ${SP.grid({ id: "perf", ...view, sum: sumPerf, toolsBefore: "", tools: `<div class="anchor"><button class="plain-btn" data-view>${svg(I.columns)}Default view ${SP.caret}</button></div>` })}
+        <p data-perf-status role="status" hidden></p>
+        ${SP.grid({ id: "perf", ...view, pageSize: 50, sum: sumPerf, toolsBefore: "", tools: `<div class="anchor"><button class="plain-btn" data-view>${svg(I.columns)}Default view ${SP.caret}</button></div>` })}
         ${SP.meta("Updated just now")}`;
     },
     wire(root) {
-      let activeTab = tab, { filterId, asin } = performanceQuery();
-      const product = wireReportProducts(root, { asin }, true);
-      const update = () => {
-        Object.assign(SP._grids.perf, perfView(activeTab, filterId, [...product._applied]), { page: 0 });
+      const initial = performanceQuery();
+      let activeTab = tab, { filterId } = initial, latest = 0;
+      const product = wireReportProducts(root, initial);
+      showRange($("[data-range]", root), initial.from, initial.to);
+      root.addEventListener("rangechange", e => {
+        const { from, to } = e.detail;
+        product._catalogRange = { from, to };
+        if (SP.usesRealData()) delete product._catalog;
+      });
+      const status = $("[data-perf-status]", root);
+      const paint = view => {
+        Object.assign(SP._grids.perf, view, { page: 0 });
         SP.refreshGrid("perf");
       };
+      const update = async () => {
+        const request = ++latest, asins = [...product._applied];
+        status.hidden = true;
+        if (!livePerformanceKeywords(activeTab)) {
+          paint(perfView(activeTab, filterId, asins));
+          return;
+        }
+        status.hidden = false;
+        status.textContent = "Loading keywords…";
+        paint({ cols: perfKeywordCols, rows: [], sortKey: null });
+        try {
+          const view = await loadPerformanceKeywords(filterId, asins.join("|"), product._catalogRange);
+          if (request !== latest || !root.isConnected) return;
+          paint(view);
+          status.hidden = true;
+        } catch (err) {
+          if (request === latest) status.textContent = err.message;
+        }
+      };
       const saveQuery = () => {
-        const url = new URL(location.href);
+        const url = new URL(location.href), asin = [...product._applied].join("|");
         if (filterId) url.searchParams.set("filterId", filterId); else url.searchParams.delete("filterId");
         if (asin) url.searchParams.set("asin", asin); else url.searchParams.delete("asin");
+        for (const [name, value] of Object.entries(product._catalogRange)) url.searchParams.set(name, value);
         history.replaceState(null, "", url);
         update();
       };
@@ -824,8 +877,9 @@
         if (e.target.closest("[data-act=learn]")) SP.modal("Learn", `<div class="video-ph">${svg(I.play)}</div><p>A short walkthrough of this report would play here.</p>`);
         if (e.target.closest("[data-act=filters]")) $("[data-filter-open]", root).click();
         const v = e.target.closest("[data-view]"); if (v) { e.stopPropagation(); SP.popover(v, [{ label: "Default view" }, { label: "Compact view" }, { label: "Profit view" }], it => (v.firstChild.nextSibling.textContent = it.label)); }
-        if (e.target.closest("[data-apply]")) { asin = applyReportProducts(product); saveQuery(); }
+        if (e.target.closest("[data-apply]")) { applyReportProducts(product); saveQuery(); }
       });
+      if (livePerformanceKeywords(activeTab)) update();
     },
   });
   SP.pages["/Ads/Performance"] = performancePage(0);
@@ -836,7 +890,7 @@
     const { kind, path, defaults, spec, load, results, status } = config;
     let query = { from: initial.from, to: initial.to, filterId: initial.filterId };
     if (initial.asin) query.asin = initial.asin;
-    let latest = 0, tab = 0;
+    let latest = 0, tab = kind === "search" ? searchReportTab() : 0;
     const range = $("[data-range]", root), error = $(`[data-${kind}-error]`, root);
     const product = wireReportProducts(root, query);
     showRange(range, query.from, query.to);
@@ -845,6 +899,12 @@
       onSelect: filterId => { query = { ...query, filterId }; update(); },
     });
     const showError = err => { error.textContent = err.message; error.hidden = false; };
+    const writeUrl = params => {
+      const url = new URLSearchParams(params);
+      if (kind === "search" && tab === 1) url.set("tab", "search-terms");
+      else url.delete("tab");
+      history.replaceState(null, "", `${path}?${url}`);
+    };
     async function update() {
       const request = ++latest, asked = query;
       error.hidden = true;
@@ -856,7 +916,7 @@
         accept(asked.filterId, next.filterId, next.settings);
         $(`[data-${kind}-results]`, root).innerHTML = results(next, tab);
         $(`[data-${kind}-status]`, root).innerHTML = status(next);
-        history.replaceState(null, "", `${path}?${new URLSearchParams({ ...asked, filterId: next.filterId })}`);
+        writeUrl(query);
       } catch (err) { if (request === latest) showError(err); }
       finally { if (request === latest) root.removeAttribute("aria-busy"); }
     }
@@ -867,7 +927,11 @@
       if (SP.usesRealData()) delete product._catalog;
       update();
     });
-    root.addEventListener("tab", e => { if (e.detail.id === "search-report") tab = e.detail.i; });
+    root.addEventListener("tab", e => {
+      if (e.detail.id !== "search-report") return;
+      tab = e.detail.i;
+      writeUrl(new URLSearchParams(location.search));
+    });
     root.addEventListener("click", e => {
       if (e.target.closest("[data-apply]")) {
         const asin = applyReportProducts(product);
@@ -926,6 +990,7 @@
       { key: "sponsored", label: "Sponsored" }, { key: "term", label: "Search term", w: 180, fmt: searchText },
       ...searchMetricCols(["impressions", "clicks", "orders", "units", "spend", "sales", "ctr", "cpc", "costPerOrder", "conversion", "acos", "roas", "pl", "breakEvenBid"])],
     rows: rows.map((r, i) => ({ ...r, _k: String(i) })), sum: searchSum });
+  const searchReportTab = () => new URLSearchParams(location.search).get("tab") === "search-terms" ? 1 : 0;
   const searchPanels = (data, tab = 0) => {
     const { products, rows: terms } = data;
     return `${SP.tabs("search-report", ["Products", "Search terms"], tab)}${SP.panels("search-report", [
@@ -978,7 +1043,7 @@
       return `${detailsReportControls()}
         <p class="muted">Search terms combine campaigns and ad groups with the same advertised products and sponsored ad type. Expand a search term to see its campaign, ad group, keyword and match type.</p>
         <div data-search-status>${searchStatus(data)}</div>
-        <p data-search-error role="alert" hidden></p><div data-search-results>${searchPanels(data)}</div>`;
+        <p data-search-error role="alert" hidden></p><div data-search-results>${searchPanels(data, searchReportTab())}</div>`;
     },
     wire(root, initial) {
       wireDetailsReport(root, initial, { kind: "search", path: "/Ads/SearchTerms", defaults: searchFilters, spec: SEARCH_SPEC,

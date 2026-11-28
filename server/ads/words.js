@@ -89,8 +89,8 @@ export async function wordInsight(db, { profileId, from, to, today, page = 0, pa
  * The Main words page: the words the settings keep, grouped by advertised product set, each with
  * the search terms it's in, most orders first.
  */
-export async function mainWords(db, { profileId, from, to, today, settings }) {
-  const { all, rows } = await everyWord(db, { profileId, from, to, today });
+export async function mainWords(db, { profileId, from, to, today, settings, productSets = [] }) {
+  const { all, rows } = await everyWord(db, { profileId, from, to, today, productSets });
   const products = new Map();
   for (const r of keep(rows, settings)) {
     const p = products.get(r.asin) || { asin: r.asin, title: r.title, image: r.image, products: r.products, words: [] };

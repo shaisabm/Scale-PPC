@@ -90,7 +90,7 @@ describe("Main words report", () => {
     openApp("/Ads/MainKeywords?filterId=missing-title-words&from=2026-10-28&to=2026-11-26", { env: "preview", realData: false });
     await vi.waitFor(() => expect(grid("words-products")).not.toBeNull());
     expect(document.querySelector("#page-title-text").textContent).toBe("Main words");
-    expect(document.querySelector("[data-words-filter]").value).toBe("missing-title-words");
+    expect(document.querySelector("[data-filter-label]").textContent).toBe("Missing good Word In Title");
     expect(heads(grid("words-products")).slice(-4)).toEqual(["Product", "ASIN", "Title", "Words"]);
     const products = bodyRows(grid("words-products"));
     expect(products.length).toBeGreaterThan(0);
@@ -162,7 +162,7 @@ describe("Main words report", () => {
     await vi.waitFor(() => expect(document.querySelector("[data-words-status] [data-zero-sync]")).not.toBeNull());
     document.querySelector("[data-zero-sync]").click();
     await vi.waitFor(() => expect(document.querySelector("#toast")?.textContent).toBe("Sync finished with problems: SB_SEARCH: HTTP 429. Some reports are still being prepared."));
-    await vi.waitFor(() => expect(api.mock.calls.filter(([url]) => String(url).startsWith("/api/ads/search-terms"))).toHaveLength(3));
+    await vi.waitFor(() => expect(api.mock.calls.filter(([url]) => String(url).startsWith("/api/ads/search-terms"))).toHaveLength(2));
   });
 
   it("loads the words view of the search terms, and reloads for another filter", async () => {
@@ -186,11 +186,9 @@ describe("Main words report", () => {
     counter.querySelector("[data-gdet]").click();
     await vi.waitFor(() => expect(grid("words-product-0-terms-0")).not.toBeNull());
     expect(bodyRows(grid("words-product-0-terms-0"))[0].textContent).toContain("13-Oct-26");
-    const select = document.querySelector("[data-words-filter]");
-    select.value = "";
-    select.dispatchEvent(new Event("change", { bubbles: true }));
-    await vi.waitFor(() => expect(api.mock.calls).toHaveLength(3));
-    expect(new URL(String(api.mock.calls[2][0]), location.origin).searchParams.get("filterId")).toBe("");
+    document.querySelector("[data-filter-clear]").click();
+    await vi.waitFor(() => expect(api.mock.calls).toHaveLength(2));
+    expect(new URL(String(api.mock.calls[1][0]), location.origin).searchParams.get("filterId")).toBe("");
     await vi.waitFor(() => expect(location.search).toContain("filterId="));
   });
 });

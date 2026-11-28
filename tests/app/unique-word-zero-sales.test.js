@@ -47,12 +47,11 @@ describe("Main words report", () => {
   it("opens with the Unique Word with 0 Sales filter from the query string", async () => {
     stubNavigation();
     vi.stubGlobal("fetch", vi.fn());
-    const filterId = "unique-word-zero-sales";
     openApp("/Ads", { env: "preview", realData: false });
     await vi.waitFor(() => expect(document.querySelector("[data-uw-card] table.grid")).toBeTruthy());
     const link = new URL(document.querySelector("[data-uw-card] a.see").href);
     openApp(`${link.pathname}${link.search}`, { env: "preview", realData: false });
-    await vi.waitFor(() => expect(document.querySelector("[data-words-filter]").value).toBe(filterId));
+    await vi.waitFor(() => expect(document.querySelector("[data-filter-label]")?.textContent).toBe("Unique Word with 0 Sales"));
     await vi.waitFor(() => expect(bodyRows(grid("words-products")).length).toBeGreaterThan(0));
   });
 });

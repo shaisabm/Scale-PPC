@@ -88,7 +88,7 @@ describe("Performance report's Keywords tab", () => {
     vi.stubGlobal("fetch", vi.fn());
     openApp("/Ads/Performance/Keywords?filterId=high-acos-keywords&from=2026-10-28&to=2026-11-26", { env: "preview", realData: false });
     await vi.waitFor(() => expect(document.querySelector("[data-grid=perf]")).not.toBeNull());
-    expect(document.querySelector("[data-select] .slabel").textContent).toBe("Keywords with High ACOS");
+    expect(document.querySelector("[data-filter-label]").textContent).toBe("Keywords with High ACOS");
     const rows = [...document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")];
     expect(rows).toHaveLength(8);
     expect(document.querySelector("[data-grid=perf] tbody").textContent).not.toContain("loose-match");

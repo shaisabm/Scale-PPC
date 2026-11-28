@@ -65,9 +65,9 @@
   const WORD_INSIGHT_CARDS = new Set(["mw", "uw"]);
   // Search term cards open the Search terms report, keyword cards the Performance report's Keywords
   // tab and word cards the Main words report, filtered by the card and for its dates.
-  const insightLink = (id, range = {}) => {
+  const insightLink = (id, range = {}, asins = []) => {
     const initial = SP.rangeFor("Last 30 Days");
-    return `${id.startsWith("kw") ? "/Ads/Performance/Keywords" : WORD_INSIGHT_CARDS.has(id) ? "/Ads/MainKeywords" : "/Ads/SearchTerms"}?${new URLSearchParams({ filterId: insightIds[id], from: range.from || SP.iso(initial.from), to: range.to || SP.iso(initial.to) })}`;
+    return `${id.startsWith("kw") ? "/Ads/Performance/Keywords" : WORD_INSIGHT_CARDS.has(id) ? "/Ads/MainKeywords" : "/Ads/SearchTerms"}?${new URLSearchParams({ filterId: insightIds[id], from: range.from || SP.iso(initial.from), to: range.to || SP.iso(initial.to), ...(asins.length ? { asin: asins.join("|") } : {}) })}`;
   };
   const CARD_ATTRS = { st0: "data-zero-card", acos: "data-hacos-card", perf: "data-perf-card", kw0: "data-kw-card", kwa: "data-kwa-card", mw: "data-words-card", uw: "data-uw-card" };
   const card = (title, body, tip, id, range) => `<section class="icard" ${CARD_ATTRS[id]}><header><h3>${title}</h3><button class="link-btn" data-edit="${id}">${svg(I.pencil)}Edit</button><a href="${insightLink(id, range)}" class="see">See details ${svg(I.chevronR)}</a></header><div class="icard-body">${body}</div><footer>${tip}</footer></section>`;
@@ -324,6 +324,146 @@
     return { settings: { name: z("name").value.trim(), description: z("description").value.trim(), showTracked: z("showTracked").checked, ...hides, sort, dir, filters, track: spec.metrics.map(([k]) => k).filter(k => !UNAVAILABLE.has(k) && $(`[data-track=${k}]`, m).checked) } };
   };
 
+  const reportFilterControl = () => `<div class="anchor report-filter">
+    <div class="ctl report-filter-control">
+      <button type="button" data-filter-open aria-label="Filter" aria-expanded="false"><span data-filter-label>Select filter</span>${SP.caret}</button>
+      <button type="button" class="link-btn" data-filter-edit hidden>Edit</button>
+      <button type="button" data-filter-clear aria-label="Clear filter" hidden>×</button>
+    </div>
+  </div>`;
+
+  const localFilters = kind => {
+    try { return JSON.parse(localStorage.getItem(`sp-ad-filters-${kind}`)) || {}; }
+    catch { return {}; }
+  };
+
+  const filterConditions = (settings, spec) => spec.metrics.flatMap(([key, label, , format]) => {
+    const { min, max } = settings.filters[key] || {};
+    const condition = (sign, value) => `${sign}${format(value)} ${label.replace(/ %$/, "")}`;
+    if (max === 0 && (min === 0 || (min == null && ["orders", "units", "clicks", "impressions", "sales", "spend"].includes(key)))) return [condition("", max)];
+    if (min != null && min === max) return [condition("", min)];
+    return [...(min == null ? [] : [condition("≥ ", min)]), ...(max == null ? [] : [condition("≤ ", max)])];
+  });
+
+  function wireReportFilter(root, { kind, spec, defaults, initialId, initialSettings = null, onSelect }) {
+    const host = $(".report-filter", root), open = $("[data-filter-open]", host);
+    const edit = $("[data-filter-edit]", host), clear = $("[data-filter-clear]", host);
+    const live = kind !== "performance" && SP.usesRealData();
+    const endpoint = `/api/ads/search-terms?view=filters&kind=${kind}`;
+    const filters = { ...defaults, ...(!live && localFilters(kind)) };
+    let selected = initialId;
+    const paint = () => {
+      const name = filters[selected]?.name;
+      $("[data-filter-label]", host).textContent = name || "Select filter";
+      open.setAttribute("aria-label", name ? `Filter: ${name}` : "Select filter");
+      edit.hidden = clear.hidden = !Object.hasOwn(filters, selected);
+    };
+    const accept = (id, settings) => {
+      if (id && settings) filters[id] = { ...filters[id], ...settings };
+      paint();
+    };
+    accept(selected, initialSettings);
+    const select = id => {
+      selected = id;
+      paint();
+      onSelect(id);
+    };
+    const close = SP.closePops;
+    const editor = id => {
+      const original = id ? filters[id] : {
+        ...Object.values(defaults)[0], name: "", description: "", filters: {}, track: [], order: [],
+        ...Object.fromEntries(spec.hides.map(([key]) => [key, false])),
+      };
+      const key = id || `custom-${crypto.randomUUID()}`;
+      close();
+      const modal = SP.modal(id ? "Edit filter" : "Create new filter",
+        zeroEdit(original, spec) + '<p data-filter-error role="alert" hidden></p>', m => {
+          const button = $("[data-ok]", m), message = $("[data-filter-error]", m);
+          const showError = msg => { message.hidden = false; message.textContent = msg; };
+          const result = readZeroEdit(m, spec);
+          if (result.error) { showError(result.error.replace("card", "filter")); return false; }
+          const settings = { ...original, ...result.settings };
+          if (!live) {
+            localStorage.setItem(`sp-ad-filters-${kind}`, JSON.stringify({ ...localFilters(kind), [key]: settings }));
+            filters[key] = settings;
+            select(key);
+            return;
+          }
+          button.disabled = true;
+          SP.api.put(`${endpoint}&filterId=${encodeURIComponent(key)}`, settings).then(saved => {
+            filters[key] = saved.settings;
+            m.remove();
+            if (root.isConnected) select(key);
+          }).catch(err => { showError(err.message); button.disabled = false; });
+          return false;
+        });
+      $("[data-z=name]", modal).focus();
+    };
+    open.addEventListener("click", e => {
+      e.stopPropagation();
+      if ($(".report-filter-pop", host)) { close(); return; }
+      close();
+      const pop = document.createElement("div");
+      pop.className = "popover report-filter-pop";
+      pop.innerHTML = `<div class="report-filter-tools">
+        <label class="instant">${svg(I.search)}<input type="search" placeholder="Instant search" aria-label="Search filters"></label>
+        <button type="button" data-filter-create>+ Create new filter</button>
+        <p data-filter-load-error role="alert" hidden></p>
+      </div><div class="report-filter-head"><span>Filter name</span><span>Conditions</span></div><div class="report-filter-list"></div>`;
+      host.appendChild(pop);
+      pop.style.left = `${Math.min(0, innerWidth - pop.getBoundingClientRect().right - 12)}px`;
+      const search = $("input", pop), list = $(".report-filter-list", pop);
+      const draw = () => {
+        const q = search.value.trim().toLowerCase();
+        const entries = Object.entries(filters).filter(([, s]) => s.name.toLowerCase().includes(q));
+        list.innerHTML = entries.map(([id, s]) => `<button type="button" data-filter-id="${SP.esc(id)}" aria-pressed="${id === selected}">
+          <span>${SP.esc(s.name)}</span><span>${filterConditions(s, spec).map(SP.esc).join("<br>") || "Any value"}</span></button>`).join("")
+          || '<p class="muted">No filters match.</p>';
+      };
+      pop.addEventListener("click", event => {
+        event.stopPropagation();
+        if (event.target.closest("[data-filter-create]")) { editor(""); return; }
+        const button = event.target.closest("[data-filter-id]");
+        if (button) { close(); select(button.dataset.filterId); open.focus(); }
+      });
+      search.addEventListener("input", draw);
+      open.setAttribute("aria-expanded", "true");
+      search.focus();
+      draw();
+      if (live) SP.api.get(endpoint).then(data => {
+        if (!pop.isConnected) return;
+        Object.assign(filters, data.filters);
+        paint();
+        draw();
+      }).catch(err => {
+        if (!pop.isConnected) return;
+        const message = $("[data-filter-load-error]", pop);
+        message.hidden = false;
+        message.textContent = err.message;
+      });
+    });
+    edit.addEventListener("click", () => editor(selected));
+    clear.addEventListener("click", () => { close(); select(""); open.focus(); });
+    host.addEventListener("keydown", e => { if (e.key === "Escape" && $(".report-filter-pop", host)) { close(); open.focus(); } });
+    return accept;
+  }
+
+  const wireReportProducts = (root, query, sample = !SP.usesRealData()) => {
+    const button = $("[data-products]", root);
+    button._applied = new Set(query.asin ? query.asin.split("|") : []);
+    button._sel = new Set(button._applied);
+    button._catalogRange = { from: query.from, to: query.to };
+    if (sample) button._catalog = sampleProductCatalog();
+    SP.syncProductLabel(button);
+    return button;
+  };
+
+  const applyReportProducts = button => {
+    button._applied = new Set(button._sel);
+    SP.syncProductLabel(button);
+    return [...button._applied].join("|");
+  };
+
   SP.pages["/Ads"] = {
     title: "Insights overview",
     load: () => {
@@ -414,7 +554,7 @@
       const update = (c, next) => {
         c.current = next;
         if (next.settings) c.settings = next.settings;
-        $("a.see", c.el).href = insightLink(c.key, range);
+        $("a.see", c.el).href = insightLink(c.key, range, appliedAsins());
         $("h3", c.el).textContent = c.settings.name;
         $("footer", c.el).textContent = c.settings.description;
         // The redraw replaces the Rows menu; someone still on it stays on its replacement.
@@ -523,7 +663,7 @@
           delete SP._adsCatalog;
           SP._adsCatalogPromise = null;
         }
-        Object.values(cards).forEach(c => { $("a.see", c.el).href = insightLink(c.key, range); });
+        Object.values(cards).forEach(c => { $("a.see", c.el).href = insightLink(c.key, range, appliedAsins()); });
         Object.values(cards).forEach(c => fetchPage(c, 0));
       });
       // A new rows-per-page choice reloads the card from its first page and is saved with its settings
@@ -549,15 +689,8 @@
       });
       // A shared ad group's product panel is fixed to the page beside the photo (CSS shows it), so the
       // table's scrolling wrapper can't clip it. It goes on the right, or the left if there's no room.
-      const placePanel = e => {
-        const multi = e.target.closest?.("[data-zero-multi]"), pop = multi && $(".zero-pop", multi);
-        if (!pop) return;
-        const at = multi.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight;
-        pop.style.left = `${at.right + 8 + w <= innerWidth - 8 ? at.right + 8 : Math.max(8, at.left - 8 - w)}px`;
-        pop.style.top = `${Math.max(8, Math.min(at.top + at.height / 2 - h / 2, innerHeight - h - 8))}px`;
-      };
-      root.addEventListener("mouseover", placePanel);
-      root.addEventListener("focusin", placePanel);
+      root.addEventListener("mouseover", SP.placeProductDetails);
+      root.addEventListener("focusin", SP.placeProductDetails);
     },
   };
   SP.pages["/Ads/Insights"] = SP.pages["/Ads"];
@@ -574,27 +707,50 @@
   const learnFilters = (extra = []) => SP.actions(Object.assign([{ yt: true, label: "Learn", act: "learn" }, { icon: "funnel", label: "Filters", act: "filters" }, { icon: "download", label: "Download as CSV", act: "csv", caret: extra.caret }], { extra: extra.html || "" }));
 
   const PERF_DIMS = ["Products", "Ad types", "Portfolios", "Campaigns", "Ad groups", "Product ads", "Keywords", "Match types", "Placements"];
-  // Keyword filters the Keywords tab can show, by the filterId an insight card links with.
-  const KEYWORD_FILTERS = { "zero-sales-keywords": "Keywords with 0 Sales", "high-acos-keywords": "Keywords with High ACOS" };
-  // The sample keywords each of those filters keeps with its default settings, all on one page.
-  const filterSamples = {
-    "zero-sales-keywords": () => sampleKeywords({ ...keywordDefaults(), pageSize: KEYWORDS.length }).rows,
-    "high-acos-keywords": () => sampleKeywordAcos({ ...keywordAcosDefaults(), pageSize: ACOS_KEYWORDS.length }).rows,
+  const PERF_FILTER_BASE = { ...keywordDefaults(), name: "", description: "", order: [], track: [], filters: {}, sort: "clicks" };
+  const performanceFilters = {
+    "spend-10": { ...PERF_FILTER_BASE, name: "Spend ≥ $10", filters: { spend: { min: 10 } } },
+    "acos-100": { ...PERF_FILTER_BASE, name: "ACOS ≥ 100%", filters: { acos: { min: 100 } } },
+    "zero-orders": { ...PERF_FILTER_BASE, name: "Zero orders", filters: { orders: { max: 0 } } },
+    "zero-sales-keywords": keywordDefaults(),
+    "high-acos-keywords": keywordAcosDefaults(),
   };
-  // One tab's columns and sample rows. The Keywords tab with a keyword filter shows the sample
-  // keywords that filter's default settings keep, with their campaign and ad group.
-  const perfView = (i, filterId) => {
-    if (i === 0) return { cols: perfCols, rows: perfRows };
+  const PERFORMANCE_SPEC = { metrics: WORD_METRICS, hides: [] };
+  const perfMetric = key => ({ impressions: "imp", conversion: "conv" }[key] || key);
+  const perfView = (i, filterId, asins) => {
+    const settings = sampleFilter("performance", filterId, performanceFilters, null);
     const dim = PERF_DIMS[i];
-    if (dim === "Keywords" && KEYWORD_FILTERS[filterId]) {
-      const kept = filterSamples[filterId]();
-      return { cols: [{ key: "campaign", label: "Campaign", filter: true }, { key: "adGroup", label: "Ad group", filter: true }, { key: "name", label: "Keyword", filter: true }, ...perfCols.slice(2)],
-        rows: kept.map(k => ({ campaign: k.campaign, adGroup: k.adGroup, name: k.keyword, imp: k.impressions, clicks: k.clicks, orders: k.orders, units: k.units, sales: k.sales, conv: k.conversion, spend: k.spend, acos: k.acos || 0, cpc: k.cpc })) };
+    let cols = perfCols, rows = perfRows;
+    if (dim === "Keywords" && ["zero-sales-keywords", "high-acos-keywords"].includes(filterId)) {
+      const source = filterId === "zero-sales-keywords" ? KEYWORDS : ACOS_KEYWORDS;
+      const kept = sampleInsight(source.map(keywordRow), { ...settings, pageSize: source.length }, 0, keywordHidden(settings), asins);
+      cols = [{ key: "campaign", label: "Campaign", filter: true }, { key: "adGroup", label: "Ad group", filter: true }, { key: "name", label: "Keyword", filter: true }, ...perfCols.slice(2)];
+      rows = kept.rows.map(k => ({ ...k, name: k.keyword, imp: k.impressions, conv: k.conversion }));
+    } else {
+      if (i !== 0) {
+        const names = { "Ad types": ["Sponsored Products", "Sponsored Brands", "Sponsored Display"], Portfolios: ["Main portfolio", "No portfolio"], Campaigns: ["SP-AUTO-RANK", "SP-EXACT-RANK", "SB-VIDEO-BRAND", "SD-BROAD-VIDEO"], "Ad groups": ["Auto", "Exact", "Broad", "Video"], "Product ads": P.slice(0, 2).map(p => p.sku), Keywords: ["training rope", "jump rope for women", "home gym equipment", "cordless battle rope"], "Match types": ["Exact", "Phrase", "Broad", "Auto"], Placements: ["Top of search", "Detail pages", "Rest of search"] }[dim];
+        const rng = SP.rng(i + 3);
+        cols = [{ key: "name", label: dim.replace(/s$/, ""), filter: true }, ...perfCols.slice(2)];
+        rows = names.map((name, index) => {
+          const imp = Math.round(5000 + rng() * 90000), clicks = Math.round(imp * (0.003 + rng() * 0.008));
+          const orders = Math.round(clicks * rng() * 0.06), sales = orders * 23.4, spend = clicks * (0.6 + rng() * 0.6);
+          return { name, p: P[index % 2], imp, clicks, orders, units: orders, sales, conv: clicks ? orders / clicks * 100 : 0, spend, acos: sales ? spend / sales * 100 : null, cpc: spend / clicks };
+        });
+      }
+      rows = rows.filter(r => matchesSampleAsins(r, asins) && (!settings || Object.entries(settings.filters).every(([k, f]) => {
+        const value = k === "ctr" ? r.clicks / r.imp * 100 : k === "roas" ? r.sales / r.spend : r[perfMetric(k)];
+        return Number.isFinite(value) && !(k === "acos" && !r.sales) && (f.min == null || value >= f.min) && (f.max == null || value <= f.max);
+      })));
     }
-    const names = { "Ad types": ["Sponsored Products", "Sponsored Brands", "Sponsored Display"], Portfolios: ["Main portfolio", "No portfolio"], Campaigns: ["SP-AUTO-RANK", "SP-EXACT-RANK", "SB-VIDEO-BRAND", "SD-BROAD-VIDEO"], "Ad groups": ["Auto", "Exact", "Broad", "Video"], "Product ads": P.slice(0, 2).map(p => p.sku), Keywords: ["training rope", "jump rope for women", "home gym equipment", "cordless battle rope"], "Match types": ["Exact", "Phrase", "Broad", "Auto"], Placements: ["Top of search", "Product pages", "Rest of search"] }[dim];
-    const r = SP.rng(i + 3);
-    return { cols: [{ key: "name", label: dim.replace(/s$/, ""), filter: true }, ...perfCols.slice(2)],
-      rows: names.map(n => { const imp = Math.round(5000 + r() * 90000), clicks = Math.round(imp * (0.003 + r() * 0.008)), orders = Math.round(clicks * r() * 0.06), sales = orders * 23.4, spend = clicks * (0.6 + r() * 0.6); return { name: n, imp, clicks, orders, units: orders, sales, conv: clicks ? (orders / clicks) * 100 : 0, spend, acos: sales ? (spend / sales) * 100 : 0, cpc: spend / clicks }; }) };
+    const sortKey = settings && perfMetric(settings.sort);
+    return { cols, rows, sortKey: cols.some(c => c.key === sortKey) ? sortKey : null, dir: settings?.dir === "asc" ? 1 : -1 };
+  };
+
+  const performanceQuery = () => {
+    const params = new URLSearchParams(location.search);
+    const id = params.get("filterId") || "";
+    return { filterId: Object.hasOwn(performanceFilters, id) || Object.hasOwn(localFilters("performance"), id) ? id : "",
+      asin: params.get("asin") || "" };
   };
 
   // The report opens on the tab its address names (/Ads/Performance/Keywords opens Keywords), and a
@@ -602,27 +758,40 @@
   const performancePage = tab => ({
     title: "Performance",
     render() {
-      const filterId = new URLSearchParams(location.search).get("filterId") || "", view = perfView(tab, filterId);
-      const filters = ["No filter", "Spend > $10", "ACOS > 100%", "Zero orders", ...Object.values(KEYWORD_FILTERS)];
+      const { filterId, asin } = performanceQuery(), view = perfView(tab, filterId, asin ? asin.split("|") : []);
       return `${learnFilters()}
-        ${SP.panel(`<div class="frow">${ctl.range("", 30)}${ctl.products()}${ctl.select(KEYWORD_FILTERS[filterId] || "Select filter", filters)}${ctl.apply()}</div>`)}
+        ${SP.panel(`<div class="frow">${ctl.range("", 30)}${ctl.products()}${reportFilterControl()}${ctl.apply("Update")}</div>`)}
         <div class="scrolltabs"><button class="st-arrow" data-st="-1" aria-label="Scroll tabs left">◂</button>${SP.tabs("perf", PERF_DIMS, tab)}<button class="st-arrow" data-st="1" aria-label="Scroll tabs right">▸</button></div>
-        ${SP.grid({ id: "perf", cols: view.cols, rows: view.rows, sum: sumPerf, toolsBefore: "", tools: `<div class="anchor"><button class="plain-btn" data-view>${svg(I.columns)}Default view ${SP.caret}</button></div>` })}
+        ${SP.grid({ id: "perf", ...view, sum: sumPerf, toolsBefore: "", tools: `<div class="anchor"><button class="plain-btn" data-view>${svg(I.columns)}Default view ${SP.caret}</button></div>` })}
         ${SP.meta("Updated just now")}`;
     },
     wire(root) {
+      let activeTab = tab, { filterId, asin } = performanceQuery();
+      const product = wireReportProducts(root, { asin }, true);
+      const update = () => {
+        Object.assign(SP._grids.perf, perfView(activeTab, filterId, [...product._applied]), { page: 0 });
+        SP.refreshGrid("perf");
+      };
+      const saveQuery = () => {
+        const url = new URL(location.href);
+        if (filterId) url.searchParams.set("filterId", filterId); else url.searchParams.delete("filterId");
+        if (asin) url.searchParams.set("asin", asin); else url.searchParams.delete("asin");
+        history.replaceState(null, "", url);
+        update();
+      };
+      wireReportFilter(root, { kind: "performance", spec: PERFORMANCE_SPEC, defaults: performanceFilters, initialId: filterId,
+        onSelect: id => { filterId = id; saveQuery(); } });
       root.addEventListener("tab", e => {
         if (e.detail.id !== "perf") return;
-        const g = SP._grids.perf, view = perfView(e.detail.i, new URLSearchParams(location.search).get("filterId") || "");
-        g.cols = view.cols; g.rows = view.rows;
-        g.sortKey = null; SP.refreshGrid("perf");
+        activeTab = e.detail.i;
+        update();
       });
       root.addEventListener("click", e => {
         const st = e.target.closest("[data-st]"); if (st) $(".ptabs", st.parentElement).scrollBy({ left: +st.dataset.st * 200, behavior: "smooth" });
         if (e.target.closest("[data-act=learn]")) SP.modal("Learn", `<div class="video-ph">${svg(I.play)}</div><p>A short walkthrough of this report would play here.</p>`);
-        if (e.target.closest("[data-act=filters]")) SP.modal("Filters", `<label class="field"><span>Minimum spend ($)</span><input type="number" value="0"></label><label class="field"><span>Maximum ACOS (%)</span><input type="number" placeholder="Any"></label>`, () => SP.toast("Filter saved."));
+        if (e.target.closest("[data-act=filters]")) $("[data-filter-open]", root).click();
         const v = e.target.closest("[data-view]"); if (v) { e.stopPropagation(); SP.popover(v, [{ label: "Default view" }, { label: "Compact view" }, { label: "Profit view" }], it => (v.firstChild.nextSibling.textContent = it.label)); }
-        if (e.target.closest("[data-apply]")) SP.toast("Report updated.");
+        if (e.target.closest("[data-apply]")) { asin = applyReportProducts(product); saveQuery(); }
       });
     },
   });
@@ -630,9 +799,64 @@
   // Not in the Ads menu, so it names the Performance item's icon itself.
   SP.pages["/Ads/Performance/Keywords"] = { ...performancePage(PERF_DIMS.indexOf("Keywords")), icon: "table", iconColor: "#9b84d6" };
 
+  function wireDetailsReport(root, initial, config) {
+    const { kind, path, defaults, spec, load, results, status } = config;
+    let query = { from: initial.from, to: initial.to, filterId: initial.filterId };
+    if (initial.asin) query.asin = initial.asin;
+    let latest = 0, tab = 0;
+    const range = $("[data-range]", root), error = $(`[data-${kind}-error]`, root);
+    const product = wireReportProducts(root, query);
+    showRange(range, query.from, query.to);
+    const accept = wireReportFilter(root, {
+      kind, defaults, spec, initialId: query.filterId, initialSettings: initial.settings,
+      onSelect: filterId => { query = { ...query, filterId }; update(); },
+    });
+    const showError = err => { error.textContent = err.message; error.hidden = false; };
+    async function update() {
+      const request = ++latest, asked = query;
+      error.hidden = true;
+      root.setAttribute("aria-busy", "true");
+      try {
+        const next = await load(asked);
+        if (request !== latest || !root.isConnected) return;
+        accept(asked.filterId, next.settings);
+        $(`[data-${kind}-results]`, root).innerHTML = results(next, tab);
+        $(`[data-${kind}-status]`, root).innerHTML = status(next);
+        history.replaceState(null, "", `${path}?${new URLSearchParams(asked)}`);
+      } catch (err) { if (request === latest) showError(err); }
+      finally { if (request === latest) root.removeAttribute("aria-busy"); }
+    }
+    root.addEventListener("rangechange", e => {
+      const { from, to } = e.detail;
+      query = { ...query, from, to };
+      product._catalogRange = { from, to };
+      if (SP.usesRealData()) delete product._catalog;
+      update();
+    });
+    root.addEventListener("tab", e => { if (e.detail.id === "search-report") tab = e.detail.i; });
+    root.addEventListener("click", e => {
+      if (e.target.closest("[data-apply]")) {
+        const asin = applyReportProducts(product);
+        query = { ...query };
+        if (asin) query.asin = asin;
+        else delete query.asin;
+        update();
+      }
+      if (e.target.closest("[data-zero-sync]")) SP.api.post("/api/sync/ads").then(summary => {
+        if (root.isConnected) { SP.toast(syncMessage(summary)); return update(); }
+      }).catch(showError);
+    });
+  }
+
+  const detailsReportControls = () => SP.panel(`<div class="frow">${ctl.range("", 30, "Last 30 Days")}${ctl.products()}${reportFilterControl()}${ctl.apply("Update")}</div>`);
+
   // ---------- Search terms ----------
-  const searchFilters = { "": "No filter", "zero-sales": "Search Terms with 0 Sales", "high-acos": "Search Terms with High ACOS", performing: "Performing Search Terms" };
-  const searchDefaults = id => ({ "zero-sales": zeroDefaults, "high-acos": acosDefaults, performing: performingDefaults }[id]?.() || { name: "All search terms", filters: {}, hideAsins: false, hideKeywords: false, sort: "clicks", dir: "desc" });
+  const searchFilters = { "zero-sales": ZERO_DEFAULTS, "high-acos": HIGH_ACOS_DEFAULTS, performing: PERFORMING_DEFAULTS };
+  const ALL_SAMPLE_TERMS = { name: "All search terms", filters: {}, hideAsins: false, hideKeywords: false, sort: "clicks", dir: "desc" };
+  const sampleFilter = (kind, id, defaults, otherwise) => {
+    const saved = localFilters(kind);
+    return Object.hasOwn(saved, id) ? saved[id] : Object.hasOwn(defaults, id) ? defaults[id] : otherwise;
+  };
   const searchSum = rows => {
     const sum = { impressions: 0, clicks: 0, orders: 0, units: 0, spend: 0, sales: 0 };
     for (const r of rows) for (const k of Object.keys(sum)) sum[k] += Number(r[k] || 0);
@@ -668,8 +892,8 @@
       { key: "sponsored", label: "Sponsored" }, { key: "term", label: "Search term", w: 180, fmt: searchText },
       ...searchMetricCols(["impressions", "clicks", "orders", "units", "spend", "sales", "ctr", "cpc", "costPerOrder", "conversion", "acos", "roas", "pl", "breakEvenBid"])],
     rows: rows.map((r, i) => ({ ...r, _k: String(i) })), sum: searchSum });
-  const searchPanels = (data, selected = "", tab = 0) => {
-    const products = data.products.filter(p => !selected || p.asin === selected), terms = data.rows.filter(r => !selected || r.asin === selected);
+  const searchPanels = (data, tab = 0) => {
+    const { products, rows: terms } = data;
     return `${SP.tabs("search-report", ["Products", "Search terms"], tab)}${SP.panels("search-report", [
       SP.grid({ id: "search-products", columns: true, cols: [
         { key: "p", label: "Product", muted: true, fmt: (v, r) => `<span class="search-photos">${r.products.map(p => zeroPhoto(p, "zero-thumb")).join("")}</span>` }, { key: "asin", label: "ASIN", w: 240, fmt: searchProductLabel },
@@ -679,13 +903,15 @@
       searchTermGrid(terms, "search-flat", true, data.settings),
     ], tab)}`;
   };
-  const searchQuery = () => {
+  const detailsQuery = (kind, defaults) => {
     const params = new URLSearchParams(location.search), range = SP.rangeFor("Last 30 Days");
-    return { from: params.get("from") || SP.iso(range.from), to: params.get("to") || SP.iso(range.to), filterId: params.get("filterId") || "" };
+    const id = params.get("filterId") || "", asin = params.get("asin");
+    const known = Object.hasOwn(defaults, id) || (SP.usesRealData() ? /^custom-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) : Object.hasOwn(localFilters(kind), id));
+    return { from: params.get("from") || SP.iso(range.from), to: params.get("to") || SP.iso(range.to), filterId: known ? id : "", ...(asin ? { asin } : {}) };
   };
   // Sample mode has the same hierarchy, including one group advertising both sample products.
   const sampleSearch = query => {
-    const settings = searchDefaults(query.filterId), source = [...TERMS.map(zeroRow), ...ACOS_TERMS.map(acosRow), ...PERFORMING_TERMS.map(acosRow)];
+    const settings = sampleFilter("search", query.filterId, searchFilters, ALL_SAMPLE_TERMS), source = [...TERMS.map(zeroRow), ...ACOS_TERMS.map(acosRow), ...PERFORMING_TERMS.map(acosRow)];
     const products = P.slice(0, 2).map(p => ({ asin: p.asin, title: p.title, image: null }));
     const rows = source.map((r, i) => {
       const items = i % 3 === 2 ? products : [products[i % 2]], sum = searchSum([r]);
@@ -698,7 +924,7 @@
       if (prev) { Object.assign(prev, searchSum([prev, r])); prev.details.push(...r.details); }
       else groups.set(key, { ...r, details: [...r.details] });
     }
-    const all = [...groups.values()];
+    const all = [...groups.values()].filter(r => matchesSampleAsins(r, query.asin?.split("|")));
     const matched = all.filter(r => Object.entries(settings.filters).every(([k, f]) => r[k] != null && (f.min == null || r[k] >= f.min) && (f.max == null || r[k] <= f.max))
       && !(settings.hideAsins && asinTerm.test(r.term)) && !(settings.hideKeywords && !asinTerm.test(r.term)));
     const sets = [...new Set(matched.map(r => r.asin))].map(asin => {
@@ -707,52 +933,22 @@
     });
     return { ...query, settings, products: sets, rows: matched, totals: searchSum(matched), coverage: {}, detailComplete: true };
   };
-  const loadSearch = query => SP.usesRealData() ? SP.api.get(`/api/ads/search-terms?${new URLSearchParams(query)}`) : Promise.resolve(sampleSearch(query));
+  const loadSearch = query => SP.usesRealData()
+    ? SP.api.get(`/api/ads/search-terms?${new URLSearchParams(query)}`).then(data => ({ ...data, filterId: query.filterId, asin: query.asin }))
+    : Promise.resolve(sampleSearch(query));
+  const searchStatus = data => zeroStatus(data) + (data.detailComplete === false ? '<p class="muted">Some keyword details are awaiting sync. Existing ad-group totals remain available.</p>' : "");
   SP.pages["/Ads/SearchTerms"] = {
     title: "Search terms",
-    load: () => loadSearch(searchQuery()),
+    load: () => loadSearch(detailsQuery("search", searchFilters)),
     render(data) {
-      return `${SP.panel(`<div class="frow">${ctl.range("", 30, "Last 30 Days")}<label class="field"><span>Filter</span><select data-search-filter>${Object.entries(searchFilters).map(([id, label]) => `<option value="${id}" ${data.filterId === id ? "selected" : ""}>${label}</option>`).join("")}</select></label><label class="field"><span>Products</span><select data-search-product><option value="">All product groups</option>${data.products.map(p => `<option value="${SP.esc(p.asin)}">${SP.esc(p.asin.replaceAll(",", " + "))}</option>`).join("")}</select></label>${ctl.apply("Update")}</div>`)}
+      return `${detailsReportControls()}
         <p class="muted">Search terms combine campaigns and ad groups with the same advertised products and sponsored ad type. Expand a search term to see its campaign, ad group, keyword and match type.</p>
-        <div data-search-status>${zeroStatus(data)}${data.detailComplete === false ? '<p class="muted">Some keyword details are awaiting sync. Existing ad-group totals remain available.</p>' : ""}</div>
+        <div data-search-status>${searchStatus(data)}</div>
         <p data-search-error role="alert" hidden></p><div data-search-results>${searchPanels(data)}</div>`;
     },
     wire(root, initial) {
-      let query = { from: initial.from, to: initial.to, filterId: initial.filterId || "" }, current = initial, latest = 0, selected = "", tab = 0;
-      const range = $("[data-range]", root), error = $("[data-search-error]", root);
-      const setRange = () => showRange(range, query.from, query.to);
-      setRange();
-      $("[data-search-filter]", root).value = query.filterId;
-      $("[data-search-product]", root).value = selected;
-      const update = async () => {
-        const request = ++latest;
-        query = { ...query, filterId: $("[data-search-filter]", root).value };
-        error.hidden = true;
-        root.setAttribute("aria-busy", "true");
-        try {
-          const next = await loadSearch(query);
-          if (request !== latest) return;
-          current = next;
-          const productSelect = $("[data-search-product]", root);
-          if (!next.products.some(p => p.asin === selected)) selected = "";
-          productSelect.innerHTML = `<option value="">All product groups</option>${next.products.map(p => `<option value="${SP.esc(p.asin)}">${SP.esc(p.asin.replaceAll(",", " + "))}</option>`).join("")}`;
-          productSelect.value = selected;
-          $("[data-search-results]", root).innerHTML = searchPanels(next, selected, tab);
-          $("[data-search-status]", root).innerHTML = zeroStatus(next) + (next.detailComplete === false ? '<p class="muted">Some keyword details are awaiting sync. Existing ad-group totals remain available.</p>' : "");
-          history.replaceState(null, "", `/Ads/SearchTerms?${new URLSearchParams(query)}`);
-        } catch (err) { if (request === latest) { error.textContent = err.message; error.hidden = false; } }
-        finally { if (request === latest) root.removeAttribute("aria-busy"); }
-      };
-      root.addEventListener("rangechange", e => { query = { ...query, from: e.detail.from, to: e.detail.to }; update(); });
-      root.addEventListener("tab", e => { if (e.detail.id === "search-report") tab = e.detail.i; });
-      root.addEventListener("change", e => {
-        if (e.target.matches("[data-search-filter]")) update();
-        if (e.target.matches("[data-search-product]")) { selected = e.target.value; $("[data-search-results]", root).innerHTML = searchPanels(current, selected, tab); }
-      });
-      root.addEventListener("click", e => {
-        if (e.target.closest("[data-apply]")) update();
-        if (e.target.closest("[data-zero-sync]")) SP.api.post("/api/sync/ads").then(update).catch(err => { error.textContent = err.message; error.hidden = false; });
-      });
+      wireDetailsReport(root, initial, { kind: "search", path: "/Ads/SearchTerms", defaults: searchFilters, spec: SEARCH_SPEC,
+        load: loadSearch, results: searchPanels, status: searchStatus });
     },
   };
 
@@ -822,23 +1018,21 @@
     const r = SP.rangeFor("Last 30 Days");
     return sampleInsight(sampleWordRows({ from: SP.iso(r.from), to: SP.iso(r.to) }), settings, page, wordHidden(settings), asins);
   };
-  const wordFilters = { "": "No filter", "missing-title-words": "Missing good Word In Title", "unique-word-zero-sales": "Unique Word with 0 Sales" };
-  const wordSettings = id => {
-    if (id === "missing-title-words") return missingTitleDefaults();
-    if (id === "unique-word-zero-sales") return uniqueWordZeroDefaults();
-    return { name: "All words", filters: {}, hideAsins: false, hideInTitle: false, sort: "clicks", dir: "desc" };
-  };
+  const wordFilters = { "missing-title-words": MISSING_TITLE_DEFAULTS, "unique-word-zero-sales": UNIQUE_WORD_ZERO_DEFAULTS };
+  const ALL_SAMPLE_WORDS = { name: "All words", filters: {}, hideAsins: false, hideInTitle: false, sort: "clicks", dir: "desc" };
   // The words the filter keeps, grouped by product set, as the API's view=words gives them.
   const sampleMainWords = query => {
-    const settings = wordSettings(query.filterId), rows = sampleWordRows(query), products = new Map();
-    for (const w of sampleInsight(rows, { ...settings, pageSize: Math.max(1, rows.length) }, 0, wordHidden(settings)).rows) {
+    const settings = sampleFilter("words", query.filterId, wordFilters, ALL_SAMPLE_WORDS), rows = sampleWordRows(query), products = new Map();
+    for (const w of sampleInsight(rows, { ...settings, pageSize: Math.max(1, rows.length) }, 0, wordHidden(settings), query.asin?.split("|")).rows) {
       const p = products.get(w.asin) || { asin: w.asin, title: w.title, image: null, products: w.products, words: [] };
       p.words.push({ ...w, searchTerms: [...w.searchTerms].sort((a, b) => b.orders - a.orders || b.clicks - a.clicks) });
       products.set(w.asin, p);
     }
     return { ...query, settings, coverage: {}, products: [...products.values()] };
   };
-  const loadWords = query => (SP.usesRealData() ? SP.api.get(`/api/ads/search-terms?${new URLSearchParams({ view: "words", ...query })}`) : Promise.resolve(sampleMainWords(query)));
+  const loadWords = query => SP.usesRealData()
+    ? SP.api.get(`/api/ads/search-terms?${new URLSearchParams({ view: "words", ...query })}`).then(data => ({ ...data, filterId: query.filterId, asin: query.asin }))
+    : Promise.resolve(sampleMainWords(query));
   const activity = v => (v ? SP.dash(new Date(`${v}T12:00:00`)) : "");
   // Blacklisting and whitelisting words isn't connected yet, so their switches are shown off and disabled.
   const listSwitch = label => () => `<label class="switch" title="Word lists aren't connected yet."><input type="checkbox" disabled aria-label="${label}"><span class="track"></span></label>`;
@@ -857,66 +1051,25 @@
       { key: "inTitle", label: "In title", fmt: v => (v == null ? "" : String(v)) },
       { key: "lastSeen", label: "Last activity", fmt: activity }],
     rows: p.words.map((w, i) => ({ ...w, _k: String(i) })), sum: searchSum });
-  const wordProducts = (data, selected = "") => SP.grid({ id: "words-products", columns: true, empty: "No words found for these dates and filter.", cols: [
+  const wordProducts = data => SP.grid({ id: "words-products", columns: true, empty: "No words found for these dates and filter.", cols: [
     { key: "p", label: "Product", muted: true, fmt: (v, r) => `<span class="search-photos">${r.products.map(p => zeroPhoto(p, "zero-thumb")).join("")}</span>` },
     { key: "asin", label: "ASIN", w: 140, fmt: v => SP.esc(v.replaceAll(",", " + ")) },
     { key: "title", label: "Title", w: 280, fmt: (v, r) => r.products.map(p => `<span class="clamp2">${SP.esc(p.title || p.asin)}</span>`).join('<span class="sub">+</span>') },
     { key: "count", label: "Words", align: "r", fmt: int }],
-  rows: data.products.filter(p => !selected || p.asin === selected).map((p, i) => ({ ...p, count: p.words.length, _k: String(i) })),
+  rows: data.products.map((p, i) => ({ ...p, count: p.words.length, _k: String(i) })),
   details: p => `<div class="detpanel">${wordGrid(p, `words-product-${p._k}`, data.settings)}</div>` });
-  const productOptions = data => `<option value="">All product groups</option>${data.products.map(p => `<option value="${SP.esc(p.asin)}">${SP.esc(p.asin.replaceAll(",", " + "))}</option>`).join("")}`;
-  const wordsQuery = () => {
-    const params = new URLSearchParams(location.search), range = SP.rangeFor("Last 30 Days");
-    return { from: params.get("from") || SP.iso(range.from), to: params.get("to") || SP.iso(range.to), filterId: Object.hasOwn(wordFilters, params.get("filterId") || "") ? params.get("filterId") || "" : "" };
-  };
-  // The words of the search terms in the dates, grouped by product. Expanding a product lists its
-  // words; expanding a word lists the search terms it's in. A filterId (as the word cards link with)
-  // picks the filter.
   SP.pages["/Ads/MainKeywords"] = {
     title: "Main words",
-    load: () => loadWords(wordsQuery()),
+    load: () => loadWords(detailsQuery("words", wordFilters)),
     render(data) {
-      return `${SP.panel(`<div class="frow">${ctl.range("", 30, "Last 30 Days")}<label class="field"><span>Filter</span><select data-words-filter>${Object.entries(wordFilters).map(([id, label]) => `<option value="${id}" ${data.filterId === id ? "selected" : ""}>${label}</option>`).join("")}</select></label><label class="field"><span>Products</span><select data-words-product>${productOptions(data)}</select></label>${ctl.apply("Update")}</div>`)}
+      return `${detailsReportControls()}
         <p class="muted">Words are taken from the search terms of each product's ads, per sponsored ad type. Expand a product to see its words, and a word to see the search terms it's in.</p>
         <div data-words-status>${zeroStatus(data)}</div>
         <p data-words-error role="alert" hidden></p><div data-words-results>${wordProducts(data)}</div>`;
     },
     wire(root, initial) {
-      let query = { from: initial.from, to: initial.to, filterId: initial.filterId || "" }, current = initial, latest = 0, selected = "";
-      const range = $("[data-range]", root), error = $("[data-words-error]", root);
-      showRange(range, query.from, query.to);
-      const urlFilter = new URLSearchParams(location.search).get("filterId") || "";
-      const reload = Object.hasOwn(wordFilters, urlFilter) && urlFilter !== (initial.filterId || "");
-      if (Object.hasOwn(wordFilters, urlFilter)) query.filterId = urlFilter;
-      $("[data-words-filter]", root).value = query.filterId;
-      const update = async () => {
-        const request = ++latest;
-        query = { ...query, filterId: $("[data-words-filter]", root).value };
-        error.hidden = true;
-        root.setAttribute("aria-busy", "true");
-        try {
-          const next = await loadWords(query);
-          if (request !== latest) return;
-          current = next;
-          if (!next.products.some(p => p.asin === selected)) selected = "";
-          $("[data-words-product]", root).innerHTML = productOptions(next);
-          $("[data-words-product]", root).value = selected;
-          $("[data-words-results]", root).innerHTML = wordProducts(next, selected);
-          $("[data-words-status]", root).innerHTML = zeroStatus(next);
-          history.replaceState(null, "", `/Ads/MainKeywords?${new URLSearchParams(query)}`);
-        } catch (err) { if (request === latest) { error.textContent = err.message; error.hidden = false; } }
-        finally { if (request === latest) root.removeAttribute("aria-busy"); }
-      };
-      root.addEventListener("rangechange", e => { query = { ...query, from: e.detail.from, to: e.detail.to }; update(); });
-      root.addEventListener("change", e => {
-        if (e.target.matches("[data-words-filter]")) update();
-        if (e.target.matches("[data-words-product]")) { selected = e.target.value; $("[data-words-results]", root).innerHTML = wordProducts(current, selected); }
-      });
-      root.addEventListener("click", e => {
-        if (e.target.closest("[data-apply]")) update();
-        if (e.target.closest("[data-zero-sync]")) SP.api.post("/api/sync/ads").then(summary => { SP.toast(syncMessage(summary)); return update(); }).catch(err => { error.textContent = err.message; error.hidden = false; });
-      });
-      if (reload) update();
+      wireDetailsReport(root, initial, { kind: "words", path: "/Ads/MainKeywords", defaults: wordFilters, spec: WORD_SPEC,
+        load: loadWords, results: wordProducts, status: zeroStatus });
     },
   };
 

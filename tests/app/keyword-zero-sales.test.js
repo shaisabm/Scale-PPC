@@ -193,7 +193,7 @@ describe("Performance report's Keywords tab", () => {
     await vi.waitFor(() => expect(document.querySelector("[data-grid=perf]")).not.toBeNull());
     expect(document.querySelector("#page-title-text").textContent).toBe("Performance");
     expect(document.querySelector("[data-tabs=perf] button.on").textContent).toBe("Keywords");
-    expect(document.querySelector("[data-select] .slabel").textContent).toBe("Keywords with 0 Sales");
+    expect(document.querySelector("[data-filter-label]").textContent).toBe("Keywords with 0 Sales");
     const rows = [...document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")];
     expect(rows).toHaveLength(8);
     expect([...document.querySelectorAll("[data-grid=perf] thead th")].slice(0, 3).map(th => th.textContent.replace(/[↓↑]/g, "").trim())).toEqual(["Campaign", "Ad group", "Keyword"]);
@@ -206,6 +206,22 @@ describe("Performance report's Keywords tab", () => {
     openApp("/Ads/Performance", { env: "preview", realData: false });
     await vi.waitFor(() => expect(document.querySelector("[data-grid=perf]")).not.toBeNull());
     expect(document.querySelector("[data-tabs=perf] button.on").textContent).toBe("Products");
-    expect(document.querySelector("[data-select] .slabel").textContent).toBe("Select filter");
+    expect(document.querySelector("[data-filter-label]").textContent).toBe("Select filter");
+  });
+
+  it("applies the shared product picker and the selected filter to Performance rows", () => {
+    stubFetch({});
+    openApp("/Ads/Performance", { env: "preview", realData: false });
+    const click = selector => document.querySelector(selector).click();
+    const rows = () => document.querySelectorAll("[data-grid=perf] tbody tr[data-k]");
+    expect(rows()).toHaveLength(6);
+    click("[data-products]");
+    click(".products-pop [data-asin]");
+    click("[data-apply]");
+    expect(rows()).toHaveLength(3);
+    click("[data-filter-open]");
+    click('[data-filter-id="zero-orders"]');
+    expect(rows()).toHaveLength(1);
+    expect(new URLSearchParams(location.search).get("filterId")).toBe("zero-orders");
   });
 });

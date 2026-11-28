@@ -23,7 +23,7 @@ describe("Search terms report", () => {
     openApp(`/Ads/SearchTerms?filterId=performing&from=${from}&to=${to}`);
     await loaded();
     expect(fetch.mock.calls[0][0]).toContain(`from=${from}&to=${to}&filterId=performing`);
-    expect(document.querySelector("[data-search-filter]").value).toBe("performing");
+    expect(document.querySelector("[data-filter-label]").textContent).toBe("Performing Search Terms");
     expect(document.querySelector("[data-range]").dataset.from).toBe(from);
     expect(document.querySelectorAll('[data-grid="search-products"] > tbody > tr[data-k]')).toHaveLength(3);
     expect(document.querySelector('[data-grid="search-products"] tbody').textContent).toContain("B0PRODUCTA");
@@ -49,19 +49,73 @@ describe("Search terms report", () => {
     expect(document.querySelector('[data-grid="search-flat-detail-0"]').textContent).toContain("Campaign A");
   });
 
-  it("filters product sets exactly and preserves the current tab and dates when changing insight filters", async () => {
-    const fetch = stubFetch({ "GET /api/ads/search-terms": fixture() });
+  it("uses the overview picker and preserves an exact product set when switching filters", async () => {
+    const data = fixture();
+    const fetch = vi.fn(async input => {
+      const params = new URL(input, location.origin).searchParams, asin = params.get("asin");
+      const result = params.get("view") === "catalog" ? { products: data.products }
+        : params.get("view") === "filters" ? { filters: {} }
+        : { ...data, rows: data.rows.filter(r => !asin || asin.split("|").includes(r.asin)),
+          products: data.products.filter(p => !asin || asin.split("|").includes(p.asin)) };
+      return new Response(JSON.stringify(result), { headers: { "Content-Type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetch);
     openApp(`/Ads/SearchTerms?filterId=performing&from=${from}&to=${to}`); await loaded();
-    const select = document.querySelector("[data-search-product]");
-    select.value = "B0PRODUCTA,B0PRODUCTB"; select.dispatchEvent(new Event("change", { bubbles: true }));
+    document.querySelector("[data-products]").click();
+    await vi.waitFor(() => expect(document.querySelector(".products-pop [data-asin]")).toBeTruthy());
+    const search = document.querySelector("[data-product-search]");
+    search.value = "Product A";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(document.querySelectorAll(".products-pop [data-asin]")).toHaveLength(2);
+    document.querySelector('.products-pop [data-asin="B0PRODUCTA,B0PRODUCTB"]').click();
+    document.querySelector("[data-products]").click();
+    expect(document.querySelector('.products-pop [data-asin="B0PRODUCTA,B0PRODUCTB"]').checked).toBe(true);
+    document.querySelector("[data-apply]").click();
+    const url = () => new URLSearchParams(location.search);
+    await vi.waitFor(() => expect(url().get("asin")).toBe("B0PRODUCTA,B0PRODUCTB"));
+    expect(document.querySelector("[data-products] .plabel").textContent).toBe("1 product selected");
     expect(document.querySelectorAll('[data-grid="search-products"] > tbody > tr[data-k]')).toHaveLength(1);
     document.querySelector('[data-tabs="search-report"] [data-i="1"]').click();
-    const filter = document.querySelector("[data-search-filter]"); filter.value = "high-acos"; filter.dispatchEvent(new Event("change", { bubbles: true }));
-    await vi.waitFor(() => expect(fetch.mock.calls).toHaveLength(2));
-    await vi.waitFor(() => expect(location.search).toContain("filterId=high-acos"));
-    expect(fetch.mock.calls[1][0]).toContain(`from=${from}&to=${to}&filterId=high-acos`);
+    document.querySelector("[data-filter-open]").click();
+    document.querySelector('[data-filter-id="high-acos"]').click();
+    await vi.waitFor(() => expect(url().get("filterId")).toBe("high-acos"));
+    expect(Object.fromEntries(url())).toEqual({ from, to, filterId: "high-acos", asin: "B0PRODUCTA,B0PRODUCTB" });
+    expect(fetch.mock.lastCall[0]).toContain("asin=B0PRODUCTA%2CB0PRODUCTB");
     expect(document.querySelector('[data-panels="search-report"] [data-panel="1"]').hidden).toBe(false);
     expect(document.querySelectorAll('[data-grid="search-flat"] > tbody > tr[data-k]')).toHaveLength(1);
+  });
+
+  it("creates, finds, edits, reloads and clears a sample filter", async () => {
+    const fetch = stubFetch({});
+    const click = selector => document.querySelector(selector).click();
+    const field = selector => document.querySelector(selector);
+    const filterId = () => new URLSearchParams(location.search).get("filterId");
+    openApp("/Ads/SearchTerms", { env: "preview", realData: false }); await loaded();
+    click("[data-filter-open]");
+    expect(field('[data-filter-id="zero-sales"]').textContent).toContain("$10.00 Spend");
+    click("[data-filter-create]");
+    field('[data-z="name"]').value = "My expensive terms";
+    field("[data-min=spend]").value = "1000000";
+    click("[data-ok]");
+    await vi.waitFor(() => expect(filterId()).toMatch(/^custom-/));
+    expect(document.querySelectorAll('[data-grid="search-flat"] > tbody > tr[data-k]')).toHaveLength(0);
+    click("[data-filter-edit]");
+    field("[data-min=spend]").value = "0";
+    field('[data-z="name"]').value = "All spend";
+    click("[data-ok]");
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="search-flat"] > tbody > tr[data-k]').length).toBeGreaterThan(0));
+    openApp(location.pathname + location.search, { env: "preview", realData: false }); await loaded();
+    expect(field("[data-filter-label]").textContent).toBe("All spend");
+    click("[data-filter-open]");
+    const search = field('[aria-label="Search filters"]');
+    search.value = "all spend";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(document.querySelectorAll("[data-filter-id]")).toHaveLength(1);
+    expect(field("[data-filter-id]").getAttribute("aria-pressed")).toBe("true");
+    click("[data-filter-clear]");
+    await vi.waitFor(() => expect(filterId()).toBe(""));
+    expect(field("[data-filter-edit]").hidden).toBe(true);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("provides the three product groups and functional drilldowns in sample mode without requests", async () => {

@@ -297,7 +297,10 @@
   };
 
   // ---------- Popovers ----------
-  SP.closePops = () => SP.$$(".popover").forEach(p => p.remove());
+  SP.closePops = () => SP.$$(".popover").forEach(p => {
+    if (p.classList.contains("report-filter-pop")) SP.$("[data-filter-open]", p.parentElement).setAttribute("aria-expanded", "false");
+    p.remove();
+  });
   SP.popover = (anchor, items, onPick, opts = {}) => {
     SP.closePops();
     const pop = document.createElement("div");
@@ -355,13 +358,20 @@
       SP._adsCatalogKey = key;
       return SP._adsCatalog;
     }).catch(() => (SP._adsCatalog = []));
-    return SP._adsCatalogPromise.then(c => (pb._catalog = c));
+    return SP._adsCatalogPromise.then(c => { if (catalogQuery(pb) === key) pb._catalog = c; return c; });
+  };
+  SP.placeProductDetails = e => {
+    const multi = e.target.closest?.("[data-zero-multi]"), pop = multi && SP.$(".zero-pop", multi);
+    if (!pop) return;
+    const at = multi.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight;
+    pop.style.left = `${at.right + 8 + w <= innerWidth - 8 ? at.right + 8 : Math.max(8, at.left - 8 - w)}px`;
+    pop.style.top = `${Math.max(8, Math.min(at.top + at.height / 2 - h / 2, innerHeight - h - 8))}px`;
   };
   SP.productPicker = anchor => {
     SP.closePops();
     const pb = anchor.matches("[data-products]") ? anchor : anchor.closest("[data-products]");
     if (!pb) return null;
-    pb._sel = new Set(pb._applied || []);
+    pb._sel ||= new Set(pb._applied || []);
     const pop = document.createElement("div");
     pop.className = "popover multi products-pop";
     pop.innerHTML = `<label class="instant product-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" data-product-search aria-label="Instant search"></label>`
@@ -371,7 +381,9 @@
     host.appendChild(pop);
     pop.style.top = `${anchor.offsetTop + anchor.offsetHeight + 6}px`;
     pop.style.left = `${anchor.offsetLeft}px`;
-    pop.style.minWidth = `${Math.max(anchor.offsetWidth, 320)}px`;
+    const width = Math.min(Math.max(anchor.offsetWidth, 320), innerWidth - 24);
+    pop.style.minWidth = `${width}px`;
+    pop.style.left = `${anchor.offsetLeft + Math.min(0, innerWidth - pop.getBoundingClientRect().right - 12)}px`;
     const list = SP.$(".product-pick-list", pop);
     let catalog = pb._catalog || (SP.usesRealData() ? [] : SP.PRODUCTS);
     const paint = q => {
@@ -387,6 +399,8 @@
       loadProductCatalog(pb).then(c => { catalog = c; if (pop.isConnected) show(); });
     }
     pop.addEventListener("click", e => { e.stopPropagation(); if (e.target.closest("[data-zero-multi]")) e.preventDefault(); });
+    list.addEventListener("mouseover", SP.placeProductDetails);
+    list.addEventListener("focusin", SP.placeProductDetails);
     list.addEventListener("change", e => {
       const c = e.target.closest("input[type=checkbox][data-asin]");
       if (!c) return;

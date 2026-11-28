@@ -318,7 +318,7 @@
   SP.pages["/Ads"] = {
     title: "Insights overview",
     load: () => {
-      const catalog = SP.usesRealData() ? SP.api.get("/api/ads/products").then(d => d.products).catch(() => []) : Promise.resolve(SP.PRODUCTS);
+      const catalog = SP.usesRealData() ? SP.api.get("/api/ads/search-terms?view=catalog").then(d => d.products).catch(() => []) : Promise.resolve(SP.PRODUCTS);
       if (!SP.usesRealData()) {
         return catalog.then(products => ({ products, st0: sampleZero(), acos: sampleAcos(), perf: samplePerf(), kw0: sampleKeywords(), kwa: sampleKeywordAcos(), mw: sampleWords(), uw: sampleUniqueWords() }));
       }

@@ -1,7 +1,7 @@
 import { createClient } from "@libsql/client";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { GET as productImage } from "../../api/ads/product-image.js";
-import { GET as listProductsRoute } from "../../api/ads/products.js";
+import { GET as searchTermsRoute } from "../../api/ads/search-terms.js";
 import { imageSource, listAdsProducts, refreshProducts, refreshSdProductAds } from "../../server/ads/products.js";
 import { storeWindow } from "../../server/ads/sync.js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
@@ -62,11 +62,11 @@ describe("listAdsProducts", () => {
   });
 });
 
-describe("GET /api/ads/products", () => {
+describe("GET /api/ads/search-terms?view=catalog", () => {
   it("requires sign-in", async () => {
     vi.stubEnv("SESSION_SECRET", "test-session-secret");
     try {
-      expect((await listProductsRoute(new Request("https://app.test/api/ads/products"))).status).toBe(401);
+      expect((await searchTermsRoute(new Request("https://app.test/api/ads/search-terms?view=catalog"))).status).toBe(401);
     } finally {
       vi.unstubAllEnvs();
     }

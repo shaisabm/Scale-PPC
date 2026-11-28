@@ -61,12 +61,15 @@ describe("Missing good Word In Title card", () => {
     const saves = [];
     const api = stubFetch({
       "GET /api/ads/zero-sales": searchPage, "GET /api/ads/high-acos": searchPage, "GET /api/ads/performing": searchPage, "GET /api/ads/keywords": searchPage,
-      "GET /api/ads/search-terms": () => ({ ...searchPage, total: 2, rows: [word("counter", 41, 5), word("with", 42, 4)], totals: { clicks: 83, orders: 9, conversion: 10.84 }, coverage: full, settings: saves.length ? wordSettings(saves.at(-1)) : wordSettings() }),
+      "GET /api/ads/search-terms": () => ({
+        products: [product],
+        ...searchPage, total: 2, rows: [word("counter", 41, 5), word("with", 42, 4)], totals: { clicks: 83, orders: 9, conversion: 10.84 }, coverage: full, settings: saves.length ? wordSettings(saves.at(-1)) : wordSettings(),
+      }),
       "PUT /api/ads/missing-title-words-settings": init => { saves.push(JSON.parse(init.body)); return { settings: JSON.parse(init.body) }; },
     });
     openApp("/Ads", { realData: true });
     await vi.waitFor(() => expect(card()?.querySelector("table.grid")).toBeTruthy());
-    const asked = new URL(String(api.mock.calls.map(([url]) => String(url)).find(u => u.startsWith("/api/ads/search-terms"))), location.origin);
+    const asked = new URL(String(api.mock.calls.map(([url]) => String(url)).find(u => u.includes("view=word-insight"))), location.origin);
     expect([asked.searchParams.get("view"), asked.searchParams.get("filterId")]).toEqual(["word-insight", "missing-title-words"]);
     expect(bodyRows().map(tr => [tr.children[1].textContent, tr.children[2].textContent, tr.children[3].textContent, tr.children[4].textContent, tr.children[5].textContent]))
       .toEqual([["Brands", "counter", "41", "5", "12.20%"], ["Brands", "with", "42", "4", "9.52%"]]);

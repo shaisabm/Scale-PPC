@@ -18,7 +18,7 @@ describe("Insights overview product filter", () => {
     stubNavigation();
     const fetch = vi.fn(async url => {
       const u = new URL(url, location.origin);
-      if (u.pathname === "/api/ads/products") {
+      if (u.pathname === "/api/ads/search-terms" && u.searchParams.get("view") === "catalog") {
         return new Response(JSON.stringify({ products: [{ asin: "B0PRODUCTA", sku: "", title: "Weighted Jump Rope", short: "Weighted Jump Rope", image: null, hue: 120 }] }), { status: 200, headers: { "Content-Type": "application/json" } });
       }
       const asin = u.searchParams.get("asin");
@@ -41,7 +41,7 @@ describe("Insights overview product filter", () => {
     stubNavigation();
     const fetch = vi.fn(async url => {
       const u = new URL(url, location.origin);
-      if (u.pathname === "/api/ads/products") {
+      if (u.pathname === "/api/ads/search-terms" && u.searchParams.get("view") === "catalog") {
         return new Response(JSON.stringify({ products: [{ asin: "B0REAL0001", sku: "", title: "Cordless Battle Ropes", short: "Cordless Battle Ropes", image: "/api/ads/product-image?asin=B0REAL0001", hue: 200 }] }), { status: 200, headers: { "Content-Type": "application/json" } });
       }
       return new Response(JSON.stringify(response(0)), { status: 200, headers: { "Content-Type": "application/json" } });

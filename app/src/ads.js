@@ -318,13 +318,16 @@
   SP.pages["/Ads"] = {
     title: "Insights overview",
     load: () => {
-      if (!SP.usesRealData()) return Promise.resolve({ st0: sampleZero(), acos: sampleAcos(), perf: samplePerf(), kw0: sampleKeywords(), kwa: sampleKeywordAcos(), mw: sampleWords(), uw: sampleUniqueWords() });
+      const catalog = SP.usesRealData() ? SP.api.get("/api/ads/products").then(d => d.products).catch(() => []) : Promise.resolve(SP.PRODUCTS);
+      if (!SP.usesRealData()) {
+        return catalog.then(products => ({ products, st0: sampleZero(), acos: sampleAcos(), perf: samplePerf(), kw0: sampleKeywords(), kwa: sampleKeywordAcos(), mw: sampleWords(), uw: sampleUniqueWords() }));
+      }
       const r = SP.rangeFor("Last 30 Days"), q = new URLSearchParams({ from: SP.iso(r.from), to: SP.iso(r.to), page: "0" });
       // The keyword and word cards load on their own, so if one fails the other cards still show.
       const keywords = filterId => SP.api.get(`/api/ads/keywords?filterId=${filterId}&${q}`).catch(err => ({ error: err.message }));
       const words = filterId => SP.api.get(`/api/ads/search-terms?view=word-insight&filterId=${filterId}&${q}`).catch(err => ({ error: err.message }));
-      return Promise.all([SP.api.get(`/api/ads/zero-sales?${q}`), SP.api.get(`/api/ads/high-acos?${q}`), SP.api.get(`/api/ads/performing?${q}`), keywords("zero-sales-keywords"), keywords("high-acos-keywords"), words("missing-title-words"), words("unique-word-zero-sales")])
-        .then(([st0, acos, perf, kw0, kwa, mw, uw]) => ({ st0, acos, perf, kw0, kwa, mw, uw }));
+      return Promise.all([catalog, SP.api.get(`/api/ads/zero-sales?${q}`), SP.api.get(`/api/ads/high-acos?${q}`), SP.api.get(`/api/ads/performing?${q}`), keywords("zero-sales-keywords"), keywords("high-acos-keywords"), words("missing-title-words"), words("unique-word-zero-sales")])
+        .then(([products, st0, acos, perf, kw0, kwa, mw, uw]) => ({ products, st0, acos, perf, kw0, kwa, mw, uw }));
     },
     render(data) {
       const zs = data.st0.settings || zeroDefaults(), as = data.acos.settings || acosDefaults(), ps = data.perf.settings || performingDefaults(), ks = data.kw0.settings || keywordDefaults();
@@ -351,6 +354,7 @@
       const initial = SP.rangeFor("Last 30 Days");
       let range = { from: data.st0.from || SP.iso(initial.from), to: data.st0.to || SP.iso(initial.to) };
       const productBtn = $("[data-products]", root);
+      if (productBtn) productBtn._catalog = data.products || SP.PRODUCTS;
       const selectedAsins = () => [...(productBtn?._sel || [])];
       const asinParams = () => {
         const asins = selectedAsins();

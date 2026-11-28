@@ -67,6 +67,26 @@ export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, 
 // at other servers.
 const IMAGE_HOSTS = new Set(["m.media-amazon.com", "images-na.ssl-images-amazon.com", "images-eu.ssl-images-amazon.com", "images-fe.ssl-images-amazon.com"]);
 
+/** Advertised products stored for the profile, for filters and pickers. */
+export async function listAdsProducts(db, profileId) {
+  const { rows } = await db.execute({
+    sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ? ORDER BY title, asin",
+    args: [profileId],
+  });
+  return rows.map(r => {
+    const asin = String(r.asin);
+    const title = String(r.title || "");
+    return {
+      asin,
+      sku: "",
+      title: title || asin,
+      short: title || asin,
+      image: r.image_url ? `/api/ads/product-image?asin=${encodeURIComponent(asin)}` : null,
+      hue: [...asin].reduce((n, c) => n + c.charCodeAt(0), 0) % 360,
+    };
+  });
+}
+
 /** A thumbnail URL for an Amazon product image, or null when the URL isn't one. */
 export function imageSource(url) {
   let u;

@@ -18,6 +18,9 @@ describe("Insights overview product filter", () => {
     stubNavigation();
     const fetch = vi.fn(async url => {
       const u = new URL(url, location.origin);
+      if (u.pathname === "/api/ads/products") {
+        return new Response(JSON.stringify({ products: [{ asin: "B0PRODUCTA", sku: "", title: "Weighted Jump Rope", short: "Weighted Jump Rope", image: null, hue: 120 }] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
       const asin = u.searchParams.get("asin");
       return new Response(JSON.stringify(response(Number(u.searchParams.get("page") || 0), asin ? asin.split(",") : null)), { status: 200, headers: { "Content-Type": "application/json" } });
     });
@@ -32,6 +35,25 @@ describe("Insights overview product filter", () => {
     const card = document.querySelector("[data-zero-card]");
     expect(card.querySelectorAll("tbody tr[data-k]").length).toBeLessThanOrEqual(7);
     expect(fetch.mock.calls.filter(([url]) => String(url).includes("/api/ads/")).length).toBeGreaterThan(6);
+  });
+
+  it("loads account products for the picker with real data", async () => {
+    stubNavigation();
+    const fetch = vi.fn(async url => {
+      const u = new URL(url, location.origin);
+      if (u.pathname === "/api/ads/products") {
+        return new Response(JSON.stringify({ products: [{ asin: "B0REAL0001", sku: "", title: "Cordless Battle Ropes", short: "Cordless Battle Ropes", image: "/api/ads/product-image?asin=B0REAL0001", hue: 200 }] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify(response(0)), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetch);
+    openApp("/Ads");
+    await vi.waitFor(() => expect(document.querySelector("[data-products]")).not.toBeNull());
+    document.querySelector("[data-products]").click();
+    await vi.waitFor(() => expect(document.querySelector(".products-pop")).not.toBeNull());
+    expect(document.body.textContent).toContain("B0REAL0001");
+    expect(document.body.textContent).not.toContain("DEMO1001AA");
+    expect(document.querySelector(".product-pick-img")?.getAttribute("src")).toContain("B0REAL0001");
   });
 
   it("filters sample data when a product is selected", async () => {

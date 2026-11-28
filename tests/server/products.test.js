@@ -1,7 +1,8 @@
 import { createClient } from "@libsql/client";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { GET as productImage } from "../../api/ads/product-image.js";
-import { imageSource, refreshProducts, refreshSdProductAds } from "../../server/ads/products.js";
+import { GET as listProductsRoute } from "../../api/ads/products.js";
+import { imageSource, listAdsProducts, refreshProducts, refreshSdProductAds } from "../../server/ads/products.js";
 import { storeWindow } from "../../server/ads/sync.js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
 import { getDb, migrate } from "../../server/db.js";
@@ -44,6 +45,31 @@ describe("refreshProducts", () => {
     await db.execute({ sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, 'B0BBBBBBBB', 'Kept', 'https://m.media-amazon.com/images/I/k.jpg', 't')", args: [profileId] });
     await expect(refreshProducts(db, { request: async () => ({ status: 500, data: {} }) }, profileId)).rejects.toThrow(/HTTP 500/);
     expect((await db.execute("SELECT title FROM ads_products")).rows[0].title).toBe("Kept");
+  });
+});
+
+describe("listAdsProducts", () => {
+  it("returns picker rows ordered by title with proxied thumbnails", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, 'B0BBBBBBBB', 'Battle Rope', 'https://m.media-amazon.com/images/I/b.jpg', 't')", args: [profileId] },
+      { sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, 'B0AAAAAAAA', 'Jump Rope', '', 't')", args: [profileId] },
+    ], "write");
+    expect(await listAdsProducts(db, profileId)).toEqual([
+      { asin: "B0BBBBBBBB", sku: "", title: "Battle Rope", short: "Battle Rope", image: "/api/ads/product-image?asin=B0BBBBBBBB", hue: expect.any(Number) },
+      { asin: "B0AAAAAAAA", sku: "", title: "Jump Rope", short: "Jump Rope", image: null, hue: expect.any(Number) },
+    ]);
+  });
+});
+
+describe("GET /api/ads/products", () => {
+  it("requires sign-in", async () => {
+    vi.stubEnv("SESSION_SECRET", "test-session-secret");
+    try {
+      expect((await listProductsRoute(new Request("https://app.test/api/ads/products"))).status).toBe(401);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 

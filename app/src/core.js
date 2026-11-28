@@ -324,11 +324,15 @@
     lab.textContent = pb._sel.size ? `${pb._sel.size} product${pb._sel.size > 1 ? "s" : ""} selected` : "Select products";
     pb.classList.toggle("has", pb._sel.size > 0);
   };
+  const productPickThumb = p => (p.image ? `<img class="thumb sm product-pick-img" src="${SP.esc(p.image)}" alt="" loading="lazy">` : SP.thumb(p, "sm"));
+  const productPickLabel = p => `[${SP.esc(p.asin)}]${p.sku ? ` [${SP.esc(p.sku)}]` : ""} ${SP.esc(p.title)}`;
+  const productCatalog = pb => pb?._catalog || SP.PRODUCTS;
   SP.productPicker = anchor => {
     SP.closePops();
     const pb = anchor.matches("[data-products]") ? anchor : anchor.closest("[data-products]");
     if (!pb) return null;
     pb._sel = pb._sel || new Set();
+    const catalog = productCatalog(pb);
     const pop = document.createElement("div");
     pop.className = "popover multi products-pop";
     pop.innerHTML = `<label class="instant product-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" data-product-search aria-label="Instant search"></label>`
@@ -342,9 +346,9 @@
     const list = SP.$(".product-pick-list", pop);
     const paint = q => {
       const query = q.trim().toLowerCase();
-      const items = SP.PRODUCTS.filter(p => !query || [p.asin, p.sku, p.title, p.short].some(v => String(v).toLowerCase().includes(query)));
-      list.innerHTML = items.length ? items.map(p => `<label class="product-pick-row"><input type="checkbox" data-asin="${SP.esc(p.asin)}" ${pb._sel.has(p.asin) ? "checked" : ""}>${SP.thumb(p, "sm")}<span class="product-pick-txt"><span class="clamp2">[${SP.esc(p.asin)}] [${SP.esc(p.sku)}] ${SP.esc(p.title)}</span></span></label>`).join("")
-        : `<p class="product-pick-empty">No products match.</p>`;
+      const items = catalog.filter(p => !query || [p.asin, p.sku, p.title, p.short].some(v => v && String(v).toLowerCase().includes(query)));
+      list.innerHTML = items.length ? items.map(p => `<label class="product-pick-row"><input type="checkbox" data-asin="${SP.esc(p.asin)}" ${pb._sel.has(p.asin) ? "checked" : ""}>${productPickThumb(p)}<span class="product-pick-txt"><span class="clamp2">${productPickLabel(p)}</span></span></label>`).join("")
+        : `<p class="product-pick-empty">${catalog.length ? "No products match." : "No advertised products yet. Run an Ads sync first."}</p>`;
     };
     paint("");
     pop.addEventListener("click", e => e.stopPropagation());

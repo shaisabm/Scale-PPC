@@ -248,6 +248,9 @@ export async function listReportFilters(db, profileId, kind, defaults) {
       // An invalid stored filter does not prevent the remaining filters from loading.
     }
   }
+  for (const row of rows) {
+    if (row.insight.startsWith(prefix) && row.settings === "null") delete filters[row.insight.slice(prefix.length)];
+  }
   return filters;
 }
 
@@ -260,7 +263,21 @@ export async function saveReportFilter(db, profileId, kind, id, settings, defaul
   });
 }
 
-export async function deleteReportFilter(db, profileId, kind, id) {
+export async function reportFilterDeleted(db, profileId, kind, id) {
   await migrate(db);
-  await db.execute({ sql: "DELETE FROM ads_insight_settings WHERE profile_id = ? AND insight = ?", args: [profileId, reportKey(kind, id)] });
+  const { rows } = await db.execute({
+    sql: "SELECT 1 FROM ads_insight_settings WHERE profile_id = ? AND insight = ? AND settings = 'null'",
+    args: [profileId, reportKey(kind, id)],
+  });
+  return rows.length > 0;
+}
+
+export async function deleteReportFilter(db, profileId, kind, id, builtin) {
+  await migrate(db);
+  const args = [profileId, reportKey(kind, id)];
+  // Built-in settings are shared with insight cards, so only mark them removed from this report.
+  await db.execute(builtin ? {
+    sql: "INSERT OR REPLACE INTO ads_insight_settings (profile_id, insight, settings, updated_at) VALUES (?, ?, 'null', ?)",
+    args: [...args, new Date().toISOString()],
+  } : { sql: "DELETE FROM ads_insight_settings WHERE profile_id = ? AND insight = ?", args });
 }

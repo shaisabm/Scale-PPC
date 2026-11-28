@@ -55,7 +55,7 @@ describe("Search terms report", () => {
       const params = new URL(input, location.origin).searchParams, asin = params.get("asin");
       const result = params.get("view") === "catalog" ? { products: data.products }
         : params.get("view") === "filters" ? { filters: {} }
-        : { ...data, rows: data.rows.filter(r => !asin || asin.split("|").includes(r.asin)),
+        : { ...data, filterId: params.get("filterId"), rows: data.rows.filter(r => !asin || asin.split("|").includes(r.asin)),
           products: data.products.filter(p => !asin || asin.split("|").includes(p.asin)) };
       return new Response(JSON.stringify(result), { headers: { "Content-Type": "application/json" } });
     });
@@ -139,7 +139,16 @@ describe("Search terms report", () => {
     expect(document.querySelector(`[data-filter-id="${id}"]`)).toBeNull();
     click('[data-filter-id="zero-sales"]');
     click("[data-filter-edit]");
-    expect(document.querySelector("[data-filter-delete]")).toBeNull();
+    const remove = document.querySelector(".modal-foot [data-filter-delete]");
+    expect(remove.nextElementSibling.matches("[data-ok]")).toBe(true);
+    remove.click();
+    click(".modal-foot [data-ok]");
+    await vi.waitFor(() => expect(new URLSearchParams(location.search).get("filterId")).toBe(""));
+    openApp("/Ads/SearchTerms?filterId=zero-sales", { env: "preview", realData: false });
+    await loaded();
+    expect(document.querySelector("[data-filter-label]").textContent).toBe("Select filter");
+    click("[data-filter-open]");
+    expect(document.querySelector('[data-filter-id="zero-sales"]')).toBeNull();
   });
 
   it("provides the three product groups and functional drilldowns in sample mode without requests", async () => {

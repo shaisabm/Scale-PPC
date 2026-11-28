@@ -350,7 +350,7 @@
     const edit = $("[data-filter-edit]", host), clear = $("[data-filter-clear]", host);
     const live = kind !== "performance" && SP.usesRealData();
     const endpoint = `/api/ads/search-terms?view=filters&kind=${kind}`;
-    const filters = { ...defaults, ...(!live && localFilters(kind)) };
+    const filters = Object.fromEntries(Object.entries({ ...defaults, ...(!live && localFilters(kind)) }).filter(([, settings]) => settings));
     let selected = initialId;
     const paint = () => {
       const name = filters[selected]?.name;
@@ -377,7 +377,8 @@
           if (live) await SP.api.delete(`${endpoint}&filterId=${encodeURIComponent(id)}`);
           else {
             const saved = localFilters(kind);
-            delete saved[id];
+            if (Object.hasOwn(defaults, id)) saved[id] = null;
+            else delete saved[id];
             localStorage.setItem(`sp-ad-filters-${kind}`, JSON.stringify(saved));
           }
           delete filters[id];
@@ -399,10 +400,8 @@
       };
       const key = id || `custom-${crypto.randomUUID()}`;
       close();
-      const canDelete = id && !Object.hasOwn(defaults, id);
       const modal = SP.modal(id ? "Edit filter" : "Create new filter",
-        zeroEdit(original, spec) + '<p data-filter-error role="alert" hidden></p>'
-          + (canDelete ? '<button type="button" class="btn-outline" data-filter-delete>Delete filter</button>' : ""), m => {
+        zeroEdit(original, spec) + '<p data-filter-error role="alert" hidden></p>', m => {
           const button = $("[data-ok]", m), message = $("[data-filter-error]", m);
           const showError = msg => { message.hidden = false; message.textContent = msg; };
           const result = readZeroEdit(m, spec);
@@ -424,7 +423,11 @@
           }).catch(err => { showError(err.message); button.disabled = false; if (deleteButton) deleteButton.disabled = false; });
           return false;
         });
-      $("[data-filter-delete]", modal)?.addEventListener("click", () => { modal.remove(); confirmDelete(id); });
+      if (id) {
+        const save = $("[data-ok]", modal);
+        save.insertAdjacentHTML("beforebegin", '<button type="button" class="btn-outline" data-filter-delete>Delete</button>');
+        $("[data-filter-delete]", modal).addEventListener("click", () => { modal.remove(); confirmDelete(id); });
+      }
       $("[data-z=name]", modal).focus();
     };
     open.addEventListener("click", e => {
@@ -460,6 +463,7 @@
       draw();
       if (live) SP.api.get(endpoint).then(data => {
         if (!pop.isConnected) return;
+        for (const id of Object.keys(filters)) if (!Object.hasOwn(data.filters || {}, id)) delete filters[id];
         Object.assign(filters, data.filters);
         paint();
         draw();
@@ -473,7 +477,10 @@
     edit.addEventListener("click", () => editor(selected));
     clear.addEventListener("click", () => { close(); select(""); open.focus(); });
     host.addEventListener("keydown", e => { if (e.key === "Escape" && $(".report-filter-pop", host)) { close(); open.focus(); } });
-    return accept;
+    return (requested, id, settings) => {
+      if (requested && !id) { delete filters[requested]; selected = ""; }
+      accept(id, settings);
+    };
   }
 
   const wireReportProducts = (root, query, sample = !SP.usesRealData()) => {
@@ -775,7 +782,7 @@
   const performanceQuery = () => {
     const params = new URLSearchParams(location.search);
     const id = params.get("filterId") || "";
-    return { filterId: Object.hasOwn(performanceFilters, id) || Object.hasOwn(localFilters("performance"), id) ? id : "",
+    return { filterId: sampleFilter("performance", id, performanceFilters, null) ? id : "",
       asin: params.get("asin") || "" };
   };
 
@@ -845,10 +852,11 @@
       try {
         const next = await load(asked);
         if (request !== latest || !root.isConnected) return;
-        accept(asked.filterId, next.settings);
+        if (asked.filterId !== next.filterId) query = { ...query, filterId: next.filterId };
+        accept(asked.filterId, next.filterId, next.settings);
         $(`[data-${kind}-results]`, root).innerHTML = results(next, tab);
         $(`[data-${kind}-status]`, root).innerHTML = status(next);
-        history.replaceState(null, "", `${path}?${new URLSearchParams(asked)}`);
+        history.replaceState(null, "", `${path}?${new URLSearchParams({ ...asked, filterId: next.filterId })}`);
       } catch (err) { if (request === latest) showError(err); }
       finally { if (request === latest) root.removeAttribute("aria-busy"); }
     }
@@ -881,7 +889,7 @@
   const ALL_SAMPLE_TERMS = { name: "All search terms", filters: {}, hideAsins: false, hideKeywords: false, sort: "clicks", dir: "desc" };
   const sampleFilter = (kind, id, defaults, otherwise) => {
     const saved = localFilters(kind);
-    return Object.hasOwn(saved, id) ? saved[id] : Object.hasOwn(defaults, id) ? defaults[id] : otherwise;
+    return Object.hasOwn(saved, id) ? saved[id] || otherwise : Object.hasOwn(defaults, id) ? defaults[id] : otherwise;
   };
   const searchSum = rows => {
     const sum = { impressions: 0, clicks: 0, orders: 0, units: 0, spend: 0, sales: 0 };
@@ -932,7 +940,7 @@
   const detailsQuery = (kind, defaults) => {
     const params = new URLSearchParams(location.search), range = SP.rangeFor("Last 30 Days");
     const id = params.get("filterId") || "", asin = params.get("asin");
-    const known = Object.hasOwn(defaults, id) || (SP.usesRealData() ? /^custom-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) : Object.hasOwn(localFilters(kind), id));
+    const known = SP.usesRealData() ? Object.hasOwn(defaults, id) || /^custom-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) : Boolean(sampleFilter(kind, id, defaults, null));
     return { from: params.get("from") || SP.iso(range.from), to: params.get("to") || SP.iso(range.to), filterId: known ? id : "", ...(asin ? { asin } : {}) };
   };
   // Sample mode has the same hierarchy, including one group advertising both sample products.
@@ -960,7 +968,7 @@
     return { ...query, settings, products: sets, rows: matched, totals: searchSum(matched), coverage: {}, detailComplete: true };
   };
   const loadSearch = query => SP.usesRealData()
-    ? SP.api.get(`/api/ads/search-terms?${new URLSearchParams(query)}`).then(data => ({ ...data, filterId: query.filterId, asin: query.asin }))
+    ? SP.api.get(`/api/ads/search-terms?${new URLSearchParams(query)}`).then(data => ({ ...data, filterId: data.filterId ?? query.filterId, asin: query.asin }))
     : Promise.resolve(sampleSearch(query));
   const searchStatus = data => zeroStatus(data) + (data.detailComplete === false ? '<p class="muted">Some keyword details are awaiting sync. Existing ad-group totals remain available.</p>' : "");
   SP.pages["/Ads/SearchTerms"] = {
@@ -1057,7 +1065,7 @@
     return { ...query, settings, coverage: {}, products: [...products.values()] };
   };
   const loadWords = query => SP.usesRealData()
-    ? SP.api.get(`/api/ads/search-terms?${new URLSearchParams({ view: "words", ...query })}`).then(data => ({ ...data, filterId: query.filterId, asin: query.asin }))
+    ? SP.api.get(`/api/ads/search-terms?${new URLSearchParams({ view: "words", ...query })}`).then(data => ({ ...data, filterId: data.filterId ?? query.filterId, asin: query.asin }))
     : Promise.resolve(sampleMainWords(query));
   const activity = v => (v ? SP.dash(new Date(`${v}T12:00:00`)) : "");
   // Blacklisting and whitelisting words isn't connected yet, so their switches are shown off and disabled.

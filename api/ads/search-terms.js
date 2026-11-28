@@ -1,4 +1,4 @@
-import { SEARCH_INSIGHT_DEFAULTS as INSIGHT_DEFAULTS, WORD_INSIGHT_DEFAULTS, cleanInsightSettings, customFilterId, deleteReportFilter, listReportFilters, loadZeroSettings, saveReportFilter } from "../../server/ads/insight-settings.js";
+import { SEARCH_INSIGHT_DEFAULTS as INSIGHT_DEFAULTS, WORD_INSIGHT_DEFAULTS, cleanInsightSettings, customFilterId, deleteReportFilter, listReportFilters, loadZeroSettings, reportFilterDeleted, saveReportFilter } from "../../server/ads/insight-settings.js";
 import { listAdsProductCatalog } from "../../server/ads/products.js";
 import { searchTerms, ALL_TERMS } from "../../server/ads/search-terms.js";
 import { ALL_WORDS, mainWords, wordInsight } from "../../server/ads/words.js";
@@ -32,16 +32,18 @@ export async function GET(request) {
     return json({ filters: await listReportFilters(getDb(), profileId, kind, defaults) });
   }
   const query = insightQuery(params);
-  const filterId = params.get("filterId") || "";
+  let filterId = params.get("filterId") || "";
   const words = view === "words" || view === "word-insight"; // catalog handled above
   const defaults = words ? WORD_INSIGHT_DEFAULTS : INSIGHT_DEFAULTS;
   if (!query || (view && !words) || (filterId && !Object.hasOwn(defaults, filterId) && !customFilterId(filterId)) || (view === "word-insight" && !Object.hasOwn(defaults, filterId))) return json({ error: "Invalid search term filters." }, 400);
   if (!process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Amazon Ads is not configured." }, 500);
   const db = getDb(), profileId = process.env.AMAZON_ADS_PROFILE_ID;
+  const kind = words ? "words" : "search";
+  if (view !== "word-insight" && Object.hasOwn(defaults, filterId) && await reportFilterDeleted(db, profileId, kind, filterId)) filterId = "";
   let settings = words ? ALL_WORDS : ALL_TERMS;
   if (Object.hasOwn(defaults, filterId)) settings = await loadZeroSettings(db, profileId, defaults[filterId]);
   else if (filterId) {
-    const filters = await listReportFilters(db, profileId, words ? "words" : "search", defaults);
+    const filters = await listReportFilters(db, profileId, kind, defaults);
     if (!Object.hasOwn(filters, filterId)) return json({ error: "Filter unavailable for this report." }, 404);
     settings = filters[filterId];
   }
@@ -74,11 +76,13 @@ export async function DELETE(request) {
   if (denied) return denied;
   const params = new URL(request.url).searchParams;
   const kind = params.get("kind"), id = params.get("filterId") || "";
-  if (params.get("view") !== "filters" || !reportDefaults(kind) || !customFilterId(id)) {
-    return json({ error: "Only custom report filters can be deleted." }, 400);
+  const defaults = reportDefaults(kind);
+  const builtin = defaults && Object.hasOwn(defaults, id);
+  if (params.get("view") !== "filters" || !defaults || (!builtin && !customFilterId(id))) {
+    return json({ error: "Invalid filter report or ID." }, 400);
   }
   const profileId = process.env.AMAZON_ADS_PROFILE_ID;
   if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
-  await deleteReportFilter(getDb(), profileId, kind, id);
+  await deleteReportFilter(getDb(), profileId, kind, id, builtin);
   return json({ deleted: true });
 }

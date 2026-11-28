@@ -127,7 +127,7 @@ describe("saved report filters", () => {
       const remove = (kind, filterId = id, options = {}) => deleteReportRoute(request(
         `view=filters&kind=${kind}&filterId=${filterId}`, { method: "DELETE", ...options }));
       expect((await remove("search", id, { headers: {} })).status).toBe(401);
-      expect((await remove("search", "zero-sales")).status).toBe(400);
+      expect((await remove("search", "invalid")).status).toBe(400);
       expect((await remove("words")).status).toBe(200);
       vi.stubEnv("AMAZON_ADS_PROFILE_ID", "other-report-profile");
       expect((await list())[id]).toBeUndefined();
@@ -137,7 +137,16 @@ describe("saved report filters", () => {
       expect((await remove("search")).status).toBe(200);
       expect((await list())[id]).toBeUndefined();
       expect((await searchTermsRoute(request(`filterId=${id}`))).status).toBe(404);
-      expect((await list())["zero-sales"]).toBeDefined();
+      const builtin = valid({ name: "Zero sales insight" });
+      const builtinRequest = request("view=filters&kind=search&filterId=zero-sales", { method: "PUT", body: JSON.stringify(builtin) });
+      expect((await saveReportRoute(builtinRequest)).status).toBe(200);
+      expect((await list())["zero-sales"]).toEqual(builtin);
+      expect((await remove("search", "zero-sales")).status).toBe(200);
+      expect((await list())["zero-sales"]).toBeUndefined();
+      const fallback = await searchTermsRoute(request("filterId=zero-sales"));
+      expect(await fallback.json()).toMatchObject({ filterId: "", settings: { filters: {} } });
+      const card = await zeroSalesRoute(new Request("https://app.test/api/ads/zero-sales", { headers: { cookie } }));
+      expect((await card.json()).settings).toEqual(builtin);
     } finally {
       vi.unstubAllEnvs();
     }

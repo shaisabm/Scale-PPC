@@ -2,7 +2,7 @@ import { createClient } from "@libsql/client";
 import { describe, expect, it, vi } from "vitest";
 import { GET as keywordsRoute } from "../../api/ads/keywords.js";
 import { PUT as saveRoute } from "../../api/ads/[settings].js";
-import { KEYWORD_HIGH_ACOS_DEFAULTS, KEYWORD_ZERO_DEFAULTS, cleanInsightSettings } from "../../server/ads/insight-settings.js";
+import { AD_GROUP_INSIGHT_DEFAULTS, KEYWORD_HIGH_ACOS_DEFAULTS, KEYWORD_ZERO_DEFAULTS, cleanInsightSettings } from "../../server/ads/insight-settings.js";
 import { hiddenKeyword, keywordInsight } from "../../server/ads/keywords.js";
 import { normalizeTargets, reportSpec, storeWindow, syncAds } from "../../server/ads/sync.js";
 import { zeroSales } from "../../server/ads/zero-sales.js";
@@ -375,6 +375,49 @@ describe("/api/ads/keywords", () => {
       expect((await saveRoute(new Request("https://app.test/api/ads/nope-settings", { method: "PUT", body: "{}", headers: { cookie: `${SESSION_COOKIE}=${createSessionToken("secret")}` } }))).status).toBe(404);
     } finally {
       vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe("Ad Groups with High ACOS", () => {
+  it("aggregates before filtering and calculates weighted ratios from the matching groups", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const settings = AD_GROUP_INSIGHT_DEFAULTS["high-acos-ad-groups"];
+    await store(db, "SP_TARGETING", [
+      target("a", 25, { adGroupId: "edge", adGroupName: "Boundary", sales: 25, orders: 1 }),
+      target("b", 25, { adGroupId: "edge", adGroupName: "Boundary", sales: 37.5, orders: 2, clicks: 15, kind: "target" }),
+      target("c", 70, { adGroupId: "low-acos", sales: 100, orders: 2 }),
+      target("d", 49.99, { adGroupId: "low-spend", sales: 20, orders: 1 }),
+      target("e", 100, { adGroupId: "no-sales" }),
+    ]);
+    await store(db, "SB_TARGETING", [
+      target("f", 100, { adGroupId: "edge", adGroupName: "Different ad type", sales: 50, orders: 2, clicks: 20, kind: "target" }),
+    ]);
+    const options = { profileId, from, to, settings, groupByAdGroup: true };
+    const data = await keywordInsight(db, options);
+    expect(data.rows.map(r => [r.adGroup, r.acos, r.spend])).toEqual([["Different ad type", 200, 100], ["Boundary", 80, 50]]);
+    expect(data.totals).toMatchObject({ units: 5, spend: 150, cpc: 150 / 45, acos: 150 / 112.5 * 100 });
+    const visible = await keywordInsight(db, { ...options, settings: { ...settings, hideProductTargets: true } });
+    expect(visible.rows.map(r => [r.adGroup, r.spend])).toEqual([["Boundary", 50]]);
+  });
+
+  it("shares saved settings across the authenticated overview and performance routes", async () => {
+    vi.stubEnv("SESSION_SECRET", "secret");
+    vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", "high-acos-ad-groups-tests");
+    const id = "high-acos-ad-groups";
+    const request = view => signedIn(`https://app.test/api/ads/keywords?view=${view}&filterId=${id}&from=${from}&to=${to}`);
+    expect((await keywordsRoute(new Request(request("ad-group-insight").url))).status).toBe(401);
+    const defaults = AD_GROUP_INSIGHT_DEFAULTS[id];
+    const edited = { ...defaults, filters: { ...defaults.filters, acos: { min: 92 } } };
+    const save = await saveRoute(new Request(`https://app.test/api/ads/${id}-settings`, {
+      method: "PUT", headers: request("ad-group-insight").headers, body: JSON.stringify(edited),
+    }));
+    expect(save.status).toBe(200);
+    for (const view of ["ad-group-insight", "ad-group-performance"]) {
+      const result = await keywordsRoute(request(view));
+      expect(result.status).toBe(200);
+      expect(await result.json()).toMatchObject({ filterId: id, settings: { filters: edited.filters } });
     }
   });
 });

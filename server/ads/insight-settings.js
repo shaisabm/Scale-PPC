@@ -149,15 +149,25 @@ export const UNIQUE_WORD_ZERO_DEFAULTS = Object.freeze({
 export const SEARCH_INSIGHT_DEFAULTS = { "zero-sales": ZERO_DEFAULTS, "high-acos": ACOS_DEFAULTS, performing: PERFORMING_DEFAULTS };
 export const KEYWORD_INSIGHT_DEFAULTS = { "zero-sales-keywords": KEYWORD_ZERO_DEFAULTS, "high-acos-keywords": KEYWORD_HIGH_ACOS_DEFAULTS };
 export const WORD_INSIGHT_DEFAULTS = { "missing-title-words": MISSING_TITLE_DEFAULTS, "unique-word-zero-sales": UNIQUE_WORD_ZERO_DEFAULTS };
-export const INSIGHT_DEFAULTS = { ...SEARCH_INSIGHT_DEFAULTS, ...KEYWORD_INSIGHT_DEFAULTS, ...WORD_INSIGHT_DEFAULTS };
+export const AD_GROUP_INSIGHT_DEFAULTS = {
+  "high-acos-ad-groups": Object.freeze({
+    name: "Ad Groups with High ACOS",
+    description: "Review ad groups with high advertising costs relative to sales.",
+    showTracked: true, hideProductTargets: false, hideKeywordTargets: false, hideAutoTargets: false,
+    sort: "acos", dir: "desc", filters: { acos: { min: 80 }, spend: { min: 50 } },
+    track: ["units", "spend", "cpc", "acos"], order: [], pageSize: 7,
+  }),
+};
+export const INSIGHT_DEFAULTS = { ...SEARCH_INSIGHT_DEFAULTS, ...KEYWORD_INSIGHT_DEFAULTS, ...WORD_INSIGHT_DEFAULTS, ...AD_GROUP_INSIGHT_DEFAULTS };
 
 // What a card's settings may name: search term, keyword and word cards differ in metrics, columns
 // and what they can hide.
 const SEARCH_SPEC = { metrics: ZERO_METRICS, columns: ZERO_COLUMNS, hides: ["hideAsins", "hideKeywords"] };
 const KEYWORD_SPEC = { metrics: KEYWORD_METRICS, columns: KEYWORD_COLUMNS, hides: KEYWORD_HIDES };
 const WORD_SPEC = { metrics: WORD_METRICS, columns: WORD_COLUMNS, hides: ["hideAsins", "hideInTitle"] };
+const AD_GROUP_SPEC = { metrics: WORD_METRICS, columns: ["campaign", "adGroup", ...WORD_METRICS], hides: ["hideProductTargets", "hideKeywordTargets", "hideAutoTargets"] };
 const specOf = defaults => (Object.values(KEYWORD_INSIGHT_DEFAULTS).includes(defaults) ? KEYWORD_SPEC
-  : Object.values(WORD_INSIGHT_DEFAULTS).includes(defaults) ? WORD_SPEC : SEARCH_SPEC);
+  : Object.values(WORD_INSIGHT_DEFAULTS).includes(defaults) ? WORD_SPEC : Object.values(AD_GROUP_INSIGHT_DEFAULTS).includes(defaults) ? AD_GROUP_SPEC : SEARCH_SPEC);
 
 /**
  * { settings } with everything checked and normalized, or { error } for the first problem.

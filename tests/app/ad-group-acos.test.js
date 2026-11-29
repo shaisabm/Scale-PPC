@@ -240,3 +240,97 @@ it.each(["PUT", "DELETE"])("ignores a completed %s selection after replacing the
   expect(location.href).toBe(url);
   expect(document.querySelector("[data-filter-label]").textContent).toBe("Zero orders");
 });
+
+it("displays full ad group titles on AdGroups and links each ad group to its Keywords report", async () => {
+  const longName = "SL | Rope Bundle | Both | US | SPA | Loose Match | Full Unclamped Ad Group Name";
+  const fetch = stubFetch({});
+  const baseFetch = fetch.getMockImplementation();
+  fetch.mockImplementation((url, init) => {
+    const parsed = new URL(url, location.origin);
+    if (parsed.pathname !== "/api/ads/keywords") return baseFetch(url, init);
+    if (parsed.searchParams.get("view") === "ad-group-performance") {
+      return Promise.resolve(Response.json({
+        from: "2026-11-22", to: "2026-11-28",
+        rows: [
+          { adProduct: "SP_TARGETING", campaignId: "142", campaign: "Campaign SP", adGroupId: "360688712476539", adGroup: longName, sponsored: "Products", state: "enabled", clicks: 30, spend: 40 },
+          { adProduct: "SB_TARGETING", campaignId: "143", campaign: "Campaign SB", adGroupId: "444", adGroup: "SB Video Group", sponsored: "Brands", state: "enabled", clicks: 20, spend: 25 },
+          { adProduct: "SD_TARGETING", campaignId: "144", campaign: "Campaign SD", adGroupId: "555", adGroup: "SD Audience Group", sponsored: "Display", state: "enabled", clicks: 10, spend: 15 },
+        ],
+        totals: { spend: 80 }, filterId: "", settings: { sort: "clicks", dir: "desc", filters: {}, track: [], order: [] },
+      }));
+    }
+    const adGroupId = parsed.searchParams.get("adGroupId");
+    const rows = adGroupId === "360688712476539"
+      ? [{ campaign: "Campaign SP", adGroup: longName, adGroupId: "360688712476539", keyword: "training rope with handles", impressions: 500, clicks: 30, orders: 2, units: 2, sales: 49.98, conversion: 6.67, spend: 40, acos: 80.03, cpc: 1.33 }]
+      : [
+        { campaign: "Campaign SP", adGroup: longName, adGroupId: "360688712476539", keyword: "training rope with handles", impressions: 500, clicks: 30, orders: 2, units: 2, sales: 49.98, conversion: 6.67, spend: 40, acos: 80.03, cpc: 1.33 },
+        { campaign: "Campaign SB", adGroup: "SB Video Group", adGroupId: "444", keyword: "jump rope counter", impressions: 300, clicks: 20, orders: 1, units: 1, sales: 24.99, conversion: 5, spend: 25, acos: 100.04, cpc: 1.25 },
+      ];
+    return Promise.resolve(Response.json({
+      from: "2026-11-22", to: "2026-11-28",
+      ...(adGroupId ? { adGroup: longName } : {}),
+      rows, totals: {}, filterId: "", settings: { sort: "clicks", dir: "desc" },
+    }));
+  });
+
+  openApp("/Ads/Performance/AdGroups?from=2026-11-22&to=2026-11-28", { env: "production", realData: true });
+  const links = () => [...document.querySelectorAll('[data-grid="perf"] tbody a.ad-group-link')];
+  await vi.waitFor(() => expect(links()).toHaveLength(3));
+  expect(links()[0].textContent).toBe(longName);
+  expect(links()[0].classList.contains("clamp2")).toBe(false);
+  expect(links().map(link => new URL(link.href).pathname + new URL(link.href).search)).toEqual([
+    "/Ads/Performance/Keywords/Index?option=0&from=2026-11-22&to=2026-11-28&adgroupId=360688712476539&sponsoredType=1",
+    "/Ads/Performance/Keywords/Index?option=0&from=2026-11-22&to=2026-11-28&adgroupId=444&sponsoredType=2",
+    "/Ads/Performance/Keywords/Index?option=0&from=2026-11-22&to=2026-11-28&adgroupId=555&sponsoredType=3",
+  ]);
+
+  const target = new URL(links()[0].href);
+  openApp(target.pathname + target.search, { env: "production", realData: true });
+  await vi.waitFor(() => expect(document.querySelector('[data-grid="perf"] tbody').textContent).toContain("training rope with handles"));
+  const banner = document.querySelector("[data-ad-group-filter]");
+  expect(banner.hidden).toBe(false);
+  expect(banner.textContent).toContain(`Ad group: ${longName}`);
+  const kwCall = fetch.mock.calls.find(([url]) => {
+    const u = new URL(url, location.origin);
+    return u.pathname === "/api/ads/keywords" && u.searchParams.get("view") === "performance";
+  });
+  expect(Object.fromEntries(new URL(kwCall[0], location.origin).searchParams)).toEqual({
+    view: "performance", from: "2026-11-22", to: "2026-11-28", adGroupId: "360688712476539", sponsoredType: "1",
+  });
+
+  document.querySelector("[data-ad-group-clear]").click();
+  expect(banner.hidden).toBe(true);
+  expect(new URLSearchParams(location.search).has("adgroupId")).toBe(false);
+  expect(new URLSearchParams(location.search).has("sponsoredType")).toBe(false);
+  expect(new URLSearchParams(location.search).has("option")).toBe(false);
+  await vi.waitFor(() => expect(document.querySelector('[data-grid="perf"] tbody').textContent).toContain("jump rope counter"));
+
+  // Re-opening with adgroupId and switching tabs clears the ad-group filter from the URL.
+  openApp(target.pathname + target.search, { env: "production", realData: true });
+  await vi.waitFor(() => expect(document.querySelector("[data-ad-group-filter]").hidden).toBe(false));
+  [...document.querySelectorAll("[data-tabs=perf] button")].find(button => button.textContent === "Ad groups").click();
+  expect(location.pathname).toBe("/Ads/Performance/AdGroups");
+  expect(new URLSearchParams(location.search).has("adgroupId")).toBe(false);
+  expect(document.querySelector("[data-ad-group-filter]").hidden).toBe(true);
+});
+
+it("filters sample keywords when opening /Ads/Performance/Keywords/Index with adgroupId and lets the user clear it", async () => {
+  openApp("/Ads/Performance/AdGroups?from=2026-11-22&to=2026-11-28", { env: "preview", realData: false });
+  const link = () => document.querySelector('[data-grid="perf"] tbody a.ad-group-link');
+  await vi.waitFor(() => expect(link()).toBeTruthy());
+  const target = new URL(link().href);
+  expect(target.pathname).toBe("/Ads/Performance/Keywords/Index");
+  expect(target.searchParams.get("option")).toBe("0");
+  expect(target.searchParams.get("adgroupId")).toBeTruthy();
+
+  openApp(target.pathname + target.search, { env: "preview", realData: false });
+  await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="perf"] tbody tr[data-k]')).toHaveLength(2));
+  const banner = document.querySelector("[data-ad-group-filter]");
+  expect(banner.hidden).toBe(false);
+  expect(banner.textContent).toContain("Ad group:");
+
+  document.querySelector("[data-ad-group-clear]").click();
+  expect(banner.hidden).toBe(true);
+  expect(new URLSearchParams(location.search).has("adgroupId")).toBe(false);
+  expect(document.querySelector('[data-grid="perf"] tbody').textContent).toContain("jump rope for women");
+});

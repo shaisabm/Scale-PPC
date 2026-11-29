@@ -528,4 +528,43 @@ describe("Ad Groups with High ACOS", () => {
     ]);
     expect(body.totals.spend).toBe(50);
   });
+
+  it("filters performance keywords to the requested adgroupId and sponsoredType", async () => {
+    vi.stubEnv("SESSION_SECRET", "secret");
+    vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
+    const profile = "ad-group-id-keywords";
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", profile);
+    try {
+      const db = await migrate(getDb());
+      await storeWindow(db, { profileId: profile, product: "SP_TARGETING", start: to, end: to, syncedAt: "now", rows: [
+        target("a", 30, { campaignId: "c1", campaignName: "Campaign 1", adGroupId: "360688712476539", adGroupName: "SL | Rope Bundle | Broad", text: "training rope", sales: 60, orders: 2, clicks: 20 }),
+        target("b", 10, { campaignId: "c1", campaignName: "Campaign 1", adGroupId: "360688712476539", adGroupName: "SL | Rope Bundle | Broad", text: "battle rope", sales: 25, orders: 1, clicks: 8 }),
+        target("c", 40, { campaignId: "c1", campaignName: "Campaign 1", adGroupId: "999", adGroupName: "Exact", text: "other keyword", sales: 10, orders: 1, clicks: 15 }),
+      ] });
+      await storeWindow(db, { profileId: profile, product: "SB_TARGETING", start: to, end: to, syncedAt: "now", rows: [
+        target("d", 50, { campaignId: "c2", campaignName: "SB Campaign", adGroupId: "360688712476539", adGroupName: "SB Same Id", text: "sb keyword", sales: 20, orders: 1, clicks: 12 }),
+      ] });
+      const res = await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=performance&from=${from}&to=${to}&adgroupId=360688712476539&sponsoredType=1`));
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.adGroup).toBe("SL | Rope Bundle | Broad");
+      expect(body.rows.map(r => [r.sponsored, r.adGroupId, r.keyword])).toEqual([
+        ["Products", "360688712476539", "training rope"],
+        ["Products", "360688712476539", "battle rope"],
+      ]);
+
+      // Without sponsoredType, every ad type matching that adGroupId is returned.
+      const anyType = await (await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=performance&from=${from}&to=${to}&adgroupId=360688712476539`))).json();
+      expect(anyType.rows.map(r => r.keyword)).toEqual(["training rope", "sb keyword", "battle rope"]);
+
+      // An empty date range still resolves the ad group name for the filter banner.
+      const emptyRange = await (await keywordsRoute(signedIn("https://app.test/api/ads/keywords?view=performance&from=2026-01-01&to=2026-01-07&adgroupId=360688712476539&sponsoredType=1"))).json();
+      expect(emptyRange.adGroup).toBe("SL | Rope Bundle | Broad");
+      expect(emptyRange.rows).toEqual([]);
+
+      expect((await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=performance&from=${from}&to=${to}&adgroupId=360688712476539&sponsoredType=9`))).status).toBe(400);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

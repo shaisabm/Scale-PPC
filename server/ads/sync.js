@@ -95,7 +95,9 @@ export function sbAdFormat(ad) {
 function groupSbAdFormat(ads) {
   const enabled = ads.filter(ad => String(ad.state || "").toUpperCase() === "ENABLED");
   const pool = enabled.length ? enabled : ads;
-  return pool.some(ad => sbAdFormat(ad) === "video") ? "video" : "other";
+  if (pool.some(ad => sbAdFormat(ad) === "video")) return "video";
+  if (pool.some(ad => ad?.ad_format === "")) return null;
+  return "other";
 }
 
 /**
@@ -267,12 +269,11 @@ export async function refreshSbProducts(db, ads, profileId, { timeZone = "Americ
     }
     const stmts = [], stamp = new Date(now()).toISOString();
     for (const [key, g] of groups) {
-      const hasKnownFormat = g.ads.some(ad => sbAdFormat(ad) === "video")
-        || g.ads.every(ad => ad.ad_format === "video" || ad.ad_format === "other");
-      if (hasKnownFormat) {
+      const format = groupSbAdFormat(g.ads);
+      if (format) {
         stmts.push({
           sql: `INSERT OR REPLACE INTO ads_sb_ad_formats (profile_id, campaign_id, ad_group_id, ad_format, synced_at) SELECT ?, ?, ?, ?, ? WHERE ${owns}`,
-          args: [profileId, g.campaignId, g.adGroupId, groupSbAdFormat(g.ads), stamp, profileId, owner],
+          args: [profileId, g.campaignId, g.adGroupId, format, stamp, profileId, owner],
         });
       }
       if (g.unknown || !g.asins.size) continue;

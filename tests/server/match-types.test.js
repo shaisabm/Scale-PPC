@@ -339,6 +339,24 @@ describe("matchTypePerformance", () => {
       sql: "INSERT INTO ads_sb_ads_scan (profile_id, ad_id, campaign_id, ad_group_id, state, asins, ad_format) VALUES (?, ?, ?, ?, ?, ?, '')",
       args: [profileId, "a-legacy", "sbc-legacy", "sbg-legacy", "ENABLED", JSON.stringify(["B0LEG"])],
     });
+    // PAUSED video + ENABLED unresolved -> selected pool is ENABLED unresolved, so leave uncached.
+    await db.execute({
+      sql: "INSERT INTO ads_sb_ads_scan (profile_id, ad_id, campaign_id, ad_group_id, state, asins, ad_format) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      args: [profileId, "a-pv1", "sbc-pv", "sbg-paused-vid", "PAUSED", JSON.stringify(["B0PV"]), "video"],
+    });
+    await db.execute({
+      sql: "INSERT INTO ads_sb_ads_scan (profile_id, ad_id, campaign_id, ad_group_id, state, asins, ad_format) VALUES (?, ?, ?, ?, ?, ?, '')",
+      args: [profileId, "a-pv2", "sbc-pv", "sbg-paused-vid", "ENABLED", JSON.stringify(["B0PV"])],
+    });
+    // ENABLED known 'other' + PAUSED unresolved -> selected pool is fully known, so cache 'other'.
+    await db.execute({
+      sql: "INSERT INTO ads_sb_ads_scan (profile_id, ad_id, campaign_id, ad_group_id, state, asins, ad_format) VALUES (?, ?, ?, ?, ?, ?, '')",
+      args: [profileId, "a-pu1", "sbc-pu", "sbg-paused-unresolved", "PAUSED", JSON.stringify(["B0PU"])],
+    });
+    await db.execute({
+      sql: "INSERT INTO ads_sb_ads_scan (profile_id, ad_id, campaign_id, ad_group_id, state, asins, ad_format) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      args: [profileId, "a-pu2", "sbc-pu", "sbg-paused-unresolved", "ENABLED", JSON.stringify(["B0PU"]), "other"],
+    });
     await refreshSbProducts(db, {
       request: async () => ({ status: 200, data: { ads: [
         { adId: "a-vid", campaignId: "sbc-vid", adGroupId: "sbg-vid", state: "ENABLED", creative: { asins: ["B0VID"], videoAssetIds: ["vid-1"] } },
@@ -347,6 +365,7 @@ describe("matchTypePerformance", () => {
 
     const formats = await db.execute("SELECT ad_group_id, ad_format FROM ads_sb_ad_formats ORDER BY ad_group_id");
     expect(formats.rows).toEqual([
+      { ad_group_id: "sbg-paused-unresolved", ad_format: "other" },
       { ad_group_id: "sbg-vid", ad_format: "video" },
     ]);
 

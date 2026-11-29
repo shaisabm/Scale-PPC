@@ -213,7 +213,12 @@ it("keeps the URL in sync across the Ad groups, Keywords and Products tabs", () 
 });
 
 it.each(["PUT", "DELETE"])("ignores a completed %s selection after replacing the Ad groups filter controls", async method => {
-  const result = Promise.withResolvers();
+  let resolve, reject;
+  const promise = new Promise((onResolve, onReject) => {
+    resolve = onResolve;
+    reject = onReject;
+  });
+  const result = { promise, resolve, reject };
   const defaults = { name: "Ad Groups with High ACOS", filters: {}, track: [], sort: "acos", dir: "desc" };
   const fetch = stubFetch({
     "GET /api/ads/keywords": { rows: [], totals: {}, filterId: "high-acos-ad-groups", settings: defaults },

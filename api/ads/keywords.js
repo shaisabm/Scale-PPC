@@ -8,6 +8,8 @@ import { requireUser } from "../../server/auth.js";
 import { getDb } from "../../server/db.js";
 import { json } from "../../server/http.js";
 
+const SPONSORED_AD_PRODUCT = { 1: "SP_TARGETING", 2: "SB_TARGETING", 3: "SD_TARGETING" };
+
 // GET /api/ads/keywords?filterId=zero-sales-keywords (the default) with from=YYYY-MM-DD&to=YYYY-MM-DD
 // (or days=7|14|30, ending yesterday; the default is the last 30 days), page and pageSize. Filters,
 // sort and columns come from the filter's saved settings (PUT /api/ads/<filterId>-settings), which
@@ -25,6 +27,8 @@ export async function GET(request) {
   const builtin = Object.hasOwn(defaults, filterId);
   const custom = view === "ad-group-performance" && customFilterId(filterId);
   if (!query || (filterId && !builtin && !custom)) return json({ error: groupByAdGroup ? "Invalid ad group filters." : "Invalid keyword filters." }, 400);
+  const sponsoredType = view === "performance" ? (params.get("sponsoredType") || "").trim() : "";
+  if (sponsoredType && !Object.hasOwn(SPONSORED_AD_PRODUCT, sponsoredType)) return json({ error: "Invalid ad type." }, 400);
   if (!process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Amazon Ads is not configured." }, 500);
   const db = getDb(), profileId = process.env.AMAZON_ADS_PROFILE_ID;
   let settings = { filters: {}, sort: "clicks", dir: "desc" };
@@ -39,6 +43,8 @@ export async function GET(request) {
   const backfillMetadata = view === "ad-group-performance" && ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(name => process.env[name])
     ? groups => backfillAdGroupMetadata(db, createAdsClient(adsConfig()), profileId, groups) : undefined;
   const campaignId = view === "ad-group-performance" ? (params.get("campaignId") || "").trim() : "";
-  return json({ ...await keywordInsight(db, { profileId, ...query, settings, groupByAdGroup, campaignId, backfillMetadata,
+  const adGroupId = view === "performance" ? (params.get("adGroupId") || params.get("adgroupId") || "").trim() : "";
+  const adProduct = sponsoredType ? SPONSORED_AD_PRODUCT[sponsoredType] : "";
+  return json({ ...await keywordInsight(db, { profileId, ...query, settings, groupByAdGroup, campaignId, adGroupId, adProduct, backfillMetadata,
     ...(performance ? { page: 0, pageSize: Number.MAX_SAFE_INTEGER } : {}) }), filterId });
 }

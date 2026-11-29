@@ -63,11 +63,11 @@ function groupTargets(targets, settings, metadata) {
  * Keywords in ad groups advertising several products are listed like any other. `today` marks
  * Amazon's available dates.
  */
-export async function keywordInsight(db, { profileId, from, to, today, page = 0, pageSize: asked, settings = KEYWORD_ZERO_DEFAULTS, productSets = [], asins = productSets, groupByAdGroup = false, campaignId = "", backfillMetadata }) {
+export async function keywordInsight(db, { profileId, from, to, today, page = 0, pageSize: asked, settings = KEYWORD_ZERO_DEFAULTS, productSets = [], asins = productSets, groupByAdGroup = false, campaignId = "", adGroupId = "", adProduct = "", backfillMetadata }) {
   // Rows per page: as asked, else the card's saved choice, else 7.
   const pageSize = asked ?? settings.pageSize ?? 7;
   await migrate(db);
-  const [raw, entities, synced, pending, refused, retention, spProducts, sbProducts, sdProducts, productRows, campaignRow] = await db.batch([
+  const batch = await db.batch([
     {
       // With exactly one MAX(), SQLite takes the other plain columns (names, text, kind, bid) from
       // the row it picks: the latest day in the range, so renamed campaigns show their new name.
@@ -76,8 +76,10 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
                    SUM(CASE WHEN top_share IS NULL THEN 0 ELSE impressions END) AS share_impressions, SUM(COALESCE(top_share, 0) * impressions) AS share_sum
             FROM ads_targets_daily WHERE profile_id = ? AND date BETWEEN ? AND ?
               ${campaignId ? "AND campaign_id = ?" : ""}
+              ${adGroupId ? "AND ad_group_id = ?" : ""}
+              ${adProduct ? "AND ad_product = ?" : ""}
             GROUP BY ad_product, campaign_id, ad_group_id, target_id`,
-      args: [profileId, from, to, ...(campaignId ? [campaignId] : [])],
+      args: [profileId, from, to, ...(campaignId ? [campaignId] : []), ...(adGroupId ? [adGroupId] : []), ...(adProduct ? [adProduct] : [])],
     },
     {
       sql: `SELECT s.ad_product, s.campaign_id, s.ad_group_id, s.keyword_id, s.state, b.bid FROM ads_keyword_states s
@@ -99,7 +101,15 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
     sdProductsQuery(profileId),
     { sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] },
     ...(campaignId ? [{ sql: "SELECT name FROM ads_campaigns WHERE profile_id = ? AND campaign_id = ? AND name <> '' LIMIT 1", args: [profileId, campaignId] }] : []),
+    ...(adGroupId ? [{
+      sql: `SELECT ad_group_name AS name FROM ads_targets_daily WHERE profile_id = ? AND ad_group_id = ?
+            ${adProduct ? "AND ad_product = ?" : ""} AND ad_group_name <> '' ORDER BY date DESC LIMIT 1`,
+      args: [profileId, adGroupId, ...(adProduct ? [adProduct] : [])],
+    }] : []),
   ], "read");
+  const [raw, entities, synced, pending, refused, retention, spProducts, sbProducts, sdProducts, productRows] = batch;
+  const campaignRow = campaignId ? batch[10] : null;
+  const adGroupRow = adGroupId ? batch[campaignId ? 11 : 10] : null;
   const advertised = new Map();
   const advertise = (product, r, asins) => {
     const k = JSON.stringify([product, String(r.campaign_id), String(r.ad_group_id)]);
@@ -185,5 +195,8 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
     return { ...r, counts: undefined, lastDate: undefined, title: list[0]?.title || "", image: list[0]?.image || null, products: list };
   });
   const campaign = campaignId ? String(rows[0]?.campaign || all[0]?.campaign || raw.rows[0]?.campaign_name || campaignRow?.rows[0]?.name || "") : undefined;
-  return { from, to, page: at, pageSize, total, totals, rows, coverage, settings, ...(campaign !== undefined ? { campaign } : {}) };
+  const adGroup = adGroupId ? String(rows[0]?.adGroup || all[0]?.adGroup || raw.rows[0]?.ad_group_name || adGroupRow?.rows[0]?.name || "") : undefined;
+  return { from, to, page: at, pageSize, total, totals, rows, coverage, settings,
+    ...(campaign !== undefined ? { campaign } : {}),
+    ...(adGroup !== undefined ? { adGroup } : {}) };
 }

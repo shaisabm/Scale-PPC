@@ -8,6 +8,15 @@ const SCHEMA = [
     state TEXT NOT NULL, synced_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, ad_product, kind, campaign_id, ad_group_id, keyword_id)
   )`,
+  `CREATE TABLE IF NOT EXISTS ads_ad_group_metadata (
+    profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, campaign_id TEXT NOT NULL, ad_group_id TEXT NOT NULL,
+    state TEXT NOT NULL, default_bid REAL, synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_product, campaign_id, ad_group_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS ads_ad_group_metadata_sync (
+    profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_product)
+  )`,
   // Daily Amazon Ads numbers. SP rows are per advertised ASIN; SB rows are per campaign.
   `CREATE TABLE IF NOT EXISTS ads_daily (
     profile_id TEXT NOT NULL,

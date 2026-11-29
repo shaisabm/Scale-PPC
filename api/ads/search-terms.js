@@ -1,4 +1,4 @@
-import { SEARCH_INSIGHT_DEFAULTS as INSIGHT_DEFAULTS, WORD_INSIGHT_DEFAULTS, cleanInsightSettings, customFilterId, deleteReportFilter, listReportFilters, loadZeroSettings, reportFilterDeleted, saveReportFilter } from "../../server/ads/insight-settings.js";
+import { AD_GROUP_INSIGHT_DEFAULTS, SEARCH_INSIGHT_DEFAULTS as INSIGHT_DEFAULTS, WORD_INSIGHT_DEFAULTS, cleanInsightSettings, customFilterId, deleteReportFilter, listReportFilters, loadZeroSettings, reportFilterDeleted, saveReportFilter } from "../../server/ads/insight-settings.js";
 import { listAdsProductCatalog } from "../../server/ads/products.js";
 import { searchTerms, ALL_TERMS } from "../../server/ads/search-terms.js";
 import { ALL_WORDS, mainWords, wordInsight } from "../../server/ads/words.js";
@@ -51,7 +51,7 @@ export async function GET(request) {
   return json({ ...await report(db, { profileId, ...query, settings }), filterId });
 }
 
-const reportDefaults = kind => kind === "search" ? INSIGHT_DEFAULTS : kind === "words" ? WORD_INSIGHT_DEFAULTS : null;
+const reportDefaults = kind => kind === "search" ? INSIGHT_DEFAULTS : kind === "words" ? WORD_INSIGHT_DEFAULTS : kind === "ad-groups" ? AD_GROUP_INSIGHT_DEFAULTS : null;
 
 export async function PUT(request) {
   const denied = requireUser(request);

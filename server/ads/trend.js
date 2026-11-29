@@ -4,6 +4,45 @@ import { REPORTS } from "./sync.js";
 
 const money = v => Math.round(Number(v) * 100) / 100;
 
+const trendDays = (rows, round = money) => rows.map(r => ({
+  adProduct: r.ad_product, date: r.date,
+  impressions: Number(r.impressions), clicks: Number(r.clicks), cost: round(r.cost),
+  orders: Number(r.orders), units: Number(r.units), sales: round(r.sales),
+}));
+
+function syncedRanges(rows) {
+  const synced = {};
+  for (const r of rows) {
+    const s = (synced[r.ad_product] ||= { first: r.date, last: r.date, syncedAt: r.synced_at, ranges: [] });
+    const run = s.ranges[s.ranges.length - 1];
+    if (run && addDays(run[1], 1) === r.date) run[1] = r.date;
+    else s.ranges.push([r.date, r.date]);
+    s.last = r.date;
+    if (r.synced_at > s.syncedAt) s.syncedAt = r.synced_at;
+  }
+  return synced;
+}
+
+// Use the same targeting report as Ad Groups Performance, but aggregate by day.
+export async function adGroupTrend(db, { profileId, adProduct, campaignId, adGroupId, from, to }) {
+  await migrate(db);
+  const [days, stored] = await db.batch([
+    {
+      sql: `SELECT ad_product, date, SUM(impressions) AS impressions, SUM(clicks) AS clicks, SUM(cost) AS cost,
+                   SUM(orders) AS orders, SUM(units) AS units, SUM(sales) AS sales
+            FROM ads_targets_daily WHERE profile_id = ? AND ad_product = ? AND campaign_id = ?
+              AND ad_group_id = ? AND date BETWEEN ? AND ?
+            GROUP BY ad_product, date ORDER BY date`,
+      args: [profileId, adProduct, campaignId, adGroupId, from, to],
+    },
+    {
+      sql: "SELECT ad_product, date, synced_at FROM ads_synced_days WHERE profile_id = ? AND ad_product = ? AND date BETWEEN ? AND ? ORDER BY date",
+      args: [profileId, adProduct, from, to],
+    },
+  ], "read");
+  return { from, to, days: trendDays(days.rows, Number), synced: syncedRanges(stored.rows) };
+}
+
 /**
  * Daily Amazon Ads totals per ad product between two dates, which days each product has synced
  * (as contiguous ranges, so a window that hasn't synced stays a gap), and a state for every ad
@@ -30,15 +69,7 @@ export async function adsTrend(db, { profileId, from, to }) {
     "read",
   );
 
-  const synced = {};
-  for (const r of stored.rows) {
-    const s = (synced[r.ad_product] ||= { first: r.date, last: r.date, syncedAt: r.synced_at, ranges: [] });
-    const run = s.ranges[s.ranges.length - 1];
-    if (run && addDays(run[1], 1) === r.date) run[1] = r.date;
-    else s.ranges.push([r.date, r.date]);
-    s.last = r.date;
-    if (r.synced_at > s.syncedAt) s.syncedAt = r.synced_at;
-  }
+  const synced = syncedRanges(stored.rows);
   const waiting = new Set(pending.rows.map(r => r.ad_product));
   const unsupported = new Set(refused.rows.map(r => r.ad_product));
   const state = k => (unsupported.has(k) ? "unsupported" : synced[k] ? "ok" : waiting.has(k) ? "pending" : "missing");
@@ -46,16 +77,7 @@ export async function adsTrend(db, { profileId, from, to }) {
   return {
     from,
     to,
-    days: days.rows.map(r => ({
-      adProduct: r.ad_product,
-      date: r.date,
-      impressions: Number(r.impressions),
-      clicks: Number(r.clicks),
-      cost: money(r.cost),
-      orders: Number(r.orders),
-      units: Number(r.units),
-      sales: money(r.sales),
-    })),
+    days: trendDays(days.rows),
     synced,
     adTypes: Object.fromEntries(["SP", "SB", "SD"].filter(k => REPORTS[k]).map(k => [k, { state: state(k) }])),
   };

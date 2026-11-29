@@ -1,7 +1,9 @@
 import { createClient } from "@libsql/client";
 import { describe, expect, it, vi } from "vitest";
 import { storeWindow } from "../../server/ads/sync.js";
-import { adsTrend } from "../../server/ads/trend.js";
+import { GET as trendRoute } from "../../api/ads/trend.js";
+import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
+import { adGroupTrend, adsTrend } from "../../server/ads/trend.js";
 import { migrate } from "../../server/db.js";
 
 const PROFILE = "111";
@@ -39,5 +41,40 @@ describe("adsTrend", () => {
     expect(execute).not.toHaveBeenCalled();
     expect(batch).toHaveBeenCalledTimes(1);
     expect(batch.mock.calls[0][1]).toBe("read");
+  });
+});
+
+describe("ad group PPC trend", () => {
+  it("aggregates only the requested profile, ad type, campaign and group and retains sync gaps", async () => {
+    const d = await db();
+    const from = "2026-11-03", to = "2026-11-07";
+    const target = (targetId, date, cost, overrides = {}) => ({
+      ...row(date, 20), adGroupId: "2", targetId, target: "rope", kind: "keyword", matchType: "exact", bid: null, topShare: null,
+      campaignName: "Campaign", adGroupName: "Group", cost, ...overrides,
+    });
+    const save = (profileId, product, start, end, rows) => storeWindow(d, { profileId, product, start, end, rows, syncedAt: "2026-11-08T12:00:00Z" });
+    await save(PROFILE, "SP_TARGETING", "2026-11-02", "2026-11-04", [
+      target("before", "2026-11-02", 100),
+      target("a", from, 10.125), target("b", from, 20.15),
+      target("other-group", from, 100, { adGroupId: "3" }),
+      target("other-campaign", from, 100, { campaignId: "9" }),
+    ]);
+    await save(PROFILE, "SP_TARGETING", "2026-11-07", "2026-11-08", [target("after", "2026-11-08", 100)]);
+    await save(PROFILE, "SB_TARGETING", from, from, [target("brand", from, 100)]);
+    await save("222", "SP_TARGETING", from, from, [target("other-profile", from, 100)]);
+    const trend = await adGroupTrend(d, { profileId: PROFILE, adProduct: "SP_TARGETING", campaignId: "1", adGroupId: "2", from, to });
+    expect(trend.days).toEqual([{ adProduct: "SP_TARGETING", date: from, impressions: 20, clicks: 2, cost: expect.closeTo(30.275, 6), orders: 2, units: 2, sales: 40 }]);
+    expect(trend.synced.SP_TARGETING.ranges).toEqual([[from, "2026-11-04"], [to, to]]);
+  });
+
+  it("requires sign-in and validates the group identity and date range", async () => {
+    vi.stubEnv("SESSION_SECRET", "secret");
+    const request = (params, signedIn = true) => new Request(`https://app.test/api/ads/trend?view=ad-group&${params}`,
+      { headers: signedIn ? { cookie: `${SESSION_COOKIE}=${createSessionToken("secret")}` } : {} });
+    const valid = "adProduct=SP_TARGETING&campaignId=1&adGroupId=2&from=2026-11-01&to=2026-11-29";
+    expect((await trendRoute(request(valid, false))).status).toBe(401);
+    for (const params of [valid.replace("SP_TARGETING", "SP"), valid.replace("adGroupId=2", "adGroupId="), valid.replace("2026-11-29", "2028-11-29")]) {
+      expect((await trendRoute(request(params))).status).toBe(400);
+    }
   });
 });

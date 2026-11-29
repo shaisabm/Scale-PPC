@@ -5,7 +5,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS ads_campaigns (
     profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, campaign_id TEXT NOT NULL,
     name TEXT NOT NULL, state TEXT NOT NULL, targeting TEXT NOT NULL, budget REAL,
-    synced_at TEXT NOT NULL,
+    synced_at TEXT NOT NULL, details TEXT,
     PRIMARY KEY (profile_id, ad_product, campaign_id)
   )`,
   `CREATE TABLE IF NOT EXISTS ads_keyword_states (
@@ -13,6 +13,15 @@ const SCHEMA = [
     campaign_id TEXT NOT NULL, ad_group_id TEXT NOT NULL, keyword_id TEXT NOT NULL,
     state TEXT NOT NULL, synced_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, ad_product, kind, campaign_id, ad_group_id, keyword_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS ads_ad_group_metadata (
+    profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, campaign_id TEXT NOT NULL, ad_group_id TEXT NOT NULL,
+    state TEXT NOT NULL, default_bid REAL, synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_product, campaign_id, ad_group_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS ads_ad_group_metadata_sync (
+    profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_product)
   )`,
   // Daily Amazon Ads numbers. SP rows are per advertised ASIN; SB rows are per campaign.
   `CREATE TABLE IF NOT EXISTS ads_daily (
@@ -219,6 +228,9 @@ export async function migrate(db) {
     const tx = await db.transaction("write");
     try {
       const columns = async table => (await tx.execute(`PRAGMA table_info(${table})`)).rows.map(r => r.name);
+      if (!(await columns("ads_campaigns")).includes("details")) {
+        await tx.execute("ALTER TABLE ads_campaigns ADD COLUMN details TEXT");
+      }
       // Search term rows stored before units were synced get the column, and their days are marked
       // unsynced so the next sync fetches them again with units. Reports requested without units
       // are given up, so collecting one can't mark its days synced again.

@@ -10,14 +10,23 @@ async function storePage(db, profileId, product, page, stamp) {
   await db.batch(page.map(row => {
     if (row.campaignId == null) throw new Error("Missing campaign identity");
     const budget = row.budget?.budget ?? row.budget;
+    const details = JSON.stringify({
+      budgetType: row.budget?.budgetType ?? row.budgetType,
+      startDate: row.startDate, endDate: row.endDate,
+      biddingStrategy: row.dynamicBidding?.strategy ?? row.bidding?.strategy,
+      audienceSegment: row.audienceSegment?.name ?? (typeof row.audienceSegment === "string" ? row.audienceSegment : null),
+      audienceBidAdjustment: typeof row.audienceBidAdjustment === "number" ? row.audienceBidAdjustment : null,
+      portfolio: row.portfolioName || (row.portfolioId ? String(row.portfolioId) : null),
+    });
     return {
-      sql: `INSERT INTO ads_campaigns VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      sql: `INSERT INTO ads_campaigns (profile_id, ad_product, campaign_id, name, state, targeting, budget, synced_at, details)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (profile_id, ad_product, campaign_id) DO UPDATE SET name = excluded.name,
-            state = excluded.state, targeting = excluded.targeting, budget = excluded.budget, synced_at = excluded.synced_at
+            state = excluded.state, targeting = excluded.targeting, budget = excluded.budget, synced_at = excluded.synced_at, details = excluded.details
             WHERE excluded.synced_at >= ads_campaigns.synced_at`,
       args: [profileId, product, String(row.campaignId), String(row.name || ""), String(row.state || "").toLowerCase(),
         String(row.targetingType || (product === "SP" ? "" : "manual")).toLowerCase(),
-        budget != null && budget !== "" && Number.isFinite(Number(budget)) ? Number(budget) : null, stamp],
+        budget != null && budget !== "" && Number.isFinite(Number(budget)) ? Number(budget) : null, stamp, details],
     };
   }), "write");
 }

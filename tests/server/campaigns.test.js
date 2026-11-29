@@ -36,7 +36,8 @@ it("aggregates campaign reports and shares the editable filter between the card 
       return { status: 200, data: body.nextToken ? {
         campaigns: [{ campaignId: "manual", name: "Manual", state: "ENABLED", targetingType: "MANUAL", budget: { budget: 10 } }],
       } : {
-        nextToken: "next", campaigns: [{ campaignId: "auto", name: "Auto", state: "PAUSED", targetingType: "AUTO", budget: { budget: 20 } }],
+        nextToken: "next", campaigns: [{ campaignId: "auto", name: "Auto", state: "PAUSED", targetingType: "AUTO", budget: { budget: 20, budgetType: "DAILY" },
+          startDate: "2026-09-25", dynamicBidding: { strategy: "LEGACY_FOR_SALES" }, portfolioId: "10" }],
       } };
     }) };
     expect(await refreshCampaignMetadata(db, ads, profileId, ["SP", "SD"], date)).toEqual([]);
@@ -53,6 +54,8 @@ it("aggregates campaign reports and shares the editable filter between the card 
       ["Auto", 20, 5, 200, 200], ["Display", 35, 1, 160, 160], ["Manual", 10, 1, 150, 80],
     ]);
     expect(result.rows[0]).toMatchObject({
+      state: "paused", targeting: "auto",
+      details: { budgetType: "DAILY", startDate: "2026-09-25", biddingStrategy: "LEGACY_FOR_SALES", portfolio: "10" },
       asin: "B0PRODUCTA,B0PRODUCTB", image: "/api/ads/product-image?asin=B0PRODUCTA",
       products: [{ asin: "B0PRODUCTA", title: "Rope bundle", image: "/api/ads/product-image?asin=B0PRODUCTA" },
         { asin: "B0PRODUCTB", title: "", image: null }],

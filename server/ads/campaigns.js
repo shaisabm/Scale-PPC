@@ -14,7 +14,7 @@ export async function campaignPerformance(db, { profileId, from, to, productSets
         FROM ads_daily WHERE profile_id = ? AND date BETWEEN ? AND ? AND campaign_id <> ''
         GROUP BY ad_product, campaign_id
       )
-      SELECT t.*, c.state, c.targeting, c.budget,
+      SELECT t.*, c.state, c.targeting, c.budget, c.details,
         COALESCE(NULLIF(c.name, ''), (SELECT a.campaign_name FROM ads_targets_daily a
           WHERE a.profile_id = ? AND a.ad_product = t.ad_product || '_TARGETING'
             AND a.campaign_id = t.campaign_id AND a.campaign_name <> ''
@@ -46,8 +46,8 @@ export async function campaignPerformance(db, { profileId, from, to, productSets
     && !(settings.hideEnabled && row.state === "enabled")
     && !(settings.hideAuto && row.targeting === "auto")
     && !(settings.hideManual && row.targeting === "manual")
-  ).map(({ campaign_id, ad_product, campaign, budget, ...counts }) => ({
-    ...metrics(counts), campaignId: campaign_id, adProduct: ad_product, campaign, budget, cost: counts.cost, sales: counts.sales,
+  ).map(({ campaign_id, ad_product, campaign, budget, details, state, targeting, ...counts }) => ({
+    ...metrics(counts), campaignId: campaign_id, adProduct: ad_product, campaign, budget, state, targeting, details: JSON.parse(details || "{}"), cost: counts.cost, sales: counts.sales,
   })).filter(row => Object.entries(settings.filters).every(([key, limits]) => within(row[key], limits)));
 
   rows.sort((a, b) => {

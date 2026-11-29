@@ -1,6 +1,7 @@
 import { migrate } from "../db.js";
 import { addDays } from "../http.js";
 import { KEYWORD_ZERO_DEFAULTS } from "./insight-settings.js";
+import { adGroupKey } from "./ad-group-metadata.js";
 import { sdProductsQuery } from "./products.js";
 import { TARGETING_PRODUCTS } from "./sync.js";
 import { cents, dayCount, firstAvailable, matchesProductSets, metrics, productList, retentionQuery, within } from "./zero-sales.js";
@@ -30,13 +31,39 @@ function keywordMetrics(r) {
   };
 }
 
+function groupTargets(targets, settings, metadata) {
+  const groups = new Map(), latest = new Map();
+  for (const target of targets) {
+    const key = adGroupKey(target.adProduct, target.campaignId, target.adGroupId);
+    let group = groups.get(key);
+    if (!group) {
+      const { adProduct, sponsored, campaignId, adGroupId, asin } = target;
+      const current = metadata.get(key);
+      group = { adProduct, sponsored, campaignId, adGroupId, asin, counts: { ...target.counts }, kinds: new Set(),
+        state: current?.state || "unknown", defaultBid: current?.default_bid ?? null };
+      groups.set(key, group);
+    } else {
+      for (const metric of Object.keys(group.counts)) group.counts[metric] += target.counts[metric];
+    }
+    group.kinds.add(target.kind);
+    if (!latest.has(key) || target.lastDate > latest.get(key)) {
+      latest.set(key, target.lastDate);
+      group.campaign = target.campaign || target.campaignId;
+      group.adGroup = target.adGroup || target.adGroupId;
+    }
+  }
+  // Mixed groups remain visible as long as one of their targeting types is visible.
+  return [...groups.values()].flatMap(({ kinds, ...group }) => [...kinds].some(kind => !hiddenKeyword(settings, { kind }))
+    ? [{ ...group, ...metrics(group.counts) }] : []);
+}
+
 /**
  * One row per keyword or target (with its ad type, campaign and ad group) for a keyword insight
  * card. Counts are summed over the chosen dates before the card's filters, sort and pagination.
  * Keywords in ad groups advertising several products are listed like any other. `today` marks
  * Amazon's available dates.
  */
-export async function keywordInsight(db, { profileId, from, to, today, page = 0, pageSize: asked, settings = KEYWORD_ZERO_DEFAULTS, productSets = [], asins = productSets }) {
+export async function keywordInsight(db, { profileId, from, to, today, page = 0, pageSize: asked, settings = KEYWORD_ZERO_DEFAULTS, productSets = [], asins = productSets, groupByAdGroup = false, backfillMetadata }) {
   // Rows per page: as asked, else the card's saved choice, else 7.
   const pageSize = asked ?? settings.pageSize ?? 7;
   await migrate(db);
@@ -84,34 +111,51 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
   const products = new Map(productRows.rows.map(r => [String(r.asin), r]));
   const key = (product, campaignId, adGroupId, id) => JSON.stringify([product, String(campaignId), String(adGroupId), String(id)]);
   const current = new Map(entities.rows.map(r => [key(r.ad_product, r.campaign_id, r.ad_group_id, r.keyword_id), r]));
-  const all = raw.rows.map(r => {
+  const targets = raw.rows.map(r => {
     const entity = current.get(key(STATE_PRODUCT[r.ad_product], r.campaign_id, r.ad_group_id, r.target_id));
     const counts = { impressions: Number(r.impressions), clicks: Number(r.clicks), cost: Number(r.cost), orders: Number(r.orders), units: Number(r.units), sales: Number(r.sales),
       shareImpressions: Number(r.share_impressions), shareSum: Number(r.share_sum) };
     const asin = [...(advertised.get(JSON.stringify([r.ad_product, String(r.campaign_id), String(r.ad_group_id)])) || [])].sort().join(",");
     return {
       adProduct: r.ad_product, sponsored: SPONSORED[r.ad_product], campaignId: String(r.campaign_id), adGroupId: String(r.ad_group_id), keywordId: String(r.target_id),
-      campaign: r.campaign_name, adGroup: r.ad_group_name, keyword: r.target, matchType: r.match_type, kind: r.kind, state: entity?.state || "unknown", counts, asin,
+      campaign: r.campaign_name, adGroup: r.ad_group_name, keyword: r.target, matchType: r.match_type, kind: r.kind, lastDate: r.last_date, state: entity?.state || "unknown", counts, asin,
       ...keywordMetrics(counts),
       // The bid the ads list gives now, else (for a target using its ad group's default bid, or one
       // not listed yet) the bid last reported in the range.
       currentBid: entity?.bid ?? (r.bid == null ? null : Number(r.bid)),
     };
   });
-  const matched = all.filter(r => matchesProductSets(r.asin, asins) && Object.entries(settings.filters).every(([k, f]) => within(r[k], f)) && !hiddenKeyword(settings, r));
+  const loadMetadata = async () => {
+    const { rows } = await db.execute({ sql: "SELECT ad_product, campaign_id, ad_group_id, state, default_bid FROM ads_ad_group_metadata WHERE profile_id = ?", args: [profileId] });
+    return new Map(rows.map(row => [adGroupKey(row.ad_product, row.campaign_id, row.ad_group_id), row]));
+  };
+  let metadata = groupByAdGroup ? await loadMetadata() : null;
+  const all = groupByAdGroup ? groupTargets(targets, settings, metadata) : targets;
+  const matched = all.filter(r => matchesProductSets(r.asin, asins) && Object.entries(settings.filters).every(([k, f]) => within(r[k], f)) && (groupByAdGroup || !hiddenKeyword(settings, r)));
   // Unknown values sort last either way.
   const sign = settings.dir === "asc" ? 1 : -1;
   const byMetric = (a, b) => {
     const x = a[settings.sort], y = b[settings.sort];
     return x == null || y == null ? (x == null) - (y == null) : (x - y) * sign;
   };
-  matched.sort((a, b) => byMetric(a, b) || a.keyword.localeCompare(b.keyword) || a.campaign.localeCompare(b.campaign) || a.adGroup.localeCompare(b.adGroup)
-    || a.adProduct.localeCompare(b.adProduct) || a.campaignId.localeCompare(b.campaignId) || a.adGroupId.localeCompare(b.adGroupId) || a.keywordId.localeCompare(b.keywordId));
+  matched.sort((a, b) => byMetric(a, b) || (a.keyword || "").localeCompare(b.keyword || "") || a.campaign.localeCompare(b.campaign) || a.adGroup.localeCompare(b.adGroup)
+    || a.adProduct.localeCompare(b.adProduct) || a.campaignId.localeCompare(b.campaignId) || a.adGroupId.localeCompare(b.adGroupId) || (a.keywordId || "").localeCompare(b.keywordId || ""));
   const total = matched.length;
   // A page past the end (the results shrank since it was asked for, after a sync say) gives the
   // last page instead, so the card keeps its rows and pager.
   const at = Math.min(page, Math.max(0, Math.ceil(total / pageSize) - 1));
   const shown = matched.slice(at * pageSize, (at + 1) * pageSize);
+  if (groupByAdGroup && backfillMetadata) {
+    const missing = shown.filter(row => !metadata.has(adGroupKey(row.adProduct, row.campaignId, row.adGroupId)));
+    if (missing.length) {
+      await backfillMetadata(missing);
+      metadata = await loadMetadata();
+      for (const row of missing) {
+        const current = metadata.get(adGroupKey(row.adProduct, row.campaignId, row.adGroupId));
+        if (current) { row.state = current.state; row.defaultBid = current.default_bid; }
+      }
+    }
+  }
   // The footer totals the current page; its ratios come from the page's sums. P&L adds up the rows
   // that have one, and a current bid doesn't add up.
   const sum = { impressions: 0, clicks: 0, cost: 0, orders: 0, units: 0, sales: 0, shareImpressions: 0, shareSum: 0 };
@@ -136,7 +180,7 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
   // out of the JSON.
   const rows = shown.map(r => {
     const list = r.asin ? productList(products, r.asin) : [];
-    return { ...r, counts: undefined, title: list[0]?.title || "", image: list[0]?.image || null, products: list };
+    return { ...r, counts: undefined, lastDate: undefined, title: list[0]?.title || "", image: list[0]?.image || null, products: list };
   });
   return { from, to, page: at, pageSize, total, totals, rows, coverage, settings };
 }

@@ -28,11 +28,22 @@ it("opens the High ACOS filter on Campaigns and uses settings edited on the over
   expect(link.pathname).toBe("/Ads/Performance/Campaigns");
   expect(link.searchParams.get("filterId")).toBe("high-acos-campaigns");
   openApp(link.pathname + link.search, app);
-  await vi.waitFor(() => expect(document.querySelector('[data-campaign-filter] [data-filter-label]')?.textContent).toBe("Campaigns with High ACOS"));
+  await vi.waitFor(() => expect(document.querySelector('.report-filter [data-filter-label]')?.textContent).toBe("Campaigns with High ACOS"));
   const rows = [...document.querySelectorAll('[data-grid="perf"] tbody tr[data-k]')];
   expect(rows).toHaveLength(1);
   expect(rows[0].textContent).toContain("Loose Match");
   expect(rows[0].querySelector("[data-zero-multi]")).toBeTruthy();
+  const headers = [...document.querySelectorAll('[data-grid="perf"] thead th')].map(th => th.firstChild.textContent.trim());
+  expect(headers).toEqual(["Actions", "Product", "Type", "Campaign status", "Campaign", "Daily budget", "Start Date", "End Date",
+    "Campaign bidding strategy", "Audience segment", "Audience bid adjustment", "Portfolio", "Impressions", "Clicks", "Orders",
+    "Units", "Sales", "Conversion", "Spend", "CPC", "CTR", "ACOS", "ROAS"]);
+  expect(rows[0].textContent).toContain("Dynamic Bid Down");
+  expect(rows[0].textContent).toContain("$20.00");
+  expect(document.querySelector("[data-view]").dataset.gcols).toBe("perf");
+  expect(document.querySelector("[data-gfilter=state]")).toBeTruthy();
+  rows[0].querySelector("[data-campaign-details]").click();
+  expect(field("dl").textContent).toContain("Sample campaigns");
+  field("[data-close]").click();
 
   openApp("/Ads", app);
   await vi.waitFor(() => expect(card()).toBeTruthy());

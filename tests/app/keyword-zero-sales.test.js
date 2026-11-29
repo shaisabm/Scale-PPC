@@ -208,7 +208,8 @@ describe("Performance report's Keywords tab", () => {
     expect(detailRow).not.toBeNull();
     const subHeaders = [...detailRow.querySelectorAll("thead th")].map(th => th.firstChild.textContent.trim());
     expect(subHeaders).toEqual(["Search term", "Clicks", "Orders", "Units", "Sales", "Conversion", "Cost", "CPC", "ACOS", "ROAS", "Last activity"]);
-    expect(detailRow.querySelector(".pager").textContent).toContain("Items 1 to 10 of 12");
+    expect(detailRow.querySelector(".zero-pager .zero-showing").textContent).toBe("1–10 of 12");
+    expect(detailRow.querySelector(".pager")).toBeNull();
 
     // Switching keyword categories shows only Sponsored Brands or Sponsored Display rows.
     const kwTab = name => [...document.querySelectorAll("[data-tabs=kw-types] button")].find(b => b.textContent === name).click();
@@ -276,9 +277,12 @@ describe("Performance report's Keywords tab", () => {
     });
     const detailRow = document.querySelector("[data-grid=perf] tr.detrow");
     expect(detailRow.textContent).toContain("28-Nov-26");
-    expect(detailRow.querySelector(".pager").textContent).toContain("Items 1 to 10 of 12");
+    expect(detailRow.querySelector(".zero-pager .zero-showing").textContent).toBe("1–10 of 12");
+    expect(detailRow.querySelector(".zero-pager").textContent).toContain("Page 1 of 2");
+    expect(detailRow.querySelector(".pager")).toBeNull();
     detailRow.querySelector("[data-gpage=next]").click();
-    expect(detailRow.querySelector(".pager").textContent).toContain("Items 11 to 12 of 12");
+    expect(detailRow.querySelector(".zero-pager .zero-showing").textContent).toBe("11–12 of 12");
+    expect(detailRow.querySelector(".zero-pager").textContent).toContain("Page 2 of 2");
 
     // Collapsing and re-opening reuses cached search terms without another fetch.
     document.querySelector("[data-grid=perf] [data-gdet]").click();

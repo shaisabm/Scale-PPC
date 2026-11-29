@@ -1230,6 +1230,7 @@
     return `<div class="detpanel keyword-search-detail">${note}${SP.grid({
       id: id || `kw-terms-${row._k}`,
       search: false,
+      rowsPager: true,
       pageSize: 10,
       columnFilters: new Map(),
       sortKey: "orders",

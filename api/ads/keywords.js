@@ -1,46 +1,67 @@
 import { createAdsClient } from "../../server/amazon/ads.js";
 import { adsConfig } from "../../server/config.js";
 import { backfillAdGroupMetadata } from "../../server/ads/ad-group-metadata.js";
-import { AD_GROUP_INSIGHT_DEFAULTS, KEYWORD_INSIGHT_DEFAULTS, customFilterId, listReportFilters, loadZeroSettings, reportFilterDeleted } from "../../server/ads/insight-settings.js";
+import { AD_GROUP_INSIGHT_DEFAULTS, KEYWORD_INSIGHT_DEFAULTS, MATCH_TYPE_INSIGHT_DEFAULTS, customFilterId, listReportFilters, loadZeroSettings, reportFilterDeleted } from "../../server/ads/insight-settings.js";
 import { keywordInsight } from "../../server/ads/keywords.js";
+import { matchTypePerformance } from "../../server/ads/match-types.js";
+import { backfillSbAdFormats } from "../../server/ads/sync.js";
 import { insightQuery } from "../../server/ads/zero-sales.js";
 import { requireUser } from "../../server/auth.js";
 import { getDb } from "../../server/db.js";
 import { json } from "../../server/http.js";
 
 const SPONSORED_AD_PRODUCT = { 1: "SP_TARGETING", 2: "SB_TARGETING", 3: "SD_TARGETING" };
+const hasAdsCreds = () => ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(name => process.env[name]);
+
+async function resolveFilterSettings(db, profileId, { kind, defaults, filterId, allowReportFilters, defaultSettings }) {
+  const builtin = Object.hasOwn(defaults, filterId);
+  if (builtin) {
+    if (allowReportFilters && await reportFilterDeleted(db, profileId, kind, filterId)) return { filterId: "", settings: defaultSettings };
+    return { filterId, settings: await loadZeroSettings(db, profileId, defaults[filterId]) };
+  }
+  if (allowReportFilters && customFilterId(filterId)) {
+    const filters = await listReportFilters(db, profileId, kind, defaults);
+    if (Object.hasOwn(filters, filterId)) return { filterId, settings: filters[filterId] };
+  }
+  return { filterId: "", settings: defaultSettings };
+}
 
 // GET /api/ads/keywords?filterId=zero-sales-keywords (the default) with from=YYYY-MM-DD&to=YYYY-MM-DD
 // (or days=7|14|30, ending yesterday; the default is the last 30 days), page and pageSize. Filters,
 // sort and columns come from the filter's saved settings (PUT /api/ads/<filterId>-settings), which
 // the response includes. The ad-group-insight and ad-group-performance views group the same
-// targeting reports by campaign and ad group before applying filters.
+// targeting reports by campaign and ad group; view=match-types groups them by Match Type.
 export async function GET(request) {
   const denied = requireUser(request);
   if (denied) return denied;
   const params = new URL(request.url).searchParams, query = insightQuery(params);
   const view = params.get("view");
+  const matchTypes = view === "match-types";
   const groupByAdGroup = view === "ad-group-insight" || view === "ad-group-performance";
-  const performance = view === "performance" || view === "ad-group-performance";
-  const defaults = groupByAdGroup ? AD_GROUP_INSIGHT_DEFAULTS : KEYWORD_INSIGHT_DEFAULTS;
+  const performance = matchTypes || view === "performance" || view === "ad-group-performance";
+  const defaults = matchTypes ? MATCH_TYPE_INSIGHT_DEFAULTS : groupByAdGroup ? AD_GROUP_INSIGHT_DEFAULTS : KEYWORD_INSIGHT_DEFAULTS;
+  const reportKind = matchTypes ? "match-types" : "ad-groups";
+  const allowReportFilters = matchTypes || view === "ad-group-performance";
   let filterId = params.get("filterId") || (performance ? "" : groupByAdGroup ? "high-acos-ad-groups" : "zero-sales-keywords");
   const builtin = Object.hasOwn(defaults, filterId);
-  const custom = view === "ad-group-performance" && customFilterId(filterId);
-  if (!query || (filterId && !builtin && !custom)) return json({ error: groupByAdGroup ? "Invalid ad group filters." : "Invalid keyword filters." }, 400);
+  const custom = allowReportFilters && customFilterId(filterId);
+  if (!query || (filterId && !builtin && !custom)) {
+    return json({ error: matchTypes ? "Invalid match type filters." : groupByAdGroup ? "Invalid ad group filters." : "Invalid keyword filters." }, 400);
+  }
   const sponsoredType = view === "performance" ? (params.get("sponsoredType") || "").trim() : "";
   if (sponsoredType && !Object.hasOwn(SPONSORED_AD_PRODUCT, sponsoredType)) return json({ error: "Invalid ad type." }, 400);
   if (!process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Amazon Ads is not configured." }, 500);
   const db = getDb(), profileId = process.env.AMAZON_ADS_PROFILE_ID;
-  let settings = { filters: {}, sort: "clicks", dir: "desc" };
-  if (builtin) {
-    if (view === "ad-group-performance" && await reportFilterDeleted(db, profileId, "ad-groups", filterId)) filterId = "";
-    else settings = await loadZeroSettings(db, profileId, defaults[filterId]);
-  } else if (custom) {
-    const filters = await listReportFilters(db, profileId, "ad-groups", defaults);
-    if (Object.hasOwn(filters, filterId)) settings = filters[filterId];
-    else filterId = "";
+  const defaultSettings = { filters: {}, sort: matchTypes ? "spend" : "clicks", dir: "desc" };
+  const resolved = await resolveFilterSettings(db, profileId, { kind: reportKind, defaults, filterId, allowReportFilters, defaultSettings });
+  filterId = resolved.filterId;
+  const settings = resolved.settings;
+  if (matchTypes) {
+    const backfillSbFormats = hasAdsCreds()
+      ? groups => backfillSbAdFormats(db, createAdsClient(adsConfig()), profileId, groups) : undefined;
+    return json({ ...await matchTypePerformance(db, { profileId, ...query, settings, backfillSbFormats }), filterId });
   }
-  const backfillMetadata = view === "ad-group-performance" && ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(name => process.env[name])
+  const backfillMetadata = view === "ad-group-performance" && hasAdsCreds()
     ? groups => backfillAdGroupMetadata(db, createAdsClient(adsConfig()), profileId, groups) : undefined;
   const campaignId = view === "ad-group-performance" ? (params.get("campaignId") || "").trim() : "";
   const adGroupId = view === "performance" ? (params.get("adGroupId") || params.get("adgroupId") || "").trim() : "";

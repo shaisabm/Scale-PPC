@@ -56,3 +56,21 @@ it("opens the High ACOS filter on Campaigns and uses settings edited on the over
   expect(card()).toBeNull();
   localStorage.removeItem("sp-ad-filters-campaigns");
 });
+
+it("applies a sample campaign edit when the browser blocks saving it", async () => {
+  localStorage.removeItem("sp-ad-filters-campaigns");
+  openApp("/Ads", { env: "preview", realData: false });
+  const card = () => document.querySelector("[data-campaign-card]");
+  await vi.waitFor(() => expect(card()?.querySelector("table.grid")).toBeTruthy());
+  const setItem = vi.spyOn(localStorage, "setItem").mockImplementation(() => { throw new Error("blocked"); });
+  try {
+    card().querySelector("[data-edit]").click();
+    document.querySelector(".modal-wrap [data-z=hidePaused]").checked = true;
+    document.querySelector(".modal-wrap [data-ok]").click();
+    expect(card().querySelectorAll("tbody tr[data-k]")).toHaveLength(1);
+    expect(document.querySelector("#toast").textContent).toBe("Could not save the filter in this browser, so it won't be remembered after a reload.");
+  } finally {
+    setItem.mockRestore();
+    localStorage.removeItem("sp-ad-filters-campaigns");
+  }
+});

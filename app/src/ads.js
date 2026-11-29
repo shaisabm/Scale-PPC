@@ -65,7 +65,7 @@
   const CAMPAIGN_API = "/api/ads/search-terms";
   const CAMPAIGN_PATH = "/Ads/Performance/Campaigns";
   const campaignFilterUrl = `${CAMPAIGN_API}?view=filters&kind=campaigns&filterId=${CAMPAIGN_ID}`;
-  const insightIds = { st0: "zero-sales", acos: "high-acos", perf: "performing", kw0: "zero-sales-keywords", kwa: "high-acos-keywords", mw: "missing-title-words", uw: "unique-word-zero-sales", ca: CAMPAIGN_ID, ag: "high-acos-ad-groups" };
+  const insightIds = { st0: "zero-sales", acos: "high-acos", perf: "performing", kw0: "zero-sales-keywords", kwa: "high-acos-keywords", mw: "missing-title-words", uw: "unique-word-zero-sales", ag: "high-acos-ad-groups", ca: CAMPAIGN_ID };
   const WORD_INSIGHT_CARDS = new Set(["mw", "uw"]);
   // Insight cards open their reports with the card’s filter, dates and selected products.
   const insightLink = (id, range = {}, asins = []) => {
@@ -272,8 +272,14 @@
       || (asins.length > 0 && !asins.some(set => set.split(",").every(asin => r.products.some(product => product.asin === asin)))));
     return { ...data, totals: { ...data.totals, budget: data.rows.reduce((sum, row) => sum + row.budget, 0) } };
   };
-  const saveSampleCampaignFilter = settings => localStorage.setItem("sp-ad-filters-campaigns",
-    JSON.stringify({ ...localFilters("campaigns"), [CAMPAIGN_ID]: settings }));
+  const saveSampleCampaignFilter = settings => {
+    try {
+      localStorage.setItem("sp-ad-filters-campaigns", JSON.stringify({ ...localFilters("campaigns"), [CAMPAIGN_ID]: settings }));
+    } catch {
+      // The edit, delete, page size and column order still apply on this page.
+      SP.toast("Could not save the filter in this browser, so it won't be remembered after a reload.");
+    }
+  };
   /** @type {[string, string, string, number, number, number, number][]} */
   const adGroupSamples = [
     ["SP | Training ropes", "Broad", "keyword", 104, 130.52, 34.99, 1],
@@ -615,7 +621,8 @@
       if (!SP.usesRealData()) {
         const settings = sampleFilter("campaigns", CAMPAIGN_ID, campaignFilters, null);
         const ca = settings ? sampleCampaigns(settings) : { deleted: true };
-        return catalog.then(products => ({ products, st0: sampleZero(), acos: sampleAcos(), perf: samplePerf(), kw0: sampleKeywords(), kwa: sampleKeywordAcos(), mw: sampleWords(), uw: sampleUniqueWords(), ca, ag: sampleAdGroups(sampleFilter("ad-groups", insightIds.ag, adGroupFilters, AD_GROUP_DEFAULTS)) }));
+        const ag = sampleAdGroups(sampleFilter("ad-groups", insightIds.ag, adGroupFilters, AD_GROUP_DEFAULTS));
+        return catalog.then(products => ({ products, st0: sampleZero(), acos: sampleAcos(), perf: samplePerf(), kw0: sampleKeywords(), kwa: sampleKeywordAcos(), mw: sampleWords(), uw: sampleUniqueWords(), ag, ca }));
       }
       const q = new URLSearchParams({ from: SP.iso(r.from), to: SP.iso(r.to), page: "0" });
       // Each keyword, word and campaign card handles its own load error.
@@ -779,10 +786,7 @@
             // The dialog doesn't show the column order or rows per page, so saving keeps them.
             const next = { ...read, order: c.settings.order || [], pageSize: c.settings.pageSize || 7 };
             if (!SP.usesRealData()) {
-              if (c.key === "ca") {
-                try { saveSampleCampaignFilter(next); }
-                catch { SP.toast("Could not save the filter in this browser."); return false; }
-              }
+              if (c.key === "ca") saveSampleCampaignFilter(next);
               if (c.key === "ag") {
                 try { localStorage.setItem("sp-ad-filters-ad-groups", JSON.stringify({ ...localFilters("ad-groups"), [insightIds.ag]: next })); }
                 catch { SP.toast("Could not save the filter in this browser."); return false; }
@@ -1068,6 +1072,7 @@
         const { from, to } = e.detail;
         product._catalogRange = { from, to };
         if (SP.usesRealData()) delete product._catalog;
+        if (activeTab === campaignTab) saveQuery();
       });
       const status = $("[data-perf-status]", root);
       const grid = SP._grids.perf, viewButton = $("[data-view]", root);

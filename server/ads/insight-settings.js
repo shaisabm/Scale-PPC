@@ -178,7 +178,7 @@ export const AD_GROUP_INSIGHT_DEFAULTS = {
     track: ["units", "spend", "cpc", "acos"], order: [], pageSize: 7,
   }),
 };
-export const INSIGHT_DEFAULTS = { ...SEARCH_INSIGHT_DEFAULTS, ...KEYWORD_INSIGHT_DEFAULTS, ...WORD_INSIGHT_DEFAULTS, ...AD_GROUP_INSIGHT_DEFAULTS, ...CAMPAIGN_INSIGHT_DEFAULTS };
+export const INSIGHT_DEFAULTS = { ...SEARCH_INSIGHT_DEFAULTS, ...KEYWORD_INSIGHT_DEFAULTS, ...WORD_INSIGHT_DEFAULTS, ...CAMPAIGN_INSIGHT_DEFAULTS, ...AD_GROUP_INSIGHT_DEFAULTS };
 
 // What a card's settings may name: search term, keyword and word cards differ in metrics, columns
 // and what they can hide.
@@ -189,7 +189,8 @@ const CAMPAIGN_SPEC = { metrics: CAMPAIGN_METRICS, columns: ["p", "campaign", ..
 const AD_GROUP_SPEC = { metrics: WORD_METRICS, columns: ["p", "campaign", "adGroup", ...WORD_METRICS], hides: ["hideProductTargets", "hideKeywordTargets", "hideAutoTargets"] };
 const specOf = defaults => (defaults === CAMPAIGN_ACOS_DEFAULTS ? CAMPAIGN_SPEC
   : Object.values(KEYWORD_INSIGHT_DEFAULTS).includes(defaults) ? KEYWORD_SPEC
-  : Object.values(WORD_INSIGHT_DEFAULTS).includes(defaults) ? WORD_SPEC : Object.values(AD_GROUP_INSIGHT_DEFAULTS).includes(defaults) ? AD_GROUP_SPEC : SEARCH_SPEC);
+  : Object.values(WORD_INSIGHT_DEFAULTS).includes(defaults) ? WORD_SPEC
+  : Object.values(AD_GROUP_INSIGHT_DEFAULTS).includes(defaults) ? AD_GROUP_SPEC : SEARCH_SPEC);
 
 /**
  * { settings } with everything checked and normalized, or { error } for the first problem.

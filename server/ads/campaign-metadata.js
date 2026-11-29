@@ -55,16 +55,17 @@ async function refreshCampaigns(db, ads, profileId, product, signal, stamp, ids)
   } while (nextToken);
 }
 
-async function refreshSpCampaigns(db, ads, profileId, signal, stamp) {
+async function refreshSpCampaigns(db, ads, profileId, signal, stamp, { missingOnly = false } = {}) {
   // Only campaigns with stored performance can appear in the report. Fetch missing or oldest
   // metadata first so repeated short syncs can make progress through a large account.
   const { rows } = await db.execute({
     sql: `SELECT d.campaign_id FROM ads_daily d
           LEFT JOIN ads_campaigns c ON c.profile_id = d.profile_id AND c.ad_product = d.ad_product AND c.campaign_id = d.campaign_id
           WHERE d.profile_id = ? AND d.ad_product = 'SP' AND d.campaign_id <> ''
+            AND (? = 0 OR c.campaign_id IS NULL)
           GROUP BY d.campaign_id
           ORDER BY c.synced_at ASC, SUM(d.cost) DESC, d.campaign_id`,
-    args: [profileId],
+    args: [profileId, missingOnly ? 1 : 0],
   });
   for (let i = 0; i < rows.length; i += PAGE) {
     signal.throwIfAborted();
@@ -72,11 +73,11 @@ async function refreshSpCampaigns(db, ads, profileId, signal, stamp) {
   }
 }
 
-export async function refreshCampaignMetadata(db, ads, profileId, products, stamp) {
+export async function refreshCampaignMetadata(db, ads, profileId, products, stamp, { missingOnly = false } = {}) {
   const signal = AbortSignal.timeout(8000);
-  const selected = Object.keys(sources).filter(product => products.includes(product));
+  const selected = (missingOnly ? ["SP"] : Object.keys(sources)).filter(product => products.includes(product));
   const results = await Promise.allSettled(selected.map(product => product === "SP"
-    ? refreshSpCampaigns(db, ads, profileId, signal, stamp)
+    ? refreshSpCampaigns(db, ads, profileId, signal, stamp, { missingOnly })
     : refreshCampaigns(db, ads, profileId, product, signal, stamp)));
   return results.flatMap((result, i) => result.status === "rejected" ? [`${selected[i]} campaigns: ${result.reason.message}`] : []);
 }

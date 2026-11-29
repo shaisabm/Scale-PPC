@@ -231,7 +231,9 @@ export function reportSpec(product, { start, end }) {
 
 /**
  * Date windows to request, oldest first: days never stored, plus recent days last stored more
- * than STALE_MS ago. Consecutive days share a window of up to `maxWindow` days.
+ * than STALE_MS ago. The day that just left the fresh window stays eligible for that check,
+ * so a run that stored it too recently can still pick up a restatement next time. Consecutive
+ * days share a window of up to `maxWindow` days.
  * `synced` maps "YYYY-MM-DD" to the ISO time that day was stored.
  */
 export function planWindows({ lastDate, synced, now, historyDays, freshDays = FRESH_DAYS, maxWindow = MAX_WINDOW }) {
@@ -240,7 +242,9 @@ export function planWindows({ lastDate, synced, now, historyDays, freshDays = FR
   for (let i = historyDays - 1; i >= 0; i--) {
     const date = addDays(lastDate, -i);
     const at = synced.get(date);
-    const due = !at || (i < freshDays && now - Date.parse(at) > STALE_MS);
+    // i === freshDays just left the window. The previous daily run can store that day and
+    // return before STALE_MS, so this run still applies the stale check.
+    const due = !at || (i <= freshDays && now - Date.parse(at) > STALE_MS);
     if (!due) current = null;
     else if (current && current.days < maxWindow) Object.assign(current, { end: date, days: current.days + 1 });
     else windows.push((current = { start: date, end: date, days: 1 }));
@@ -485,6 +489,9 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
     await collect();
   }
   summary.errors.push(...await metadata);
+  // The refresh above starts before this run stores its reports, so a campaign seen for the
+  // first time here has no name or budget yet. List those once the reports are in.
+  if (typeof ads.request === "function") summary.errors.push(...await refreshCampaignMetadata(db, ads, profileId, products, iso(), { missingOnly: true }));
   summary.pending = (await pendingRequests()).length;
 
   if (products.some(p => TARGETING_PRODUCTS.includes(p)) && typeof ads.request === "function") {

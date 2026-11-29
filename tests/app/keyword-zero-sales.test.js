@@ -186,17 +186,20 @@ describe("Keywords with 0 Sales card", () => {
 });
 
 describe("Performance report's Keywords tab", () => {
-  it("opens on the Keywords tab with the card's filter picked and the keywords it keeps", async () => {
+  it("opens on the Keywords tab with the card's filter picked and divides keywords into Sponsored Products, Brands and Display", async () => {
     stubNavigation();
     vi.stubGlobal("fetch", vi.fn());
     openApp("/Ads/Performance/Keywords?filterId=zero-sales-keywords&from=2026-10-28&to=2026-11-26", { env: "preview", realData: false });
-    await vi.waitFor(() => expect(document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")).toHaveLength(7));
+    await vi.waitFor(() => expect(document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")).toHaveLength(5));
     expect(document.querySelector("#page-title-text").textContent).toBe("Performance");
     expect(document.querySelector("[data-tabs=perf] button.on").textContent).toBe("Keywords");
     expect(document.querySelector("[data-filter-label]").textContent).toBe("Keywords with 0 Sales");
-    expect(document.querySelector("[data-gfoot=perf] .zero-pager").textContent).toContain("1–7 of 8");
+    expect(document.querySelector("[data-kw-subtabs]").hidden).toBe(false);
+    expect([...document.querySelectorAll("[data-tabs=kw-types] button")].map(b => b.textContent)).toEqual(["Sponsored Products", "Sponsored Brands", "Sponsored Display"]);
+    expect(document.querySelector("[data-tabs=kw-types] button.on").textContent).toBe("Sponsored Products");
+    expect(document.querySelector("[data-gfoot=perf] .zero-pager").textContent).toContain("1–5 of 5");
     const headers = [...document.querySelectorAll("[data-grid=perf] thead th")].map(th => th.firstChild.textContent.trim());
-    expect(headers).toEqual(["Details", "Actions", "Product", "Keyword", "Keyword status", "Current bid", "Portfolio", "Strategy", "Campaign", "Sponsored", "Ad group", "Match",
+    expect(headers).toEqual(["Details", "Actions", "Product", "Keyword", "Keyword status", "Current bid", "Portfolio", "Strategy", "Campaign", "Ad group", "Match",
       "Impressions", "Clicks", "Orders", "Units", "Sales", "Conversion", "Spend", "CPC", "CTR", "ACOS", "ROAS", "TOS impression share", "P&L", "Last activity"]);
     expect(document.querySelector("[data-grid=perf] tbody").textContent).not.toContain("close-match");
     // Expanding Details in sample mode opens the nested search terms table with its pager.
@@ -206,6 +209,23 @@ describe("Performance report's Keywords tab", () => {
     const subHeaders = [...detailRow.querySelectorAll("thead th")].map(th => th.firstChild.textContent.trim());
     expect(subHeaders).toEqual(["Search term", "Clicks", "Orders", "Units", "Sales", "Conversion", "Cost", "CPC", "ACOS", "ROAS", "Last activity"]);
     expect(detailRow.querySelector(".pager").textContent).toContain("Items 1 to 10 of 12");
+
+    // Switching keyword categories shows only Sponsored Brands or Sponsored Display rows.
+    const kwTab = name => [...document.querySelectorAll("[data-tabs=kw-types] button")].find(b => b.textContent === name).click();
+    kwTab("Sponsored Brands");
+    await vi.waitFor(() => expect(document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")).toHaveLength(2));
+    expect(document.querySelector("[data-grid=perf] tbody").textContent).toContain("jump rope with counter");
+    expect(new URLSearchParams(location.search).get("sponsoredType")).toBe("2");
+
+    kwTab("Sponsored Display");
+    await vi.waitFor(() => expect(document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")).toHaveLength(1));
+    expect(document.querySelector("[data-grid=perf] tbody").textContent).toContain("audiences-likely-interested-in-ad");
+    expect(new URLSearchParams(location.search).get("sponsoredType")).toBe("3");
+
+    // Switching to another Performance tab hides the keyword category sub-tabs.
+    [...document.querySelectorAll("[data-tabs=perf] button")].find(b => b.textContent === "Products").click();
+    expect(document.querySelector("[data-kw-subtabs]").hidden).toBe(true);
+    expect(new URLSearchParams(location.search).has("sponsoredType")).toBe(false);
   });
 
   it("loads search terms lazily on Details click, renders them in the nested table, and caches the result", async () => {
@@ -387,7 +407,11 @@ describe("Performance report's Keywords tab", () => {
     const body = () => document.querySelector("[data-grid=perf] tbody");
     await vi.waitFor(() => expect(body().textContent).toContain("Live search target"));
     const query = url => Object.fromEntries(new URL(url, location.origin).searchParams);
-    expect(query(fetch.mock.calls[0][0])).toEqual({ view: "performance", from: "2026-10-28", to: "2026-11-26", filterId: "zero-sales-keywords", asin: "B0PRODUCTA,B0PRODUCTB" });
+    expect(query(fetch.mock.calls[0][0])).toEqual({ view: "performance", from: "2026-10-28", to: "2026-11-26", filterId: "zero-sales-keywords", asin: "B0PRODUCTA,B0PRODUCTB", sponsoredType: "1" });
+    [...document.querySelectorAll("[data-tabs=kw-types] button")].find(b => b.textContent === "Sponsored Brands").click();
+    await vi.waitFor(() => expect(query(fetch.mock.lastCall[0]).sponsoredType).toBe("2"));
+    [...document.querySelectorAll("[data-tabs=kw-types] button")].find(b => b.textContent === "Sponsored Products").click();
+    await vi.waitFor(() => expect(query(fetch.mock.lastCall[0]).sponsoredType).toBe("1"));
     const root = document.querySelector(".page-ads");
     root.dispatchEvent(new CustomEvent("rangechange", { detail: { from: "2026-11-01", to: "2026-11-20" } }));
     document.querySelector("[data-products]").click();

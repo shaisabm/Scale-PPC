@@ -1114,9 +1114,16 @@
       ? rows.reduce((amount, row) => amount + row.budget, 0) : null }),
     sortKey: data.settings.sort, dir: data.settings.dir === "asc" ? 1 : -1,
   });
+  const KEYWORD_CATEGORIES = [
+    { id: "1", label: "Sponsored Products", sponsored: "Products" },
+    { id: "2", label: "Sponsored Brands", sponsored: "Brands" },
+    { id: "3", label: "Sponsored Display", sponsored: "Display" },
+  ];
+  const keywordCategory = type => KEYWORD_CATEGORIES.find(c => c.id === type) || KEYWORD_CATEGORIES[0];
   const keywordFilters = { "zero-sales-keywords": KEYWORD_ZERO_DEFAULTS, "high-acos-keywords": KEYWORD_HIGH_ACOS_DEFAULTS };
   const ALL_KEYWORDS = { ...KEYWORD_ZERO_DEFAULTS, name: "", description: "", hideAutoTargets: false, sort: "clicks", dir: "desc", filters: {}, track: [], order: [] };
   const loadKeywordPerformance = (filterId, asins, range, { adGroupId = "", sponsoredType = "" } = {}) => {
+    const category = keywordCategory(sponsoredType);
     if (!SP.usesRealData()) {
       const settings = sampleFilter("keywords", filterId, keywordFilters, ALL_KEYWORDS);
       const activeId = settings === ALL_KEYWORDS ? "" : filterId;
@@ -1126,11 +1133,12 @@
         const data = sampleInsight(source, { ...settings, pageSize: Math.max(1, source.length) }, 0, keywordHidden(settings), asins);
         return Promise.resolve({ ...data, filterId: activeId, adGroup: group?.adGroup || "" });
       }
-      const rows = activeId === "high-acos-keywords"
+      const rows = (activeId === "high-acos-keywords"
         ? ACOS_KEYWORDS.map(keywordRow)
         : activeId === "zero-sales-keywords" || !activeId
           ? KEYWORDS.map(keywordRow)
-          : [...KEYWORDS.map((r, i) => keywordRow(r, i)), ...ACOS_KEYWORDS.map((r, i) => keywordRow(r, i + KEYWORDS.length))];
+          : [...KEYWORDS.map((r, i) => keywordRow(r, i)), ...ACOS_KEYWORDS.map((r, i) => keywordRow(r, i + KEYWORDS.length))]
+      ).filter(r => r.sponsored === category.sponsored);
       const data = sampleInsight(rows, { ...settings, pageSize: Math.max(1, rows.length) }, 0, keywordHidden(settings), asins);
       return Promise.resolve({ ...data, filterId: activeId });
     }
@@ -1140,7 +1148,7 @@
       ...range,
       ...(asins.length ? { asin: asins.join("|") } : {}),
       ...(adGroupId ? { adGroupId } : {}),
-      ...(adGroupId && sponsoredType ? { sponsoredType } : {}),
+      sponsoredType: category.id,
     });
     return SP.api.get(`/api/ads/keywords?${query}`);
   };
@@ -1156,7 +1164,6 @@
     { key: "campaign", label: "Campaign", w: 210, fmt: (v, row) => row.campaignId
       ? `<a class="campaign-link clamp2" href="${SP.esc(campaignAdGroupsLink(row))}">${SP.esc(v ?? "")}</a>`
       : textCell(v) },
-    { key: "sponsored", label: "Sponsored", fmt: textCell },
     { key: "adGroup", label: "Ad group", w: 180, fmt: v => `<span class="ad-group-name">${SP.esc(v ?? "")}</span>` },
     { key: "matchType", label: "Match", fmt: v => v ? SP.esc(v) : '<span class="muted">—</span>', filterText: v => v || "—" },
   ];
@@ -1279,7 +1286,8 @@
     const detail = detailedPerformance[tab];
     const campaignId = tab === adGroupTab ? params.get("campaignId") || "" : "";
     const adGroupId = tab === keywordTab ? (params.get("adgroupId") || params.get("adGroupId") || "") : "";
-    const sponsoredType = tab === keywordTab && adGroupId ? (params.get("sponsoredType") || "") : "";
+    const rawType = params.get("sponsoredType") || "";
+    const sponsoredType = tab === keywordTab && KEYWORD_CATEGORIES.some(c => c.id === rawType) ? rawType : "";
     if (detail) return { asin: "", ...detailsQuery(detail.kind, detail.defaults), campaignId, adGroupId, sponsoredType };
     const known = sampleFilter("performance", id, performanceFilters, null);
     return { filterId: known ? id : "",
@@ -1292,14 +1300,16 @@
   const performancePage = tab => ({
     title: "Performance",
     render() {
-      const { filterId, asin } = performanceQuery(tab);
+      const { filterId, asin, sponsoredType } = performanceQuery(tab);
       const detail = detailedPerformance[tab];
+      const kwType = Math.max(0, KEYWORD_CATEGORIES.findIndex(c => c.id === sponsoredType));
       const view = detail ? { cols: detail.gridCols(), rows: [], ...(detail.details ? { details: detail.details } : {}) } : perfView(tab, filterId, SP.productSetSelection(asin));
       return `${learnFilters()}
         ${SP.panel(`<div class="frow">${ctl.range("", 30)}${ctl.products()}${reportFilterControl()}${ctl.apply("Update")}</div>`)}
         <p class="campaign-filter" data-campaign-filter hidden></p>
         <p class="campaign-filter" data-ad-group-filter hidden></p>
         <div class="scrolltabs"><button class="st-arrow" data-st="-1" aria-label="Scroll tabs left">◂</button>${SP.tabs("perf", PERF_DIMS, tab)}<button class="st-arrow" data-st="1" aria-label="Scroll tabs right">▸</button></div>
+        <div data-kw-subtabs ${tab === keywordTab ? "" : "hidden"}>${SP.tabs("kw-types", KEYWORD_CATEGORIES.map(c => c.label), kwType, "sub")}</div>
         <p data-perf-status role="status" hidden></p>
         <div data-perf-results>${SP.grid({ id: "perf", ...view, pageSize: detail ? 7 : 50, rowsPager: !!detail, sum: sumPerf, toolsBefore: "", tools: `<div class="anchor"><button class="plain-btn" data-view>${svg(I.columns)}Default view ${SP.caret}</button></div>` })}</div>
         ${SP.meta("Updated just now")}`;
@@ -1307,6 +1317,7 @@
     wire(root) {
       const initial = performanceQuery(tab);
       let activeTab = tab, { filterId, campaignId = "", adGroupId = "", sponsoredType = "" } = initial, campaignName = "", adGroupName = "", latest = 0;
+      let kwType = Math.max(0, KEYWORD_CATEGORIES.findIndex(c => c.id === sponsoredType));
       const product = wireReportProducts(root, initial);
       showRange($("[data-range]", root), initial.from, initial.to);
       root.addEventListener("rangechange", e => {
@@ -1315,7 +1326,11 @@
         if (SP.usesRealData()) delete product._catalog;
         if (activeTab === campaignTab) saveQuery();
       });
-      const status = $("[data-perf-status]", root), campaignFilter = $("[data-campaign-filter]", root), adGroupFilter = $("[data-ad-group-filter]", root);
+      const status = $("[data-perf-status]", root), campaignFilter = $("[data-campaign-filter]", root), adGroupFilter = $("[data-ad-group-filter]", root), kwSubtabs = $("[data-kw-subtabs]", root);
+      const paintKwSubtabs = () => {
+        kwSubtabs.hidden = activeTab !== keywordTab;
+        $$("[data-tabs=kw-types] button", kwSubtabs).forEach((b, i) => b.classList.toggle("on", i === kwType));
+      };
       const paintCampaignFilter = () => {
         const active = activeTab === adGroupTab && Boolean(campaignId);
         campaignFilter.hidden = !active;
@@ -1335,6 +1350,7 @@
       }
       paintCampaignFilter();
       paintAdGroupFilter();
+      paintKwSubtabs();
       const grid = SP._grids.perf, viewButton = $("[data-view]", root);
       const keywordSearchCache = new Map();
       const detailPrefs = Object.fromEntries(Object.keys(detailedPerformance).map(key =>
@@ -1399,7 +1415,8 @@
         paint({ cols: detail.gridCols(), rows: [], sortKey: null, ...(detail.details ? { details: detail.details } : {}) });
         try {
           const asked = filterId;
-          const data = await detail.load(asked, asins, product._catalogRange, { campaignId, adGroupId, sponsoredType });
+          const activeType = activeTab === keywordTab ? KEYWORD_CATEGORIES[kwType].id : sponsoredType;
+          const data = await detail.load(asked, asins, product._catalogRange, { campaignId, adGroupId, sponsoredType: activeType });
           if (request !== latest || !root.isConnected) return;
           acceptFilter(asked, data.filterId, data.settings);
           if (filterId !== data.filterId) { filterId = data.filterId; writeQuery(); }
@@ -1428,13 +1445,13 @@
         if (activeTab === keywordTab && adGroupId) {
           url.searchParams.set("adgroupId", adGroupId);
           url.searchParams.delete("adGroupId");
-          if (sponsoredType) url.searchParams.set("sponsoredType", sponsoredType);
-          else url.searchParams.delete("sponsoredType");
+          url.searchParams.set("sponsoredType", KEYWORD_CATEGORIES[kwType].id);
         } else {
           url.searchParams.delete("adgroupId");
           url.searchParams.delete("adGroupId");
-          url.searchParams.delete("sponsoredType");
           url.searchParams.delete("option");
+          if (activeTab === keywordTab && kwType > 0) url.searchParams.set("sponsoredType", KEYWORD_CATEGORIES[kwType].id);
+          else url.searchParams.delete("sponsoredType");
         }
         url.pathname = activeTab === adGroupTab && location.pathname.toLowerCase() === "/ads/performance/adgroups/index"
           ? location.pathname
@@ -1453,13 +1470,24 @@
       };
       wireFilter();
       root.addEventListener("tab", e => {
+        if (e.detail.id === "kw-types") {
+          kwType = e.detail.i;
+          sponsoredType = kwType > 0 ? KEYWORD_CATEGORIES[kwType].id : "";
+          adGroupId = "";
+          adGroupName = "";
+          grid.columnFilters?.clear();
+          paintAdGroupFilter();
+          saveQuery();
+          return;
+        }
         if (e.detail.id !== "perf") return;
         const previous = activeTab, kind = reportKind(previous);
         activeTab = e.detail.i;
         if (activeTab !== adGroupTab) { campaignId = ""; campaignName = ""; }
-        if (activeTab !== keywordTab) { adGroupId = ""; sponsoredType = ""; adGroupName = ""; }
+        if (activeTab !== keywordTab) { adGroupId = ""; sponsoredType = ""; adGroupName = ""; kwType = 0; }
         paintCampaignFilter();
         paintAdGroupFilter();
+        paintKwSubtabs();
         if (kind !== reportKind(activeTab)) {
           gridPrefs(previous).pageSize = grid.pageSize;
           setGridMode(activeTab);

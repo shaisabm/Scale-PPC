@@ -499,6 +499,14 @@ body.hero .topbar { padding: 0 24px; }
 .grid-filter-pop .grid-filter-actions button { width: auto; border: 1px solid var(--slate); text-align: center; }
 .grid-filter-pop .grid-filter-actions .btn-dark { background: var(--slate); color: #fff; }
 .grid-filter-pop .grid-filter-actions button:disabled { opacity: .5; cursor: default; }
+.popover.grid-num-filter-pop { width: min(320px, calc(100vw - 16px)); gap: 10px; padding: 14px; }
+.grid-num-title { margin: 0; font-size: .9375rem; color: var(--body); }
+.grid-num-cond { display: flex; flex-direction: column; gap: 10px; }
+.grid-num-filter-pop select, .grid-num-filter-pop input[type=number] { height: 40px; padding: 0 14px; border: 1px solid var(--border); border-radius: 999px; background: #fff; color: var(--body); font: inherit; font-size: .9375rem; }
+.grid-num-filter-pop select:focus, .grid-num-filter-pop input[type=number]:focus { outline: none; border-color: var(--slate); box-shadow: 0 0 0 1px var(--slate); }
+.grid-num-filter-pop input[type=number]:disabled { background: #f3f4f6; color: var(--muted); }
+.grid-num-join { width: fit-content; min-width: 82px; }
+.grid-num-filter-pop .grid-filter-actions { margin-top: 2px; }
 
 .ad-group-trend-action { display: inline-flex; padding: 5px; border: 0; border-radius: 5px; background: none; color: #087d80; cursor: pointer; }
 .ad-group-trend-action:hover { background: #e7f4f3; }

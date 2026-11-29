@@ -59,3 +59,94 @@ it("can leave out the search box but keep Columns, and page with the insight car
   expect(pager().querySelector("[data-gpage]")).toBeNull();
   host.remove();
 });
+
+it("uses numeric comparison filters (And/Or, >=, <=, Has value, Has no value) for number columns", () => {
+  stubFetch({});
+  const SP = openApp("/");
+  const host = document.createElement("div");
+  document.body.append(host);
+  SP.wireCommon(host);
+  const rows = [
+    { _k: "a", name: "alpha", bid: 0.4, orders: 0, clicks: 0 },
+    { _k: "b", name: "beta", bid: 0.9, orders: 3, clicks: 15 },
+    { _k: "c", name: "gamma", bid: 1.5, orders: 1, clicks: 8 },
+    { _k: "d", name: "delta", bid: null, orders: null, clicks: 5 },
+  ];
+  host.innerHTML = SP.grid({
+    id: "num-filter-grid",
+    rows,
+    columnFilters: new Map(),
+    cols: [
+      { key: "name", label: "Name" },
+      { key: "bid", label: "Bid", align: "r" },
+      { key: "orders", label: "Orders", align: "r", blankZero: true },
+      { key: "clicks", label: "Clicks", align: "r" },
+    ],
+  });
+  const shown = () => [...host.querySelectorAll("tbody tr[data-k]")].map(tr => tr.children[0].textContent);
+  const click = sel => document.querySelector(sel).click();
+
+  // Text column still uses searchable checkboxes.
+  click('[data-gfilter="name"]');
+  expect(document.querySelector(".grid-filter-pop input[type=search]")).not.toBeNull();
+  click('[data-gfilter="name"]');
+
+  // Numeric column opens the condition popover.
+  click('[data-gfilter="bid"]');
+  const pop = () => document.querySelector(".grid-num-filter-pop");
+  expect(pop().textContent).toContain("Show items with value that:");
+  expect([...pop().querySelectorAll('[data-gfilter-op="0"] option')].map(o => o.textContent)).toEqual([
+    ">= More than or equal to", "<= Less than or equal to", "Has value", "Has no value",
+  ]);
+  expect([...pop().querySelectorAll("[data-gfilter-join] option")].map(o => o.textContent)).toEqual(["And", "Or"]);
+  expect(pop().querySelector("[data-gfilter-apply]").disabled).toBe(true);
+
+  // Range filter with And: 0.5 <= bid <= 1.2.
+  const op0 = pop().querySelector('[data-gfilter-op="0"]');
+  const val0 = pop().querySelector('[data-gfilter-val="0"]');
+  const op1 = pop().querySelector('[data-gfilter-op="1"]');
+  const val1 = pop().querySelector('[data-gfilter-val="1"]');
+  op0.value = "gte";
+  val0.value = "0.5";
+  val0.dispatchEvent(new Event("input", { bubbles: true }));
+  expect(pop().querySelector("[data-gfilter-apply]").disabled).toBe(false);
+  op1.value = "lte";
+  val1.value = "1.2";
+  val1.dispatchEvent(new Event("input", { bubbles: true }));
+  click("[data-gfilter-apply]");
+  expect(shown()).toEqual(["beta"]);
+  expect(host.querySelector('[data-gfilter="bid"]').classList.contains("active")).toBe(true);
+
+  // Re-opening restores saved values; switching to Or: bid <= 0.5 OR Has no value.
+  click('[data-gfilter="bid"]');
+  expect(pop().querySelector('[data-gfilter-val="0"]').value).toBe("0.5");
+  expect(pop().querySelector('[data-gfilter-op="1"]').value).toBe("lte");
+  pop().querySelector('[data-gfilter-op="0"]').value = "lte";
+  pop().querySelector('[data-gfilter-join]').value = "or";
+  pop().querySelector('[data-gfilter-op="1"]').value = "none";
+  pop().querySelector('[data-gfilter-op="1"]').dispatchEvent(new Event("change", { bubbles: true }));
+  expect(pop().querySelector('[data-gfilter-val="1"]').disabled).toBe(true);
+  click("[data-gfilter-apply]");
+  expect(shown()).toEqual(["alpha", "delta"]);
+
+  click('[data-gfilter="bid"]');
+  click("[data-gfilter-remove]");
+  expect(shown()).toEqual(["alpha", "beta", "gamma", "delta"]);
+
+  // blankZero column treats 0 and null as "Has no value"; non-blankZero keeps 0 as "Has value".
+  click('[data-gfilter="orders"]');
+  pop().querySelector('[data-gfilter-op="0"]').value = "has";
+  pop().querySelector('[data-gfilter-op="0"]').dispatchEvent(new Event("change", { bubbles: true }));
+  expect(pop().querySelector('[data-gfilter-val="0"]').disabled).toBe(true);
+  click("[data-gfilter-apply]");
+  expect(shown()).toEqual(["beta", "gamma"]);
+  click('[data-gfilter="orders"]');
+  click("[data-gfilter-remove]");
+
+  click('[data-gfilter="clicks"]');
+  pop().querySelector('[data-gfilter-op="0"]').value = "has";
+  pop().querySelector('[data-gfilter-op="0"]').dispatchEvent(new Event("change", { bubbles: true }));
+  click("[data-gfilter-apply]");
+  expect(shown()).toEqual(["alpha", "beta", "gamma", "delta"]);
+  host.remove();
+});

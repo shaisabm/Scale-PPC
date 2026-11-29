@@ -1088,7 +1088,7 @@
     { key: "endDate", label: "End Date", fmt: endDate, filterText: endDate },
     { key: "biddingStrategy", label: "Campaign bidding strategy", fmt: reportValue },
     { key: "audienceSegment", label: "Audience segment", fmt: v => audienceName(v) ? SP.esc(audienceName(v)) : "Choose an audience" },
-    { key: "audienceBidAdjustment", label: "Audience bid adjustment", align: "r",
+    { key: "audienceBidAdjustment", label: "Audience bid adjustment", align: "r", numeric: false,
       fmt: v => v == null || v === 0 ? "Set" : [v].flat().map(n => `${n > 0 ? "+" : ""}${SP.esc(n)}%`).join(", ") },
     { key: "portfolio", label: "Portfolio", fmt: reportValue },
   ];
@@ -1628,7 +1628,7 @@
   };
   const searchMetricCols = keys => keys.map(key => {
     const [, , label, format] = ZERO_METRICS.find(([k]) => k === key) || [key, "", "Cost / order", money];
-    return { key, label, align: "r", filterText: v => v == null ? "Unavailable" : format(v),
+    return { key, label, align: "r", blankZero: BLANK_ZERO.has(key), filterText: v => v == null ? "Unavailable" : format(v),
       fmt: v => v == null || (v === 0 && BLANK_ZERO.has(key)) ? "" : format(v) };
   });
   const searchText = v => SP.esc(v || "—");

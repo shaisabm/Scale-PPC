@@ -343,13 +343,23 @@ describe("Performance report's Keywords tab", () => {
     expect(gridRows()[1].textContent).toContain("27-Nov-26");
     expect(document.querySelector("[data-gfoot=perf] .zero-pager").textContent).toContain("1–7 of 8");
 
-    // Column filter on Keyword status recalculates totals including TOS share and P&L.
+    // Column filter on Keyword status (checkbox) and Current bid (numeric) recalculates totals.
     click('[data-gfilter="state"]');
     const enabledOption = [...document.querySelectorAll(".grid-filter-list label")].find(l => l.textContent.trim() === "Enabled");
     enabledOption.querySelector("input").click();
     click("[data-gfilter-apply]");
     expect(document.querySelector("[data-gfoot=perf] .zero-pager").textContent).toContain("1–7 of 7");
     expect(document.querySelector("[data-grid=perf] .sumrow").textContent).toContain("($105.00)");
+    click('[data-gfilter="currentBid"]');
+    expect(document.querySelector(".grid-num-filter-pop")).not.toBeNull();
+    const bidVal = document.querySelector('.grid-num-filter-pop [data-gfilter-val="0"]');
+    bidVal.value = "1";
+    bidVal.dispatchEvent(new Event("input", { bubbles: true }));
+    click("[data-gfilter-apply]");
+    expect(document.querySelector("[data-gfoot=perf] .zero-pager").textContent).toContain("1 of 1");
+    expect(document.querySelector("[data-grid=perf] .sumrow").textContent).toContain("($45.00)");
+    click('[data-gfilter="currentBid"]');
+    click("[data-gfilter-remove]");
     click('[data-gfilter="state"]');
     click("[data-gfilter-remove]");
 

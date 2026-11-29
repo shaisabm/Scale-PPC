@@ -478,7 +478,15 @@ describe("Ad Groups with High ACOS", () => {
   it("shares saved settings across the authenticated overview and performance routes", async () => {
     vi.stubEnv("SESSION_SECRET", "secret");
     vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
-    vi.stubEnv("AMAZON_ADS_PROFILE_ID", "high-acos-ad-groups-tests");
+    const profile = "high-acos-ad-groups-tests";
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", profile);
+    await storeWindow(await migrate(getDb()), { profileId: profile, product: "SP_TARGETING", start: to, end: to, syncedAt: "now",
+      rows: [
+        target("a", 30, { adGroupName: "Broad", sales: 20, orders: 1 }),
+        target("b", 25, { adGroupName: "Broad", sales: 25, orders: 2 }),
+        target("excluded", 80, { adGroupId: "g2", adGroupName: "Exact", sales: 100, orders: 3 }),
+      ],
+    });
     const id = "high-acos-ad-groups";
     const request = view => signedIn(`https://app.test/api/ads/keywords?view=${view}&filterId=${id}&from=${from}&to=${to}`);
     expect((await keywordsRoute(new Request(request("ad-group-insight").url))).status).toBe(401);
@@ -491,7 +499,10 @@ describe("Ad Groups with High ACOS", () => {
     for (const view of ["ad-group-insight", "ad-group-performance"]) {
       const result = await keywordsRoute(request(view));
       expect(result.status).toBe(200);
-      expect(await result.json()).toMatchObject({ filterId: id, settings: { filters: edited.filters, order: edited.order } });
+      expect(await result.json()).toMatchObject({
+        filterId: id, settings: { filters: edited.filters, order: edited.order },
+        rows: [{ adGroupId: "g1", adGroup: "Broad", spend: 55, sales: 45, units: 3 }], total: 1,
+      });
     }
   });
 });

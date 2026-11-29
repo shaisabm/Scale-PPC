@@ -434,7 +434,7 @@
           }
           delete filters[id];
           m.remove();
-          if (root.isConnected && selected === id) { select(""); open.focus(); }
+          if (host.isConnected && selected === id) { select(""); open.focus(); }
         };
         remove().catch(err => {
           message.textContent = err.message;
@@ -475,7 +475,7 @@
           SP.api.put(`${endpoint}&filterId=${encodeURIComponent(key)}`, settings).then(saved => {
             filters[key] = saved.settings;
             m.remove();
-            if (root.isConnected) select(key);
+            if (host.isConnected) select(key);
           }).catch(err => { showError(err.message); button.disabled = false; if (deleteButton) deleteButton.disabled = false; });
           return false;
         });
@@ -852,7 +852,7 @@
     return { cols, rows, sortKey: settings ? perfMetric(settings.sort) : null, dir: settings?.dir === "asc" ? 1 : -1 };
   };
 
-  const adGroupTab = PERF_DIMS.indexOf("Ad groups");
+  const adGroupTab = PERF_DIMS.indexOf("Ad groups"), keywordTab = PERF_DIMS.indexOf("Keywords");
   const adGroupPerformance = (filterId, asins, range) => {
     if (!SP.usesRealData()) {
       const settings = sampleFilter("ad-groups", filterId, adGroupFilters, { ...AD_GROUP_DEFAULTS, filters: {} });
@@ -976,8 +976,8 @@
         if (filterId) url.searchParams.set("filterId", filterId); else url.searchParams.delete("filterId");
         if (asin) url.searchParams.set("asin", asin); else url.searchParams.delete("asin");
         for (const [name, value] of Object.entries(product._catalogRange)) url.searchParams.set(name, value);
-        if (activeTab === adGroupTab) url.pathname = "/Ads/Performance/AdGroups";
-        else if (url.pathname.toLowerCase().endsWith("/adgroups")) url.pathname = "/Ads/Performance";
+        url.pathname = activeTab === adGroupTab ? "/Ads/Performance/AdGroups"
+          : activeTab === keywordTab ? "/Ads/Performance/Keywords" : "/Ads/Performance";
         history.replaceState(null, "", url);
       };
       const saveQuery = () => { writeQuery(); update(); };
@@ -1001,9 +1001,8 @@
           else { otherFilter = filterId; filterId = adGroupFilter; }
           $(".report-filter", root).outerHTML = reportFilterControl();
           wireFilter();
-          writeQuery();
         }
-        update();
+        saveQuery();
       });
       root.addEventListener("click", e => {
         const action = e.target.closest("[data-ad-group-trend]");
@@ -1023,7 +1022,7 @@
   });
   SP.pages["/Ads/Performance"] = performancePage(0);
   // Not in the Ads menu, so it names the Performance item's icon itself.
-  SP.pages["/Ads/Performance/Keywords"] = { ...performancePage(PERF_DIMS.indexOf("Keywords")), icon: "table", iconColor: "#9b84d6" };
+  SP.pages["/Ads/Performance/Keywords"] = { ...performancePage(keywordTab), icon: "table", iconColor: "#9b84d6" };
 
   SP.pages["/Ads/Performance/AdGroups"] = { ...performancePage(adGroupTab), icon: "table", iconColor: "#9b84d6" };
 

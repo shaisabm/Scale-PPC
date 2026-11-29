@@ -198,3 +198,40 @@ it("shows a sample PPC trend without requesting account data", async () => {
   expect(document.querySelector(".ad-group-trend-modal .achart")).not.toBeNull();
   expect(fetch).not.toHaveBeenCalled();
 });
+
+it("keeps the URL in sync across the Ad groups, Keywords and Products tabs", () => {
+  stubFetch({});
+  openApp("/Ads/Performance/AdGroups?from=2026-11-01&to=2026-11-08&asin=DEMO1001AA", { env: "preview", realData: false });
+  const selectTab = name => [...document.querySelectorAll("[data-tabs=perf] button")].find(button => button.textContent === name).click();
+  selectTab("Keywords");
+  expect(location.pathname).toBe("/Ads/Performance/Keywords");
+  expect(Object.fromEntries(new URLSearchParams(location.search))).toEqual({ from: "2026-11-01", to: "2026-11-08", asin: "DEMO1001AA" });
+  selectTab("Products");
+  expect(location.pathname).toBe("/Ads/Performance");
+  selectTab("Ad groups");
+  expect(location.pathname).toBe("/Ads/Performance/AdGroups");
+});
+
+it.each(["PUT", "DELETE"])("ignores a completed %s selection after replacing the Ad groups filter controls", async method => {
+  const result = Promise.withResolvers();
+  const defaults = { name: "Ad Groups with High ACOS", filters: {}, track: [], sort: "acos", dir: "desc" };
+  const fetch = stubFetch({
+    "GET /api/ads/keywords": { rows: [], totals: {}, filterId: "high-acos-ad-groups", settings: defaults },
+    [`${method} /api/ads/search-terms`]: () => result.promise,
+  });
+  openApp("/Ads/Performance/AdGroups?filterId=high-acos-ad-groups", { realData: true });
+  const click = selector => document.querySelector(selector).click();
+  await vi.waitFor(() => expect(document.querySelector("[data-perf-status]").hidden).toBe(true));
+  click("[data-filter-edit]");
+  if (method === "DELETE") click("[data-filter-delete]");
+  click(".modal-wrap [data-ok]");
+  expect(fetch.mock.lastCall[1].method).toBe(method);
+  [...document.querySelectorAll("[data-tabs=perf] button")].find(button => button.textContent === "Products").click();
+  click("[data-filter-open]");
+  click('[data-filter-id="zero-orders"]');
+  const url = location.href;
+  result.resolve(method === "PUT" ? { settings: defaults } : { deleted: true });
+  await vi.waitFor(() => expect(document.querySelector(".modal-wrap")).toBeNull());
+  expect(location.href).toBe(url);
+  expect(document.querySelector("[data-filter-label]").textContent).toBe("Zero orders");
+});

@@ -4,7 +4,7 @@ import { GET as keywordsRoute } from "../../api/ads/keywords.js";
 import { GET as listFilters, PUT as saveFilter, DELETE as deleteFilter } from "../../api/ads/search-terms.js";
 import { MATCH_TYPE_INSIGHT_DEFAULTS, cleanInsightSettings } from "../../server/ads/insight-settings.js";
 import { matchTypeLabel, matchTypePerformance } from "../../server/ads/match-types.js";
-import { refreshSbProducts, storeWindow } from "../../server/ads/sync.js";
+import { backfillSbAdFormats, refreshSbProducts, storeWindow } from "../../server/ads/sync.js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
 import { migrate } from "../../server/db.js";
 
@@ -201,5 +201,191 @@ describe("matchTypePerformance", () => {
     const afterDelete = await (await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=match-types&from=${from}&to=${to}&filterId=${customId}`))).json();
     expect(afterDelete.filterId).toBe("");
     expect(afterDelete.rows).toHaveLength(3);
+  });
+
+  it("preserves completed batches and returns timeout error when backfillSbAdFormats aborts mid-way", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const controller = new AbortController();
+    vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
+
+    const groups = Array.from({ length: 12 }, (_, idx) => ({
+      campaignId: `sbc-${idx}`,
+      adGroupId: `sbg-${idx}`,
+    }));
+    const ads = {
+      request: vi.fn(async (_method, _path, { body }) => {
+        const requested = body.adGroupIdFilter.include;
+        controller.abort();
+        return {
+          status: 200,
+          data: {
+            ads: requested.map((adGroupId, n) => ({
+              adId: `ad-${adGroupId}`,
+              campaignId: `sbc-${n}`,
+              adGroupId,
+              state: "ENABLED",
+              creative: { videoAssetIds: ["vid-1"] },
+            })),
+          },
+        };
+      }),
+    };
+
+    const errors = await backfillSbAdFormats(db, ads, profileId, groups, { now: () => Date.UTC(2026, 10, 22, 15) });
+    expect(errors).toEqual(["SB ad formats: Timed out"]);
+    expect(ads.request).toHaveBeenCalledTimes(1);
+
+    const stored = await db.execute("SELECT ad_group_id, ad_format FROM ads_sb_ad_formats ORDER BY ad_group_id");
+    expect(stored.rows).toHaveLength(10);
+
+    await storeWindow(db, { profileId, product: "SB_TARGETING", start: to, end: to, syncedAt: "now", rows: [
+      target("sb-0", 10, { campaignId: "sbc-0", adGroupId: "sbg-0", matchType: "exact" }),
+      target("sb-11", 20, { campaignId: "sbc-11", adGroupId: "sbg-11", matchType: "exact" }),
+    ] });
+    const result = await matchTypePerformance(db, {
+      profileId, from, to,
+      backfillSbFormats: async remaining => backfillSbAdFormats(db, ads, profileId, remaining),
+    });
+    expect(result.metadataWarning).toContain("Sponsored Brands ad formats could not be refreshed");
+    expect(result.rows.map(r => [r.matchType, r.spend])).toEqual([
+      ["SB Exact", 20],
+      ["SB Video Exact", 10],
+    ]);
+  });
+
+  it("does not overwrite existing ads_sb_ad_formats rows during backfillSbAdFormats", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.execute({
+      sql: "INSERT INTO ads_sb_ad_formats (profile_id, campaign_id, ad_group_id, ad_format, synced_at) VALUES (?, ?, ?, ?, ?)",
+      args: [profileId, "sbc-existing", "sbg-existing", "video", "2026-11-21T00:00:00.000Z"],
+    });
+
+    const ads = {
+      request: async () => ({
+        status: 200,
+        data: {
+          ads: [
+            { adId: "a1", campaignId: "sbc-existing", adGroupId: "sbg-existing", state: "ENABLED", creative: {} },
+            { adId: "a2", campaignId: "sbc-new", adGroupId: "sbg-new", state: "ENABLED", creative: {} },
+          ],
+        },
+      }),
+    };
+
+    const errors = await backfillSbAdFormats(db, ads, profileId, [
+      { campaignId: "sbc-existing", adGroupId: "sbg-existing" },
+      { campaignId: "sbc-new", adGroupId: "sbg-new" },
+    ], { now: () => Date.UTC(2026, 10, 22, 15) });
+    expect(errors).toEqual([]);
+
+    const stored = await db.execute("SELECT ad_group_id, ad_format, synced_at FROM ads_sb_ad_formats ORDER BY ad_group_id");
+    expect(stored.rows).toEqual([
+      { ad_group_id: "sbg-existing", ad_format: "video", synced_at: "2026-11-21T00:00:00.000Z" },
+      { ad_group_id: "sbg-new", ad_format: "other", synced_at: "2026-11-22T15:00:00.000Z" },
+    ]);
+  });
+
+  it("restarts pre-upgrade SB_SEARCH scans on ad_format migration and keeps normal resume when ad_format exists", async () => {
+    const db = createClient({ url: ":memory:" });
+    await db.execute(`CREATE TABLE ads_sb_ads_scan (
+      profile_id TEXT NOT NULL,
+      ad_id TEXT NOT NULL,
+      campaign_id TEXT NOT NULL,
+      ad_group_id TEXT NOT NULL,
+      state TEXT NOT NULL,
+      asins TEXT NOT NULL,
+      created_ms INTEGER,
+      updated_ms INTEGER,
+      PRIMARY KEY (profile_id, ad_id)
+    )`);
+    await db.execute(`CREATE TABLE ads_product_map_status (
+      profile_id TEXT NOT NULL,
+      ad_product TEXT NOT NULL,
+      ready_at TEXT,
+      ready_through TEXT,
+      error TEXT,
+      next_token TEXT,
+      scan_started_at TEXT,
+      lease_owner TEXT,
+      lease_until INTEGER,
+      PRIMARY KEY (profile_id, ad_product)
+    )`);
+    await db.execute({
+      sql: `INSERT INTO ads_product_map_status (profile_id, ad_product, next_token, scan_started_at)
+            VALUES (?, 'SB_SEARCH', 'page-2', '2026-11-22T14:00:00.000Z')`,
+      args: [profileId],
+    });
+    await db.execute({
+      sql: "INSERT INTO ads_sb_ads_scan (profile_id, ad_id, campaign_id, ad_group_id, state, asins) VALUES (?, ?, ?, ?, ?, ?)",
+      args: [profileId, "a-pre", "sbc-pre", "sbg-pre", "ENABLED", JSON.stringify(["B0PRE"])],
+    });
+
+    await migrate(db);
+
+    const resetStatus = await db.execute({
+      sql: "SELECT next_token, scan_started_at FROM ads_product_map_status WHERE profile_id = ? AND ad_product = 'SB_SEARCH'",
+      args: [profileId],
+    });
+    expect(resetStatus.rows).toEqual([{ next_token: null, scan_started_at: null }]);
+
+    // Pre-upgrade rows with empty ad_format remain uncached so backfillSbAdFormats can resolve them,
+    // while video ads detected on resume still record their known format.
+    await db.execute({
+      sql: `UPDATE ads_product_map_status SET next_token = 'page-2', scan_started_at = '2026-11-22T14:30:00.000Z'
+            WHERE profile_id = ? AND ad_product = 'SB_SEARCH'`,
+      args: [profileId],
+    });
+    await db.execute({
+      sql: "INSERT INTO ads_sb_ads_scan (profile_id, ad_id, campaign_id, ad_group_id, state, asins, ad_format) VALUES (?, ?, ?, ?, ?, ?, '')",
+      args: [profileId, "a-legacy", "sbc-legacy", "sbg-legacy", "ENABLED", JSON.stringify(["B0LEG"])],
+    });
+    await refreshSbProducts(db, {
+      request: async () => ({ status: 200, data: { ads: [
+        { adId: "a-vid", campaignId: "sbc-vid", adGroupId: "sbg-vid", state: "ENABLED", creative: { asins: ["B0VID"], videoAssetIds: ["vid-1"] } },
+      ] } }),
+    }, profileId, { now: () => Date.UTC(2026, 10, 22, 15) });
+
+    const formats = await db.execute("SELECT ad_group_id, ad_format FROM ads_sb_ad_formats ORDER BY ad_group_id");
+    expect(formats.rows).toEqual([
+      { ad_group_id: "sbg-vid", ad_format: "video" },
+    ]);
+
+    // When ad_format already exists, a cold-start migrate() preserves in-progress SB_SEARCH resume state.
+    const resumedDb = createClient({ url: ":memory:" });
+    await resumedDb.execute(`CREATE TABLE ads_sb_ads_scan (
+      profile_id TEXT NOT NULL,
+      ad_id TEXT NOT NULL,
+      campaign_id TEXT NOT NULL,
+      ad_group_id TEXT NOT NULL,
+      state TEXT NOT NULL,
+      asins TEXT NOT NULL,
+      ad_format TEXT NOT NULL DEFAULT '',
+      created_ms INTEGER,
+      updated_ms INTEGER,
+      PRIMARY KEY (profile_id, ad_id)
+    )`);
+    await resumedDb.execute(`CREATE TABLE ads_product_map_status (
+      profile_id TEXT NOT NULL,
+      ad_product TEXT NOT NULL,
+      ready_at TEXT,
+      ready_through TEXT,
+      error TEXT,
+      next_token TEXT,
+      scan_started_at TEXT,
+      lease_owner TEXT,
+      lease_until INTEGER,
+      PRIMARY KEY (profile_id, ad_product)
+    )`);
+    await resumedDb.execute({
+      sql: `INSERT INTO ads_product_map_status (profile_id, ad_product, next_token, scan_started_at)
+            VALUES (?, 'SB_SEARCH', 'page-3', '2026-11-22T16:00:00.000Z')`,
+      args: [profileId],
+    });
+    await migrate(resumedDb);
+    const preserved = await resumedDb.execute({
+      sql: "SELECT next_token, scan_started_at FROM ads_product_map_status WHERE profile_id = ? AND ad_product = 'SB_SEARCH'",
+      args: [profileId],
+    });
+    expect(preserved.rows).toEqual([{ next_token: "page-3", scan_started_at: "2026-11-22T16:00:00.000Z" }]);
   });
 });

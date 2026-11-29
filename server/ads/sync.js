@@ -113,7 +113,12 @@ export async function backfillSbAdFormats(db, ads, profileId, groups, { now = Da
   }
   const ids = [...byId.keys()];
   const errors = [];
-  for (let i = 0; i < ids.length && !signal.aborted; i += 10) {
+  let processed = 0;
+  for (let i = 0; i < ids.length; i += 10) {
+    if (signal.aborted) {
+      errors.push("SB ad formats: Timed out");
+      break;
+    }
     const batch = ids.slice(i, i + 10);
     const seen = new Set();
     const collected = new Map(batch.map(id => [id, []]));
@@ -141,14 +146,18 @@ export async function backfillSbAdFormats(db, ads, profileId, groups, { now = Da
       await db.batch(batch.map(id => {
         const g = byId.get(id);
         return {
-          sql: "INSERT OR REPLACE INTO ads_sb_ad_formats (profile_id, campaign_id, ad_group_id, ad_format, synced_at) VALUES (?, ?, ?, ?, ?)",
+          sql: "INSERT OR IGNORE INTO ads_sb_ad_formats (profile_id, campaign_id, ad_group_id, ad_format, synced_at) VALUES (?, ?, ?, ?, ?)",
           args: [profileId, g.campaignId, g.adGroupId, groupSbAdFormat(collected.get(id)), stamp],
         };
       }), "write");
+      processed += batch.length;
     } catch (err) {
       errors.push(`SB ad formats: ${err.message}`);
       break;
     }
+  }
+  if (signal.aborted && !errors.length && processed < ids.length) {
+    errors.push("SB ad formats: Timed out");
   }
   return errors;
 }
@@ -258,10 +267,14 @@ export async function refreshSbProducts(db, ads, profileId, { timeZone = "Americ
     }
     const stmts = [], stamp = new Date(now()).toISOString();
     for (const [key, g] of groups) {
-      stmts.push({
-        sql: `INSERT OR REPLACE INTO ads_sb_ad_formats (profile_id, campaign_id, ad_group_id, ad_format, synced_at) SELECT ?, ?, ?, ?, ? WHERE ${owns}`,
-        args: [profileId, g.campaignId, g.adGroupId, groupSbAdFormat(g.ads), stamp, profileId, owner],
-      });
+      const hasKnownFormat = g.ads.some(ad => sbAdFormat(ad) === "video")
+        || g.ads.every(ad => ad.ad_format === "video" || ad.ad_format === "other");
+      if (hasKnownFormat) {
+        stmts.push({
+          sql: `INSERT OR REPLACE INTO ads_sb_ad_formats (profile_id, campaign_id, ad_group_id, ad_format, synced_at) SELECT ?, ?, ?, ?, ? WHERE ${owns}`,
+          args: [profileId, g.campaignId, g.adGroupId, groupSbAdFormat(g.ads), stamp, profileId, owner],
+        });
+      }
       if (g.unknown || !g.asins.size) continue;
       const asins = [...g.asins].sort().join(","), prev = latest.get(key);
       if (prev && prev.asins === asins && g.changed < Date.parse(prev.observed_at)) {

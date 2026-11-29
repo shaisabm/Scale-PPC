@@ -278,6 +278,7 @@ export async function migrate(db) {
       }
       if (!(await columns("ads_sb_ads_scan")).includes("ad_format")) {
         await tx.execute("ALTER TABLE ads_sb_ads_scan ADD COLUMN ad_format TEXT NOT NULL DEFAULT ''");
+        await tx.execute("UPDATE ads_product_map_status SET next_token = NULL, scan_started_at = NULL WHERE ad_product = 'SB_SEARCH' AND scan_started_at IS NOT NULL");
       }
       await tx.commit();
     } finally {

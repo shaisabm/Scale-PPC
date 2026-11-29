@@ -224,12 +224,66 @@ it("filters sample ad groups when opening /Ads/Performance/AdGroups/Index with c
   await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="perf"] tbody tr[data-k]')).toHaveLength(2));
   const banner = document.querySelector("[data-campaign-filter]");
   expect(banner.hidden).toBe(false);
-  expect(banner.textContent).toContain("Campaign: SB | Home fitness");
-  const text = document.querySelector('[data-grid="perf"] tbody').textContent;
-  expect(text).toContain("SB | Home fitness");
-  expect(text).not.toContain("SP | Training ropes");
+  expect(banner.textContent).toContain("Campaign: SL | Rope Bundle | Black | US | SPA | All Match");
+  const rows = [...document.querySelectorAll('[data-grid="perf"] tbody tr[data-k]')];
+  expect(rows.every(row => row.textContent.includes("SL | Rope Bundle | Black | US | SPA | All Match"))).toBe(true);
+  expect(rows.every(row => row.textContent.includes("Products"))).toBe(true);
+  expect(document.querySelector('[data-grid="perf"] tbody').textContent).not.toContain("SB | Jump Rope | Video");
   document.querySelector("[data-campaign-clear]").click();
   expect(banner.hidden).toBe(true);
   expect(new URLSearchParams(location.search).has("campaignId")).toBe(false);
-  await vi.waitFor(() => expect(document.querySelector('[data-grid="perf"] tbody').textContent).toContain("SP | Training ropes"));
+  await vi.waitFor(() => expect(document.querySelector('[data-grid="perf"] tbody').textContent).toContain("SB | Jump Rope | Video"));
+});
+
+it("refuses new campaign card saves as soon as deletion starts waiting on an in-flight save", async () => {
+  const { stubFetch } = await import("./load-app.js");
+  let resolvePut;
+  const firstPut = new Promise(resolve => { resolvePut = resolve; });
+  const methods = [];
+  const empty = { rows: [], total: 0, page: 0, pageSize: 7, coverage: {}, totals: {} };
+  const campaignPage = {
+    ...empty,
+    rows: [{ adProduct: "SP", campaignId: "1", campaign: "Campaign 1", state: "enabled", targeting: "auto", budget: 20, impressions: 100, clicks: 10, orders: 1, units: 1, sales: 10, spend: 200, acos: 2000 }],
+    total: 8,
+    settings: { name: "Campaigns with High ACOS", description: "Tip", showTracked: true, hideManual: false, hideAuto: false, hidePaused: false, hideEnabled: false, sort: "acos", dir: "desc", filters: { acos: { min: 80 }, spend: { min: 150 } }, track: ["units", "acos", "spend", "budget"], order: ["p", "campaign", "budget", "units", "spend", "acos"], pageSize: 7 },
+  };
+  const fetch = stubFetch({
+    "GET /api/ads/zero-sales": empty, "GET /api/ads/high-acos": empty, "GET /api/ads/performing": empty,
+    "GET /api/ads/keywords": empty, "GET /api/ads/search-terms": empty,
+  });
+  const baseFetch = fetch.getMockImplementation();
+  fetch.mockImplementation((url, init = {}) => {
+    const parsed = new URL(url, location.origin);
+    if (parsed.pathname === "/api/ads/search-terms" && parsed.searchParams.get("view") === "campaign-insight") {
+      return Promise.resolve(Response.json(campaignPage));
+    }
+    if (parsed.pathname === "/api/ads/search-terms" && parsed.searchParams.get("view") === "filters") {
+      methods.push(init.method || "GET");
+      if (init.method === "PUT") return firstPut.then(() => Response.json({ settings: campaignPage.settings }));
+      if (init.method === "DELETE") return Promise.resolve(Response.json({ deleted: true }));
+    }
+    return baseFetch(url, init);
+  });
+
+  openApp("/Ads", { env: "production", realData: true });
+  const card = () => document.querySelector("[data-campaign-card]");
+  await vi.waitFor(() => expect(card()?.querySelector("table.grid")).toBeTruthy());
+
+  // Queue an in-flight PUT via page size change.
+  const size = card().querySelector("[data-zero-size]");
+  size.value = "10";
+  size.dispatchEvent(new Event("change", { bubbles: true }));
+  await vi.waitFor(() => expect(methods).toEqual(["PUT"]));
+
+  // Start deleting while the first PUT is still pending.
+  card().querySelector("[data-edit]").click();
+  document.querySelector(".modal-wrap [data-filter-delete]").click();
+  document.querySelector(".modal-wrap [data-ok]").click();
+
+  // Another change before the first PUT finishes must not queue a second PUT.
+  size.value = "20";
+  size.dispatchEvent(new Event("change", { bubbles: true }));
+  resolvePut();
+  await vi.waitFor(() => expect(card()).toBeNull());
+  expect(methods).toEqual(["PUT", "DELETE"]);
 });

@@ -258,12 +258,13 @@
   ];
   const campaignHidden = s => r => (s.hideManual && r.targeting === "manual") || (s.hideAuto && r.targeting === "auto")
     || (s.hidePaused && r.state === "paused") || (s.hideEnabled && r.state === "enabled");
+  const sampleCampaignAdProduct = i => (i === 3 ? "SB" : "SP");
   const sampleCampaigns = (settings = campaignDefaults(), page = 0, asins = []) => {
     const [first, second] = sampleProductCatalog();
     const rows = CAMPAIGNS.map(([campaign, budget, units, spend, sales, targeting, state], i) => {
       const products = i === 0 ? [first, second] : [i % 2 ? second : first];
       return { ...acosRow([campaign, 10000, 250, spend, sales, units], i), campaignId: String(i + 1), sampleSeed: i + 1,
-        campaign, budget, targeting, state, products, adProduct: i === 3 ? "SB" : "SP",
+        campaign, budget, targeting, state, products, adProduct: sampleCampaignAdProduct(i),
         details: { startDate: i % 2 === 0 ? "2026-09-25" : "2026-10-08",
           biddingStrategy: i === 3 ? null : "LEGACY_FOR_SALES", portfolio: "Sample campaigns" } };
     });
@@ -280,23 +281,28 @@
       SP.toast("Could not save the filter in this browser, so it won't be remembered after a reload.");
     }
   };
-  /** @type {[string, string, string, number, number, number, number][]} */
+  /** @type {[string, string, number, number, number, number][]} */
   const adGroupSamples = [
-    ["SP | Training ropes", "Broad", "keyword", 104, 130.52, 34.99, 1],
-    ["SB | Home fitness", "Video", "keyword", 88, 105.37, 39.99, 1],
-    ["SP | Ropes by size", "Close match", "auto", 123, 149.62, 69.98, 2],
-    ["SD | Jump rope", "Similar products", "target", 81, 91.08, 47.98, 2],
-    ["SP | Workout equipment", "Phrase", "keyword", 74, 60.12, 39.99, 1],
-    ["SB | Jump rope collection", "Home workouts", "keyword", 65, 75.82, 59.98, 2],
-    ["SP | Weighted ropes", "Loose match", "auto", 46, 51.44, 59.99, 2],
-    ["SP | Rope accessories", "Exact", "keyword", 34, 27.14, 19.99, 1],
+    ["Broad", "keyword", 104, 130.52, 34.99, 1],
+    ["Video", "keyword", 88, 105.37, 39.99, 1],
+    ["Close match", "auto", 123, 149.62, 69.98, 2],
+    ["Similar products", "target", 81, 91.08, 47.98, 2],
+    ["Phrase", "keyword", 74, 60.12, 39.99, 1],
+    ["Home workouts", "keyword", 65, 75.82, 59.98, 2],
+    ["Loose match", "auto", 46, 51.44, 59.99, 2],
+    ["Exact", "keyword", 34, 27.14, 19.99, 1],
   ];
-  const AD_GROUPS = adGroupSamples.map(([campaign, adGroup, kind, clicks, spend, sales, units], i) => ({
-    campaignId: String((i % CAMPAIGNS.length) + 1), campaign, adGroup, kind, clicks, spend, sales, units, orders: units, impressions: clicks * 50,
-    ctr: 2, cpc: spend / clicks, conversion: units / clicks * 100, acos: spend / sales * 100, roas: sales / spend,
-    p: P[i % 2], sampleSeed: i + 1, state: i % 3 === 0 ? "paused" : "enabled", defaultBid: i % 2 === 0 ? 0.75 : null,
-    sponsored: { SP: "Products", SB: "Brands", SD: "Display" }[campaign.slice(0, 2)],
-  }));
+  const AD_GROUPS = adGroupSamples.map(([adGroup, kind, clicks, spend, sales, units], i) => {
+    const campaignIndex = i % CAMPAIGNS.length;
+    const adProduct = sampleCampaignAdProduct(campaignIndex);
+    return {
+      campaignId: String(campaignIndex + 1), campaign: CAMPAIGNS[campaignIndex][0], adProduct,
+      adGroup, kind, clicks, spend, sales, units, orders: units, impressions: clicks * 50,
+      ctr: 2, cpc: spend / clicks, conversion: units / clicks * 100, acos: spend / sales * 100, roas: sales / spend,
+      p: P[i % 2], sampleSeed: i + 1, state: i % 3 === 0 ? "paused" : "enabled", defaultBid: i % 2 === 0 ? 0.75 : null,
+      sponsored: { SP: "Products", SB: "Brands", SD: "Display" }[adProduct],
+    };
+  });
   const sampleAdGroups = (settings = adGroupDefaults(), page = 0, asins = [], campaignId = "") => {
     const data = sampleInsight(AD_GROUPS, settings, page, r => keywordHidden(settings)(r) || (campaignId && r.campaignId !== campaignId), asins);
     const campaign = campaignId ? AD_GROUPS.find(r => r.campaignId === campaignId)?.campaign || "" : undefined;
@@ -719,6 +725,7 @@
       // Settings can change the columns, so the whole card is redrawn.
       const update = (c, next) => {
         if (next.deleted) { c.el.remove(); delete cards[c.key]; return; }
+        if (c.deleted) return;
         c.current = next;
         if (next.settings) c.settings = next.settings;
         $("a.see", c.el).href = insightLink(c.key, range, appliedAsins());
@@ -822,11 +829,11 @@
                 const button = $("[data-ok]", m);
                 button.disabled = true;
                 const remove = async () => {
-                  await c.saving;
-                  // A save queued while the delete is in flight would put the filter back, so the
-                  // card refuses settings saves until the account confirms the delete.
+                  // Refuse new saves before waiting so a change made while an earlier save is
+                  // finishing cannot queue another PUT after `c.saving` settles.
                   c.deleted = true;
                   try {
+                    await c.saving;
                     if (SP.usesRealData()) await SP.api.delete(campaignFilterUrl);
                     else saveSampleCampaignFilter(null);
                   } catch (err) { c.deleted = false; throw err; }

@@ -76,12 +76,30 @@ async function storePage(db, profileId, product, page, stamp, portfolios) {
   }), "write");
 }
 
+async function readSdCursor(db, profileId) {
+  const { rows } = await db.execute({
+    sql: "SELECT start_index FROM ads_campaign_metadata_cursor WHERE profile_id = ? AND ad_product = 'SD'",
+    args: [profileId],
+  });
+  return Number(rows[0]?.start_index) || 0;
+}
+
+async function saveSdCursor(db, profileId, startIndex, stamp) {
+  await db.execute({
+    sql: `INSERT INTO ads_campaign_metadata_cursor (profile_id, ad_product, start_index, updated_at) VALUES (?, 'SD', ?, ?)
+          ON CONFLICT (profile_id, ad_product) DO UPDATE SET start_index = excluded.start_index, updated_at = excluded.updated_at`,
+    args: [profileId, startIndex, stamp],
+  });
+}
+
 async function refreshCampaigns(db, ads, profileId, product, signal, stamp, ids, portfolios) {
   const { path, media } = sources[product];
   // The Sponsored Display list has no campaign ID filter, so its pages are narrowed here.
   const wanted = product === "SD" && ids ? new Set(ids.map(String)) : null;
   const seen = new Set();
-  let nextToken, startIndex = 0;
+  let nextToken, startIndex = product === "SD" ? await readSdCursor(db, profileId) : 0;
+  const startedFrom = startIndex;
+  let wrapped = false;
   do {
     const opts = { profileId, signal, accept: media };
     const result = product !== "SD"
@@ -94,6 +112,7 @@ async function refreshCampaigns(db, ads, profileId, product, signal, stamp, ids,
     if (!Array.isArray(fetched)) throw new Error("Invalid list response");
     startIndex += fetched.length;
     nextToken = product !== "SD" ? result.data.nextToken : fetched.length === PAGE ? String(startIndex) : undefined;
+    if (product === "SD" && wrapped && startIndex >= startedFrom) nextToken = undefined;
     const pageIds = JSON.stringify(fetched.map(row => row.campaignId));
     if (nextToken && seen.has(pageIds)) throw new Error("Repeated campaign page");
     seen.add(pageIds);
@@ -101,6 +120,16 @@ async function refreshCampaigns(db, ads, profileId, product, signal, stamp, ids,
     const page = wanted ? fetched.filter(row => wanted.has(String(row.campaignId))) : fetched;
     if (wanted) page.forEach(row => wanted.delete(String(row.campaignId)));
     await storePage(db, profileId, product, page, stamp, portfolios);
+    if (product === "SD") {
+      if (!nextToken && !wrapped && startedFrom > 0 && wanted?.size) {
+        wrapped = true;
+        startIndex = 0;
+        nextToken = "0";
+        await saveSdCursor(db, profileId, 0, stamp);
+      } else {
+        await saveSdCursor(db, profileId, nextToken ? startIndex : 0, stamp);
+      }
+    }
     // The Display list is unfiltered, so stop reading pages once every reported campaign is found.
     if (wanted && !wanted.size) return;
   } while (nextToken);
@@ -109,6 +138,7 @@ async function refreshCampaigns(db, ads, profileId, product, signal, stamp, ids,
 async function refreshReportedCampaigns(db, ads, profileId, product, signal, stamp, { missingOnly = false, range, portfolios } = {}) {
   // Only campaigns with stored performance can appear in the report. Fetch missing or oldest
   // metadata first so repeated short syncs can make progress through a large account.
+  const version = `"v":${DETAILS_VERSION}`;
   const { rows } = await db.execute({
     sql: `SELECT d.campaign_id FROM ads_daily d
           LEFT JOIN ads_campaigns c ON c.profile_id = d.profile_id AND c.ad_product = d.ad_product AND c.campaign_id = d.campaign_id
@@ -116,8 +146,9 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
             ${range ? "AND d.date BETWEEN ? AND ?" : ""}
             AND (? = 0 OR c.campaign_id IS NULL OR c.details IS NULL OR c.state = '' OR instr(c.details, ?) = 0)
           GROUP BY d.campaign_id
-          ORDER BY c.synced_at ASC, SUM(d.cost) DESC, d.campaign_id`,
-    args: [profileId, product, ...(range ? [range.from, range.to] : []), missingOnly ? 1 : 0, `"v":${DETAILS_VERSION}`],
+          ORDER BY (c.campaign_id IS NULL OR c.details IS NULL OR c.state = '' OR instr(c.details, ?) = 0) DESC,
+            c.synced_at ASC, SUM(d.cost) DESC, d.campaign_id`,
+    args: [profileId, product, ...(range ? [range.from, range.to] : []), missingOnly ? 1 : 0, version, version],
   });
   const ids = rows.map(row => row.campaign_id);
   // SB v4 allows 100 results per page but only 10 IDs per campaignIdFilter. The Display list

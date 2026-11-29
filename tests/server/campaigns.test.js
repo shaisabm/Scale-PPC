@@ -233,3 +233,50 @@ it("stores an untouched audience and bid adjustment as unset so the console word
       audienceSegment: null, audienceBidAdjustment: null });
   } finally { db.close(); }
 });
+
+it("resumes Sponsored Display pagination from the stored cursor and prioritizes missing Sponsored Brands campaigns", async () => {
+  const db = await migrate(createClient({ url: ":memory:" }));
+  try {
+    await storeWindow(db, { profileId, product: "SD", start: date, end: date, syncedAt: date, rows: [
+      row("sd-150", "B0PRODUCTA", 20, 10),
+    ] });
+    await storeWindow(db, { profileId, product: "SB", start: date, end: date, syncedAt: date, rows: [
+      row("sb-synced", "", 200, 100), row("sb-missing", "", 50, 25),
+    ] });
+    await db.execute({
+      sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-synced', 'Synced', 'enabled', 'manual', 10, ?, ?)",
+      args: [profileId, "2026-11-19T00:00:00Z", JSON.stringify({ v: 2 })],
+    });
+
+    const sdPage0 = Array.from({ length: 100 }, (_, index) => ({ campaignId: `sd-${index}`, name: `SD ${index}`, state: "enabled" }));
+    const sdPage1 = [{ campaignId: "sd-150", name: "SD 150", state: "enabled" }];
+    let failSdPage1 = true;
+    const requestedStarts = [];
+    const sbBatches = [];
+    const ads = { request: vi.fn(async (_method, path, { body } = {}) => {
+      if (path === "/portfolios/list") return { status: 200, data: { portfolios: [] } };
+      if (path.startsWith("/sd/campaigns")) {
+        const start = Number(new URL(path, "https://ads.test").searchParams.get("startIndex"));
+        requestedStarts.push(start);
+        if (start === 0) return { status: 200, data: sdPage0 };
+        if (failSdPage1) return { status: 504 };
+        return { status: 200, data: sdPage1 };
+      }
+      sbBatches.push(body.campaignIdFilter.include);
+      return { status: 200, data: { campaigns: body.campaignIdFilter.include.map(campaignId => ({ campaignId, state: "ENABLED", budget: 10 })) } };
+    }) };
+
+    const firstErrors = await refreshCampaignMetadata(db, ads, profileId, ["SD", "SB"], "2026-11-20T00:00:00Z");
+    expect(firstErrors).toEqual(["SD campaigns: HTTP 504"]);
+    expect(requestedStarts).toEqual([0, 100]);
+    expect(sbBatches).toEqual([["sb-missing", "sb-synced"]]);
+
+    failSdPage1 = false;
+    requestedStarts.length = 0;
+    const secondErrors = await refreshCampaignMetadata(db, ads, profileId, ["SD"], "2026-11-21T00:00:00Z");
+    expect(secondErrors).toEqual([]);
+    expect(requestedStarts).toEqual([100]);
+    const sdRow = (await db.execute("SELECT name FROM ads_campaigns WHERE ad_product = 'SD' AND campaign_id = 'sd-150'")).rows[0];
+    expect(sdRow?.name).toBe("SD 150");
+  } finally { db.close(); }
+});

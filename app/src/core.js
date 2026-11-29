@@ -434,12 +434,22 @@
   // `pageSize` rows with the insight cards' pager (rows per page, the range shown, Previous and Next).
   const grids = (SP._grids = {});
   let gid = 0;
+  const gridColWidth = (g, key) => {
+    const colCfg = visCols(g).find(c => c.key === key);
+    return g.colWidths.get(key) ?? (key === "_check" ? 36 : key === "_details" ? 96 : colCfg?.w || 120);
+  };
+  const gridColKeys = g => [...(g.check ? ["_check"] : []), ...(g.details ? ["_details"] : []), ...visCols(g).map(c => c.key)];
+  const gridColGroup = g => (g.colWidths?.size ? `<colgroup>${gridColKeys(g).map(k => `<col data-gcol-w="${SP.esc(k)}" style="width:${gridColWidth(g, k)}px">`).join("")}</colgroup>` : "");
+  const gridTableWidth = g => (g.colWidths?.size ? `${gridColKeys(g).reduce((sum, k) => sum + gridColWidth(g, k), 0)}px` : "");
+  const gridTableMarkup = g => `${gridColGroup(g)}${gridHead(g)}<tbody>${gridBody(g)}</tbody>`;
   SP.grid = cfg => {
     const id = cfg.id || `g${++gid}`;
-    grids[id] = { ...cfg, id, q: "", sortKey: cfg.sortKey || null, dir: cfg.dir || -1, hidden: new Set(), page: 0, checked: new Set(), open: new Set() };
+    grids[id] = { ...cfg, id, q: "", sortKey: cfg.sortKey || null, dir: cfg.dir || -1, hidden: new Set(), colWidths: cfg.colWidths || new Map(), page: 0, checked: new Set(), open: new Set() };
+    const g = grids[id];
     const search = cfg.instantSearch === false ? "" : `<label class="instant">${SP.svg(I.search)}<input placeholder="Instant search" data-gsearch="${id}" aria-label="Instant search"></label>`;
     const tools = cfg.search === false ? "" : `<div class="grid-tools">${cfg.toolsBefore || ""}${search}${cfg.columns ? `<div class="anchor"><button class="plain-btn" data-gcols="${id}">${SP.svg(I.columns)}Columns</button></div>` : ""}${cfg.tools || ""}</div>`;
-    return `${tools}<div class="grid-wrap ${cfg.cls || ""}"><table class="grid" data-grid="${id}">${gridHead(grids[id])}<tbody>${gridBody(grids[id])}</tbody></table></div><div class="grid-foot" data-gfoot="${id}">${gridFoot(grids[id])}</div>`;
+    const width = gridTableWidth(g);
+    return `${tools}<div class="grid-wrap ${cfg.cls || ""}"><table class="grid${g.colWidths.size ? " is-resized" : ""}" data-grid="${id}"${width ? ` style="width:${width}"` : ""}>${gridTableMarkup(g)}</table></div><div class="grid-foot" data-gfoot="${id}">${gridFoot(g)}</div>`;
   };
   const visCols = g => g.cols.filter(c => !g.hidden.has(c.key));
   const columnFilterValue = (column, row) => String(column.filterText ? column.filterText(row[column.key], row) : row[column.key] ?? "Unavailable");
@@ -460,7 +470,9 @@
       const filter = g.columnFilters && c.filterable !== false ? `<button type="button" class="grid-column-filter${g.columnFilters.has(c.key) ? " active" : ""}" data-gfilter="${SP.esc(c.key)}" aria-expanded="false" aria-label="Filter ${SP.esc(c.label)}${g.columnFilters.has(c.key) ? " (active)" : ""}">${SP.svg(I.funnel, "fun")}</button>`
         : c.filter && !c.muted ? SP.svg(I.funnel, "fun") : "";
       const tools = c.muted && !filter ? "" : `<span class="th-tools">${c.sort === false || c.muted ? "" : `<span class="arr ${sorted ? "on" : ""}">${sorted && g.dir > 0 ? "↑" : "↓"}</span>`}${filter}</span>`;
-      return `<th class="${c.align || "l"} ${c.muted ? "muted" : ""} ${sorted ? "sorted" : ""}" ${c.sort === false || c.muted ? "" : `data-gsort="${c.key}"`}${g.reorder ? ` draggable="true" data-gcol="${c.key}"` : ""} style="${c.w ? `min-width:${c.w}px` : ""}">${c.label}${tools}</th>`;
+      const plainLabel = c.label.replace(/<[^>]+>/g, " ").trim() || c.key;
+      const resizer = g.resize === false ? "" : `<span class="col-resizer" data-gresize="${SP.esc(c.key)}" role="separator" aria-orientation="vertical" aria-label="Resize ${SP.esc(plainLabel)} column"></span>`;
+      return `<th class="${c.align || "l"} ${c.muted ? "muted" : ""} ${sorted ? "sorted" : ""}" ${c.sort === false || c.muted ? "" : `data-gsort="${c.key}"`}${g.reorder ? ` draggable="true" data-gcol="${c.key}"` : ""} style="${!g.colWidths?.size && c.w ? `min-width:${c.w}px` : ""}">${c.label}${tools}${resizer}</th>`;
     };
     return `<thead>${top}<tr>${g.check ? `<th class="c"><input type="checkbox" data-gall aria-label="Select all"></th>` : ""}${g.details ? `<th class="l muted">Details</th>` : ""}${cols.map(th).join("")}</tr></thead>`;
   }
@@ -609,7 +621,9 @@
     const filter = SP.$(".grid-filter-pop");
     if (filter && t.contains(filterButtons.get(filter))) SP.closePops();
     g.page = Math.max(0, Math.min(g.page, Math.ceil(gridRows(g).length / (g.pageSize || 1e9)) - 1));
-    t.innerHTML = `${gridHead(g)}<tbody>${gridBody(g)}</tbody>`;
+    t.classList.toggle("is-resized", Boolean(g.colWidths?.size));
+    t.style.width = gridTableWidth(g);
+    t.innerHTML = gridTableMarkup(g);
     SP.$(`[data-gfoot="${id}"]`).innerHTML = gridFoot(g);
   };
   SP.gridChecked = id => [...grids[id].checked];
@@ -694,6 +708,7 @@
     SP.paintHeat(root);
     root.addEventListener("click", e => {
       const t = e.target;
+      if (t.closest?.("[data-gresize]")) return;
       const x = t.closest(".note-x"); if (x && x.closest(".note")) { x.closest(".note").remove(); return; }
       const tab = t.closest("[data-tabs] > button");
       if (tab) {
@@ -766,6 +781,53 @@
       const ext = t.closest("a[href='#']");
       if (ext) e.preventDefault();
     });
+    // Dragging a header's right edge resizes that column while holding the others' widths steady.
+    let resizing = false;
+    root.addEventListener("mousedown", e => {
+      const handle = e.target.closest?.("[data-gresize]");
+      if (!handle || e.button !== 0) return;
+      const th = handle.closest("th"), table = th?.closest("[data-grid]"), g = table && grids[table.dataset.grid];
+      if (!th || !table || !g) return;
+      e.preventDefault();
+      e.stopPropagation();
+      resizing = true;
+      g.colWidths ||= new Map();
+      const colKeys = gridColKeys(g), headerCells = [...th.parentElement.children];
+      headerCells.forEach((cellEl, idx) => {
+        const k = colKeys[idx];
+        if (k && !g.colWidths.has(k)) {
+          g.colWidths.set(k, Math.max(48, Math.round(cellEl.getBoundingClientRect().width || cellEl.offsetWidth || gridColWidth(g, k))));
+        }
+      });
+      const key = handle.dataset.gresize, startX = e.clientX, startWidth = g.colWidths.get(key) || 120;
+      table.classList.add("is-resized");
+      if (!SP.$("colgroup", table)) table.insertAdjacentHTML("afterbegin", gridColGroup(g));
+      table.style.width = gridTableWidth(g);
+      th.classList.add("resizing");
+      let moved = false;
+      const onMove = ev => {
+        const delta = ev.clientX - startX;
+        if (Math.abs(delta) > 2) moved = true;
+        const next = Math.max(48, Math.round(startWidth + delta));
+        g.colWidths.set(key, next);
+        const colEl = SP.$$("colgroup col", table).find(col => col.dataset.gcolW === key);
+        if (colEl) colEl.style.width = `${next}px`;
+        table.style.width = gridTableWidth(g);
+      };
+      const onUp = ev => {
+        document.removeEventListener("mousemove", onMove);
+        document.removeEventListener("mouseup", onUp);
+        th.classList.remove("resizing");
+        resizing = false;
+        if (moved && ev.target?.closest?.("th") === th) {
+          const swallow = clickEvent => clickEvent.stopPropagation();
+          th.addEventListener("click", swallow, { capture: true, once: true });
+          setTimeout(() => th.removeEventListener("click", swallow, { capture: true }), 0);
+        }
+      };
+      document.addEventListener("mousemove", onMove);
+      document.addEventListener("mouseup", onUp);
+    });
     // Dragging a header of a `reorder` grid onto another moves its column there: before the target
     // when dragged left, after it when dragged right.
     let dragged = null;
@@ -775,6 +837,7 @@
     };
     const clearMarks = () => SP.$$(".gcol-before, .gcol-after", root).forEach(th => th.classList.remove("gcol-before", "gcol-after"));
     root.addEventListener("dragstart", e => {
+      if (resizing || e.target.closest?.("[data-gresize]")) { e.preventDefault(); return; }
       const th = e.target.closest?.("th[data-gcol]");
       if (!th) return;
       dragged = th;

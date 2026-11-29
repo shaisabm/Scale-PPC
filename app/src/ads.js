@@ -1272,8 +1272,8 @@
       paintAdGroupFilter();
       const grid = SP._grids.perf, viewButton = $("[data-view]", root);
       const detailPrefs = Object.fromEntries(Object.keys(detailedPerformance).map(key =>
-        [key, { hidden: new Set(), pageSize: 7, columnFilters: new Map() }]));
-      const otherGridPrefs = { hidden: new Set(), pageSize: 50, columnFilters: null };
+        [key, { hidden: new Set(), pageSize: 7, columnFilters: new Map(), colWidths: new Map() }]));
+      const otherGridPrefs = { hidden: new Set(), pageSize: 50, columnFilters: null, colWidths: new Map() };
       const gridPrefs = index => detailPrefs[index] || otherGridPrefs;
       const setGridMode = index => {
         Object.assign(grid, gridPrefs(index), { rowsPager: !!detailPrefs[index] });

@@ -102,6 +102,15 @@ it("loads live match types, supports searchable column filters, sorting, column 
   expect(headers()).not.toContain("ROAS");
   roasOption.click();
   expect(headers()).toContain("ROAS");
+
+  // Column resizing adjusts the column width and keeps it across refreshes.
+  const handle = document.querySelector('[data-gresize="matchType"]');
+  handle.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, clientX: 100 }));
+  document.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 180 }));
+  document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: 180 }));
+  expect(document.querySelector('[data-grid="perf"] col[data-gcol-w="matchType"]').style.width).toBe("200px");
+  document.querySelector('[data-gsort="spend"]').click();
+  expect(document.querySelector('[data-grid="perf"] col[data-gcol-w="matchType"]').style.width).toBe("200px");
 });
 
 it("keeps URL and routes in sync for /Ads/Performance/MatchTypes/Index and tab switches", async () => {

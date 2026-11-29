@@ -157,6 +157,8 @@ small.sub { display: block; font-size: .75rem; color: var(--muted); }
 .pcell { display: flex; gap: 10px; align-items: center; }
 .pcell small { font-size: .8125rem; color: var(--muted); display: block; }
 .pcell .ext { color: var(--body); }
+.grid td a.campaign-link { color: inherit; }
+.grid td a.campaign-link:hover { color: var(--link); text-decoration: underline; }
 .rowacts { display: inline-flex; gap: 6px; align-items: center; }
 .rowacts svg { width: 20px; height: 20px; }
 .ic-btn { border: 0; background: none; cursor: pointer; padding: 2px; display: inline-grid; }

@@ -157,3 +157,50 @@ it("opens PPC trends for the clicked live campaign and reapplies period controls
   expect(modal.isConnected).toBe(false);
   expect(document.activeElement).toBe(action());
 });
+
+it("links each campaign name to AdGroups filtered by that campaign and date range", async () => {
+  const { stubFetch, stubNavigation } = await import("./load-app.js");
+  stubNavigation();
+  const fetch = stubFetch({
+    "GET /api/ads/search-terms": {
+      from: "2026-11-22", to: "2026-11-28",
+      rows: [
+        { adProduct: "SP", campaignId: "142", campaign: "SP | Training Rope | Exact", state: "enabled", targeting: "manual", spend: 40 },
+      ],
+      totals: {}, filterId: "", settings: { sort: "spend", dir: "desc", filters: {}, track: [], order: [] },
+    },
+    "GET /api/ads/keywords": {
+      from: "2026-11-22", to: "2026-11-28",
+      rows: [
+        { campaignId: "142", campaign: "SP | Training Rope | Exact", adGroupId: "99", adGroup: "Exact", sponsored: "Products", state: "enabled", spend: 40 },
+      ],
+      totals: { spend: 40 }, filterId: "", settings: { sort: "clicks", dir: "desc", filters: {}, track: [], order: [] },
+    },
+  });
+  openApp("/Ads/Performance/Campaigns?from=2026-11-22&to=2026-11-28", { env: "production", realData: true });
+  const link = () => document.querySelector('[data-grid="perf"] tbody a.campaign-link');
+  await vi.waitFor(() => expect(link()).toBeTruthy());
+  expect(link().textContent).toBe("SP | Training Rope | Exact");
+  const target = new URL(link().href);
+  expect(target.pathname).toBe("/Ads/Performance/AdGroups/Index");
+  expect(Object.fromEntries(target.searchParams)).toEqual({ from: "2026-11-22", to: "2026-11-28", campaignId: "142" });
+
+  openApp(target.pathname + target.search, { env: "production", realData: true });
+  await vi.waitFor(() => expect(document.querySelector('[data-grid="perf"] tbody').textContent).toContain("Exact"));
+  const keywordsCall = fetch.mock.calls.find(([url]) => new URL(url, location.origin).pathname === "/api/ads/keywords");
+  expect(Object.fromEntries(new URL(keywordsCall[0], location.origin).searchParams)).toEqual({
+    view: "ad-group-performance", filterId: "", from: "2026-11-22", to: "2026-11-28", campaignId: "142",
+  });
+  // Changing tabs clears the single-campaign filter from the URL.
+  [...document.querySelectorAll("[data-tabs=perf] button")].find(button => button.textContent === "Campaigns").click();
+  expect(location.pathname).toBe("/Ads/Performance/Campaigns");
+  expect(new URLSearchParams(location.search).has("campaignId")).toBe(false);
+});
+
+it("filters sample ad groups when opening /Ads/Performance/AdGroups/Index with campaignId", async () => {
+  openApp("/Ads/Performance/AdGroups/Index?from=2026-11-22&to=2026-11-28&campaignId=2", { env: "preview", realData: false });
+  await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="perf"] tbody tr[data-k]')).toHaveLength(2));
+  const text = document.querySelector('[data-grid="perf"] tbody').textContent;
+  expect(text).toContain("SB | Home fitness");
+  expect(text).not.toContain("SP | Training ropes");
+});

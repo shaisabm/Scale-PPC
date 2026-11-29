@@ -292,12 +292,13 @@
     ["SP | Rope accessories", "Exact", "keyword", 34, 27.14, 19.99, 1],
   ];
   const AD_GROUPS = adGroupSamples.map(([campaign, adGroup, kind, clicks, spend, sales, units], i) => ({
-    campaign, adGroup, kind, clicks, spend, sales, units, orders: units, impressions: clicks * 50,
+    campaignId: String((i % CAMPAIGNS.length) + 1), campaign, adGroup, kind, clicks, spend, sales, units, orders: units, impressions: clicks * 50,
     ctr: 2, cpc: spend / clicks, conversion: units / clicks * 100, acos: spend / sales * 100, roas: sales / spend,
     p: P[i % 2], sampleSeed: i + 1, state: i % 3 === 0 ? "paused" : "enabled", defaultBid: i % 2 === 0 ? 0.75 : null,
     sponsored: { SP: "Products", SB: "Brands", SD: "Display" }[campaign.slice(0, 2)],
   }));
-  const sampleAdGroups = (settings = adGroupDefaults(), page = 0, asins = []) => sampleInsight(AD_GROUPS, settings, page, keywordHidden(settings), asins);
+  const sampleAdGroups = (settings = adGroupDefaults(), page = 0, asins = [], campaignId = "") =>
+    sampleInsight(AD_GROUPS, settings, page, r => keywordHidden(settings)(r) || (campaignId && r.campaignId !== campaignId), asins);
   const zeroRows = data => data.rows.map(r => ({ ...r, p: r.p || null, asin: r.asin || "", image: r.image || null, title: r.title || "", products: r.products || [], sp: r.sponsored }));
   // The product's own image (served by this site's /api), else the sample thumbnail or a placeholder.
   // A row naming several products (an ad group advertising them all) shows the first one's photo with
@@ -951,12 +952,13 @@
 
   const campaignTab = PERF_DIMS.indexOf("Campaigns");
   const adGroupTab = PERF_DIMS.indexOf("Ad groups"), keywordTab = PERF_DIMS.indexOf("Keywords");
-  const adGroupPerformance = (filterId, asins, range) => {
+  const adGroupPerformance = (filterId, asins, range, campaignId = "") => {
     if (!SP.usesRealData()) {
       const settings = sampleFilter("ad-groups", filterId, adGroupFilters, { ...AD_GROUP_DEFAULTS, filters: {} });
-      return Promise.resolve({ ...sampleAdGroups({ ...settings, pageSize: AD_GROUPS.length }, 0, asins), filterId });
+      return Promise.resolve({ ...sampleAdGroups({ ...settings, pageSize: AD_GROUPS.length }, 0, asins, campaignId), filterId });
     }
-    const query = new URLSearchParams({ view: "ad-group-performance", filterId, ...range, ...(asins.length ? { asin: asins.join("|") } : {}) });
+    const query = new URLSearchParams({ view: "ad-group-performance", filterId, ...range,
+      ...(asins.length ? { asin: asins.join("|") } : {}), ...(campaignId ? { campaignId } : {}) });
     return SP.api.get(`/api/ads/keywords?${query}`);
   };
   const adGroupStateName = value => ({ enabled: "Enabled", paused: "Paused", archived: "Archived" }[value] || "Unknown");
@@ -998,13 +1000,23 @@
   const endDate = value => value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? campaignDate(value) : "Add end date";
   const reportValue = value => SP.esc(value ?? "—");
   const audienceName = value => Array.isArray(value) ? value.join(", ") : value;
+  const campaignAdGroupsLink = row => {
+    const query = new URLSearchParams({
+      ...(row.rangeFrom ? { from: row.rangeFrom } : {}),
+      ...(row.rangeTo ? { to: row.rangeTo } : {}),
+      campaignId: row.campaignId,
+    });
+    return `/Ads/Performance/AdGroups/Index?${query}`;
+  };
   const campaignPerformanceCols = [
     { key: "actions", label: "Actions", muted: true, filterable: false, fmt: (_, row) =>
       `<button class="ad-group-trend-action" type="button" data-campaign-trend="${row.detailIndex}" aria-label="PPC trends for ${SP.esc(row.campaign)}" title="PPC trends">${svg(I.table)}</button>` },
     performanceProductCol,
     { key: "campaignType", label: "Type", fmt: reportValue },
     { key: "state", label: "Campaign status", fmt: adGroupState, filterText: adGroupStateName },
-    { key: "campaign", label: "Campaign", w: 240, fmt: textCell },
+    { key: "campaign", label: "Campaign", w: 240, fmt: (v, row) => row.campaignId
+      ? `<a class="campaign-link clamp2" href="${SP.esc(campaignAdGroupsLink(row))}">${SP.esc(v ?? "")}</a>`
+      : textCell(v) },
     { key: "budget", label: "Daily budget", align: "r", fmt: v => v == null ? "—" : money(v), filterText: v => v == null ? "Unavailable" : money(v) },
     { key: "startDate", label: "Start Date", fmt: campaignDate, filterText: campaignDate },
     { key: "endDate", label: "End Date", fmt: endDate, filterText: endDate },
@@ -1014,7 +1026,7 @@
       fmt: v => v == null || v === 0 ? "Set" : [v].flat().map(n => `${n > 0 ? "+" : ""}${SP.esc(n)}%`).join(", ") },
     { key: "portfolio", label: "Portfolio", fmt: reportValue },
   ];
-  const campaignPerformanceView = data => ({
+  const campaignPerformanceView = (data, range) => ({
     cols: [...campaignPerformanceCols, ...performanceMetrics()],
     rows: zeroRows(data).map((row, detailIndex) => {
       const details = row.details || {};
@@ -1026,7 +1038,9 @@
       const strategyName = value => value
         ? strategy[value] || String(value).toLowerCase().replace(/_/g, " ").replace(/^./, letter => letter.toUpperCase())
         : null;
-      return { ...row, ...details, detailIndex, campaignType: [adProduct, target].filter(Boolean).join(" "),
+      return { ...row, ...details, detailIndex,
+        rangeFrom: data.from || range?.from || "", rangeTo: data.to || range?.to || "",
+        campaignType: [adProduct, target].filter(Boolean).join(" "),
         biddingStrategy: strategyName(details.biddingStrategy),
         budget: details.budgetType?.toUpperCase().includes("LIFETIME") ? null : row.budget };
     }),
@@ -1057,7 +1071,8 @@
     const params = new URLSearchParams(location.search);
     const id = params.get("filterId") || "", range = SP.rangeFor("Last 30 Days");
     const detail = detailedPerformance[tab];
-    if (detail) return { asin: "", ...detailsQuery(detail.kind, detail.defaults) };
+    if (detail) return { asin: "", ...detailsQuery(detail.kind, detail.defaults),
+      ...(tab === adGroupTab && params.get("campaignId") ? { campaignId: params.get("campaignId") } : {}) };
     const known = sampleFilter("performance", id, performanceFilters, null);
     return { filterId: known ? id : "",
       asin: params.get("asin") || "", from: params.get("from") || SP.iso(range.from), to: params.get("to") || SP.iso(range.to) };
@@ -1080,7 +1095,7 @@
     },
     wire(root) {
       const initial = performanceQuery(tab);
-      let activeTab = tab, { filterId } = initial, latest = 0;
+      let activeTab = tab, { filterId, campaignId = "" } = initial, latest = 0;
       const product = wireReportProducts(root, initial);
       showRange($("[data-range]", root), initial.from, initial.to);
       root.addEventListener("rangechange", e => {
@@ -1123,13 +1138,13 @@
         paint({ cols: detail ? [...detail.cols, ...performanceMetrics()] : perfKeywordCols, rows: [], sortKey: null });
         try {
           const asked = filterId;
-          const data = detail ? await detail.load(asked, asins, product._catalogRange)
+          const data = detail ? await detail.load(asked, asins, product._catalogRange, activeTab === adGroupTab ? campaignId : "")
             : await loadPerformanceKeywords(asked, asins.join("|"), product._catalogRange);
           if (request !== latest || !root.isConnected) return;
           if (detail) {
             acceptFilter(asked, data.filterId, data.settings);
             if (filterId !== data.filterId) { filterId = data.filterId; writeQuery(); }
-            paint(detail.view(data));
+            paint(detail.view(data, product._catalogRange));
           } else paint(data);
           status.hidden = !data.metadataWarning;
           if (data.metadataWarning) status.textContent = data.metadataWarning;
@@ -1142,7 +1157,11 @@
         if (filterId) url.searchParams.set("filterId", filterId); else url.searchParams.delete("filterId");
         if (asin) url.searchParams.set("asin", asin); else url.searchParams.delete("asin");
         for (const [name, value] of Object.entries(product._catalogRange)) url.searchParams.set(name, value);
-        url.pathname = detailedPerformance[activeTab]?.path || (activeTab === keywordTab ? "/Ads/Performance/Keywords" : "/Ads/Performance");
+        if (activeTab === adGroupTab && campaignId) url.searchParams.set("campaignId", campaignId);
+        else url.searchParams.delete("campaignId");
+        url.pathname = activeTab === adGroupTab && location.pathname.toLowerCase() === "/ads/performance/adgroups/index"
+          ? location.pathname
+          : detailedPerformance[activeTab]?.path || (activeTab === keywordTab ? "/Ads/Performance/Keywords" : "/Ads/Performance");
         history.replaceState(null, "", url);
       };
       const saveQuery = () => { writeQuery(); update(); };
@@ -1158,6 +1177,7 @@
         if (e.detail.id !== "perf") return;
         const previous = activeTab, kind = reportKind(previous);
         activeTab = e.detail.i;
+        if (activeTab !== adGroupTab) campaignId = "";
         if (kind !== reportKind(activeTab)) {
           gridPrefs(previous).pageSize = grid.pageSize;
           setGridMode(activeTab);
@@ -1196,6 +1216,7 @@
 
   SP.pages[CAMPAIGN_PATH] = { ...performancePage(campaignTab), icon: "table", iconColor: "#9b84d6" };
   SP.pages["/Ads/Performance/AdGroups"] = { ...performancePage(adGroupTab), icon: "table", iconColor: "#9b84d6" };
+  SP.pages["/Ads/Performance/AdGroups/Index"] = SP.pages["/Ads/Performance/AdGroups"];
 
   function wireDetailsReport(root, initial, config) {
     const { kind, path, defaults, spec, load, results, status } = config;

@@ -63,7 +63,7 @@ function groupTargets(targets, settings, metadata) {
  * Keywords in ad groups advertising several products are listed like any other. `today` marks
  * Amazon's available dates.
  */
-export async function keywordInsight(db, { profileId, from, to, today, page = 0, pageSize: asked, settings = KEYWORD_ZERO_DEFAULTS, productSets = [], asins = productSets, groupByAdGroup = false, backfillMetadata }) {
+export async function keywordInsight(db, { profileId, from, to, today, page = 0, pageSize: asked, settings = KEYWORD_ZERO_DEFAULTS, productSets = [], asins = productSets, groupByAdGroup = false, campaignId = "", backfillMetadata }) {
   // Rows per page: as asked, else the card's saved choice, else 7.
   const pageSize = asked ?? settings.pageSize ?? 7;
   await migrate(db);
@@ -75,8 +75,9 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
                    SUM(impressions) AS impressions, SUM(clicks) AS clicks, SUM(cost) AS cost, SUM(orders) AS orders, SUM(units) AS units, SUM(sales) AS sales,
                    SUM(CASE WHEN top_share IS NULL THEN 0 ELSE impressions END) AS share_impressions, SUM(COALESCE(top_share, 0) * impressions) AS share_sum
             FROM ads_targets_daily WHERE profile_id = ? AND date BETWEEN ? AND ?
+              ${campaignId ? "AND campaign_id = ?" : ""}
             GROUP BY ad_product, campaign_id, ad_group_id, target_id`,
-      args: [profileId, from, to],
+      args: [profileId, from, to, ...(campaignId ? [campaignId] : [])],
     },
     {
       sql: `SELECT s.ad_product, s.campaign_id, s.ad_group_id, s.keyword_id, s.state, b.bid FROM ads_keyword_states s

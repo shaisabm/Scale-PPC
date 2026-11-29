@@ -505,4 +505,26 @@ describe("Ad Groups with High ACOS", () => {
       });
     }
   });
+
+  it("filters ad-group performance to the requested campaignId", async () => {
+    vi.stubEnv("SESSION_SECRET", "secret");
+    vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
+    const profile = "campaign-id-ad-groups";
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", profile);
+    await storeWindow(await migrate(getDb()), { profileId: profile, product: "SP_TARGETING", start: to, end: to, syncedAt: "now",
+      rows: [
+        target("a", 30, { campaignId: "c1", campaignName: "Campaign 1", adGroupId: "g1", adGroupName: "Exact", sales: 60, orders: 2 }),
+        target("b", 20, { campaignId: "c1", campaignName: "Campaign 1", adGroupId: "g2", adGroupName: "Broad", sales: 40, orders: 1 }),
+        target("c", 90, { campaignId: "c2", campaignName: "Campaign 2", adGroupId: "g3", adGroupName: "Phrase", sales: 10, orders: 1 }),
+      ],
+    });
+    const res = await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=ad-group-performance&from=${from}&to=${to}&campaignId=c1`));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.rows.map(r => [r.campaignId, r.adGroupId, r.adGroup])).toEqual([
+      ["c1", "g2", "Broad"],
+      ["c1", "g1", "Exact"],
+    ]);
+    expect(body.totals.spend).toBe(50);
+  });
 });

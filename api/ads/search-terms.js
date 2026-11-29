@@ -1,17 +1,22 @@
-import { AD_GROUP_INSIGHT_DEFAULTS, SEARCH_INSIGHT_DEFAULTS as INSIGHT_DEFAULTS, WORD_INSIGHT_DEFAULTS, cleanInsightSettings, customFilterId, deleteReportFilter, listReportFilters, loadZeroSettings, reportFilterDeleted, saveReportFilter } from "../../server/ads/insight-settings.js";
+import { createAdsClient } from "../../server/amazon/ads.js";
+import { adsConfig } from "../../server/config.js";
+import { refreshCampaignMetadata } from "../../server/ads/campaign-metadata.js";
+import { ALL_CAMPAIGNS, campaignPerformance } from "../../server/ads/campaigns.js";
+import { AD_GROUP_INSIGHT_DEFAULTS, CAMPAIGN_ACOS_ID, CAMPAIGN_INSIGHT_DEFAULTS, SEARCH_INSIGHT_DEFAULTS as INSIGHT_DEFAULTS, WORD_INSIGHT_DEFAULTS, cleanInsightSettings, customFilterId, deleteReportFilter, listReportFilters, loadZeroSettings, reportFilterDeleted, saveReportFilter } from "../../server/ads/insight-settings.js";
 import { listAdsProductCatalog } from "../../server/ads/products.js";
 import { searchTerms, ALL_TERMS } from "../../server/ads/search-terms.js";
 import { ALL_WORDS, mainWords, wordInsight } from "../../server/ads/words.js";
 import { insightQuery } from "../../server/ads/zero-sales.js";
 import { requireUser } from "../../server/auth.js";
-import { getDb } from "../../server/db.js";
+import { getDb, migrate } from "../../server/db.js";
 import { json } from "../../server/http.js";
 
 // GET /api/ads/search-terms with from/to (or days), and optionally a search term filterId: the
 // Search terms page. With view=words, the words of those search terms by product for the Main words
 // page, optionally with a word filterId; with view=word-insight, one page (page, pageSize) of a word
 // insight card's words, which needs its filterId. With view=catalog, the advertised products for
-// pickers (optionally scoped to dates). With view=filters, list, save or delete report filters.
+// pickers (optionally scoped to dates). With view=campaigns or campaign-insight, campaign performance
+// for the report or overview. With view=filters, list, save or delete report filters.
 export async function GET(request) {
   const denied = requireUser(request);
   if (denied) return denied;
@@ -33,6 +38,29 @@ export async function GET(request) {
   }
   const query = insightQuery(params);
   let filterId = params.get("filterId") || "";
+  if (view === "campaigns" || view === "campaign-insight") {
+    const overview = view === "campaign-insight";
+    if (!query || (overview && filterId !== CAMPAIGN_ACOS_ID) ||
+        (filterId && !Object.hasOwn(CAMPAIGN_INSIGHT_DEFAULTS, filterId) && !customFilterId(filterId))) {
+      return json({ error: "Invalid campaign filters." }, 400);
+    }
+    const profileId = process.env.AMAZON_ADS_PROFILE_ID;
+    if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
+    const db = getDb();
+    const filters = filterId ? await listReportFilters(db, profileId, "campaigns", CAMPAIGN_INSIGHT_DEFAULTS) : {};
+    if (!Object.hasOwn(filters, filterId)) {
+      if (overview) return json({ deleted: true });
+      filterId = "";
+    }
+    let metadataWarning;
+    if (!overview && ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(key => process.env[key])) {
+      await migrate(db);
+      const errors = await refreshCampaignMetadata(db, createAdsClient(adsConfig()), profileId, ["SP", "SB", "SD"], new Date().toISOString(),
+        { missingOnly: true, range: query });
+      if (errors.length) metadataWarning = "Campaign details could not be refreshed. Showing stored data.";
+    }
+    return json({ metadataWarning, ...await campaignPerformance(db, { ...query, profileId, settings: filters[filterId] || ALL_CAMPAIGNS, overview }), filterId });
+  }
   const words = view === "words" || view === "word-insight"; // catalog handled above
   const defaults = words ? WORD_INSIGHT_DEFAULTS : INSIGHT_DEFAULTS;
   if (!query || (view && !words) || (filterId && !Object.hasOwn(defaults, filterId) && !customFilterId(filterId)) || (view === "word-insight" && !Object.hasOwn(defaults, filterId))) return json({ error: "Invalid search term filters." }, 400);
@@ -51,7 +79,7 @@ export async function GET(request) {
   return json({ ...await report(db, { profileId, ...query, settings }), filterId });
 }
 
-const reportDefaults = kind => kind === "search" ? INSIGHT_DEFAULTS : kind === "words" ? WORD_INSIGHT_DEFAULTS : kind === "ad-groups" ? AD_GROUP_INSIGHT_DEFAULTS : null;
+const reportDefaults = kind => kind === "search" ? INSIGHT_DEFAULTS : kind === "words" ? WORD_INSIGHT_DEFAULTS : kind === "campaigns" ? CAMPAIGN_INSIGHT_DEFAULTS : kind === "ad-groups" ? AD_GROUP_INSIGHT_DEFAULTS : null;
 
 export async function PUT(request) {
   const denied = requireUser(request);

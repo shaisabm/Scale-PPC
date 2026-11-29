@@ -2,8 +2,8 @@
 :root {
   --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans", "Liberation Sans", Arial, sans-serif;
   --body: #212529;
-  --muted: #6c757d;
-  --faint: #adb5bd;
+  --muted: #5e666e;
+  --faint: #5b636d;
   --slate: #34465e;
   --slate-hover: #395070;
   --ink: #2c3a4f;
@@ -53,19 +53,19 @@ svg .fill { fill: currentColor; stroke: none; }
 }
 .brand-mark svg { width: 24px; height: 24px; color: #fff; stroke-width: 2.4; }
 .brand-name { font-size: 1.125rem; font-weight: 600; margin-left: 6px; }
-.label { opacity: 0; transition: opacity .3s; }
-.rail.open .label { opacity: 1; }
+.label { opacity: 0; visibility: hidden; transition: opacity .3s, visibility .3s; }
+.rail.open .label { opacity: 1; visibility: visible; }
 
 .rail-list { list-style: none; margin: 0; padding: 0; width: var(--drawer-w); }
 .rail-item { padding: .5rem 0; margin-bottom: .563rem; }
 .rail-item:last-child { margin-bottom: 0; }
 .rail-item.active, .rail-item:hover { background: var(--rail-active); }
-.rail-item a { display: flex; align-items: center; column-gap: .25rem; height: 44px; padding-right: .5rem; color: var(--rail-text); }
+.rail-item a { display: flex; align-items: center; column-gap: .25rem; min-height: 44px; padding: .25rem .5rem .25rem 0; color: var(--rail-text); }
 .rail-icon { width: 60px; flex: none; display: flex; justify-content: center; }
 .rail-icon svg { width: 28px; height: 28px; stroke-width: 1.4; }
 .rail-text { display: flex; flex-direction: column; white-space: nowrap; }
 .rail-text b { font-weight: 500; font-size: .9375rem; color: #fff; }
-.rail-text small { font-size: .75rem; color: #8a93a6; margin-top: 2px; }
+.rail-text small { font-size: .75rem; color: #a6b0c2; margin-top: 2px; }
 
 .scrim { position: fixed; inset: 0; z-index: 1100; background: rgba(0, 0, 0, .5); }
 
@@ -198,8 +198,8 @@ table { border-collapse: collapse; width: 100%; font-size: .875rem; }
 th { text-align: right; font-weight: 600; padding: 12px 10px 8px; white-space: nowrap; vertical-align: top; border-bottom: 1px solid #dee2e6; cursor: pointer; user-select: none; }
 th.l { text-align: left; }
 th .arrow { display: block; color: var(--faint); font-weight: 400; margin-top: 6px; }
-th.sorted { color: var(--link); }
-th.sorted .arrow { color: var(--link); }
+th.sorted { color: #1f5fa9; }
+th.sorted .arrow { color: #1f5fa9; }
 td { padding: 14px 10px; text-align: right; border-bottom: 1px solid var(--line); white-space: nowrap; }
 td.l { text-align: left; }
 tr.sum td { font-weight: 600; }

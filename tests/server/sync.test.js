@@ -66,9 +66,21 @@ describe("planWindows", () => {
     expect(planWindows({ lastDate: LAST, synced, now: NOW, historyDays: 90 })).toEqual([]);
   });
 
-  it("refreshes only the last 14 days once they are a day old", () => {
+  it("refreshes the 14-day window and the day that just left it once they are stale", () => {
     const synced = new Map(datesBetween(addDays(LAST, -89), LAST).map(d => [d, new Date(NOW - 2 * 24 * HOUR).toISOString()]));
-    expect(planWindows({ lastDate: LAST, synced, now: NOW, historyDays: 90 })).toEqual([{ start: addDays(LAST, -13), end: LAST }]);
+    expect(planWindows({ lastDate: LAST, synced, now: NOW, historyDays: 90 })).toEqual([{ start: addDays(LAST, -14), end: LAST }]);
+  });
+
+  it("keeps the day that aged out of the window eligible for the next stale check", () => {
+    const recent = new Date(NOW - HOUR).toISOString();
+    const synced = new Map(datesBetween(addDays(LAST, -89), LAST).map(d => [d, recent]));
+    const edge = addDays(LAST, -14);
+    synced.set(edge, new Date(NOW - 21 * HOUR).toISOString());
+    expect(planWindows({ lastDate: LAST, synced, now: NOW, historyDays: 90 })).toEqual([{ start: edge, end: edge }]);
+    synced.set(edge, new Date(NOW - 19 * HOUR).toISOString());
+    expect(planWindows({ lastDate: LAST, synced, now: NOW, historyDays: 90 })).toEqual([]);
+    synced.set(addDays(LAST, -15), new Date(NOW - 21 * HOUR).toISOString());
+    expect(planWindows({ lastDate: LAST, synced, now: NOW, historyDays: 90 })).toEqual([]);
   });
 
   it("fills a gap on its own", () => {

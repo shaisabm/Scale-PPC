@@ -2,6 +2,16 @@ import { createClient } from "@libsql/client";
 
 // Turso (libSQL). Every statement is idempotent, so migrate() can run on each cold start.
 const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS ads_campaigns (
+    profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, campaign_id TEXT NOT NULL,
+    name TEXT NOT NULL, state TEXT NOT NULL, targeting TEXT NOT NULL, budget REAL,
+    synced_at TEXT NOT NULL, details TEXT,
+    PRIMARY KEY (profile_id, ad_product, campaign_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS ads_campaign_metadata_cursor (
+    profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, start_index INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_product)
+  )`,
   `CREATE TABLE IF NOT EXISTS ads_keyword_states (
     profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, kind TEXT NOT NULL,
     campaign_id TEXT NOT NULL, ad_group_id TEXT NOT NULL, keyword_id TEXT NOT NULL,
@@ -222,6 +232,9 @@ export async function migrate(db) {
     const tx = await db.transaction("write");
     try {
       const columns = async table => (await tx.execute(`PRAGMA table_info(${table})`)).rows.map(r => r.name);
+      if (!(await columns("ads_campaigns")).includes("details")) {
+        await tx.execute("ALTER TABLE ads_campaigns ADD COLUMN details TEXT");
+      }
       // Search term rows stored before units were synced get the column, and their days are marked
       // unsynced so the next sync fetches them again with units. Reports requested without units
       // are given up, so collecting one can't mark its days synced again.

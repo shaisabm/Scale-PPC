@@ -1,6 +1,6 @@
 import { migrate } from "../db.js";
 import { addDays } from "../http.js";
-import { REPORTS } from "./sync.js";
+import { REPORTS, TARGETING_PRODUCTS } from "./sync.js";
 
 const money = v => Math.round(Number(v) * 100) / 100;
 
@@ -23,17 +23,19 @@ function syncedRanges(rows) {
   return synced;
 }
 
-// Use the same targeting report as Ad Groups Performance, but aggregate by day.
-export async function adGroupTrend(db, { profileId, adProduct, campaignId, adGroupId, from, to }) {
+// Use the same report table as the row's page: ads_daily for campaigns (SP, SB, SD) and
+// ads_targets_daily for ad groups and targeting-level campaign queries.
+export async function targetingTrend(db, { profileId, adProduct, campaignId, adGroupId, from, to }) {
   await migrate(db);
+  const table = TARGETING_PRODUCTS.includes(adProduct) ? "ads_targets_daily" : "ads_daily";
   const [days, stored] = await db.batch([
     {
       sql: `SELECT ad_product, date, SUM(impressions) AS impressions, SUM(clicks) AS clicks, SUM(cost) AS cost,
                    SUM(orders) AS orders, SUM(units) AS units, SUM(sales) AS sales
-            FROM ads_targets_daily WHERE profile_id = ? AND ad_product = ? AND campaign_id = ?
-              AND ad_group_id = ? AND date BETWEEN ? AND ?
+            FROM ${table} WHERE profile_id = ? AND ad_product = ? AND campaign_id = ?
+              ${adGroupId ? "AND ad_group_id = ?" : ""} AND date BETWEEN ? AND ?
             GROUP BY ad_product, date ORDER BY date`,
-      args: [profileId, adProduct, campaignId, adGroupId, from, to],
+      args: [profileId, adProduct, campaignId, ...(adGroupId ? [adGroupId] : []), from, to],
     },
     {
       sql: "SELECT ad_product, date, synced_at FROM ads_synced_days WHERE profile_id = ? AND ad_product = ? AND date BETWEEN ? AND ? ORDER BY date",

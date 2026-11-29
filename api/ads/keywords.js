@@ -38,6 +38,7 @@ export async function GET(request) {
   }
   const backfillMetadata = view === "ad-group-performance" && ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(name => process.env[name])
     ? groups => backfillAdGroupMetadata(db, createAdsClient(adsConfig()), profileId, groups) : undefined;
-  return json({ ...await keywordInsight(db, { profileId, ...query, settings, groupByAdGroup, backfillMetadata,
+  const campaignId = view === "ad-group-performance" ? (params.get("campaignId") || "").trim() : "";
+  return json({ ...await keywordInsight(db, { profileId, ...query, settings, groupByAdGroup, campaignId, backfillMetadata,
     ...(performance ? { page: 0, pageSize: Number.MAX_SAFE_INTEGER } : {}) }), filterId });
 }

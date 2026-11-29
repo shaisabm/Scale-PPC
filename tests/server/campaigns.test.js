@@ -137,3 +137,22 @@ it("names a campaign whose performance was stored during the same sync", async (
     db.close();
   }
 });
+
+it("backfills a reported Sponsored Brands video campaign through the v4 list", async () => {
+  const db = await migrate(createClient({ url: ":memory:" }));
+  try {
+    await storeWindow(db, { profileId, product: "SB", start: date, end: date, syncedAt: date,
+      rows: [row("video", "", 200, 100)] });
+    const ads = { request: vi.fn(async (method, path, options) => {
+      expect([method, path, options.contentType]).toEqual(["POST", "/sb/v4/campaigns/list", "application/vnd.sbcampaignresource.v4+json"]);
+      expect(options.body.campaignIdFilter.include).toEqual(["video"]);
+      return { status: 200, data: { campaigns: [{ campaignId: "video", state: "PAUSED", startDate: "20260925",
+        bidding: { bidOptimization: true, shopperCohortBidAdjustments: [{ shopperCohortType: "REMARKETING", percentage: 15 }] }, portfolioId: "example" }] } };
+    }) };
+    expect(await refreshCampaignMetadata(db, ads, profileId, ["SB"], date, { missingOnly: true })).toEqual([]);
+    const result = await db.execute("SELECT state, details FROM ads_campaigns");
+    expect(result.rows[0].state).toBe("paused");
+    expect(JSON.parse(result.rows[0].details)).toMatchObject({ startDate: "2026-09-25", biddingStrategy: "Automated bidding",
+      audienceSegment: "REMARKETING", audienceBidAdjustment: 15, portfolio: "example" });
+  } finally { db.close(); }
+});

@@ -1001,7 +1001,7 @@
     { key: "endDate", label: "End Date", fmt: campaignDate, filterText: campaignDate },
     { key: "biddingStrategy", label: "Campaign bidding strategy", fmt: reportValue },
     { key: "audienceSegment", label: "Audience segment", fmt: reportValue },
-    { key: "audienceBidAdjustment", label: "Audience bid adjustment", align: "r", fmt: v => v == null ? "—" : `${v}%` },
+    { key: "audienceBidAdjustment", label: "Audience bid adjustment", align: "r", fmt: v => v == null ? "—" : [v].flat().map(n => `${SP.esc(n)}%`).join(", ") },
     { key: "portfolio", label: "Portfolio", fmt: reportValue },
   ];
   const campaignPerformanceView = data => ({

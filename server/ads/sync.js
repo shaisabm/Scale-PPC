@@ -78,6 +78,7 @@ export const REPORTS = {
   },
 };
 
+export const CAMPAIGN_PRODUCTS = ["SP", "SB", "SD"];
 export const SEARCH_PRODUCTS = ["SP_SEARCH", "SB_SEARCH"];
 export const TARGETING_PRODUCTS = ["SP_TARGETING", "SB_TARGETING", "SD_TARGETING"];
 

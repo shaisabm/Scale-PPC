@@ -262,8 +262,8 @@
     const [first, second] = sampleProductCatalog();
     const rows = CAMPAIGNS.map(([campaign, budget, units, spend, sales, targeting, state], i) => {
       const products = i === 0 ? [first, second] : [i % 2 ? second : first];
-      return { ...acosRow([campaign, 10000, 250, spend, sales, units], i), campaign, budget, targeting, state, products,
-        adProduct: i === 3 ? "SB" : "SP",
+      return { ...acosRow([campaign, 10000, 250, spend, sales, units], i), campaignId: String(i + 1), sampleSeed: i + 1,
+        campaign, budget, targeting, state, products, adProduct: i === 3 ? "SB" : "SP",
         details: { startDate: i % 2 === 0 ? "2026-09-25" : "2026-10-08",
           biddingStrategy: i === 3 ? null : "LEGACY_FOR_SALES", portfolio: "Sample campaigns" } };
     });

@@ -113,3 +113,47 @@ it("renders live campaign details in the console's wording", async () => {
   expect(fixed.textContent).toContain("Shai - Campaigns");
   expect(document.body.textContent).not.toContain("MAXIMIZE_IMMEDIATE_SALES");
 });
+
+it("opens PPC trends for the clicked live campaign and reapplies period controls", async () => {
+  const { stubFetch, stubNavigation } = await import("./load-app.js");
+  stubNavigation();
+  const rows = [
+    { adProduct: "SP", campaignId: "101", campaign: "Other campaign", state: "enabled", targeting: "manual", spend: 10 },
+    { adProduct: "SP", campaignId: "142", campaign: "Selected campaign", state: "enabled", targeting: "auto", spend: 40 },
+  ];
+  const fetch = stubFetch({
+    "GET /api/ads/search-terms": {
+      rows, totals: {}, filterId: "", settings: { sort: "spend", dir: "desc", filters: {}, track: [], order: [] },
+    },
+    "GET /api/ads/trend": {
+      from: "2026-09-14", to: "2026-11-08", synced: { SP: { ranges: [["2026-11-05", "2026-11-08"]] } },
+      days: [
+        { date: "2026-11-05", adProduct: "SP", impressions: 30, clicks: 10, cost: 10, orders: 1, units: 1, sales: 25 },
+        { date: "2026-11-08", adProduct: "SP", impressions: 70, clicks: 10, cost: 30, orders: 2, units: 2, sales: 75 },
+      ],
+    },
+  });
+  openApp("/Ads/Performance/Campaigns?from=2026-11-01&to=2026-11-08", { env: "production", realData: true });
+  const action = () => document.querySelector('[aria-label="PPC trends for Selected campaign"]');
+  await vi.waitFor(() => expect(action()).toBeTruthy());
+  // Sort ascending so the rendered row index differs from grid.rows index.
+  document.querySelector('[data-gsort="spend"]').click();
+  action().click();
+  const modal = document.querySelector(".ad-group-trend-modal");
+  const query = () => Object.fromEntries(new URL(fetch.mock.lastCall[0], location.origin).searchParams);
+  expect(query()).toEqual({ view: "campaign", adProduct: "SP", campaignId: "142", from: "2026-09-14", to: "2026-11-08" });
+  expect(modal.querySelector(".ad-group-trend-name").textContent).toBe("Selected campaign");
+  await vi.waitFor(() => expect(modal.querySelector("[role=status]").textContent).toContain("No fully synced periods"));
+  expect(modal.querySelector('tr[data-metric=ppcSales] .sumcol').textContent).toBe("—");
+  modal.querySelector("[data-k=cols]").value = "2";
+  modal.querySelector("[data-k=days]").value = "2";
+  modal.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await vi.waitFor(() => expect(modal.querySelector('tr[data-metric=ppcSales] .sumcol').textContent).toBe("$100.00"));
+  expect(query()).toMatchObject({ view: "campaign", adProduct: "SP", campaignId: "142", from: "2026-11-05", to: "2026-11-08" });
+  expect([...modal.querySelectorAll("tr[data-metric=ppcSales] td.heat")].map(cell => cell.textContent)).toEqual(["$25.00", "$75.00"]);
+  expect(modal.querySelector('tr[data-metric=acos] .sumcol').textContent).toBe("40.00%");
+  expect(modal.querySelector('[aria-label="PPC sales and spend by period"]')).not.toBeNull();
+  modal.querySelector(".modal-head button").click();
+  expect(modal.isConnected).toBe(false);
+  expect(document.activeElement).toBe(action());
+});

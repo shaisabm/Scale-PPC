@@ -103,6 +103,27 @@ describe("ad group PPC trend", () => {
       { headers: { cookie: `${SESSION_COOKIE}=${createSessionToken("secret")}` } });
     const valid = "view=campaign&adProduct=SP_TARGETING&campaignId=1&from=2026-11-01&to=2026-11-29";
     expect((await trendRoute(request(valid))).status).toBe(200);
+    for (const adProduct of ["SP", "SB", "SD"]) {
+      expect((await trendRoute(request(`view=campaign&adProduct=${adProduct}&campaignId=1&from=2026-11-01&to=2026-11-29`))).status).toBe(200);
+    }
     expect((await trendRoute(request(valid.replace("campaignId=1", "campaignId=")))).status).toBe(400);
+    expect((await trendRoute(request(valid.replace("SP_TARGETING", "SP_SEARCH")))).status).toBe(400);
+  });
+
+  it("reads campaign trends from ads_daily for SP, SB and SD campaigns", async () => {
+    const d = await db();
+    const from = "2026-11-03", to = "2026-11-07";
+    await storeWindow(d, { profileId: PROFILE, product: "SP", start: "2026-11-03", end: "2026-11-04", syncedAt: "2026-11-08T12:00:00Z", rows: [
+      { ...row(from, 20), adGroupId: "2", asin: "B0PRODUCTA", cost: 10 },
+      { ...row(from, 30), adGroupId: "3", asin: "B0PRODUCTB", cost: 5 },
+      { ...row(from, 99), campaignId: "9", adGroupId: "2", asin: "B0PRODUCTA", cost: 50 },
+    ] });
+    await storeWindow(d, { profileId: PROFILE, product: "SP", start: to, end: to, syncedAt: "2026-11-08T12:00:00Z", rows: [] });
+    await storeWindow(d, { profileId: PROFILE, product: "SB", start: from, end: from, syncedAt: "2026-11-08T12:00:00Z", rows: [
+      { ...row(from, 80), cost: 40 },
+    ] });
+    const trend = await targetingTrend(d, { profileId: PROFILE, adProduct: "SP", campaignId: "1", adGroupId: null, from, to });
+    expect(trend.days).toEqual([{ adProduct: "SP", date: from, impressions: 20, clicks: 2, cost: 15, orders: 2, units: 2, sales: 50 }]);
+    expect(trend.synced.SP.ranges).toEqual([[from, "2026-11-04"], [to, to]]);
   });
 });

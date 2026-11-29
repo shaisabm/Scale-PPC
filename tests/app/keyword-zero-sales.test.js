@@ -297,12 +297,12 @@ describe("Performance report's Keywords tab", () => {
     const one = { asin: "B0PRODUCTA", title: "Pink Jump Rope", image: "/api/ads/product-image?asin=B0PRODUCTA" };
     const two = { asin: "B0PRODUCTB", title: "Black Jump Rope", image: "/api/ads/product-image?asin=B0PRODUCTB" };
     const rows = [
-      { adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c1", campaign: "SL | Rope | Exact", adGroupId: "g1", adGroup: "Exact",
+      { adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c1", campaign: "SL | Rope | Exact", campaignState: "enabled", adGroupId: "g1", adGroup: "Exact", adGroupState: "paused",
         keywordId: "k1", keyword: "jump rope for women", kind: "keyword", matchType: "exact", state: "enabled", currentBid: 1.14,
         portfolio: "Shai - Campaigns", biddingStrategy: "LEGACY_FOR_SALES", lastDate: "2026-11-28",
         impressions: 1000, clicks: 40, orders: 0, units: 0, spend: 45, sales: 0, cpc: 1.125, ctr: 4, conversion: 0, acos: null, roas: 0, topShare: 12.5, pl: -45,
         asin: one.asin, title: one.title, image: one.image, products: [one] },
-      { adProduct: "SB_TARGETING", sponsored: "Brands", campaignId: "c2", campaign: "SB | Rope | Bundle", adGroupId: "g2", adGroup: "Bundle Video",
+      { adProduct: "SB_TARGETING", sponsored: "Brands", campaignId: "c2", campaign: "SB | Rope | Bundle", campaignState: "paused", adGroupId: "g2", adGroup: "Bundle Video", adGroupState: "enabled",
         keywordId: "k2", keyword: "battle rope", kind: "keyword", matchType: "broad", state: "paused", currentBid: null,
         portfolio: "Nab - Campaigns", biddingStrategy: null, lastDate: "2026-11-27",
         impressions: 500, clicks: 20, orders: 1, units: 1, spend: 30, sales: 25, cpc: 1.5, ctr: 4, conversion: 5, acos: 120, roas: 0.83, topShare: 20, pl: null,
@@ -338,6 +338,8 @@ describe("Performance report's Keywords tab", () => {
     expect(gridRows()[0].textContent).toContain("Shai - Campaigns");
     expect(gridRows()[0].textContent).toContain("Dynamic Bid Down");
     expect(gridRows()[0].querySelector("a.campaign-link").getAttribute("href")).toBe("/Ads/Performance/AdGroups/Index?from=2026-11-01&to=2026-11-28&campaignId=c1");
+    expect([...gridRows()[0].querySelectorAll(".entity-dot")].map(dot => dot.className)).toEqual(["entity-dot enabled", "entity-dot paused"]);
+    expect([...gridRows()[1].querySelectorAll(".entity-dot")].map(dot => dot.className)).toEqual(["entity-dot paused", "entity-dot enabled"]);
     expect(gridRows()[0].textContent).toContain("12.50%");
     expect(gridRows()[0].textContent).toContain("($45.00)");
     expect(gridRows()[0].textContent).toContain("28-Nov-26");

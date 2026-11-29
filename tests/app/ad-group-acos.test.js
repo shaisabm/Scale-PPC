@@ -75,7 +75,8 @@ it("requests live ad-group performance for the linked filter, dates and product 
 it("shows product images, status and bid, and uses the overview-style pager and column choices", async () => {
   const products = [{ asin: "B0PRODUCTA", image: "/api/ads/product-image?asin=B0PRODUCTA" }, { asin: "B0PRODUCTB", image: "/api/ads/product-image?asin=B0PRODUCTB" }];
   const rows = Array.from({ length: 8 }, (_, i) => ({
-    campaign: "Live campaign", adGroup: `Group ${i + 1}`, products, state: i === 0 ? "paused" : i === 1 ? "enabled" : "unknown",
+    campaign: "Live campaign", campaignState: i === 0 ? "paused" : "enabled",
+    adGroup: `Group ${i + 1}`, products, state: i === 0 ? "paused" : i === 1 ? "enabled" : "unknown",
     defaultBid: i === 0 ? 0.65 : null, acos: 200 - i, sales: 20, units: 1,
   }));
   stubFetch({ "GET /api/ads/keywords": { rows, totals: { units: 8 }, filterId: "", settings: { sort: "acos", dir: "desc" } } });
@@ -85,8 +86,10 @@ it("shows product images, status and bid, and uses the overview-style pager and 
   await vi.waitFor(() => expect(gridRows()).toHaveLength(7));
   expect(gridRows()[0].querySelector(".zero-thumb").getAttribute("src")).toBe(products[0].image);
   expect(gridRows()[0].querySelector(".zero-count").textContent).toBe("+1");
+  expect([...gridRows()[0].querySelectorAll(".entity-dot")].map(dot => dot.className)).toEqual(["entity-dot paused", "entity-dot paused"]);
   expect(gridRows()[0].querySelector(".ad-group-state").textContent).toBe("Paused");
   expect(gridRows()[0].textContent).toContain("$0.65");
+  expect([...gridRows()[1].querySelectorAll(".entity-dot")].map(dot => dot.className)).toEqual(["entity-dot enabled", "entity-dot enabled"]);
   expect(gridRows()[1].querySelector(".ad-group-state").textContent).toBe("Enabled");
   expect(gridRows()[2].textContent).toContain("Unknown");
   expect(document.querySelector("[data-gfoot=perf] .zero-pager").textContent).toContain("1–7 of 8");

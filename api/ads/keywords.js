@@ -53,7 +53,7 @@ export async function GET(request) {
     if (Object.hasOwn(filters, filterId)) settings = filters[filterId];
     else filterId = "";
   }
-  const backfillMetadata = view === "ad-group-performance" && ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(name => process.env[name])
+  const backfillMetadata = performance && ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(name => process.env[name])
     ? groups => backfillAdGroupMetadata(db, createAdsClient(adsConfig()), profileId, groups) : undefined;
   const campaignId = view === "ad-group-performance" ? (params.get("campaignId") || "").trim() : "";
   const adGroupId = view === "performance" ? (params.get("adGroupId") || params.get("adgroupId") || "").trim() : "";

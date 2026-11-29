@@ -90,7 +90,7 @@ it("renders live campaign details in the console's wording", async () => {
     page: 0, pageSize: 50, total: 2, totals: {}, coverage: { SP: { days: 30, expectedDays: 30 }, SB: { days: 30, expectedDays: 30 } },
     settings: { name: "Campaigns", description: "", showTracked: true, hideAsins: true, hideKeywords: true, sort: "acos", dir: "desc", filters: {}, track: [], order: [] },
     rows: [
-      campaign({ adProduct: "SB", campaignId: "sb-1", campaign: "SB | Jump Rope | Video",
+      campaign({ adProduct: "SB", campaignId: "sb-1", campaign: "SB | Jump Rope | Video", state: "paused",
         details: { v: 2, startDate: "2026-10-08", biddingStrategy: "MAXIMIZE_IMMEDIATE_SALES", audienceSegment: null, audienceBidAdjustment: null, portfolio: "Nab - Campaigns" } }),
       campaign({ adProduct: "SP", campaignId: "sp-1", campaign: "SP | Training Rope | Exact", targeting: "manual",
         details: { v: 2, startDate: "2026-09-25", endDate: "2026-12-31", biddingStrategy: "MANUAL", audienceSegment: "REMARKETING", audienceBidAdjustment: 15, portfolio: "Shai - Campaigns" } }),
@@ -99,6 +99,8 @@ it("renders live campaign details in the console's wording", async () => {
   openApp("/Ads/Performance/Campaigns", { env: "production", realData: true });
   await vi.waitFor(() => expect(document.querySelectorAll("table.grid tbody tr[data-k]")).toHaveLength(2));
   const [video, fixed] = [...document.querySelectorAll("table.grid tbody tr[data-k]")];
+  expect(video.querySelector(".entity-dot").className).toBe("entity-dot paused");
+  expect(fixed.querySelector(".entity-dot").className).toBe("entity-dot enabled");
   expect(video.textContent).toContain("08-Oct-26");
   expect(video.textContent).toContain("Add end date");
   expect(video.textContent).toContain("Dynamic Bids Up and Down");

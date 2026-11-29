@@ -449,6 +449,12 @@ body.hero .topbar { padding: 0 24px; }
 .keyword-state.enabled { background: #61ad98; }
 .keyword-state.paused { background: #e5dda0; }
 .keyword-state.archived { background: #cf7777; }
+.state-cell { display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+.state-cell-text { min-width: 0; }
+.entity-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; flex: none; background: #a5adb6; }
+.entity-dot.enabled { background: #61ad98; }
+.entity-dot.paused { background: #e5dda0; }
+.entity-dot.archived { background: #cf7777; }
 
 /* Saved Ads report filters */
 .report-filter-control { width: 300px; max-width: 100%; height: 38px; gap: 8px; padding: 0 30px 0 12px; }

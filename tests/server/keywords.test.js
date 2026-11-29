@@ -86,10 +86,11 @@ describe("targeting reports", () => {
     expect(summary.errors).toEqual([]);
     expect(listed).toContain("/sd/targets");
     expect(listed).toContain("/sd/adGroups");
+    await db.execute({ sql: "INSERT INTO ads_campaigns (profile_id, ad_product, campaign_id, name, state, targeting, synced_at) VALUES (?, 'SD', '11', 'SD-BROAD-VIDEO', 'paused', 'manual', 'now')", args: [profileId] });
     const groups = await keywordInsight(db, { profileId, from: "2026-11-21", to: "2026-11-21", settings: { ...defaults(), filters: {} }, groupByAdGroup: true });
-    expect(groups.rows[0]).toMatchObject({ state: "paused", defaultBid: 0.85 });
+    expect(groups.rows[0]).toMatchObject({ campaignState: "paused", state: "paused", adGroupState: "paused", defaultBid: 0.85 });
     const { rows, coverage } = await keywordInsight(db, { profileId, from: "2026-11-21", to: "2026-11-21", settings: { ...defaults(), filters: {} } });
-    expect(rows).toEqual([expect.objectContaining({ sponsored: "Display", campaign: "SD-BROAD-VIDEO", keyword: "audiences-likely-interested-in-ad", kind: "target", clicks: 3, spend: 1.1, currentBid: 0.2, state: "enabled", pl: -1.1,
+    expect(rows).toEqual([expect.objectContaining({ sponsored: "Display", campaign: "SD-BROAD-VIDEO", keyword: "audiences-likely-interested-in-ad", kind: "target", clicks: 3, spend: 1.1, currentBid: 0.2, state: "enabled", campaignState: "paused", adGroupState: "paused", pl: -1.1,
       asin: "B0PRODUCTA", title: "Pink Jump Rope", image: "/api/ads/product-image?asin=B0PRODUCTA" })]);
     expect(listed.filter(p => p === "/sd/productAds")).toHaveLength(2);
     expect((await db.execute("SELECT COUNT(*) AS n FROM ads_sd_product_ads")).rows[0].n).toBe(101);

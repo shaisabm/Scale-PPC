@@ -42,7 +42,8 @@ function groupTargets(targets, settings, metadata) {
       const { adProduct, sponsored, campaignId, adGroupId, asin } = target;
       const current = metadata.get(key);
       group = { adProduct, sponsored, campaignId, adGroupId, asin, counts: { ...target.counts }, kinds: new Set(),
-        state: current?.state || "unknown", defaultBid: current?.default_bid ?? null };
+        campaignState: target.campaignState || "unknown", state: current?.state || "unknown",
+        adGroupState: current?.state || "unknown", defaultBid: current?.default_bid ?? null };
       groups.set(key, group);
     } else {
       for (const metric of Object.keys(group.counts)) group.counts[metric] += target.counts[metric];
@@ -103,6 +104,7 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
     sdProductsQuery(profileId),
     { sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT ad_product, campaign_id, name, state, details FROM ads_campaigns WHERE profile_id = ?", args: [profileId] },
+    { sql: "SELECT ad_product, campaign_id, ad_group_id, state, default_bid FROM ads_ad_group_metadata WHERE profile_id = ?", args: [profileId] },
     ...(campaignId ? [{ sql: "SELECT name FROM ads_campaigns WHERE profile_id = ? AND campaign_id = ? AND name <> '' LIMIT 1", args: [profileId, campaignId] }] : []),
     ...(adGroupId ? [{
       sql: `SELECT ad_group_name AS name FROM ads_targets_daily WHERE profile_id = ? AND ad_group_id = ?
@@ -110,10 +112,15 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
       args: [profileId, adGroupId, ...(adProduct ? [adProduct] : [])],
     }] : []),
   ], "read");
-  const [raw, entities, synced, pending, refused, retention, spProducts, sbProducts, sdProducts, productRows, campaignMeta] = batch;
-  const campaignRow = campaignId ? batch[11] : null;
-  const adGroupRow = adGroupId ? batch[campaignId ? 12 : 11] : null;
+  const [raw, entities, synced, pending, refused, retention, spProducts, sbProducts, sdProducts, productRows, campaignMeta, groupMeta] = batch;
+  const campaignRow = campaignId ? batch[12] : null;
+  const adGroupRow = adGroupId ? batch[campaignId ? 13 : 12] : null;
   const campaigns = new Map(campaignMeta.rows.map(c => [`${c.ad_product}|${c.campaign_id}`, c]));
+  const loadMetadata = async () => {
+    const { rows } = await db.execute({ sql: "SELECT ad_product, campaign_id, ad_group_id, state, default_bid FROM ads_ad_group_metadata WHERE profile_id = ?", args: [profileId] });
+    return new Map(rows.map(row => [adGroupKey(row.ad_product, row.campaign_id, row.ad_group_id), row]));
+  };
+  let metadata = new Map(groupMeta.rows.map(row => [adGroupKey(row.ad_product, row.campaign_id, row.ad_group_id), row]));
   const advertised = new Map();
   const advertise = (product, r, asins) => {
     const k = JSON.stringify([product, String(r.campaign_id), String(r.ad_group_id)]);
@@ -136,11 +143,13 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
     }
     const counts = { impressions: Number(r.impressions), clicks: Number(r.clicks), cost: Number(r.cost), orders: Number(r.orders), units: Number(r.units), sales: Number(r.sales),
       shareImpressions: Number(r.share_impressions), shareSum: Number(r.share_sum) };
+    const agMeta = metadata.get(adGroupKey(r.ad_product, r.campaign_id, r.ad_group_id));
     const asin = [...(advertised.get(JSON.stringify([r.ad_product, String(r.campaign_id), String(r.ad_group_id)])) || [])].sort().join(",");
     return {
       adProduct: r.ad_product, sponsored: SPONSORED[r.ad_product], campaignId: String(r.campaign_id), adGroupId: String(r.ad_group_id), keywordId: String(r.target_id),
       campaign: r.campaign_name || camp?.name || String(r.campaign_id), adGroup: r.ad_group_name || String(r.ad_group_id),
       keyword: r.target, matchType: r.match_type, kind: r.kind, lastDate: r.last_date, state: entity?.state || "unknown",
+      campaignState: camp?.state || "unknown", adGroupState: agMeta?.state || "unknown",
       portfolio: details.portfolio ?? null, biddingStrategy: details.biddingStrategy ?? null, counts, asin,
       ...keywordMetrics(counts),
       // The bid the ads list gives now, else (for a target using its ad group's default bid, or one
@@ -148,11 +157,6 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
       currentBid: entity?.bid ?? (r.bid == null ? null : Number(r.bid)),
     };
   });
-  const loadMetadata = async () => {
-    const { rows } = await db.execute({ sql: "SELECT ad_product, campaign_id, ad_group_id, state, default_bid FROM ads_ad_group_metadata WHERE profile_id = ?", args: [profileId] });
-    return new Map(rows.map(row => [adGroupKey(row.ad_product, row.campaign_id, row.ad_group_id), row]));
-  };
-  let metadata = groupByAdGroup ? await loadMetadata() : null;
   const all = groupByAdGroup ? groupTargets(targets, settings, metadata) : targets;
   const matched = all.filter(r => matchesProductSets(r.asin, asins) && Object.entries(settings.filters).every(([k, f]) => within(r[k], f)) && (groupByAdGroup || !hiddenKeyword(settings, r)));
   // Unknown values sort last either way.
@@ -168,14 +172,17 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
   // last page instead, so the card keeps its rows and pager.
   const at = Math.min(page, Math.max(0, Math.ceil(total / pageSize) - 1));
   const shown = matched.slice(at * pageSize, (at + 1) * pageSize);
-  if (groupByAdGroup && backfillMetadata) {
+  if (backfillMetadata) {
     const missing = shown.filter(row => !metadata.has(adGroupKey(row.adProduct, row.campaignId, row.adGroupId)));
     if (missing.length) {
       await backfillMetadata(missing);
       metadata = await loadMetadata();
       for (const row of missing) {
         const current = metadata.get(adGroupKey(row.adProduct, row.campaignId, row.adGroupId));
-        if (current) { row.state = current.state; row.defaultBid = current.default_bid; }
+        if (current) {
+          row.adGroupState = current.state;
+          if (groupByAdGroup) { row.state = current.state; row.defaultBid = current.default_bid; }
+        }
       }
     }
   }

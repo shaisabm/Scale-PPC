@@ -63,7 +63,7 @@
     if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (HTTP ${res.status})`), { status: res.status });
     return data;
   };
-  SP.api = { get: path => apiCall("GET", path), post: (path, body = {}) => apiCall("POST", path, body), put: (path, body = {}) => apiCall("PUT", path, body) };
+  SP.api = { get: path => apiCall("GET", path), post: (path, body = {}) => apiCall("POST", path, body), put: (path, body = {}) => apiCall("PUT", path, body), delete: path => apiCall("DELETE", path) };
 
   // ---------- Data source ----------
   // Production always shows the real account. Preview deployments and local development start on
@@ -297,7 +297,10 @@
   };
 
   // ---------- Popovers ----------
-  SP.closePops = () => SP.$$(".popover").forEach(p => p.remove());
+  SP.closePops = () => SP.$$(".popover").forEach(p => {
+    if (p.classList.contains("report-filter-pop")) SP.$("[data-filter-open]", p.parentElement).setAttribute("aria-expanded", "false");
+    p.remove();
+  });
   SP.popover = (anchor, items, onPick, opts = {}) => {
     SP.closePops();
     const pop = document.createElement("div");
@@ -315,6 +318,109 @@
       const b = e.target.closest("button"); if (!b) return;
       onPick(items[+b.dataset.i]); pop.remove();
     });
+    return pop;
+  };
+
+  const PRODUCT_PICK_LIMIT = 170;
+  const syncProductLabel = pb => {
+    const applied = pb._applied || new Set();
+    const lab = SP.$(".plabel", pb);
+    lab.textContent = applied.size ? `${applied.size} product${applied.size > 1 ? "s" : ""} selected` : "Select products";
+    pb.classList.toggle("has", applied.size > 0);
+  };
+  SP.syncProductLabel = syncProductLabel;
+  const pickPhoto = (x, cls) => (x.image ? `<img class="${cls}" src="${SP.esc(x.image)}" alt="" loading="lazy">` : `<span class="${cls} zero-none" aria-hidden="true">▣</span>`);
+  const productPickThumb = p => {
+    const list = p.products?.length ? p.products : [p];
+    if (list.length > 1) {
+      const names = list.map(x => (x.title ? `${x.title} (${x.asin})` : x.asin)).join(" + ");
+      const panel = list.map(x => `<figure>${pickPhoto(x, "zero-pop-img")}<figcaption>${x.title ? `<span class="clamp2">${SP.esc(x.title)}</span>` : ""}<small>${SP.esc(x.asin)}</small></figcaption></figure>`).join("");
+      return `<span class="zero-multi product-pick-visual" data-zero-multi tabindex="0" role="img" aria-label="${SP.esc(names)}">${pickPhoto(list[0], "product-pick-img")}<span class="zero-count" aria-hidden="true">+${list.length - 1}</span><span class="zero-pop" aria-hidden="true">${panel}</span></span>`;
+    }
+    return pickPhoto(list[0], "product-pick-img");
+  };
+  const productPickLabel = p => {
+    const list = p.products?.length ? p.products : [p];
+    if (list.length > 1) return list.map(x => `[${SP.esc(x.asin)}] ${SP.esc(x.title || x.asin)}`).join('<span class="sub"> + </span>');
+    return `[${SP.esc(p.asin)}]${p.sku ? ` [${SP.esc(p.sku)}]` : ""} ${SP.esc(p.title)}`;
+  };
+  SP.productSetKey = value => [...new Set(String(value || "").split(",").map(asin => asin.trim().toUpperCase()).filter(Boolean))].sort().join(",");
+  SP.productSetSelection = value => [...new Set(String(value || "").split("|").map(SP.productSetKey).filter(Boolean))];
+  const catalogQuery = pb => {
+    const r = pb._catalogRange;
+    return r?.from && r?.to ? `&from=${encodeURIComponent(r.from)}&to=${encodeURIComponent(r.to)}` : "";
+  };
+  const loadProductCatalog = pb => {
+    if (pb._catalog?.length) return Promise.resolve(pb._catalog);
+    if (!SP.usesRealData()) return Promise.resolve((pb._catalog = SP.PRODUCTS));
+    const key = catalogQuery(pb);
+    if (SP._adsCatalog && SP._adsCatalogKey === key) return Promise.resolve((pb._catalog = SP._adsCatalog));
+    const request = SP.api.get(`/api/ads/search-terms?view=catalog${key}`);
+    SP._adsCatalogPromise = request;
+    const current = () => SP._adsCatalogPromise === request && catalogQuery(pb) === key;
+    return request.then(d => {
+      if (!current()) return;
+      SP._adsCatalogKey = key;
+      return (pb._catalog = SP._adsCatalog = d.products || []);
+    }, () => current() ? [] : undefined);
+  };
+  SP.placeProductDetails = e => {
+    const multi = e.target.closest?.("[data-zero-multi]"), pop = multi && SP.$(".zero-pop", multi);
+    if (!pop) return;
+    const at = multi.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight;
+    pop.style.left = `${at.right + 8 + w <= innerWidth - 8 ? at.right + 8 : Math.max(8, at.left - 8 - w)}px`;
+    pop.style.top = `${Math.max(8, Math.min(at.top + at.height / 2 - h / 2, innerHeight - h - 8))}px`;
+  };
+  SP.productPicker = anchor => {
+    SP.closePops();
+    const pb = anchor.matches("[data-products]") ? anchor : anchor.closest("[data-products]");
+    if (!pb) return null;
+    pb._sel ||= new Set(pb._applied || []);
+    const pop = document.createElement("div");
+    pop.className = "popover multi products-pop";
+    pop.innerHTML = `<label class="instant product-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" data-product-search aria-label="Instant search"></label>`
+      + `<p class="product-pick-hd">Select products (up to ${PRODUCT_PICK_LIMIT}): <span class="info-ico" title="Each choice is an advertised product set (one ASIN or several together). Rows must match a selected set exactly.">${SP.svg(I.info)}</span></p>`
+      + `<button type="button" data-product-clear>Clear product selection</button><div class="product-pick-list"></div>`;
+    const host = anchor.parentElement || anchor;
+    host.appendChild(pop);
+    pop.style.top = `${anchor.offsetTop + anchor.offsetHeight + 6}px`;
+    pop.style.left = `${anchor.offsetLeft}px`;
+    const width = Math.min(Math.max(anchor.offsetWidth, 320), innerWidth - 24);
+    pop.style.minWidth = `${width}px`;
+    pop.style.left = `${anchor.offsetLeft + Math.min(0, innerWidth - pop.getBoundingClientRect().right - 12)}px`;
+    const list = SP.$(".product-pick-list", pop);
+    const clear = SP.$("[data-product-clear]", pop);
+    clear.hidden = !pb._sel.size;
+    let catalog = pb._catalog || (SP.usesRealData() ? [] : SP.PRODUCTS);
+    const paint = q => {
+      const query = q.trim().toLowerCase();
+      const items = catalog.filter(p => !query || [p.asin, p.sku, p.title, p.short].some(v => v && String(v).toLowerCase().includes(query)));
+      list.innerHTML = items.length ? items.map(p => `<label class="product-pick-row"><input type="checkbox" data-asin="${SP.esc(SP.productSetKey(p.asin))}" ${pb._sel.has(SP.productSetKey(p.asin)) ? "checked" : ""}>${productPickThumb(p)}<span class="product-pick-txt"><span class="clamp2">${productPickLabel(p)}</span></span></label>`).join("")
+        : `<p class="product-pick-empty">${SP.usesRealData() && !catalog.length ? "No advertised products yet. Run an Ads sync first." : "No products match."}</p>`;
+    };
+    const show = () => paint(SP.$("[data-product-search]", pop)?.value || "");
+    clear.addEventListener("click", () => { pb._sel.clear(); clear.hidden = true; show(); });
+    if (pb._catalog || !SP.usesRealData()) show();
+    else {
+      list.innerHTML = `<p class="product-pick-empty">Loading products…</p>`;
+      loadProductCatalog(pb).then(c => { if (c && pop.isConnected) { catalog = c; show(); } });
+    }
+    pop.addEventListener("click", e => { e.stopPropagation(); if (e.target.closest("[data-zero-multi]")) e.preventDefault(); });
+    list.addEventListener("mouseover", SP.placeProductDetails);
+    list.addEventListener("focusin", SP.placeProductDetails);
+    list.addEventListener("change", e => {
+      const c = e.target.closest("input[type=checkbox][data-asin]");
+      if (!c) return;
+      const asin = c.dataset.asin;
+      if (c.checked) {
+        if (pb._sel.size >= PRODUCT_PICK_LIMIT && !pb._sel.has(asin)) { c.checked = false; SP.toast(`Select up to ${PRODUCT_PICK_LIMIT} products.`); return; }
+        pb._sel.add(asin);
+      } else pb._sel.delete(asin);
+      clear.hidden = !pb._sel.size;
+    });
+    const search = SP.$("[data-product-search]", pop);
+    search.addEventListener("input", show);
+    search.focus();
     return pop;
   };
 
@@ -539,13 +645,7 @@
       const pb = t.closest("[data-products]");
       if (pb) {
         e.stopPropagation();
-        pb._sel = pb._sel || new Set();
-        SP.popover(pb, SP.PRODUCTS.map(p => ({ label: `${p.short} <small>${p.asin}</small>`, p, on: pb._sel.has(p.asin) })), (it, on) => {
-          on ? pb._sel.add(it.p.asin) : pb._sel.delete(it.p.asin);
-          const lab = SP.$(".plabel", pb);
-          lab.textContent = pb._sel.size ? `${pb._sel.size} product${pb._sel.size > 1 ? "s" : ""} selected` : "Select products";
-          pb.classList.toggle("has", pb._sel.size > 0);
-        }, { multi: true });
+        SP.productPicker(pb);
         return;
       }
       const sb = t.closest("[data-select]");
@@ -595,6 +695,15 @@
       table.dispatchEvent(new CustomEvent("gridreorder", { bubbles: true, detail: { id: g.id, keys } }));
     });
     root.addEventListener("dragend", () => { dragged = null; clearMarks(); });
+    const placeMultiPop = e => {
+      const multi = e.target.closest?.("[data-zero-multi]"), panel = multi && SP.$(".zero-pop", multi);
+      if (!panel) return;
+      const at = multi.getBoundingClientRect(), w = panel.offsetWidth, h = panel.offsetHeight;
+      panel.style.left = `${at.right + 8 + w <= innerWidth - 8 ? at.right + 8 : Math.max(8, at.left - 8 - w)}px`;
+      panel.style.top = `${Math.max(8, Math.min(at.top + at.height / 2 - h / 2, innerHeight - h - 8))}px`;
+    };
+    root.addEventListener("mouseover", placeMultiPop);
+    root.addEventListener("focusin", placeMultiPop);
     root.addEventListener("input", e => {
       const s = e.target.closest("[data-gsearch]");
       if (s) { const g = grids[s.dataset.gsearch]; g.q = s.value; g.page = 0; SP.refreshGrid(g.id); }

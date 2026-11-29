@@ -185,6 +185,8 @@ describe("Keywords with 0 Sales", () => {
       // Its ad group has no product ads listed.
       ["unlisted", none],
     ]);
+    const selected = await keywordInsight(db, { profileId, from, to, productSets: ["B0PRODUCTA"], pageSize: 50 });
+    expect(selected.rows.map(row => row.keywordId)).toEqual(["single", "display", "paused"]);
   });
 
   it("adds up the dates, naming each keyword and its bid as last reported, and weights top-of-search share by impressions", async () => {

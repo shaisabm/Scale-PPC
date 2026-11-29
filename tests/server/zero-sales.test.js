@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { GET as zeroSalesRoute } from "../../api/ads/zero-sales.js";
 import { normalizeRows, refreshSbProducts, reportSpec, storeWindow, syncAds } from "../../server/ads/sync.js";
 import { ZERO_DEFAULTS } from "../../server/ads/insight-settings.js";
-import { zeroSales } from "../../server/ads/zero-sales.js";
+import { matchesProductSets, normalizeProductSet, parseProductSetFilter, zeroSales } from "../../server/ads/zero-sales.js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
 import { migrate } from "../../server/db.js";
 import { addDays, todayIn } from "../../server/http.js";
@@ -22,6 +22,15 @@ const sbAd = (adGroupId, asins, { state = "ENABLED", created = "2026-09-01", upd
 const scanOn = (db, date, ...list) => refreshSbProducts(db, { request: async () => ({ status: 200, data: { ads: list } }) }, profileId, { now: () => at(date) });
 
 describe("search term reports", () => {
+  it("parses product-set filters and matches advertised sets exactly", () => {
+    expect(parseProductSetFilter("B0ABC12345|b0bbbbbbbb,b0abc12345")).toEqual(["B0ABC12345", "B0ABC12345,B0BBBBBBBB"]);
+    expect(normalizeProductSet("b0bbbbbbbb,b0aaaaaaaa")).toBe("B0AAAAAAAA,B0BBBBBBBB");
+    expect(matchesProductSets("B0AAAAAAAA,B0BBBBBBBB", ["B0BBBBBBBB"])).toBe(false);
+    expect(matchesProductSets("B0AAAAAAAA,B0BBBBBBBB", ["B0AAAAAAAA,B0BBBBBBBB"])).toBe(true);
+    expect(matchesProductSets("B0AAAAAAAA", ["B0AAAAAAAA,B0BBBBBBBB"])).toBe(false);
+    expect(matchesProductSets("B0AAAAAAAA", [])).toBe(true);
+  });
+
   it("requires sign-in before returning account search terms", async () => {
     vi.stubEnv("SESSION_SECRET", "test-session-secret");
     try {
@@ -55,6 +64,9 @@ describe("search term reports", () => {
     await scanOn(db, "2026-11-22", sbAd("2", ["B0PRODUCTA"]));
     const first = await zeroSales(db, { profileId, from, to });
     expect(first.total).toBe(9);
+    const oneProduct = await zeroSales(db, { profileId, from, to, productSets: ["B0PRODUCTA"] });
+    expect(oneProduct.total).toBeGreaterThan(0);
+    expect(oneProduct.rows.every(r => r.asin === "B0PRODUCTA")).toBe(true);
     expect(first.rows).toHaveLength(7);
     expect(first.rows[0]).toMatchObject({ term: "term 0", sponsored: "Products", impressions: 200, pl: -35 });
     expect(first.rows.every(r => r.term !== "B0ABC12345" && r.term !== "term with a sale")).toBe(true);

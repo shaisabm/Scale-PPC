@@ -193,7 +193,7 @@ describe("Performance report's Keywords tab", () => {
     await vi.waitFor(() => expect(document.querySelector("[data-grid=perf]")).not.toBeNull());
     expect(document.querySelector("#page-title-text").textContent).toBe("Performance");
     expect(document.querySelector("[data-tabs=perf] button.on").textContent).toBe("Keywords");
-    expect(document.querySelector("[data-select] .slabel").textContent).toBe("Keywords with 0 Sales");
+    expect(document.querySelector("[data-filter-label]").textContent).toBe("Keywords with 0 Sales");
     const rows = [...document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")];
     expect(rows).toHaveLength(8);
     expect([...document.querySelectorAll("[data-grid=perf] thead th")].slice(0, 3).map(th => th.textContent.replace(/[↓↑]/g, "").trim())).toEqual(["Campaign", "Ad group", "Keyword"]);
@@ -206,6 +206,76 @@ describe("Performance report's Keywords tab", () => {
     openApp("/Ads/Performance", { env: "preview", realData: false });
     await vi.waitFor(() => expect(document.querySelector("[data-grid=perf]")).not.toBeNull());
     expect(document.querySelector("[data-tabs=perf] button.on").textContent).toBe("Products");
-    expect(document.querySelector("[data-select] .slabel").textContent).toBe("Select filter");
+    expect(document.querySelector("[data-filter-label]").textContent).toBe("Select filter");
+  });
+
+  it("loads the account product catalog for the selected range in real data mode", async () => {
+    const fetch = stubFetch({ "GET /api/ads/search-terms": { products: [{ asin: "B0PRODUCTA", title: "Account product" }] } });
+    openApp("/Ads/Performance?from=2026-10-28&to=2026-11-26", { env: "preview", realData: true });
+    const picker = document.querySelector("[data-products]");
+    picker.click();
+    const choices = () => [...document.querySelectorAll(".products-pop [data-asin]")].map(input => input.dataset.asin);
+    await vi.waitFor(() => expect(choices()).toEqual(["B0PRODUCTA"]));
+    expect(fetch.mock.calls[0][0]).toBe("/api/ads/search-terms?view=catalog&from=2026-10-28&to=2026-11-26");
+    document.querySelector(".page-ads").dispatchEvent(new CustomEvent("rangechange", { detail: { from: "2026-11-01", to: "2026-11-20" } }));
+    picker.click();
+    await vi.waitFor(() => expect(choices()).toEqual(["B0PRODUCTA"]));
+    expect(fetch.mock.lastCall[0]).toBe("/api/ads/search-terms?view=catalog&from=2026-11-01&to=2026-11-20");
+  });
+
+  it("loads live keywords for linked dates and sets even when those products are absent from the catalog", async () => {
+    const fetch = stubFetch({
+      "GET /api/ads/keywords": keywordPage([{ ...keyword("Live search target", 30, 50, 1), asin: "B0PRODUCTA,B0PRODUCTB" }]),
+      "GET /api/ads/search-terms": { products: [] },
+    });
+    openApp("/Ads/Performance/Keywords?filterId=zero-sales-keywords&from=2026-10-28&to=2026-11-26&asin=B0PRODUCTB%2CB0PRODUCTA", { env: "preview", realData: true });
+    const body = () => document.querySelector("[data-grid=perf] tbody");
+    await vi.waitFor(() => expect(body().textContent).toContain("Live search target"));
+    const query = url => Object.fromEntries(new URL(url, location.origin).searchParams);
+    expect(query(fetch.mock.calls[0][0])).toEqual({ view: "performance", from: "2026-10-28", to: "2026-11-26", filterId: "zero-sales-keywords", asin: "B0PRODUCTA,B0PRODUCTB" });
+    const root = document.querySelector(".page-ads");
+    root.dispatchEvent(new CustomEvent("rangechange", { detail: { from: "2026-11-01", to: "2026-11-20" } }));
+    document.querySelector("[data-products]").click();
+    expect(document.querySelector("[data-product-clear]").hidden).toBe(false);
+    document.querySelector("[data-apply]").click();
+    expect(query(location.href)).toMatchObject({ from: "2026-11-01", to: "2026-11-20", asin: "B0PRODUCTA,B0PRODUCTB" });
+    document.querySelector("[data-products]").click();
+    document.querySelector("[data-product-clear]").click();
+    document.querySelector("[data-apply]").click();
+    expect(query(location.href).asin).toBeUndefined();
+    expect(query(fetch.mock.lastCall[0]).asin).toBeUndefined();
+  });
+
+  it("sorts the Performance grid by computed ROAS when selected in the editor", () => {
+    stubFetch({});
+    openApp("/Ads/Performance", { env: "preview", realData: false });
+    const click = selector => document.querySelector(selector).click();
+    click("[data-filter-open]");
+    click("[data-filter-create]");
+    field('[data-z="name"]').value = "ROAS order";
+    field('[data-z="sort"]').value = "roas:desc";
+    click("[data-ok]");
+    const amount = cell => Number(cell.textContent.replace(/[^0-9.]/g, ""));
+    const ratios = [...document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")]
+      .map(row => amount(row.children[6]) / amount(row.children[8]));
+    expect(ratios).toHaveLength(6);
+    expect(ratios).toEqual([...ratios].sort((a, b) => b - a));
+    localStorage.removeItem("sp-ad-filters-performance");
+  });
+
+  it("applies the shared product picker and the selected filter to Performance rows", () => {
+    stubFetch({});
+    openApp("/Ads/Performance", { env: "preview", realData: false });
+    const click = selector => document.querySelector(selector).click();
+    const rows = () => document.querySelectorAll("[data-grid=perf] tbody tr[data-k]");
+    expect(rows()).toHaveLength(6);
+    click("[data-products]");
+    click(".products-pop [data-asin]");
+    click("[data-apply]");
+    expect(rows()).toHaveLength(3);
+    click("[data-filter-open]");
+    click('[data-filter-id="zero-orders"]');
+    expect(rows()).toHaveLength(1);
+    expect(new URLSearchParams(location.search).get("filterId")).toBe("zero-orders");
   });
 });

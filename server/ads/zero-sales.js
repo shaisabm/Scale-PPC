@@ -3,6 +3,8 @@ import { addDays, isoDate, todayIn } from "../http.js";
 import { PAGE_SIZES, ZERO_DEFAULTS } from "./insight-settings.js";
 import { REPORTS } from "./sync.js";
 
+const asinPattern = /^B0[A-Z0-9]{8}$/i;
+
 // The shared query for the search term insight cards: from/to dates (or days=7|14|30, ending
 // yesterday; the default is the last 30 days), page, and optionally pageSize (one of PAGE_SIZES;
 // without it the card's saved rows per page apply). `today` is the profile's date.
@@ -16,11 +18,36 @@ export function insightQuery(params, timeZone = process.env.AMAZON_ADS_TIME_ZONE
   const badRange = !from || !to || from > to || to > today || to > addDays(from, 399);
   const pageSize = params.has("pageSize") ? Number(params.get("pageSize")) : null;
   if (badRange || !Number.isSafeInteger(page) || page < 0 || page > 10000 || (pageSize !== null && !PAGE_SIZES.includes(pageSize))) return null;
-  return { from, to, today, page, ...(pageSize ? { pageSize } : {}) };
+  const productSets = parseProductSetFilter(params.get("asin"));
+  return { from, to, today, page, ...(pageSize ? { pageSize } : {}), ...(productSets.length ? { productSets } : {}) };
 }
 
+/** Sorted, comma-separated ASINs for one advertised product set. */
+export function normalizeProductSet(raw) {
+  return [...new Set(String(raw || "").split(",").map(a => a.trim().toUpperCase()).filter(a => asinPattern.test(a)))].sort().join(",");
+}
+
+/**
+ * Product groups from the `asin` parameter: each `|` segment is one advertised set (sorted ASINs,
+ * comma-separated inside a set), and a row matches when its set equals any chosen group.
+ */
+export function parseProductSetFilter(raw) {
+  if (!raw) return [];
+  return [...new Set(String(raw).split("|").map(normalizeProductSet).filter(Boolean))];
+}
+
+/** @deprecated name; exact product-set match. */
+export const parseAsinFilter = parseProductSetFilter;
+
+export function matchesProductSets(rowAsin, productSets) {
+  if (!productSets?.length) return true;
+  const row = normalizeProductSet(rowAsin);
+  return productSets.some(s => s === row);
+}
+
+export const matchesAsins = matchesProductSets;
+
 export const cents = value => Math.round(Number(value || 0) * 100) / 100;
-const asinPattern = /^B0[A-Z0-9]{8}$/i;
 export const dayCount = (start, end) => (start <= end ? Math.round((Date.parse(end) - Date.parse(start)) / 86400000) + 1 : 0);
 // The first date Amazon still provides for a report type: historyDays before today, or the later
 // retention start Amazon gave when it refused an older one (`retained`, by report type).
@@ -61,7 +88,7 @@ export const productList = (products, asins) => asins.split(",").map(asin => {
  * card's filters, sort and pagination. `today` marks Amazon's available dates. `withCounts` keeps
  * each row's summed counts (`counts`, unrounded) and its last date with activity (`lastSeen`).
  */
-export async function zeroSales(db, { profileId, from, to, today, page = 0, pageSize: asked, settings = ZERO_DEFAULTS, includeDetails = false, withCounts = false }) {
+export async function zeroSales(db, { profileId, from, to, today, page = 0, pageSize: asked, settings = ZERO_DEFAULTS, includeDetails = false, withCounts = false, productSets = [], asins = productSets }) {
   // Rows per page: as asked, else the card's saved choice, else 7.
   const pageSize = asked ?? settings.pageSize ?? 7;
   await migrate(db);
@@ -136,7 +163,7 @@ export async function zeroSales(db, { profileId, from, to, today, page = 0, page
     grouped.set(key, row);
   }
   const all = [...grouped.values()].map(r => ({ adProduct: r.adProduct, ...(includeDetails ? { details: r.details } : {}), asin: r.asin, term: r.term, counts: r, ...metrics(r) }));
-  const matched = all.filter(r => Object.entries(settings.filters).every(([k, f]) => within(r[k], f))
+  const matched = all.filter(r => matchesProductSets(r.asin, asins) && Object.entries(settings.filters).every(([k, f]) => within(r[k], f))
     && !(settings.hideAsins && asinPattern.test(r.term)) && !(settings.hideKeywords && !asinPattern.test(r.term)));
   // Unknown values sort last either way.
   const sign = settings.dir === "asc" ? 1 : -1;

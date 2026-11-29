@@ -181,7 +181,7 @@
           <div class="anchor"><button class="date-btn" id="date-btn">
             ${svg('<rect x="4" y="5" width="16" height="15" rx="2" class="fill"/><path d="M8 3v4M16 3v4" />')}
             <span id="date-label">${shortDate(start)} - ${shortDate(today)}</span><span class="caret"></span></button></div>
-          <div class="anchor"><button class="select" id="product-btn"><span id="product-label">Select products</span><span class="caret"></span></button></div>
+          ${SP.ctl.products()}
           <button class="btn-dark" id="apply">Apply filter</button>
         </div>
         <div class="auto-strip">
@@ -483,13 +483,19 @@
     });
   }
 
-  function renderTable() {
-    const grid = $("#grid"); if (!grid) return;
+  function dashboardRows() {
     let rows = rowsFor(state.tab);
     const q = state.query.trim().toLowerCase();
+    if (state.products.length) rows = rows.filter(r => state.products.includes(r.id));
     if (q) rows = rows.filter(r => `${r.title} ${r.id} ${r.sku}`.toLowerCase().includes(q));
     const { key, dir } = state.sort;
-    rows.sort((a, b) => (a[key] - b[key]) * dir);
+    return rows.sort((a, b) => (a[key] - b[key]) * dir);
+  }
+
+  function renderTable() {
+    const grid = $("#grid"); if (!grid) return;
+    const rows = dashboardRows();
+    const { key, dir } = state.sort;
     const sum = {};
     for (const [k] of COLS) sum[k] = rows.reduce((a, r) => a + r[k], 0);
     if (rows.length) {
@@ -531,19 +537,18 @@
         $("#date-label").textContent = `${shortDate(addDays(today, -it.d + 1))} - ${shortDate(today)}`;
       });
     });
-    $("#product-btn").addEventListener("click", e => {
+    const product = $("[data-products]");
+    product._catalog = PRODUCTS.map(p => ({ ...p, asin: p.id }));
+    product._applied = new Set(state.products);
+    SP.syncProductLabel(product);
+    product.addEventListener("click", e => {
       e.stopPropagation();
-      popover(e.currentTarget, [{ label: "All products", id: null }, ...PRODUCTS.map(p => ({ label: p.title, id: p.id, on: state.products.includes(p.id) }))], it => {
-        state.products = it.id ? [it.id] : [];
-        const lbl = $("#product-label");
-        lbl.textContent = it.id ? it.label : "Select products";
-        lbl.style.color = it.id ? "var(--body)" : "";
-      });
+      SP.productPicker(product);
     });
     $("#apply").addEventListener("click", () => {
-      const pick = state.products[0];
-      state.query = pick ? PRODUCTS.find(p => p.id === pick).title : "";
-      $("#instant").value = state.query;
+      product._applied = new Set(product._sel || product._applied);
+      state.products = [...product._applied];
+      SP.syncProductLabel(product);
       renderTable();
     });
 
@@ -583,7 +588,7 @@
     });
     $("#instant").addEventListener("input", e => { state.query = e.target.value; renderTable(); });
     $("#download").addEventListener("click", () => {
-      const rows = rowsFor(state.tab);
+      const rows = dashboardRows();
       const csv = [["Product", "Title", ...COLS.map(c => c[1])].join(","), ...rows.map(r => [r.id, `"${r.title}"`, ...COLS.map(([k]) => r[k])].join(","))].join("\n");
       const a = document.createElement("a");
       a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));

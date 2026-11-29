@@ -1,8 +1,9 @@
 import { migrate } from "../db.js";
 import { addDays } from "../http.js";
 import { KEYWORD_ZERO_DEFAULTS } from "./insight-settings.js";
+import { sdProductsQuery } from "./products.js";
 import { TARGETING_PRODUCTS } from "./sync.js";
-import { cents, dayCount, firstAvailable, metrics, productList, retentionQuery, within } from "./zero-sales.js";
+import { cents, dayCount, firstAvailable, matchesProductSets, metrics, productList, retentionQuery, within } from "./zero-sales.js";
 
 const SPONSORED = { SP_TARGETING: "Products", SB_TARGETING: "Brands", SD_TARGETING: "Display" };
 // ads_keyword_states keeps Sponsored Products and Brands entities under their search report's name.
@@ -35,7 +36,7 @@ function keywordMetrics(r) {
  * Keywords in ad groups advertising several products are listed like any other. `today` marks
  * Amazon's available dates.
  */
-export async function keywordInsight(db, { profileId, from, to, today, page = 0, pageSize: asked, settings = KEYWORD_ZERO_DEFAULTS }) {
+export async function keywordInsight(db, { profileId, from, to, today, page = 0, pageSize: asked, settings = KEYWORD_ZERO_DEFAULTS, productSets = [], asins = productSets }) {
   // Rows per page: as asked, else the card's saved choice, else 7.
   const pageSize = asked ?? settings.pageSize ?? 7;
   await migrate(db);
@@ -67,11 +68,7 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
     // ads they have enabled now, or, with none enabled, the ones they have.
     { sql: "SELECT campaign_id, ad_group_id, asin FROM ads_daily WHERE profile_id = ? AND ad_product = 'SP' AND asin <> '' AND date BETWEEN ? AND ? GROUP BY campaign_id, ad_group_id, asin", args: [profileId, from, to] },
     { sql: "SELECT campaign_id, ad_group_id, asins FROM ads_search_product_history WHERE profile_id = ? AND ad_product = 'SB_SEARCH' AND valid_from <= ? AND valid_to >= ?", args: [profileId, to, from] },
-    {
-      sql: `SELECT campaign_id, ad_group_id, asin FROM ads_sd_product_ads a WHERE profile_id = ? AND (state = 'enabled' OR NOT EXISTS (
-              SELECT 1 FROM ads_sd_product_ads e WHERE e.profile_id = a.profile_id AND e.campaign_id = a.campaign_id AND e.ad_group_id = a.ad_group_id AND e.state = 'enabled'))`,
-      args: [profileId],
-    },
+    sdProductsQuery(profileId),
     { sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] },
   ], "read");
   const advertised = new Map();
@@ -91,16 +88,17 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
     const entity = current.get(key(STATE_PRODUCT[r.ad_product], r.campaign_id, r.ad_group_id, r.target_id));
     const counts = { impressions: Number(r.impressions), clicks: Number(r.clicks), cost: Number(r.cost), orders: Number(r.orders), units: Number(r.units), sales: Number(r.sales),
       shareImpressions: Number(r.share_impressions), shareSum: Number(r.share_sum) };
+    const asin = [...(advertised.get(JSON.stringify([r.ad_product, String(r.campaign_id), String(r.ad_group_id)])) || [])].sort().join(",");
     return {
       adProduct: r.ad_product, sponsored: SPONSORED[r.ad_product], campaignId: String(r.campaign_id), adGroupId: String(r.ad_group_id), keywordId: String(r.target_id),
-      campaign: r.campaign_name, adGroup: r.ad_group_name, keyword: r.target, matchType: r.match_type, kind: r.kind, state: entity?.state || "unknown", counts,
+      campaign: r.campaign_name, adGroup: r.ad_group_name, keyword: r.target, matchType: r.match_type, kind: r.kind, state: entity?.state || "unknown", counts, asin,
       ...keywordMetrics(counts),
       // The bid the ads list gives now, else (for a target using its ad group's default bid, or one
       // not listed yet) the bid last reported in the range.
       currentBid: entity?.bid ?? (r.bid == null ? null : Number(r.bid)),
     };
   });
-  const matched = all.filter(r => Object.entries(settings.filters).every(([k, f]) => within(r[k], f)) && !hiddenKeyword(settings, r));
+  const matched = all.filter(r => matchesProductSets(r.asin, asins) && Object.entries(settings.filters).every(([k, f]) => within(r[k], f)) && !hiddenKeyword(settings, r));
   // Unknown values sort last either way.
   const sign = settings.dir === "asc" ? 1 : -1;
   const byMetric = (a, b) => {
@@ -137,9 +135,8 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
   // product the row's ad group advertised. counts stays server-side; an undefined property is left
   // out of the JSON.
   const rows = shown.map(r => {
-    const asin = [...(advertised.get(JSON.stringify([r.adProduct, r.campaignId, r.adGroupId])) || [])].sort().join(",");
-    const list = asin ? productList(products, asin) : [];
-    return { ...r, counts: undefined, asin, title: list[0]?.title || "", image: list[0]?.image || null, products: list };
+    const list = r.asin ? productList(products, r.asin) : [];
+    return { ...r, counts: undefined, title: list[0]?.title || "", image: list[0]?.image || null, products: list };
   });
   return { from, to, page: at, pageSize, total, totals, rows, coverage, settings };
 }

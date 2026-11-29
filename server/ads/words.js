@@ -75,9 +75,9 @@ const wordRow = r => ({ ...r, counts: undefined, searchTerms: undefined });
  * cards' responses: the words its settings keep, their page's totals and the search reports'
  * coverage.
  */
-export async function wordInsight(db, { profileId, from, to, today, page = 0, pageSize: asked, settings }) {
+export async function wordInsight(db, { profileId, from, to, today, page = 0, pageSize: asked, settings, productSets = [], asins = productSets }) {
   const pageSize = asked ?? settings.pageSize ?? 7;
-  const { all, rows } = await everyWord(db, { profileId, from, to, today });
+  const { all, rows } = await everyWord(db, { profileId, from, to, today, productSets, asins });
   const matched = keep(rows, settings), total = matched.length;
   // A page past the end (the results shrank since it was asked for) gives the last page instead.
   const at = Math.min(page, Math.max(0, Math.ceil(total / pageSize) - 1));
@@ -89,8 +89,8 @@ export async function wordInsight(db, { profileId, from, to, today, page = 0, pa
  * The Main words page: the words the settings keep, grouped by advertised product set, each with
  * the search terms it's in, most orders first.
  */
-export async function mainWords(db, { profileId, from, to, today, settings }) {
-  const { all, rows } = await everyWord(db, { profileId, from, to, today });
+export async function mainWords(db, { profileId, from, to, today, settings, productSets = [] }) {
+  const { all, rows } = await everyWord(db, { profileId, from, to, today, productSets });
   const products = new Map();
   for (const r of keep(rows, settings)) {
     const p = products.get(r.asin) || { asin: r.asin, title: r.title, image: r.image, products: r.products, words: [] };

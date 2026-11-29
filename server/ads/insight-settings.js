@@ -225,3 +225,66 @@ export async function saveZeroSettings(db, profileId, settings, at = new Date().
     args: [profileId, insightOf(defaults), JSON.stringify(settings), at],
   });
 }
+
+// Report-created filters share the profile's settings table, with keys scoped to the report.
+export const customFilterId = id => /^custom-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
+const reportKey = (kind, id) => `report:${kind}:${id}`;
+
+export async function listReportFilters(db, profileId, kind, defaults) {
+  await migrate(db);
+  const prefix = reportKey(kind, "");
+  const { rows } = await db.execute({
+    sql: "SELECT insight, settings FROM ads_insight_settings WHERE profile_id = ? AND (insight LIKE ? OR insight IN (" + Object.keys(defaults).map(() => "?").join(", ") + ")) ORDER BY updated_at, insight",
+    args: [profileId, prefix + "%", ...Object.keys(defaults)],
+  });
+  const filters = { ...defaults };
+  const template = Object.values(defaults)[0];
+  for (const row of rows) {
+    const id = row.insight.startsWith(prefix) ? row.insight.slice(prefix.length) : row.insight;
+    try {
+      const { settings } = cleanInsightSettings(JSON.parse(row.settings), defaults[id] || template);
+      if (settings) filters[id] = settings;
+    } catch {
+      // An invalid stored filter does not prevent the remaining filters from loading.
+    }
+  }
+  for (const row of rows) {
+    if (row.insight.startsWith(prefix) && row.settings === "null") delete filters[row.insight.slice(prefix.length)];
+  }
+  return filters;
+}
+
+export async function saveReportFilter(db, profileId, kind, id, settings, defaults) {
+  if (Object.hasOwn(defaults, id)) {
+    await saveZeroSettings(db, profileId, settings, undefined, defaults[id]);
+    await db.execute({
+      sql: "DELETE FROM ads_insight_settings WHERE profile_id = ? AND insight = ? AND settings = 'null'",
+      args: [profileId, reportKey(kind, id)],
+    });
+    return;
+  }
+  await migrate(db);
+  await db.execute({
+    sql: "INSERT OR REPLACE INTO ads_insight_settings (profile_id, insight, settings, updated_at) VALUES (?, ?, ?, ?)",
+    args: [profileId, reportKey(kind, id), JSON.stringify(settings), new Date().toISOString()],
+  });
+}
+
+export async function reportFilterDeleted(db, profileId, kind, id) {
+  await migrate(db);
+  const { rows } = await db.execute({
+    sql: "SELECT 1 FROM ads_insight_settings WHERE profile_id = ? AND insight = ? AND settings = 'null'",
+    args: [profileId, reportKey(kind, id)],
+  });
+  return rows.length > 0;
+}
+
+export async function deleteReportFilter(db, profileId, kind, id, builtin) {
+  await migrate(db);
+  const args = [profileId, reportKey(kind, id)];
+  // Built-in settings are shared with insight cards, so only mark them removed from this report.
+  await db.execute(builtin ? {
+    sql: "INSERT OR REPLACE INTO ads_insight_settings (profile_id, insight, settings, updated_at) VALUES (?, ?, 'null', ?)",
+    args: [...args, new Date().toISOString()],
+  } : { sql: "DELETE FROM ads_insight_settings WHERE profile_id = ? AND insight = ?", args });
+}

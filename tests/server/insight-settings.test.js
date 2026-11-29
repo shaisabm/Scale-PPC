@@ -1,5 +1,6 @@
 import { createClient } from "@libsql/client";
 import { describe, expect, it, vi } from "vitest";
+import { DELETE as deleteReportRoute, GET as searchTermsRoute, PUT as saveReportRoute } from "../../api/ads/search-terms.js";
 import { GET as zeroSalesRoute } from "../../api/ads/zero-sales.js";
 import { PUT as saveRoute } from "../../api/ads/[settings].js";
 import { ZERO_DEFAULTS, cleanZeroSettings, loadZeroSettings, saveZeroSettings } from "../../server/ads/insight-settings.js";
@@ -94,6 +95,63 @@ describe("PUT /api/ads/zero-sales-settings", () => {
       expect((await ok.json()).settings).toMatchObject({ name: "Mine", sort: "clicks", dir: "asc" });
       const report = await zeroSalesRoute(new Request("https://app.test/api/ads/zero-sales", { headers: { cookie: `${SESSION_COOKIE}=${createSessionToken("secret")}` } }));
       expect((await report.json()).settings).toMatchObject({ name: "Mine", sort: "clicks", dir: "asc" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe("saved report filters", () => {
+  it("validates, creates, lists, applies and edits a filter for the signed-in profile", async () => {
+    vi.stubEnv("SESSION_SECRET", "secret");
+    vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", "report-filter-test");
+    try {
+      const id = "custom-a4d29917-bd02-477d-8f2e-18d841383b14";
+      const cookie = `${SESSION_COOKIE}=${createSessionToken("secret")}`;
+      const request = (query, options = {}) => new Request(`https://app.test/api/ads/search-terms?${query}`, { headers: { cookie }, ...options });
+      const put = settings => saveReportRoute(request(`view=filters&kind=search&filterId=${id}`, { method: "PUT", body: JSON.stringify(settings) }));
+      expect((await saveReportRoute(request(`view=filters&kind=search&filterId=${id}`, { method: "PUT", headers: {} }))).status).toBe(401);
+      expect((await put(valid({ filters: { clicks: { min: 3, max: 1 } } }))).status).toBe(400);
+      const first = valid({ name: "Expensive terms", filters: { spend: { min: 35 } } });
+      expect((await put(first)).status).toBe(200);
+      const list = async (kind = "search") => (await (await searchTermsRoute(request(`view=filters&kind=${kind}`))).json()).filters;
+      expect((await list())[id]).toEqual(first);
+      expect((await list("words"))[id]).toBeUndefined();
+      expect((await searchTermsRoute(request(`view=words&filterId=${id}`))).status).toBe(404);
+      const edited = { ...first, name: "Very expensive terms", filters: { spend: { min: 60 } } };
+      expect((await put(edited)).status).toBe(200);
+      const report = await searchTermsRoute(request(`filterId=${id}`));
+      expect(report.status).toBe(200);
+      expect(await report.json()).toMatchObject({ filterId: id, settings: edited });
+      const remove = (kind, filterId = id, options = {}) => deleteReportRoute(request(
+        `view=filters&kind=${kind}&filterId=${filterId}`, { method: "DELETE", ...options }));
+      expect((await remove("search", id, { headers: {} })).status).toBe(401);
+      expect((await remove("search", "invalid")).status).toBe(400);
+      expect((await remove("words")).status).toBe(200);
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", "other-report-profile");
+      expect((await list())[id]).toBeUndefined();
+      expect((await remove("search")).status).toBe(200);
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", "report-filter-test");
+      expect((await list())[id]).toEqual(edited);
+      expect((await remove("search")).status).toBe(200);
+      expect((await list())[id]).toBeUndefined();
+      expect((await searchTermsRoute(request(`filterId=${id}`))).status).toBe(404);
+      const builtin = valid({ name: "Zero sales insight" });
+      const builtinRequest = request("view=filters&kind=search&filterId=zero-sales", { method: "PUT", body: JSON.stringify(builtin) });
+      expect((await saveReportRoute(builtinRequest)).status).toBe(200);
+      expect((await list())["zero-sales"]).toEqual(builtin);
+      expect((await remove("search", "zero-sales")).status).toBe(200);
+      expect((await list())["zero-sales"]).toBeUndefined();
+      const fallback = await searchTermsRoute(request("filterId=zero-sales"));
+      expect(await fallback.json()).toMatchObject({ filterId: "", settings: { filters: {} } });
+      const card = await zeroSalesRoute(new Request("https://app.test/api/ads/zero-sales", { headers: { cookie } }));
+      expect((await card.json()).settings).toEqual(builtin);
+      const restored = { ...builtin, name: "Saved again" };
+      expect((await saveReportRoute(request("view=filters&kind=search&filterId=zero-sales", {
+        method: "PUT", body: JSON.stringify(restored),
+      }))).status).toBe(200);
+      expect((await list())["zero-sales"]).toEqual(restored);
     } finally {
       vi.unstubAllEnvs();
     }

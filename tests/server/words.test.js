@@ -98,6 +98,8 @@ describe("words of search terms", () => {
     ]);
     const all = await mainWords(db, { profileId, from, to, settings: ALL_WORDS });
     expect(all.products.flatMap(p => p.words).length).toBeGreaterThan(page.products.flatMap(p => p.words).length);
+    const selected = await mainWords(db, { profileId, from, to, settings: ALL_WORDS, productSets: ["B0PRODUCTA,B0PRODUCTB"] });
+    expect(selected.products.map(p => p.asin)).toEqual(["B0PRODUCTA,B0PRODUCTB"]);
   });
 });
 

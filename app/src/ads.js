@@ -248,7 +248,7 @@
   const AD_GROUPS = adGroupSamples.map(([campaign, adGroup, kind, clicks, spend, sales, units], i) => ({
     campaign, adGroup, kind, clicks, spend, sales, units, orders: units, impressions: clicks * 50,
     ctr: 2, cpc: spend / clicks, conversion: units / clicks * 100, acos: spend / sales * 100, roas: sales / spend,
-    p: P[i % 2], state: i % 3 === 0 ? "paused" : "enabled", defaultBid: i % 2 === 0 ? 0.75 : null,
+    p: P[i % 2], sampleSeed: i + 1, state: i % 3 === 0 ? "paused" : "enabled", defaultBid: i % 2 === 0 ? 0.75 : null,
     sponsored: { SP: "Products", SB: "Brands", SD: "Display" }[campaign.slice(0, 2)],
   }));
   const sampleAdGroups = (settings = adGroupDefaults(), page = 0, asins = []) => sampleInsight(AD_GROUPS, settings, page, keywordHidden(settings), asins);
@@ -868,6 +868,8 @@
       : '<span class="muted">Unknown</span>';
   };
   const adGroupPerformanceCols = [
+    { key: "actions", label: "Actions", muted: true, filterable: false, fmt: (_, row) =>
+      `<button class="ad-group-trend-action" type="button" data-ad-group-trend="${row.trendIndex}" aria-label="PPC trends for ${SP.esc(row.adGroup)}" title="PPC trends">${svg(I.table)}</button>` },
     { ...reportProductCol, filterText: (product, row) => {
       const products = row.products.length ? row.products : product ? [product] : [];
       return products.map(p => p.title ? `[${p.asin}] ${p.title}` : p.asin).join(" + ") || row.asin || "Unavailable";
@@ -877,7 +879,7 @@
   ];
   const adGroupPerformanceView = data => ({
     cols: [...adGroupPerformanceCols, ...searchMetricCols(["impressions", "clicks", "orders", "units", "sales", "conversion", "spend", "cpc", "ctr", "acos", "roas"])],
-    rows: zeroRows(data), sum: rows => rows.length === data.rows.length ? data.totals : searchSum(rows), sortKey: data.settings.sort, dir: data.settings.dir === "asc" ? 1 : -1,
+    rows: zeroRows(data).map((row, trendIndex) => ({ ...row, trendIndex })), sum: rows => rows.length === data.rows.length ? data.totals : searchSum(rows), sortKey: data.settings.sort, dir: data.settings.dir === "asc" ? 1 : -1,
   });
   const livePerformanceKeywords = i => PERF_DIMS[i] === "Keywords" && SP.usesRealData();
   const loadPerformanceKeywords = (filterId, asin, range) => {
@@ -1004,6 +1006,12 @@
         update();
       });
       root.addEventListener("click", e => {
+        const action = e.target.closest("[data-ad-group-trend]");
+        if (action) {
+          const row = grid.rows[Number(action.dataset.adGroupTrend)];
+          if (row) openAdGroupTrend(row, product._catalogRange.to, action);
+          return;
+        }
         const st = e.target.closest("[data-st]"); if (st) $(".ptabs", st.parentElement).scrollBy({ left: +st.dataset.st * 200, behavior: "smooth" });
         if (e.target.closest("[data-act=learn]")) SP.modal("Learn", `<div class="video-ph">${svg(I.play)}</div><p>A short walkthrough of this report would play here.</p>`);
         if (e.target.closest("[data-act=filters]")) $("[data-filter-open]", root).click();
@@ -1380,7 +1388,7 @@
     if (refused.length) notes.push(`${refused.join(" and ")} ${refused.length > 1 ? "aren't" : "isn't"} included: Amazon doesn't offer ${refused.length > 1 ? "them" : "it"} for this account.`);
     return notes.length ? `<p class="lead">${notes.join(" ")}</p>` : "";
   }
-  function liveTrend(st, data, adProduct) {
+  function trendColumns(st, data, adProduct, total = SP.adTotals) {
     const ranges = syncedRanges(data), cols = [];
     // The combined table sums only the ad types it covers, so a refused type's older rows stay out.
     const needed = neededTypes(data, ranges);
@@ -1389,11 +1397,97 @@
       const end = SP.addDays(st.last, -i * st.days), start = SP.addDays(end, -st.days + 1), from = SP.iso(start), to = SP.iso(end);
       // A column reaching past the dates we have data for is unknown, not zero.
       const known = columnKnown(data, ranges, adProduct, from, to);
-      cols.push({ start, end, from, to, p: known ? SP.adTotals(days, adProduct, from, to) : null });
+      cols.push({ start, end, from, to, p: known ? total(days, adProduct, from, to) : null });
     }
     const shown = cols.filter(c => c.p);
-    const sum = shown.length ? SP.adTotals(days.filter(d => shown.some(c => d.date >= c.from && d.date <= c.to)), adProduct, "", "9999-12-31") : null;
-    return SP.trend({ corner: "Metrics", analysis: { width: 104, height: 36 }, heads: cols.map(c => ({ top: SP.dd(c.start), bottom: SP.dd(c.end) })), rows: LIVE_METRICS.map(([label, key, fmt, heat]) => ({ label, key, fmt, heat, summary: sum ? sum[key] : null, values: cols.map(c => (c.p ? c.p[key] : null)) })) });
+    const sum = shown.length ? total(days.filter(d => shown.some(c => d.date >= c.from && d.date <= c.to)), adProduct, "", "9999-12-31") : null;
+    return { cols, sum };
+  }
+  const trendTable = ({ cols, sum }) => SP.trend({
+    corner: "Metrics", analysis: { width: 104, height: 36 }, heads: cols.map(c => ({ top: SP.dd(c.start), bottom: SP.dd(c.end) })),
+    rows: LIVE_METRICS.map(([label, key, fmt, heat]) => ({ label, key, fmt, heat, summary: sum?.[key], values: cols.map(c => c.p?.[key]) })),
+  });
+  const liveTrend = (st, data, adProduct) => trendTable(trendColumns(st, data, adProduct));
+
+  const adGroupTrendTotals = (...args) => {
+    const totals = SP.adTotals(...args);
+    for (const [metric, denominator] of Object.entries({ acos: "ppcSales", ppcConversion: "clicks", cpc: "clicks",
+      ctr: "impressions", costPerOrder: "ppcOrders", asp: "ppcUnits" })) {
+      if (!totals[denominator]) totals[metric] = null;
+    }
+    return totals;
+  };
+  function sampleAdGroupTrend(row, st, from, to, adProduct) {
+    const days = Array.from({ length: st.cols * st.days }, (_, i) => {
+      const date = SP.addDays(st.last, i - st.cols * st.days + 1);
+      const p = SP.period(Math.floor(date / 864e5) + row.sampleSeed * 31, 1);
+      return { adProduct, date: SP.iso(date), impressions: p.impressions, clicks: p.clicks, cost: p.ppcCost,
+        orders: p.ppcOrders, units: p.ppcUnits, sales: p.ppcSales };
+    });
+    return { from, to, days, synced: { [adProduct]: { ranges: [[from, to]] } } };
+  }
+  function openAdGroupTrend(row, reportEnd, trigger) {
+    const real = SP.usesRealData(), adProduct = real ? row.adProduct : "sample";
+    const last = reportEnd ? new Date(`${reportEnd}T12:00:00`) : SP.lastDate;
+    const m = SP.modal("PPC trends", `<form data-ad-group-trend-form>
+      ${SP.panel(`<div class="frow">${ctl.num("Columns:", 8, "cols")}${ctl.num("Days per column:", 7, "days")}${ctl.date("Last date:", last)}
+        <button class="btn-dark" type="submit">Apply filter</button></div>`)}
+      </form><p class="ad-group-trend-name">${SP.esc(row.campaign)} <span aria-hidden="true">›</span> <strong>${SP.esc(row.adGroup)}</strong></p>
+      <p data-ad-group-trend-status role="status"></p><div data-ad-group-trend-content></div>`);
+    m.classList.add("ad-group-trend-modal");
+    $('[role="dialog"]', m).setAttribute("aria-modal", "true");
+    const form = $("[data-ad-group-trend-form]", m);
+    const columns = $("[data-k=cols]", form), days = $("[data-k=days]", form), date = $("[data-k=last]", form);
+    columns.max = "16";
+    date.max = SP.iso(SP.today);
+    for (const input of [columns, days, date]) input.required = true;
+    const status = $("[data-ad-group-trend-status]", m), content = $("[data-ad-group-trend-content]", m);
+    let latest = 0;
+    const draw = async () => {
+      const request = ++latest, st = { cols: Number(columns.value), days: Number(days.value), last: new Date(`${date.value}T12:00:00`) };
+      const to = date.value, from = SP.iso(SP.addDays(st.last, 1 - st.cols * st.days));
+      status.hidden = false;
+      status.textContent = "Loading PPC trends…";
+      content.innerHTML = "";
+      try {
+        const params = new URLSearchParams({ view: "ad-group", adProduct, campaignId: row.campaignId, adGroupId: row.adGroupId, from, to });
+        const data = real ? await SP.api.get(`/api/ads/trend?${params}`) : sampleAdGroupTrend(row, st, from, to, adProduct);
+        if (!m.isConnected || request !== latest) return;
+        const trend = trendColumns(st, data, adProduct, adGroupTrendTotals);
+        const chart = trend.sum ? SP.areaChart({
+          title: "PPC sales and spend by period",
+          labels: trend.cols.map(c => SP.shortDate(c.end)),
+          series: [
+            { name: "PPC sales", type: "line", color: "#207b9d", values: trend.cols.map(c => c.p?.ppcSales ?? null) },
+            { name: "PPC spend", type: "line", color: "#b95b30", values: trend.cols.map(c => c.p?.ppcCost ?? null) },
+          ],
+        }) : "";
+        content.innerHTML = chart + trendTable(trend);
+        SP.paintHeat(content);
+        status.textContent = trend.sum ? "" : "No fully synced periods for this date range.";
+        status.hidden = Boolean(trend.sum);
+      } catch (err) {
+        if (m.isConnected && request === latest) status.textContent = err.message;
+      }
+    };
+    form.addEventListener("submit", e => { e.preventDefault(); if (form.checkValidity()) draw(); });
+    m.addEventListener("click", () => { if (!m.isConnected) trigger.focus(); });
+    m.addEventListener("keydown", e => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        m.remove();
+        trigger.focus();
+      }
+      if (e.key !== "Tab") return;
+      const focusable = $$(".modal-head button, form input, form button", m);
+      const first = focusable[0], lastControl = focusable.at(-1);
+      if ((!e.shiftKey && document.activeElement === lastControl) || (e.shiftKey && document.activeElement === first)) {
+        e.preventDefault();
+        (e.shiftKey ? lastControl : first).focus();
+      }
+    });
+    columns.focus();
+    draw();
   }
   // A sync summary as one message: failures first, then reports still being prepared.
   const syncMessage = s => {

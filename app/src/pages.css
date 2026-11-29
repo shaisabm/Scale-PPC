@@ -490,3 +490,13 @@ body.hero .topbar { padding: 0 24px; }
 .grid-filter-pop .grid-filter-actions button { width: auto; border: 1px solid var(--slate); text-align: center; }
 .grid-filter-pop .grid-filter-actions .btn-dark { background: var(--slate); color: #fff; }
 .grid-filter-pop .grid-filter-actions button:disabled { opacity: .5; cursor: default; }
+
+.ad-group-trend-action { display: inline-flex; padding: 5px; border: 0; border-radius: 5px; background: none; color: #087d80; cursor: pointer; }
+.ad-group-trend-action:hover { background: #e7f4f3; }
+.ad-group-trend-action svg { width: 23px; height: 23px; }
+.ad-group-trend-modal .modal { width: min(1280px, 100%); max-height: min(92dvh, 100%); overflow: auto; }
+.ad-group-trend-modal .modal-head { position: sticky; top: 0; z-index: 2; background: #fff; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.ad-group-trend-modal .modal-foot { display: none; }
+.ad-group-trend-modal .ad-group-trend-name { margin-block: 16px; overflow-wrap: anywhere; }
+.ad-group-trend-modal .trend-wrap { margin: 16px 0 0; }
+.ad-group-trend-modal .achart { max-width: 100%; }

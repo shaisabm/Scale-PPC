@@ -457,7 +457,7 @@
     }
     const th = c => {
       const sorted = g.sortKey === c.key;
-      const filter = g.columnFilters ? `<button type="button" class="grid-column-filter${g.columnFilters.has(c.key) ? " active" : ""}" data-gfilter="${SP.esc(c.key)}" aria-expanded="false" aria-label="Filter ${SP.esc(c.label)}${g.columnFilters.has(c.key) ? " (active)" : ""}">${SP.svg(I.funnel, "fun")}</button>`
+      const filter = g.columnFilters && c.filterable !== false ? `<button type="button" class="grid-column-filter${g.columnFilters.has(c.key) ? " active" : ""}" data-gfilter="${SP.esc(c.key)}" aria-expanded="false" aria-label="Filter ${SP.esc(c.label)}${g.columnFilters.has(c.key) ? " (active)" : ""}">${SP.svg(I.funnel, "fun")}</button>`
         : c.filter && !c.muted ? SP.svg(I.funnel, "fun") : "";
       const tools = c.muted && !filter ? "" : `<span class="th-tools">${c.sort === false || c.muted ? "" : `<span class="arr ${sorted ? "on" : ""}">${sorted && g.dir > 0 ? "↑" : "↓"}</span>`}${filter}</span>`;
       return `<th class="${c.align || "l"} ${c.muted ? "muted" : ""} ${sorted ? "sorted" : ""}" ${c.sort === false || c.muted ? "" : `data-gsort="${c.key}"`}${g.reorder ? ` draggable="true" data-gcol="${c.key}"` : ""} style="${c.w ? `min-width:${c.w}px` : ""}">${c.label}${tools}</th>`;
@@ -670,7 +670,20 @@
       base = upper;
     }
     out += stacked.slice().reverse().map(s => s._svg).join("");
-    for (const s of series.filter(s => s.type === "line")) out += `<polyline points="${s.values.map((v, i) => `${x(i)},${y(v)}`).join(" ")}" fill="none" stroke="${s.color}" stroke-width="1.6"/>`;
+    for (const s of series.filter(s => s.type === "line")) {
+      const segments = [];
+      let current = [];
+      s.values.forEach((v, i) => {
+        if (v == null) { if (current.length) segments.push(current); current = []; }
+        else current.push([x(i), y(v)]);
+      });
+      if (current.length) segments.push(current);
+      for (const points of segments) {
+        out += points.length === 1
+          ? `<circle cx="${points[0][0]}" cy="${points[0][1]}" r="3" fill="${s.color}"/>`
+          : `<polyline points="${points.map(point => point.join(",")).join(" ")}" fill="none" stroke="${s.color}" stroke-width="1.6"/>`;
+      }
+    }
     labels.forEach((l, i) => { out += `<text x="${x(i)}" y="${H - 10}" text-anchor="middle">${l}</text>`; });
     const legend = series.map(s => `<span><i style="background:${s.color};${s.type === "line" ? "height:2px;width:20px" : ""}"></i>${s.name}</span>`).join("");
     return `<div class="achart"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMinYMin meet" role="img" aria-label="${SP.esc(title || "chart")}">${out}</svg><div class="alegend">${legend}</div></div>`;

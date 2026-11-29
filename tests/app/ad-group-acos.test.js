@@ -120,7 +120,7 @@ it("filters each Ad Groups column with searchable checkboxes and recalculates to
   const buttons = () => document.querySelectorAll("[data-grid=perf] th [data-gfilter]");
   const sum = () => document.querySelector("[data-grid=perf] .sumrow").textContent;
   await vi.waitFor(() => expect(rowsShown()).toHaveLength(3));
-  expect(buttons()).toHaveLength(document.querySelectorAll("[data-grid=perf] th").length);
+  expect(buttons()).toHaveLength(document.querySelectorAll("[data-grid=perf] th").length - 1);
   expect(document.querySelector('[data-gfilter="p"]')).not.toBeNull();
   click('[data-gfilter="campaign"]');
   const search = document.querySelector(".grid-filter-pop input[type=search]");
@@ -132,7 +132,7 @@ it("filters each Ad Groups column with searchable checkboxes and recalculates to
   expect(document.querySelector(".grid-filter-count").textContent).toBe("1 item selected");
   expect(rowsShown()).toHaveLength(3);
   click("[data-gfilter-apply]");
-  expect(rowsShown().map(row => row.children[2].textContent)).toEqual(["Broad", "Exact"]);
+  expect(rowsShown().map(row => row.children[3].textContent)).toEqual(["Broad", "Exact"]);
   expect(sum()).toContain("$132.00");
   expect(document.querySelector('[data-gfilter="campaign"]').classList.contains("active")).toBe(true);
   click('[data-gfilter="state"]');
@@ -149,4 +149,52 @@ it("filters each Ad Groups column with searchable checkboxes and recalculates to
   click("[data-gfilter-remove]");
   expect(rowsShown()).toHaveLength(3);
   expect(sum()).toContain("$222.00");
+});
+
+it("opens PPC trends for the clicked group and reapplies period controls", async () => {
+  const campaign = "Shared campaign";
+  const rows = [
+    { campaign, adGroup: "Other group", campaignId: "142", adGroupId: "456", adProduct: "SP_TARGETING" },
+    { campaign, adGroup: "Selected group", campaignId: "142", adGroupId: "789", adProduct: "SP_TARGETING" },
+  ];
+  const fetch = stubFetch({
+    "GET /api/ads/keywords": { rows, totals: {}, filterId: "", settings: { sort: "clicks", dir: "desc" } },
+    "GET /api/ads/trend": {
+      from: "2026-09-14", to: "2026-11-08", synced: { SP_TARGETING: { ranges: [["2026-11-05", "2026-11-08"]] } },
+      days: [
+        { date: "2026-11-05", adProduct: "SP_TARGETING", impressions: 30, clicks: 10, cost: 10, orders: 1, units: 1, sales: 25 },
+        { date: "2026-11-08", adProduct: "SP_TARGETING", impressions: 70, clicks: 10, cost: 30, orders: 2, units: 2, sales: 75 },
+      ],
+    },
+  });
+  openApp("/Ads/Performance/AdGroups?from=2026-11-01&to=2026-11-08", { realData: true });
+  const action = () => document.querySelector('[aria-label="PPC trends for Selected group"]');
+  await vi.waitFor(() => expect(action()).toBeTruthy());
+  action().click();
+  const modal = document.querySelector(".ad-group-trend-modal");
+  const query = () => Object.fromEntries(new URL(fetch.mock.lastCall[0], location.origin).searchParams);
+  expect(query()).toEqual({ view: "ad-group", adProduct: "SP_TARGETING", campaignId: "142", adGroupId: "789", from: "2026-09-14", to: "2026-11-08" });
+  expect(modal.querySelector(".ad-group-trend-name").textContent).toContain("Selected group");
+  await vi.waitFor(() => expect(modal.querySelector("[role=status]").textContent).toContain("No fully synced periods"));
+  expect(modal.querySelector('tr[data-metric=ppcSales] .sumcol').textContent).toBe("—");
+  modal.querySelector("[data-k=cols]").value = "2";
+  modal.querySelector("[data-k=days]").value = "2";
+  modal.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await vi.waitFor(() => expect(modal.querySelector('tr[data-metric=ppcSales] .sumcol').textContent).toBe("$100.00"));
+  expect(query()).toMatchObject({ adGroupId: "789", from: "2026-11-05", to: "2026-11-08" });
+  expect([...modal.querySelectorAll("tr[data-metric=ppcSales] td.heat")].map(cell => cell.textContent)).toEqual(["$25.00", "$75.00"]);
+  expect(modal.querySelector('tr[data-metric=acos] .sumcol').textContent).toBe("40.00%");
+  expect(modal.querySelector('[aria-label="PPC sales and spend by period"]')).not.toBeNull();
+  modal.querySelector(".modal-head button").click();
+  expect(modal.isConnected).toBe(false);
+  expect(document.activeElement).toBe(action());
+});
+
+it("shows a sample PPC trend without requesting account data", async () => {
+  const fetch = stubFetch({});
+  openApp("/Ads/Performance/AdGroups", { env: "preview", realData: false });
+  await vi.waitFor(() => expect(document.querySelector("[data-ad-group-trend]")).toBeTruthy());
+  document.querySelector("[data-ad-group-trend]").click();
+  expect(document.querySelector(".ad-group-trend-modal .achart")).not.toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
 });

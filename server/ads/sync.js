@@ -212,7 +212,10 @@ export async function refreshSbProducts(db, ads, profileId, { timeZone = "Americ
   }
 }
 
-const FRESH_DAYS = 14; // Attribution can still change numbers this recent, so refresh them daily.
+// Attribution (7d SP / 14d SB) and invalid-click filters can still change a day for ~14 days.
+// One extra day keeps an edge day from aging out during the 20-hour stale delay: a restatement
+// that lands after the last pull of that day would otherwise stay forever.
+const FRESH_DAYS = 15;
 const STALE_MS = 20 * 3600 * 1000;
 const MAX_WINDOW = 31; // Longest date range a daily report may cover.
 const GIVE_UP_MS = 24 * 3600 * 1000;

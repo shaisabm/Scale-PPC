@@ -66,9 +66,9 @@ describe("planWindows", () => {
     expect(planWindows({ lastDate: LAST, synced, now: NOW, historyDays: 90 })).toEqual([]);
   });
 
-  it("refreshes only the last 14 days once they are a day old", () => {
+  it("refreshes the last 15 days once they are a day old", () => {
     const synced = new Map(datesBetween(addDays(LAST, -89), LAST).map(d => [d, new Date(NOW - 2 * 24 * HOUR).toISOString()]));
-    expect(planWindows({ lastDate: LAST, synced, now: NOW, historyDays: 90 })).toEqual([{ start: addDays(LAST, -13), end: LAST }]);
+    expect(planWindows({ lastDate: LAST, synced, now: NOW, historyDays: 90 })).toEqual([{ start: addDays(LAST, -14), end: LAST }]);
   });
 
   it("fills a gap on its own", () => {

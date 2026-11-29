@@ -255,7 +255,8 @@ it("refuses new campaign card saves as soon as deletion starts waiting on an in-
   fetch.mockImplementation((url, init = {}) => {
     const parsed = new URL(url, location.origin);
     if (parsed.pathname === "/api/ads/search-terms" && parsed.searchParams.get("view") === "campaign-insight") {
-      return Promise.resolve(Response.json(campaignPage));
+      const pageSize = Number(parsed.searchParams.get("pageSize") || 7);
+      return Promise.resolve(Response.json({ ...campaignPage, pageSize }));
     }
     if (parsed.pathname === "/api/ads/search-terms" && parsed.searchParams.get("view") === "filters") {
       methods.push(init.method || "GET");
@@ -269,20 +270,26 @@ it("refuses new campaign card saves as soon as deletion starts waiting on an in-
   const card = () => document.querySelector("[data-campaign-card]");
   await vi.waitFor(() => expect(card()?.querySelector("table.grid")).toBeTruthy());
 
-  // Queue an in-flight PUT via page size change.
+  // Queue an in-flight PUT via page size change and wait for the card redraw to replace the select.
   const size = card().querySelector("[data-zero-size]");
   size.value = "10";
   size.dispatchEvent(new Event("change", { bubbles: true }));
-  await vi.waitFor(() => expect(methods).toEqual(["PUT"]));
+  await vi.waitFor(() => {
+    expect(methods).toEqual(["PUT"]);
+    expect(card().querySelector("[data-zero-size]").value).toBe("10");
+  });
 
   // Start deleting while the first PUT is still pending.
   card().querySelector("[data-edit]").click();
   document.querySelector(".modal-wrap [data-filter-delete]").click();
   document.querySelector(".modal-wrap [data-ok]").click();
 
-  // Another change before the first PUT finishes must not queue a second PUT.
-  size.value = "20";
-  size.dispatchEvent(new Event("change", { bubbles: true }));
+  // Another change on the live select before the first PUT finishes must not queue a second PUT.
+  const currentSize = card().querySelector("[data-zero-size]");
+  expect(currentSize).not.toBe(size);
+  expect(currentSize.isConnected).toBe(true);
+  currentSize.value = "20";
+  currentSize.dispatchEvent(new Event("change", { bubbles: true }));
   resolvePut();
   await vi.waitFor(() => expect(card()).toBeNull());
   expect(methods).toEqual(["PUT", "DELETE"]);

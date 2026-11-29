@@ -1,3 +1,6 @@
+import { createAdsClient } from "../../server/amazon/ads.js";
+import { adsConfig } from "../../server/config.js";
+import { backfillAdGroupMetadata } from "../../server/ads/ad-group-metadata.js";
 import { AD_GROUP_INSIGHT_DEFAULTS, KEYWORD_INSIGHT_DEFAULTS, customFilterId, listReportFilters, loadZeroSettings, reportFilterDeleted } from "../../server/ads/insight-settings.js";
 import { keywordInsight } from "../../server/ads/keywords.js";
 import { insightQuery } from "../../server/ads/zero-sales.js";
@@ -33,6 +36,8 @@ export async function GET(request) {
     if (Object.hasOwn(filters, filterId)) settings = filters[filterId];
     else filterId = "";
   }
-  return json({ ...await keywordInsight(db, { profileId, ...query, settings, groupByAdGroup,
+  const backfillMetadata = view === "ad-group-performance" && ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(name => process.env[name])
+    ? groups => backfillAdGroupMetadata(db, createAdsClient(adsConfig()), profileId, groups) : undefined;
+  return json({ ...await keywordInsight(db, { profileId, ...query, settings, groupByAdGroup, backfillMetadata,
     ...(performance ? { page: 0, pageSize: Number.MAX_SAFE_INTEGER } : {}) }), filterId });
 }

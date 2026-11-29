@@ -63,7 +63,7 @@ function groupTargets(targets, settings, metadata) {
  * Keywords in ad groups advertising several products are listed like any other. `today` marks
  * Amazon's available dates.
  */
-export async function keywordInsight(db, { profileId, from, to, today, page = 0, pageSize: asked, settings = KEYWORD_ZERO_DEFAULTS, productSets = [], asins = productSets, groupByAdGroup = false }) {
+export async function keywordInsight(db, { profileId, from, to, today, page = 0, pageSize: asked, settings = KEYWORD_ZERO_DEFAULTS, productSets = [], asins = productSets, groupByAdGroup = false, backfillMetadata }) {
   // Rows per page: as asked, else the card's saved choice, else 7.
   const pageSize = asked ?? settings.pageSize ?? 7;
   await migrate(db);
@@ -125,12 +125,12 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
       currentBid: entity?.bid ?? (r.bid == null ? null : Number(r.bid)),
     };
   });
-  let all = targets;
-  if (groupByAdGroup) {
+  const loadMetadata = async () => {
     const { rows } = await db.execute({ sql: "SELECT ad_product, campaign_id, ad_group_id, state, default_bid FROM ads_ad_group_metadata WHERE profile_id = ?", args: [profileId] });
-    const metadata = new Map(rows.map(row => [adGroupKey(row.ad_product, row.campaign_id, row.ad_group_id), row]));
-    all = groupTargets(targets, settings, metadata);
-  }
+    return new Map(rows.map(row => [adGroupKey(row.ad_product, row.campaign_id, row.ad_group_id), row]));
+  };
+  let metadata = groupByAdGroup ? await loadMetadata() : null;
+  const all = groupByAdGroup ? groupTargets(targets, settings, metadata) : targets;
   const matched = all.filter(r => matchesProductSets(r.asin, asins) && Object.entries(settings.filters).every(([k, f]) => within(r[k], f)) && (groupByAdGroup || !hiddenKeyword(settings, r)));
   // Unknown values sort last either way.
   const sign = settings.dir === "asc" ? 1 : -1;
@@ -145,6 +145,17 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
   // last page instead, so the card keeps its rows and pager.
   const at = Math.min(page, Math.max(0, Math.ceil(total / pageSize) - 1));
   const shown = matched.slice(at * pageSize, (at + 1) * pageSize);
+  if (groupByAdGroup && backfillMetadata) {
+    const missing = shown.filter(row => !metadata.has(adGroupKey(row.adProduct, row.campaignId, row.adGroupId)));
+    if (missing.length) {
+      await backfillMetadata(missing);
+      metadata = await loadMetadata();
+      for (const row of missing) {
+        const current = metadata.get(adGroupKey(row.adProduct, row.campaignId, row.adGroupId));
+        if (current) { row.state = current.state; row.defaultBid = current.default_bid; }
+      }
+    }
+  }
   // The footer totals the current page; its ratios come from the page's sums. P&L adds up the rows
   // that have one, and a current bid doesn't add up.
   const sum = { impressions: 0, clicks: 0, cost: 0, orders: 0, units: 0, sales: 0, shareImpressions: 0, shareSum: 0 };

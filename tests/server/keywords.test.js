@@ -8,7 +8,7 @@ import { hiddenKeyword, keywordInsight } from "../../server/ads/keywords.js";
 import { normalizeTargets, reportSpec, storeWindow, syncAds } from "../../server/ads/sync.js";
 import { zeroSales } from "../../server/ads/zero-sales.js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
-import { migrate } from "../../server/db.js";
+import { getDb, migrate } from "../../server/db.js";
 
 const profileId = "test-profile";
 const from = "2026-10-28", to = "2026-11-26";
@@ -436,6 +436,43 @@ describe("Ad Groups with High ACOS", () => {
     request.mockImplementation(async () => ({ status: 200, data: { adGroups: good } }));
     expect(await refreshAdGroupMetadata(db, { request }, profileId, opts)).toEqual([]);
     expect((await report()).rows[0]).toMatchObject({ state: "unknown", defaultBid: null });
+  });
+
+  it("fills missing group metadata on the first signed-in report and reuses it afterward", async () => {
+    const profile = "ad-group-lookup-tests";
+    vi.stubEnv("SESSION_SECRET", "secret");
+    vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", profile);
+    vi.stubEnv("AMAZON_ADS_CLIENT_ID", "fake-client");
+    vi.stubEnv("AMAZON_ADS_CLIENT_SECRET", "fake-secret");
+    vi.stubEnv("AMAZON_ADS_REFRESH_TOKEN", "fake-group-refresh");
+    await storeWindow(await migrate(getDb()), { profileId: profile, product: "SP_TARGETING", start: to, end: to,
+      rows: [target("first", 75, { sales: 50, bid: 2 }), target("second", 62, { adGroupId: "g2", sales: 50, bid: 3 })], syncedAt: "now" });
+    let fail = true;
+    const fetch = vi.fn(async (url, options) => {
+      if (String(url).endsWith("/auth/o2/token")) return Response.json({ access_token: "fake-access" });
+      expect(new URL(url).pathname).toBe("/sp/adGroups/list");
+      expect(options.method).toBe("POST");
+      expect(JSON.parse(options.body).adGroupIdFilter.include).toEqual(["g1", "g2"]);
+      return fail ? Response.json({}, { status: 429 }) : Response.json({ adGroups: [
+        { campaignId: "c1", adGroupId: "g1", state: "ENABLED", defaultBid: 0.65 },
+        { campaignId: "c1", adGroupId: "g2", state: "PAUSED" },
+      ] });
+    });
+    vi.stubGlobal("fetch", fetch);
+    const request = () => signedIn(`https://app.test/api/ads/keywords?view=ad-group-performance&from=${from}&to=${to}`);
+    const values = async () => {
+      const result = await keywordsRoute(request());
+      expect(result.status).toBe(200);
+      return (await result.json()).rows.map(row => [row.adGroupId, row.state, row.defaultBid, row.spend]);
+    };
+    expect(await values()).toEqual([["g1", "unknown", null, 75], ["g2", "unknown", null, 62]]);
+    fail = false;
+    const expected = [["g1", "enabled", 0.65, 75], ["g2", "paused", null, 62]];
+    expect(await values()).toEqual(expected);
+    fetch.mockClear();
+    expect(await values()).toEqual(expected);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("shares saved settings across the authenticated overview and performance routes", async () => {

@@ -23,17 +23,18 @@ function syncedRanges(rows) {
   return synced;
 }
 
-// Use the same targeting report as Ad Groups Performance, but aggregate by day.
-export async function adGroupTrend(db, { profileId, adProduct, campaignId, adGroupId, from, to }) {
+// Use the same targeting report as Ad Groups Performance, but aggregate by day. Without an ad
+// group it covers every ad group in the campaign, which is the campaign's own trend.
+export async function targetingTrend(db, { profileId, adProduct, campaignId, adGroupId, from, to }) {
   await migrate(db);
   const [days, stored] = await db.batch([
     {
       sql: `SELECT ad_product, date, SUM(impressions) AS impressions, SUM(clicks) AS clicks, SUM(cost) AS cost,
                    SUM(orders) AS orders, SUM(units) AS units, SUM(sales) AS sales
             FROM ads_targets_daily WHERE profile_id = ? AND ad_product = ? AND campaign_id = ?
-              AND ad_group_id = ? AND date BETWEEN ? AND ?
+              ${adGroupId ? "AND ad_group_id = ?" : ""} AND date BETWEEN ? AND ?
             GROUP BY ad_product, date ORDER BY date`,
-      args: [profileId, adProduct, campaignId, adGroupId, from, to],
+      args: [profileId, adProduct, campaignId, ...(adGroupId ? [adGroupId] : []), from, to],
     },
     {
       sql: "SELECT ad_product, date, synced_at FROM ads_synced_days WHERE profile_id = ? AND ad_product = ? AND date BETWEEN ? AND ? ORDER BY date",

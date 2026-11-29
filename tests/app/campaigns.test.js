@@ -46,8 +46,9 @@ it("opens the High ACOS filter on Campaigns and uses settings edited on the over
   expect(rows[0].textContent).toContain("$20.00");
   expect(document.querySelector("[data-view]").dataset.gcols).toBe("perf");
   expect(document.querySelector("[data-gfilter=state]")).toBeTruthy();
-  rows[0].querySelector("[data-campaign-details]").click();
-  expect(field("dl").textContent).toContain("Sample campaigns");
+  rows[0].querySelector("[data-campaign-trend]").click();
+  await vi.waitFor(() => expect(document.querySelector(".ad-group-trend-modal .achart")).not.toBeNull());
+  expect(document.querySelector(".ad-group-trend-name").textContent).toBe("SL | Rope Bundle | Both | US | SPA | Loose Match");
   field("[data-close]").click();
 
   openApp("/Ads", app);

@@ -1000,7 +1000,7 @@
   const audienceName = value => Array.isArray(value) ? value.join(", ") : value;
   const campaignPerformanceCols = [
     { key: "actions", label: "Actions", muted: true, filterable: false, fmt: (_, row) =>
-      `<button class="ad-group-trend-action" type="button" data-campaign-details="${row.detailIndex}" aria-label="Details for ${SP.esc(row.campaign)}" title="Campaign details">${svg(I.table)}</button>` },
+      `<button class="ad-group-trend-action" type="button" data-campaign-trend="${row.detailIndex}" aria-label="PPC trends for ${SP.esc(row.campaign)}" title="PPC trends">${svg(I.table)}</button>` },
     performanceProductCol,
     { key: "campaignType", label: "Type", fmt: reportValue },
     { key: "state", label: "Campaign status", fmt: adGroupState, filterText: adGroupStateName },
@@ -1169,17 +1169,16 @@
         saveQuery();
       });
       root.addEventListener("click", e => {
-        const campaignAction = e.target.closest("[data-campaign-details]");
+        const campaignAction = e.target.closest("[data-campaign-trend]");
         if (campaignAction) {
-          const row = grid.rows[Number(campaignAction.dataset.campaignDetails)];
-          if (row) SP.modal(SP.esc(row.campaign), `<dl>${campaignPerformanceCols.slice(2).map(col =>
-            `<dt>${col.label}</dt><dd>${col.fmt(row[col.key])}</dd>`).join("")}</dl>`);
+          const row = grid.rows[Number(campaignAction.dataset.campaignTrend)];
+          if (row) openPpcTrend(row, product._catalogRange.to, campaignAction, "campaign");
           return;
         }
         const action = e.target.closest("[data-ad-group-trend]");
         if (action) {
           const row = grid.rows[Number(action.dataset.adGroupTrend)];
-          if (row) openAdGroupTrend(row, product._catalogRange.to, action);
+          if (row) openPpcTrend(row, product._catalogRange.to, action);
           return;
         }
         const st = e.target.closest("[data-st]"); if (st) $(".ptabs", st.parentElement).scrollBy({ left: +st.dataset.st * 200, behavior: "smooth" });
@@ -1591,19 +1590,22 @@
   function sampleAdGroupTrend(row, st, from, to, adProduct) {
     const days = Array.from({ length: st.cols * st.days }, (_, i) => {
       const date = SP.addDays(st.last, i - st.cols * st.days + 1);
-      const p = SP.period(Math.floor(date / 864e5) + row.sampleSeed * 31, 1);
+      const p = SP.period(Math.floor(date / 864e5) + (row.sampleSeed || SP.esc(row.campaign).length + 7) * 31, 1);
       return { adProduct, date: SP.iso(date), impressions: p.impressions, clicks: p.clicks, cost: p.ppcCost,
         orders: p.ppcOrders, units: p.ppcUnits, sales: p.ppcSales };
     });
     return { from, to, days, synced: { [adProduct]: { ranges: [[from, to]] } } };
   }
-  function openAdGroupTrend(row, reportEnd, trigger) {
+  function openPpcTrend(row, reportEnd, trigger, scope = "ad-group") {
     const real = SP.usesRealData(), adProduct = real ? row.adProduct : "sample";
     const last = reportEnd ? new Date(`${reportEnd}T12:00:00`) : SP.lastDate;
+    const nameLine = scope === "campaign"
+      ? `<strong>${SP.esc(row.campaign)}</strong>`
+      : `${SP.esc(row.campaign)} <span aria-hidden="true">›</span> <strong>${SP.esc(row.adGroup)}</strong>`;
     const m = SP.modal("PPC trends", `<form data-ad-group-trend-form>
       ${SP.panel(`<div class="frow">${ctl.num("Columns:", 8, "cols")}${ctl.num("Days per column:", 7, "days")}${ctl.date("Last date:", last)}
         <button class="btn-dark" type="submit">Apply filter</button></div>`)}
-      </form><p class="ad-group-trend-name">${SP.esc(row.campaign)} <span aria-hidden="true">›</span> <strong>${SP.esc(row.adGroup)}</strong></p>
+      </form><p class="ad-group-trend-name">${nameLine}</p>
       <p data-ad-group-trend-status role="status"></p><div data-ad-group-trend-content></div>`);
     m.classList.add("ad-group-trend-modal");
     $('[role="dialog"]', m).setAttribute("aria-modal", "true");
@@ -1621,7 +1623,8 @@
       status.textContent = "Loading PPC trends…";
       content.innerHTML = "";
       try {
-        const params = new URLSearchParams({ view: "ad-group", adProduct, campaignId: row.campaignId, adGroupId: row.adGroupId, from, to });
+        const params = new URLSearchParams({ view: scope, adProduct, campaignId: row.campaignId,
+          ...(scope === "campaign" ? {} : { adGroupId: row.adGroupId }), from, to });
         const data = real ? await SP.api.get(`/api/ads/trend?${params}`) : sampleAdGroupTrend(row, st, from, to, adProduct);
         if (!m.isConnected || request !== latest) return;
         const trend = trendColumns(st, data, adProduct, adGroupTrendTotals);

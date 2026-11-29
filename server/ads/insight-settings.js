@@ -165,7 +165,7 @@ export const INSIGHT_DEFAULTS = { ...SEARCH_INSIGHT_DEFAULTS, ...KEYWORD_INSIGHT
 const SEARCH_SPEC = { metrics: ZERO_METRICS, columns: ZERO_COLUMNS, hides: ["hideAsins", "hideKeywords"] };
 const KEYWORD_SPEC = { metrics: KEYWORD_METRICS, columns: KEYWORD_COLUMNS, hides: KEYWORD_HIDES };
 const WORD_SPEC = { metrics: WORD_METRICS, columns: WORD_COLUMNS, hides: ["hideAsins", "hideInTitle"] };
-const AD_GROUP_SPEC = { metrics: WORD_METRICS, columns: ["campaign", "adGroup", ...WORD_METRICS], hides: ["hideProductTargets", "hideKeywordTargets", "hideAutoTargets"] };
+const AD_GROUP_SPEC = { metrics: WORD_METRICS, columns: ["p", "campaign", "adGroup", ...WORD_METRICS], hides: ["hideProductTargets", "hideKeywordTargets", "hideAutoTargets"] };
 const specOf = defaults => (Object.values(KEYWORD_INSIGHT_DEFAULTS).includes(defaults) ? KEYWORD_SPEC
   : Object.values(WORD_INSIGHT_DEFAULTS).includes(defaults) ? WORD_SPEC : Object.values(AD_GROUP_INSIGHT_DEFAULTS).includes(defaults) ? AD_GROUP_SPEC : SEARCH_SPEC);
 

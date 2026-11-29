@@ -326,11 +326,14 @@
   ];
   const adGroupMetrics = ["units", "spend", "cpc", "acos", ...WORD_METRICS.map(([key]) => key)]
     .filter((key, index, keys) => keys.indexOf(key) === index).map(key => WORD_METRICS.find(([metric]) => metric === key));
+  const adGroupOverviewCols = settings => insightCols({
+    ...settings, order: settings.order?.length && !settings.order.includes("p") ? ["p", ...settings.order] : settings.order,
+  }, [{ key: "p", label: "Product", muted: true, fmt: zeroProduct }, ...adGroupCols], adGroupMetrics);
   const adGroupBody = (data, settings, id) => data.error
     ? `<div class="zero-status">Ad groups couldn’t load: ${SP.esc(data.error)}</div>`
     : `${zeroStatus(data, { what: "ad groups", reports: "Targeting reports" })}${SP.grid({
-      id, search: false, noFoot: true, cls: "fit", reorder: true, cols: insightCols(settings, adGroupCols, adGroupMetrics),
-      rows: data.rows, sum: data.totals, below: zeroPager(data),
+      id, search: false, noFoot: true, cls: "fit", reorder: true, cols: adGroupOverviewCols(settings),
+      rows: zeroRows(data), sum: data.totals, below: zeroPager(data),
     })}`;
   // The pager is the table's last row, so it sits right under the totals at the table's right edge.
   const zeroBody = (data, s, id, showIds = false) => `${zeroStatus(data)}${SP.grid({ id, search: false, noFoot: true, cls: "fit", reorder: true, cols: zeroCols(s, showIds), rows: zeroRows(data), sum: data.totals, below: zeroPager(data) })}`;

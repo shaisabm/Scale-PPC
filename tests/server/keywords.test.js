@@ -409,7 +409,7 @@ describe("Ad Groups with High ACOS", () => {
     const request = view => signedIn(`https://app.test/api/ads/keywords?view=${view}&filterId=${id}&from=${from}&to=${to}`);
     expect((await keywordsRoute(new Request(request("ad-group-insight").url))).status).toBe(401);
     const defaults = AD_GROUP_INSIGHT_DEFAULTS[id];
-    const edited = { ...defaults, filters: { ...defaults.filters, acos: { min: 92 } } };
+    const edited = { ...defaults, order: ["p", "campaign", "adGroup"], filters: { ...defaults.filters, acos: { min: 92 } } };
     const save = await saveRoute(new Request(`https://app.test/api/ads/${id}-settings`, {
       method: "PUT", headers: request("ad-group-insight").headers, body: JSON.stringify(edited),
     }));
@@ -417,7 +417,7 @@ describe("Ad Groups with High ACOS", () => {
     for (const view of ["ad-group-insight", "ad-group-performance"]) {
       const result = await keywordsRoute(request(view));
       expect(result.status).toBe(200);
-      expect(await result.json()).toMatchObject({ filterId: id, settings: { filters: edited.filters } });
+      expect(await result.json()).toMatchObject({ filterId: id, settings: { filters: edited.filters, order: edited.order } });
     }
   });
 });

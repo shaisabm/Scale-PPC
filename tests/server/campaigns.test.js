@@ -156,3 +156,23 @@ it("backfills a reported Sponsored Brands video campaign through the v4 list", a
       audienceSegment: "REMARKETING", audienceBidAdjustment: 15, portfolio: "example" });
   } finally { db.close(); }
 });
+
+it("fills missing SB states within the report dates using at most ten campaign IDs per request", async () => {
+  const db = await migrate(createClient({ url: ":memory:" }));
+  try {
+    const campaigns = Array.from({ length: 23 }, (_, i) => row(String(i), "", 200, 100));
+    await storeWindow(db, { profileId, product: "SB", start: date, end: date, syncedAt: date, rows: campaigns });
+    const ads = { request: vi.fn(async (_method, _path, { body }) => {
+      const ids = body.campaignIdFilter.include;
+      return ids.length > 10 ? { status: 400 } : { status: 200,
+        data: { campaigns: ids.map(campaignId => ({ campaignId, state: "ENABLED", budget: 10, startDate: date })) } };
+    }) };
+    const refresh = range => refreshCampaignMetadata(db, ads, profileId, ["SB"], date, { missingOnly: true, range });
+    await refresh({ from: "2026-10-01", to: "2026-10-31" });
+    expect(ads.request).not.toHaveBeenCalled();
+    expect(await refresh({ from: date, to: date })).toEqual([]);
+    expect((await db.execute("SELECT COUNT(*) AS n FROM ads_campaigns WHERE state = 'enabled' AND budget = 10")).rows[0].n).toBe(23);
+    await refresh({ from: date, to: date });
+    expect(ads.request).toHaveBeenCalledTimes(3);
+  } finally { db.close(); }
+});

@@ -1,3 +1,6 @@
+import { createAdsClient } from "../../server/amazon/ads.js";
+import { adsConfig } from "../../server/config.js";
+import { refreshCampaignMetadata } from "../../server/ads/campaign-metadata.js";
 import { ALL_CAMPAIGNS, campaignPerformance } from "../../server/ads/campaigns.js";
 import { AD_GROUP_INSIGHT_DEFAULTS, CAMPAIGN_ACOS_ID, CAMPAIGN_INSIGHT_DEFAULTS, SEARCH_INSIGHT_DEFAULTS as INSIGHT_DEFAULTS, WORD_INSIGHT_DEFAULTS, cleanInsightSettings, customFilterId, deleteReportFilter, listReportFilters, loadZeroSettings, reportFilterDeleted, saveReportFilter } from "../../server/ads/insight-settings.js";
 import { listAdsProductCatalog } from "../../server/ads/products.js";
@@ -5,7 +8,7 @@ import { searchTerms, ALL_TERMS } from "../../server/ads/search-terms.js";
 import { ALL_WORDS, mainWords, wordInsight } from "../../server/ads/words.js";
 import { insightQuery } from "../../server/ads/zero-sales.js";
 import { requireUser } from "../../server/auth.js";
-import { getDb } from "../../server/db.js";
+import { getDb, migrate } from "../../server/db.js";
 import { json } from "../../server/http.js";
 
 // GET /api/ads/search-terms with from/to (or days), and optionally a search term filterId: the
@@ -49,7 +52,14 @@ export async function GET(request) {
       if (overview) return json({ deleted: true });
       filterId = "";
     }
-    return json({ ...await campaignPerformance(db, { ...query, profileId, settings: filters[filterId] || ALL_CAMPAIGNS, overview }), filterId });
+    let metadataWarning;
+    if (!overview && ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(key => process.env[key])) {
+      await migrate(db);
+      const errors = await refreshCampaignMetadata(db, createAdsClient(adsConfig()), profileId, ["SB"], new Date().toISOString(),
+        { missingOnly: true, range: query });
+      if (errors.length) metadataWarning = "Sponsored Brands campaign details could not be refreshed. Showing stored data.";
+    }
+    return json({ metadataWarning, ...await campaignPerformance(db, { ...query, profileId, settings: filters[filterId] || ALL_CAMPAIGNS, overview }), filterId });
   }
   const words = view === "words" || view === "word-insight"; // catalog handled above
   const defaults = words ? WORD_INSIGHT_DEFAULTS : INSIGHT_DEFAULTS;

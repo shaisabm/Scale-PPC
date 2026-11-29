@@ -1116,7 +1116,8 @@
             if (filterId !== data.filterId) { filterId = data.filterId; writeQuery(); }
             paint(detail.view(data));
           } else paint(data);
-          status.hidden = true;
+          status.hidden = !data.metadataWarning;
+          if (data.metadataWarning) status.textContent = data.metadataWarning;
         } catch (err) {
           if (request === latest) status.textContent = err.message;
         }

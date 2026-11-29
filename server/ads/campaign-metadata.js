@@ -61,29 +61,32 @@ async function refreshCampaigns(db, ads, profileId, product, signal, stamp, ids)
   } while (nextToken);
 }
 
-async function refreshReportedCampaigns(db, ads, profileId, product, signal, stamp, { missingOnly = false } = {}) {
+async function refreshReportedCampaigns(db, ads, profileId, product, signal, stamp, { missingOnly = false, range } = {}) {
   // Only campaigns with stored performance can appear in the report. Fetch missing or oldest
   // metadata first so repeated short syncs can make progress through a large account.
   const { rows } = await db.execute({
     sql: `SELECT d.campaign_id FROM ads_daily d
           LEFT JOIN ads_campaigns c ON c.profile_id = d.profile_id AND c.ad_product = d.ad_product AND c.campaign_id = d.campaign_id
           WHERE d.profile_id = ? AND d.ad_product = ? AND d.campaign_id <> ''
+            ${range ? "AND d.date BETWEEN ? AND ?" : ""}
             AND (? = 0 OR c.campaign_id IS NULL OR c.details IS NULL OR c.state = '')
           GROUP BY d.campaign_id
           ORDER BY c.synced_at ASC, SUM(d.cost) DESC, d.campaign_id`,
-    args: [profileId, product, missingOnly ? 1 : 0],
+    args: [profileId, product, ...(range ? [range.from, range.to] : []), missingOnly ? 1 : 0],
   });
-  for (let i = 0; i < rows.length; i += PAGE) {
+  // SB v4 allows 100 results per page but only 10 IDs per campaignIdFilter.
+  const batchSize = product === "SB" ? 10 : PAGE;
+  for (let i = 0; i < rows.length; i += batchSize) {
     signal.throwIfAborted();
-    await refreshCampaigns(db, ads, profileId, product, signal, stamp, rows.slice(i, i + PAGE).map(row => row.campaign_id));
+    await refreshCampaigns(db, ads, profileId, product, signal, stamp, rows.slice(i, i + batchSize).map(row => row.campaign_id));
   }
 }
 
-export async function refreshCampaignMetadata(db, ads, profileId, products, stamp, { missingOnly = false } = {}) {
+export async function refreshCampaignMetadata(db, ads, profileId, products, stamp, { missingOnly = false, range } = {}) {
   const signal = AbortSignal.timeout(8000);
   const selected = (missingOnly ? ["SP", "SB"] : Object.keys(sources)).filter(product => products.includes(product));
   const results = await Promise.allSettled(selected.map(product => product !== "SD"
-    ? refreshReportedCampaigns(db, ads, profileId, product, signal, stamp, { missingOnly })
+    ? refreshReportedCampaigns(db, ads, profileId, product, signal, stamp, { missingOnly, range })
     : refreshCampaigns(db, ads, profileId, product, signal, stamp)));
   return results.flatMap((result, i) => result.status === "rejected" ? [`${selected[i]} campaigns: ${result.reason.message}`] : []);
 }

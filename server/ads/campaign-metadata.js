@@ -3,30 +3,11 @@ const sources = {
   SB: { path: "/sb/campaigns", media: "application/vnd.sbcampaign.v3+json" },
   SD: { path: "/sd/campaigns", media: "application/json" },
 };
+const PAGE = 100;
 
-async function refreshCampaigns(db, ads, profileId, product, signal, stamp) {
-  const { path, media } = sources[product];
-  const rows = [], seen = new Set();
-  let nextToken, startIndex = 0;
-  do {
-    const opts = { profileId, signal, accept: media };
-    const result = product === "SP"
-      ? await ads.request("POST", path, { ...opts, contentType: media, body: { maxResults: 100,
-        stateFilter: { include: ["ENABLED", "PAUSED", "ARCHIVED"] }, ...(nextToken ? { nextToken } : {}) } })
-      : await ads.request("GET", `${path}?startIndex=${startIndex}&count=100&stateFilter=enabled,paused,archived`, opts);
-    if (result.status !== 200) throw new Error(`HTTP ${result.status}`);
-    const page = product === "SP" ? result.data?.campaigns : result.data;
-    if (!Array.isArray(page)) throw new Error("Invalid list response");
-    rows.push(...page);
-    startIndex += page.length;
-    nextToken = product === "SP" ? result.data.nextToken : page.length === 100 ? String(startIndex) : undefined;
-    const ids = JSON.stringify(page.map(row => row.campaignId));
-    if (nextToken && seen.has(ids)) throw new Error("Repeated campaign page");
-    seen.add(ids);
-  } while (nextToken);
-
-  if (!rows.length) return;
-  await db.batch(rows.map(row => {
+async function storePage(db, profileId, product, page, stamp) {
+  if (!page.length) return;
+  await db.batch(page.map(row => {
     if (row.campaignId == null) throw new Error("Missing campaign identity");
     const budget = row.budget?.budget ?? row.budget;
     return {
@@ -41,9 +22,52 @@ async function refreshCampaigns(db, ads, profileId, product, signal, stamp) {
   }), "write");
 }
 
+async function refreshCampaigns(db, ads, profileId, product, signal, stamp, ids) {
+  const { path, media } = sources[product];
+  const seen = new Set();
+  let nextToken, startIndex = 0;
+  do {
+    const opts = { profileId, signal, accept: media };
+    const result = product === "SP"
+      ? await ads.request("POST", path, { ...opts, contentType: media, body: { maxResults: PAGE,
+        campaignIdFilter: { include: ids }, stateFilter: { include: ["ENABLED", "PAUSED", "ARCHIVED"] },
+        ...(nextToken ? { nextToken } : {}) } })
+      : await ads.request("GET", `${path}?startIndex=${startIndex}&count=${PAGE}&stateFilter=enabled,paused,archived`, opts);
+    if (result.status !== 200) throw new Error(`HTTP ${result.status}`);
+    const page = product === "SP" ? result.data?.campaigns : result.data;
+    if (!Array.isArray(page)) throw new Error("Invalid list response");
+    startIndex += page.length;
+    nextToken = product === "SP" ? result.data.nextToken : page.length === PAGE ? String(startIndex) : undefined;
+    const pageIds = JSON.stringify(page.map(row => row.campaignId));
+    if (nextToken && seen.has(pageIds)) throw new Error("Repeated campaign page");
+    seen.add(pageIds);
+    // Keep each good page even if a later page times out or is throttled.
+    await storePage(db, profileId, product, page, stamp);
+  } while (nextToken);
+}
+
+async function refreshSpCampaigns(db, ads, profileId, signal, stamp) {
+  // Only campaigns with stored performance can appear in the report. Fetch missing or oldest
+  // metadata first so repeated short syncs can make progress through a large account.
+  const { rows } = await db.execute({
+    sql: `SELECT d.campaign_id FROM ads_daily d
+          LEFT JOIN ads_campaigns c ON c.profile_id = d.profile_id AND c.ad_product = d.ad_product AND c.campaign_id = d.campaign_id
+          WHERE d.profile_id = ? AND d.ad_product = 'SP' AND d.campaign_id <> ''
+          GROUP BY d.campaign_id
+          ORDER BY c.synced_at ASC, SUM(d.cost) DESC, d.campaign_id`,
+    args: [profileId],
+  });
+  for (let i = 0; i < rows.length; i += PAGE) {
+    signal.throwIfAborted();
+    await refreshCampaigns(db, ads, profileId, "SP", signal, stamp, rows.slice(i, i + PAGE).map(row => row.campaign_id));
+  }
+}
+
 export async function refreshCampaignMetadata(db, ads, profileId, products, stamp) {
   const signal = AbortSignal.timeout(8000);
   const selected = Object.keys(sources).filter(product => products.includes(product));
-  const results = await Promise.allSettled(selected.map(product => refreshCampaigns(db, ads, profileId, product, signal, stamp)));
+  const results = await Promise.allSettled(selected.map(product => product === "SP"
+    ? refreshSpCampaigns(db, ads, profileId, signal, stamp)
+    : refreshCampaigns(db, ads, profileId, product, signal, stamp)));
   return results.flatMap((result, i) => result.status === "rejected" ? [`${selected[i]} campaigns: ${result.reason.message}`] : []);
 }

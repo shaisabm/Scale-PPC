@@ -26,9 +26,13 @@ it("aggregates campaign reports and shares the editable filter between the card 
     await storeWindow(db, { profileId, product: "SD", start: date, end: date, syncedAt: date, rows: [
       row("auto", "", 160, 100),
     ] });
+    await db.execute({ sql: "INSERT INTO ads_products VALUES (?, ?, ?, ?, ?)",
+      args: [profileId, "B0PRODUCTA", "Rope bundle", "https://example.test/rope.jpg", date] });
     const ads = { request: vi.fn(async (method, path, { body }) => {
       if (path.startsWith("/sd/")) return { status: 200, data: [{ campaignId: "auto", name: "Display", state: "enabled", budget: 35 }] };
       expect(method).toBe("POST");
+      expect(body.campaignIdFilter.include).toContain("auto");
+      expect(body.campaignIdFilter.include).toContain("manual");
       return { status: 200, data: body.nextToken ? {
         campaigns: [{ campaignId: "manual", name: "Manual", state: "ENABLED", targetingType: "MANUAL", budget: { budget: 10 } }],
       } : {
@@ -48,6 +52,11 @@ it("aggregates campaign reports and shares the editable filter between the card 
     expect(result.rows.map(r => [r.campaign, r.budget, r.units, r.spend, r.acos])).toEqual([
       ["Auto", 20, 5, 200, 200], ["Display", 35, 1, 160, 160], ["Manual", 10, 1, 150, 80],
     ]);
+    expect(result.rows[0]).toMatchObject({
+      asin: "B0PRODUCTA,B0PRODUCTB", image: "/api/ads/product-image?asin=B0PRODUCTA",
+      products: [{ asin: "B0PRODUCTA", title: "Rope bundle", image: "/api/ads/product-image?asin=B0PRODUCTA" },
+        { asin: "B0PRODUCTB", title: "", image: null }],
+    });
     expect(result.totals).toMatchObject({ spend: 510, budget: 65, units: 7 });
     expect(result.totals.acos).toBeCloseTo(510 / 387.5 * 100);
     const productRequest = request("campaign-insight");
@@ -67,6 +76,26 @@ it("aggregates campaign reports and shares the editable filter between the card 
   } finally {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+    db.close();
+  }
+});
+
+it("keeps synced budgets when the next campaign metadata page fails", async () => {
+  const db = await migrate(createClient({ url: ":memory:" }));
+  try {
+    await storeWindow(db, { profileId, product: "SP", start: date, end: date, syncedAt: date, rows: [
+      row("low", "B0PRODUCTA", 150, 100), row("high", "B0PRODUCTB", 300, 100),
+    ] });
+    const ads = { request: vi.fn(async (_method, _path, { body }) => {
+      expect(body.campaignIdFilter.include).toEqual(["high", "low"]);
+      return body.nextToken ? { status: 429 } : { status: 200, data: {
+        nextToken: "page-2", campaigns: [{ campaignId: "high", name: "High spend", budget: { budget: 20 } }],
+      } };
+    }) };
+    expect(await refreshCampaignMetadata(db, ads, profileId, ["SP"], date)).toEqual(["SP campaigns: HTTP 429"]);
+    const { rows } = await db.execute("SELECT campaign_id, budget FROM ads_campaigns");
+    expect(rows).toEqual([{ campaign_id: "high", budget: 20 }]);
+  } finally {
     db.close();
   }
 });

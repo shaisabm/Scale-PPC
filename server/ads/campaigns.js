@@ -1,6 +1,6 @@
 import { migrate } from "../db.js";
 import { sdProductsQuery } from "./products.js";
-import { cents, metrics, normalizeProductSet, within } from "./zero-sales.js";
+import { cents, metrics, normalizeProductSet, productList, within } from "./zero-sales.js";
 
 export const ALL_CAMPAIGNS = { filters: {}, sort: "spend", dir: "desc" };
 const sums = ["impressions", "clicks", "orders", "units", "cost", "sales"];
@@ -8,7 +8,7 @@ const sums = ["impressions", "clicks", "orders", "units", "cost", "sales"];
 export async function campaignPerformance(db, { profileId, from, to, productSets, settings = ALL_CAMPAIGNS, page = 0, pageSize, overview = false }) {
   await migrate(db);
   const args = [profileId, from, to];
-  const [report, sp, sb, sd] = await db.batch([
+  const [report, sp, sb, sd, catalog] = await db.batch([
     { sql: `WITH totals AS (
         SELECT ad_product, campaign_id, ${sums.map(key => `SUM(${key}) AS ${key}`).join(", ")}
         FROM ads_daily WHERE profile_id = ? AND date BETWEEN ? AND ? AND campaign_id <> ''
@@ -21,24 +21,23 @@ export async function campaignPerformance(db, { profileId, from, to, productSets
           ORDER BY a.date DESC, a.ad_group_id, a.target_id LIMIT 1), t.campaign_id) AS campaign
       FROM totals t LEFT JOIN ads_campaigns c ON c.profile_id = ? AND c.ad_product = t.ad_product AND c.campaign_id = t.campaign_id`,
     args: [...args, profileId, profileId] },
-    ...(productSets?.length ? [
-      { sql: "SELECT DISTINCT campaign_id, asin FROM ads_daily WHERE profile_id = ? AND date BETWEEN ? AND ? AND ad_product = 'SP' AND asin <> ''", args },
-      { sql: "SELECT DISTINCT campaign_id, asins AS asin FROM ads_search_product_history WHERE profile_id = ? AND valid_to >= ? AND valid_from <= ? AND ad_product = 'SB_SEARCH'", args },
-      sdProductsQuery(profileId),
-    ] : []),
+    { sql: "SELECT DISTINCT campaign_id, asin FROM ads_daily WHERE profile_id = ? AND date BETWEEN ? AND ? AND ad_product = 'SP' AND asin <> ''", args },
+    { sql: "SELECT DISTINCT campaign_id, asins AS asin FROM ads_search_product_history WHERE profile_id = ? AND valid_to >= ? AND valid_from <= ? AND ad_product = 'SB_SEARCH'", args },
+    sdProductsQuery(profileId),
+    { sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] },
   ], "read");
 
   const products = new Map();
   for (const [product, data] of [["SP", sp], ["SB", sb], ["SD", sd]]) {
-    for (const row of data?.rows || []) {
+    for (const row of data.rows) {
       const key = JSON.stringify([product, row.campaign_id]);
       products.set(key, [...(products.get(key) || []), row.asin]);
     }
   }
+  const campaignProducts = (product, id) => normalizeProductSet(products.get(JSON.stringify([product, id]))?.join(","));
   const matchesProducts = row => {
     if (!productSets?.length) return true;
-    const key = JSON.stringify([row.ad_product, row.campaign_id]);
-    const advertised = new Set(normalizeProductSet(products.get(key)?.join(",")).split(","));
+    const advertised = new Set(campaignProducts(row.ad_product, row.campaign_id).split(","));
     return productSets.some(set => set.split(",").every(asin => advertised.has(asin)));
   };
   const rows = report.rows.filter(row =>
@@ -61,7 +60,13 @@ export async function campaignPerformance(db, { profileId, from, to, productSets
   const visible = overview ? rows.slice(at * size, (at + 1) * size) : rows;
   const counts = Object.fromEntries(sums.map(key => [key, visible.reduce((sum, row) => sum + row[key], 0)]));
   const budgets = visible.filter(row => row.budget != null);
-  const totals = { ...metrics(counts), budget: budgets.length ? cents(budgets.reduce((sum, row) => sum + row.budget, 0)) : null };
+  const totals = { ...metrics(counts), budget: budgets.length && budgets.length === visible.length ? cents(budgets.reduce((sum, row) => sum + row.budget, 0)) : null };
+  const byAsin = new Map(catalog.rows.map(row => [row.asin, row]));
   return { from, to, settings, page: at, pageSize: size, total: rows.length, totals,
-    rows: visible.map(({ cost, ...row }) => ({ ...row, spend: cents(cost), sales: cents(row.sales) })) };
+    rows: visible.map(({ cost, ...row }) => {
+      const asin = campaignProducts(row.adProduct, row.campaignId);
+      const products = asin ? productList(byAsin, asin) : [];
+      return { ...row, asin, products, image: products[0]?.image || null, title: products[0]?.title || "",
+        spend: cents(cost), sales: cents(row.sales) };
+    }) };
 }

@@ -114,7 +114,7 @@
     name: "Campaigns with High ACOS", description: "Reduce daily budget to reduce advertising spend. Automate budget adjustments based on performance with Automation.",
     showTracked: true, hideManual: false, hideAuto: false, hidePaused: false, hideEnabled: false,
     sort: "acos", dir: "desc", filters: { acos: { min: 80 }, spend: { min: 150 } },
-    track: ["units", "acos", "spend", "budget"], order: ["campaign", "budget", "units", "spend", "acos"], pageSize: 7,
+    track: ["units", "acos", "spend", "budget"], order: ["p", "campaign", "budget", "units", "spend", "acos"], pageSize: 7,
   };
   const campaignFilters = { [CAMPAIGN_ID]: CAMPAIGN_DEFAULTS };
   const campaignDefaults = () => structuredClone(CAMPAIGN_DEFAULTS);
@@ -245,10 +245,14 @@
   const campaignHidden = s => r => (s.hideManual && r.targeting === "manual") || (s.hideAuto && r.targeting === "auto")
     || (s.hidePaused && r.state === "paused") || (s.hideEnabled && r.state === "enabled");
   const sampleCampaigns = (settings = campaignDefaults(), page = 0, asins = []) => {
-    const rows = CAMPAIGNS.map(([campaign, budget, units, spend, sales, targeting, state], i) => ({
-      ...acosRow([campaign, 10000, 250, spend, sales, units], i), campaign, budget, targeting, state,
-    }));
-    const data = sampleInsight(rows, settings, page, campaignHidden(settings), asins);
+    const [first, second] = sampleProductCatalog();
+    const rows = CAMPAIGNS.map(([campaign, budget, units, spend, sales, targeting, state], i) => {
+      const products = i === 0 ? [first, second] : [i % 2 ? second : first];
+      return { ...acosRow([campaign, 10000, 250, spend, sales, units], i), campaign, budget, targeting, state, products };
+    });
+    const hidden = campaignHidden(settings);
+    const data = sampleInsight(rows, settings, page, r => hidden(r)
+      || (asins.length > 0 && !asins.some(set => set.split(",").every(asin => r.products.some(product => product.asin === asin)))));
     return { ...data, totals: { ...data.totals, budget: data.rows.reduce((sum, row) => sum + row.budget, 0) } };
   };
   const saveSampleCampaignFilter = settings => localStorage.setItem("sp-ad-filters-campaigns",
@@ -331,12 +335,17 @@
   // A word card that couldn't load says why, and the other cards still show.
   const wordBody = (data, s, id) => (data.error ? `<div class="zero-status" data-zero-status>Words couldn't load: ${SP.esc(data.error)}</div>`
     : `${zeroStatus(data)}${SP.grid({ id, search: false, noFoot: true, cls: "fit", reorder: true, cols: wordCols(s), rows: zeroRows(data), sum: data.totals, below: zeroPager(data) })}`);
-  const campaignBase = [{ key: "campaign", label: "Campaign", w: 240, fmt: textCell }];
+  const campaignBase = [{ key: "p", label: "Product", muted: true, fmt: zeroProduct }, { key: "campaign", label: "Campaign", w: 240, fmt: textCell }];
+  const campaignCols = settings => insightCols({ ...settings, order: settings.order?.length && !settings.order.includes("p")
+    ? ["p", ...settings.order] : settings.order }, campaignBase, CAMPAIGN_METRICS).map(col =>
+    col.key === "budget" ? { ...col, fmt: value => value == null ? "—" : money(value) } : col);
   const campaignBody = (data, settings, id) => data.error
     ? `<div class="zero-status" role="alert">${SP.esc(data.error)}</div>`
-    : SP.grid({ id, search: false, noFoot: true, cls: "fit", reorder: true,
-      cols: insightCols(settings, campaignBase, CAMPAIGN_METRICS), rows: data.rows, sum: data.totals,
-      below: data.total > data.pageSize || data.pageSize !== 7 ? zeroPager(data) : "" });
+    : `${settings.showTracked && settings.track.includes("budget") && data.rows.some(row => row.budget == null)
+      ? '<div class="zero-status">Some campaign budgets are unavailable. <button class="link-btn" data-zero-sync>Sync now</button></div>' : ""}
+      ${SP.grid({ id, search: false, noFoot: true, cls: "fit", reorder: true,
+        cols: campaignCols(settings), rows: zeroRows(data), sum: data.totals,
+        below: data.total > data.pageSize || data.pageSize !== 7 ? zeroPager(data) : "" })}`;
   // The edit dialog for a card's settings: its metrics (`spec.metrics`) and what it can hide (`spec.hides`).
   const zeroEdit = (s, spec = SEARCH_SPEC) => {
     const sorts = spec.metrics.filter(([k]) => !UNAVAILABLE.has(k)).flatMap(([k, label]) => ["desc", "asc"].map(dir => `<option value="${k}:${dir}" ${s.sort === k && s.dir === dir ? "selected" : ""}>${SP.esc(k === "spend" ? "Cost" : label)} in ${dir === "desc" ? "Descending" : "Ascending"} Order</option>`)).join("");
@@ -878,8 +887,8 @@
 
   const isCampaignTab = i => PERF_DIMS[i] === "Campaigns";
   const campaignView = data => ({
-    cols: insightCols({ showTracked: true, track: CAMPAIGN_METRICS.map(([key]) => key), order: CAMPAIGN_DEFAULTS.order }, campaignBase, CAMPAIGN_METRICS),
-    rows: data.rows, sum: campaignSum, sortKey: data.settings.sort, dir: data.settings.dir === "asc" ? 1 : -1,
+    cols: campaignCols({ showTracked: true, track: CAMPAIGN_METRICS.map(([key]) => key), order: CAMPAIGN_DEFAULTS.order }),
+    rows: zeroRows(data), sum: campaignSum, sortKey: data.settings.sort, dir: data.settings.dir === "asc" ? 1 : -1,
   });
   const sampleCampaignReport = query => {
     const settings = sampleFilter("campaigns", query.filterId, campaignFilters, ALL_CAMPAIGNS);
@@ -889,7 +898,7 @@
   const loadCampaignReport = query => SP.api.get(`${CAMPAIGN_API}?${new URLSearchParams({ view: "campaigns", ...query })}`);
   const campaignSum = rows => {
     const budgets = rows.filter(row => row.budget != null);
-    return { ...searchSum(rows), budget: budgets.length ? budgets.reduce((sum, row) => sum + row.budget, 0) : null };
+    return { ...searchSum(rows), budget: budgets.length && budgets.length === rows.length ? budgets.reduce((sum, row) => sum + row.budget, 0) : null };
   };
 
   const performanceQuery = () => {

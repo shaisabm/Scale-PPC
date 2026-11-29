@@ -160,7 +160,7 @@ export const CAMPAIGN_ACOS_DEFAULTS = Object.freeze({
   dir: "desc",
   filters: { acos: { min: 80 }, spend: { min: 150 } },
   track: ["units", "acos", "spend", "budget"],
-  order: ["campaign", "budget", "units", "spend", "acos"],
+  order: ["p", "campaign", "budget", "units", "spend", "acos"],
   pageSize: 7,
 });
 export const CAMPAIGN_INSIGHT_DEFAULTS = { [CAMPAIGN_ACOS_ID]: CAMPAIGN_ACOS_DEFAULTS };
@@ -176,7 +176,7 @@ export const INSIGHT_DEFAULTS = { ...SEARCH_INSIGHT_DEFAULTS, ...KEYWORD_INSIGHT
 const SEARCH_SPEC = { metrics: ZERO_METRICS, columns: ZERO_COLUMNS, hides: ["hideAsins", "hideKeywords"] };
 const KEYWORD_SPEC = { metrics: KEYWORD_METRICS, columns: KEYWORD_COLUMNS, hides: KEYWORD_HIDES };
 const WORD_SPEC = { metrics: WORD_METRICS, columns: WORD_COLUMNS, hides: ["hideAsins", "hideInTitle"] };
-const CAMPAIGN_SPEC = { metrics: CAMPAIGN_METRICS, columns: ["campaign", ...CAMPAIGN_METRICS], hides: CAMPAIGN_HIDES };
+const CAMPAIGN_SPEC = { metrics: CAMPAIGN_METRICS, columns: ["p", "campaign", ...CAMPAIGN_METRICS], hides: CAMPAIGN_HIDES };
 const specOf = defaults => (defaults === CAMPAIGN_ACOS_DEFAULTS ? CAMPAIGN_SPEC
   : Object.values(KEYWORD_INSIGHT_DEFAULTS).includes(defaults) ? KEYWORD_SPEC
   : Object.values(WORD_INSIGHT_DEFAULTS).includes(defaults) ? WORD_SPEC : SEARCH_SPEC);

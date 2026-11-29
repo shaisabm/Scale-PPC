@@ -10,8 +10,11 @@ it("opens the High ACOS filter on Campaigns and uses settings edited on the over
   const field = selector => document.querySelector(`.modal-wrap ${selector}`);
   await vi.waitFor(() => expect(card()?.querySelector("table.grid")).toBeTruthy());
   expect(card().querySelector("h3").textContent).toBe("Campaigns with High ACOS");
-  expect([...card().querySelectorAll("thead [data-gcol]")].map(th => th.dataset.gcol)).toEqual(["campaign", "budget", "units", "spend", "acos"]);
+  expect([...card().querySelectorAll("thead [data-gcol]")].map(th => th.dataset.gcol)).toEqual(["p", "campaign", "budget", "units", "spend", "acos"]);
   expect(card().querySelectorAll("tbody tr[data-k]")).toHaveLength(2);
+  expect(card().querySelector("[data-zero-multi] .zero-count")?.textContent).toBe("+1");
+  expect(card().querySelectorAll("[data-zero-multi] figure")).toHaveLength(2);
+  expect(card().querySelector(".sumrow").textContent).toContain("$30.00");
   card().querySelector("[data-edit]").click();
   expect(field("[data-min=acos]").value).toBe("80");
   expect(field("[data-min=spend]").value).toBe("150");
@@ -29,6 +32,7 @@ it("opens the High ACOS filter on Campaigns and uses settings edited on the over
   const rows = [...document.querySelectorAll('[data-grid="perf"] tbody tr[data-k]')];
   expect(rows).toHaveLength(1);
   expect(rows[0].textContent).toContain("Loose Match");
+  expect(rows[0].querySelector("[data-zero-multi]")).toBeTruthy();
 
   openApp("/Ads", app);
   await vi.waitFor(() => expect(card()).toBeTruthy());

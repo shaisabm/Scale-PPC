@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { migrate } from "../db.js";
 import { addDays, todayIn } from "../http.js";
 import { refreshProducts, refreshSdProductAds } from "./products.js";
+import { refreshAdGroupMetadata } from "./ad-group-metadata.js";
 import { refreshKeywordStates } from "./keyword-states.js";
 
 // Sponsored Products per advertised ASIN (7-day attribution); Sponsored Brands and Sponsored
@@ -492,6 +493,10 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
   // first time here has no name or budget yet. List those once the reports are in.
   if (typeof ads.request === "function") summary.errors.push(...await refreshCampaignMetadata(db, ads, profileId, products, iso(), { missingOnly: true }));
   summary.pending = (await pendingRequests()).length;
+
+  if (products.some(p => TARGETING_PRODUCTS.includes(p)) && typeof ads.request === "function") {
+    summary.errors.push(...await refreshAdGroupMetadata(db, ads, profileId, { now, products }));
+  }
 
   // The search term and keyword insights show each product's title and image.
   if (products.some(p => SEARCH_PRODUCTS.includes(p) || p === "SD_TARGETING") && typeof ads.request === "function") {

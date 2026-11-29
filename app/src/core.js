@@ -297,7 +297,9 @@
   };
 
   // ---------- Popovers ----------
+  const filterButtons = new WeakMap();
   SP.closePops = () => SP.$$(".popover").forEach(p => {
+    filterButtons.get(p)?.setAttribute("aria-expanded", "false");
     if (p.classList.contains("report-filter-pop")) SP.$("[data-filter-open]", p.parentElement).setAttribute("aria-expanded", "false");
     p.remove();
   });
@@ -440,6 +442,7 @@
     return `${tools}<div class="grid-wrap ${cfg.cls || ""}"><table class="grid" data-grid="${id}">${gridHead(grids[id])}<tbody>${gridBody(grids[id])}</tbody></table></div><div class="grid-foot" data-gfoot="${id}">${gridFoot(grids[id])}</div>`;
   };
   const visCols = g => g.cols.filter(c => !g.hidden.has(c.key));
+  const columnFilterValue = (column, row) => String(column.filterText ? column.filterText(row[column.key], row) : row[column.key] ?? "Unavailable");
   function gridHead(g) {
     const cols = visCols(g);
     let top = "";
@@ -454,7 +457,9 @@
     }
     const th = c => {
       const sorted = g.sortKey === c.key;
-      const tools = c.muted ? "" : `<span class="th-tools">${c.sort === false ? "" : `<span class="arr ${sorted ? "on" : ""}">${sorted && g.dir > 0 ? "↑" : "↓"}</span>`}${c.filter ? SP.svg(I.funnel, "fun") : ""}</span>`;
+      const filter = g.columnFilters && c.filterable !== false ? `<button type="button" class="grid-column-filter${g.columnFilters.has(c.key) ? " active" : ""}" data-gfilter="${SP.esc(c.key)}" aria-expanded="false" aria-label="Filter ${SP.esc(c.label)}${g.columnFilters.has(c.key) ? " (active)" : ""}">${SP.svg(I.funnel, "fun")}</button>`
+        : c.filter && !c.muted ? SP.svg(I.funnel, "fun") : "";
+      const tools = c.muted && !filter ? "" : `<span class="th-tools">${c.sort === false || c.muted ? "" : `<span class="arr ${sorted ? "on" : ""}">${sorted && g.dir > 0 ? "↑" : "↓"}</span>`}${filter}</span>`;
       return `<th class="${c.align || "l"} ${c.muted ? "muted" : ""} ${sorted ? "sorted" : ""}" ${c.sort === false || c.muted ? "" : `data-gsort="${c.key}"`}${g.reorder ? ` draggable="true" data-gcol="${c.key}"` : ""} style="${c.w ? `min-width:${c.w}px` : ""}">${c.label}${tools}</th>`;
     };
     return `<thead>${top}<tr>${g.check ? `<th class="c"><input type="checkbox" data-gall aria-label="Select all"></th>` : ""}${g.details ? `<th class="l muted">Details</th>` : ""}${cols.map(th).join("")}</tr></thead>`;
@@ -462,6 +467,10 @@
   function gridRows(g) {
     let rows = g.rows.slice();
     if (g.q) { const q = g.q.toLowerCase(); rows = rows.filter(r => Object.values(r).some(v => typeof v !== "object" && String(v).toLowerCase().includes(q)) || (r.p && `${r.p.title} ${r.p.asin} ${r.p.sku}`.toLowerCase().includes(q))); }
+    if (g.columnFilters?.size) {
+      const columns = g.cols.filter(column => g.columnFilters.has(column.key));
+      rows = rows.filter(row => columns.every(column => g.columnFilters.get(column.key).has(columnFilterValue(column, row))));
+    }
     if (g.sortKey) rows.sort((a, b) => {
       const x = a[g.sortKey], y = b[g.sortKey];
       if (x == null) return y == null ? 0 : 1;
@@ -519,8 +528,86 @@
     }
     return `<p>Items 1 to ${n} of ${n}</p>${g.footExtra ? g.footExtra(gridRows(g)) : ""}`;
   }
+  function openGridColumnFilter(button, g) {
+    const column = g.cols.find(c => c.key === button.dataset.gfilter);
+    const wasOpen = button.getAttribute("aria-expanded") === "true";
+    SP.closePops();
+    if (!column || wasOpen) return;
+    const selected = new Set(g.columnFilters.get(column.key) || []);
+    // Keep applied choices available to remove even if a newly loaded range has no matching rows.
+    const values = [...new Set([...g.rows.map(row => columnFilterValue(column, row)), ...selected])]
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    const pop = document.createElement("div");
+    pop.className = "popover multi grid-filter-pop";
+    filterButtons.set(pop, button);
+    pop.innerHTML = `<label class="instant grid-filter-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" aria-label="Search ${SP.esc(column.label)} values"></label>
+      <label class="grid-filter-all"><input type="checkbox" data-gfilter-all> Select All</label>
+      <div class="grid-filter-list"></div>
+      <div class="grid-filter-count" role="status"></div>
+      <div class="grid-filter-actions"><button type="button" class="btn-dark" data-gfilter-apply>Apply filter</button>
+      <button type="button" class="btn-outline" data-gfilter-remove>Remove filter</button></div>`;
+    document.body.append(pop);
+    button.setAttribute("aria-expanded", "true");
+    const search = SP.$("input[type=search]", pop), list = SP.$(".grid-filter-list", pop);
+    const all = SP.$("[data-gfilter-all]", pop), count = SP.$(".grid-filter-count", pop), apply = SP.$("[data-gfilter-apply]", pop);
+    let visible = values;
+    const updateCount = () => {
+      const checked = visible.filter(value => selected.has(value)).length;
+      all.checked = visible.length > 0 && checked === visible.length;
+      all.indeterminate = checked > 0 && checked < visible.length;
+      all.disabled = visible.length === 0;
+      count.textContent = `${selected.size} ${selected.size === 1 ? "item" : "items"} selected`;
+      apply.disabled = selected.size === 0;
+    };
+    const draw = () => {
+      const q = search.value.trim().toLowerCase();
+      visible = values.filter(value => value.toLowerCase().includes(q));
+      list.innerHTML = visible.map((value, index) => `<label><input type="checkbox" data-gfilter-item="${index}" ${selected.has(value) ? "checked" : ""}> <span>${SP.esc(value)}</span></label>`).join("")
+        || '<p class="muted">No matching values.</p>';
+      updateCount();
+    };
+    const finish = remove => {
+      if (remove) g.columnFilters.delete(column.key);
+      else g.columnFilters.set(column.key, selected);
+      SP.closePops();
+      g.page = 0;
+      SP.refreshGrid(g.id);
+      SP.$(`[data-grid="${g.id}"] [data-gfilter="${column.key}"]`)?.focus();
+    };
+    search.addEventListener("input", draw);
+    pop.addEventListener("change", e => {
+      const item = e.target.closest("[data-gfilter-item]");
+      if (e.target === all) {
+        for (const value of visible) all.checked ? selected.add(value) : selected.delete(value);
+        draw();
+      } else if (item) {
+        const value = visible[Number(item.dataset.gfilterItem)];
+        if (item.checked) selected.add(value); else selected.delete(value);
+        updateCount();
+      }
+    });
+    pop.addEventListener("click", e => {
+      e.stopPropagation();
+      if (e.target.closest("[data-gfilter-apply]")) finish(false);
+      if (e.target.closest("[data-gfilter-remove]")) finish(true);
+    });
+    pop.addEventListener("keydown", e => {
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      SP.closePops();
+      button.focus();
+    });
+    draw();
+    const at = button.getBoundingClientRect(), roomBelow = innerHeight - at.bottom;
+    pop.style.left = `${Math.max(8, Math.min(at.left, innerWidth - pop.offsetWidth - 8))}px`;
+    pop.style.top = `${roomBelow >= pop.offsetHeight + 8 ? at.bottom + 6 : Math.max(8, at.top - pop.offsetHeight - 6)}px`;
+    search.focus();
+  }
+
   SP.refreshGrid = id => {
     const g = grids[id], t = SP.$(`[data-grid="${id}"]`); if (!g || !t) return;
+    const filter = SP.$(".grid-filter-pop");
+    if (filter && t.contains(filterButtons.get(filter))) SP.closePops();
     g.page = Math.max(0, Math.min(g.page, Math.ceil(gridRows(g).length / (g.pageSize || 1e9)) - 1));
     t.innerHTML = `${gridHead(g)}<tbody>${gridBody(g)}</tbody>`;
     SP.$(`[data-gfoot="${id}"]`).innerHTML = gridFoot(g);
@@ -583,7 +670,20 @@
       base = upper;
     }
     out += stacked.slice().reverse().map(s => s._svg).join("");
-    for (const s of series.filter(s => s.type === "line")) out += `<polyline points="${s.values.map((v, i) => `${x(i)},${y(v)}`).join(" ")}" fill="none" stroke="${s.color}" stroke-width="1.6"/>`;
+    for (const s of series.filter(s => s.type === "line")) {
+      const segments = [];
+      let current = [];
+      s.values.forEach((v, i) => {
+        if (v == null) { if (current.length) segments.push(current); current = []; }
+        else current.push([x(i), y(v)]);
+      });
+      if (current.length) segments.push(current);
+      for (const points of segments) {
+        out += points.length === 1
+          ? `<circle cx="${points[0][0]}" cy="${points[0][1]}" r="3" fill="${s.color}"/>`
+          : `<polyline points="${points.map(point => point.join(",")).join(" ")}" fill="none" stroke="${s.color}" stroke-width="1.6"/>`;
+      }
+    }
     labels.forEach((l, i) => { out += `<text x="${x(i)}" y="${H - 10}" text-anchor="middle">${l}</text>`; });
     const legend = series.map(s => `<span><i style="background:${s.color};${s.type === "line" ? "height:2px;width:20px" : ""}"></i>${s.name}</span>`).join("");
     return `<div class="achart"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMinYMin meet" role="img" aria-label="${SP.esc(title || "chart")}">${out}</svg><div class="alegend">${legend}</div></div>`;
@@ -602,6 +702,12 @@
         const pan = SP.$(`[data-panels="${id}"]`, root);
         if (pan) [...pan.children].forEach(p => (p.hidden = p.dataset.panel !== tab.dataset.i));
         root.dispatchEvent(new CustomEvent("tab", { detail: { id, i: +tab.dataset.i } }));
+        return;
+      }
+      const filter = t.closest("[data-gfilter]");
+      if (filter) {
+        e.stopPropagation();
+        openGridColumnFilter(filter, grids[filter.closest("[data-grid]").dataset.grid]);
         return;
       }
       const sort = t.closest("[data-gsort]");

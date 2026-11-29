@@ -467,3 +467,10 @@ body.hero .topbar { padding: 0 24px; }
 .modal-foot [data-filter-delete] { border-color: #d62c3b; color: #c92836; }
 .modal-foot [data-filter-delete] + [data-ok] { min-width: min(200px, 40%); }
 .products-pop [data-product-clear][hidden] { display: none; }
+
+.ad-group-state { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+.ad-group-state .track { position: relative; width: 34px; height: 18px; border-radius: 12px; background: #c9ced6; }
+.ad-group-state .track::after { content: ""; position: absolute; inset: 3px auto 3px 3px; width: 12px; border-radius: 50%; background: #fff; }
+.ad-group-state.enabled .track { background: #61ad98; }
+.ad-group-state.enabled .track::after { left: 19px; }
+.ad-group-state.paused .track { background: #e5dda0; }

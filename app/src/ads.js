@@ -248,7 +248,8 @@
   const AD_GROUPS = adGroupSamples.map(([campaign, adGroup, kind, clicks, spend, sales, units], i) => ({
     campaign, adGroup, kind, clicks, spend, sales, units, orders: units, impressions: clicks * 50,
     ctr: 2, cpc: spend / clicks, conversion: units / clicks * 100, acos: spend / sales * 100, roas: sales / spend,
-    p: P[i % 2],
+    p: P[i % 2], state: i % 3 === 0 ? "paused" : "enabled", defaultBid: i % 2 === 0 ? 0.75 : null,
+    sponsored: { SP: "Products", SB: "Brands", SD: "Display" }[campaign.slice(0, 2)],
   }));
   const sampleAdGroups = (settings = adGroupDefaults(), page = 0, asins = []) => sampleInsight(AD_GROUPS, settings, page, keywordHidden(settings), asins);
   const zeroRows = data => data.rows.map(r => ({ ...r, p: r.p || null, asin: r.asin || "", image: r.image || null, title: r.title || "", products: r.products || [], sp: r.sponsored }));
@@ -326,9 +327,10 @@
   ];
   const adGroupMetrics = ["units", "spend", "cpc", "acos", ...WORD_METRICS.map(([key]) => key)]
     .filter((key, index, keys) => keys.indexOf(key) === index).map(key => WORD_METRICS.find(([metric]) => metric === key));
+  const reportProductCol = { key: "p", label: "Product", muted: true, fmt: zeroProduct };
   const adGroupOverviewCols = settings => insightCols({
     ...settings, order: settings.order?.length && !settings.order.includes("p") ? ["p", ...settings.order] : settings.order,
-  }, [{ key: "p", label: "Product", muted: true, fmt: zeroProduct }, ...adGroupCols], adGroupMetrics);
+  }, [reportProductCol, ...adGroupCols], adGroupMetrics);
   const adGroupBody = (data, settings, id) => data.error
     ? `<div class="zero-status">Ad groups couldn’t load: ${SP.esc(data.error)}</div>`
     : `${zeroStatus(data, { what: "ad groups", reports: "Targeting reports" })}${SP.grid({
@@ -859,9 +861,19 @@
     const query = new URLSearchParams({ view: "ad-group-performance", filterId, ...range, ...(asins.length ? { asin: asins.join("|") } : {}) });
     return SP.api.get(`/api/ads/keywords?${query}`);
   };
+  const adGroupState = value => {
+    const state = { enabled: "Enabled", paused: "Paused", archived: "Archived" }[value];
+    return state ? `<span class="ad-group-state ${value}"><span class="track" aria-hidden="true"></span>${state}</span>`
+      : '<span class="muted">Unknown</span>';
+  };
+  const adGroupPerformanceCols = [
+    reportProductCol, ...adGroupCols, { key: "sponsored", label: "Sponsored", fmt: textCell },
+    { key: "state", label: "Ad group status", fmt: adGroupState },
+    { key: "defaultBid", label: "Default bid", align: "r", fmt: bid => bid == null ? '<span class="muted" title="Default bid unavailable">—</span>' : money(bid) },
+  ];
   const adGroupPerformanceView = data => ({
-    cols: [...adGroupCols, ...searchMetricCols(adGroupMetrics.map(([key]) => key))], rows: data.rows,
-    sum: data.totals, sortKey: data.settings.sort, dir: data.settings.dir === "asc" ? 1 : -1,
+    cols: [...adGroupPerformanceCols, ...searchMetricCols(["impressions", "clicks", "orders", "units", "sales", "conversion", "spend", "cpc", "ctr", "acos", "roas"])],
+    rows: zeroRows(data), sum: data.totals, sortKey: data.settings.sort, dir: data.settings.dir === "asc" ? 1 : -1,
   });
   const livePerformanceKeywords = i => PERF_DIMS[i] === "Keywords" && SP.usesRealData();
   const loadPerformanceKeywords = (filterId, asin, range) => {
@@ -892,12 +904,12 @@
     title: "Performance",
     render() {
       const { filterId, asin } = performanceQuery(tab);
-      const view = tab === adGroupTab ? { cols: adGroupCols, rows: [] } : livePerformanceKeywords(tab) ? { cols: perfKeywordCols, rows: [] } : perfView(tab, filterId, SP.productSetSelection(asin));
+      const view = tab === adGroupTab ? { cols: adGroupPerformanceCols, rows: [] } : livePerformanceKeywords(tab) ? { cols: perfKeywordCols, rows: [] } : perfView(tab, filterId, SP.productSetSelection(asin));
       return `${learnFilters()}
         ${SP.panel(`<div class="frow">${ctl.range("", 30)}${ctl.products()}${reportFilterControl()}${ctl.apply("Update")}</div>`)}
         <div class="scrolltabs"><button class="st-arrow" data-st="-1" aria-label="Scroll tabs left">◂</button>${SP.tabs("perf", PERF_DIMS, tab)}<button class="st-arrow" data-st="1" aria-label="Scroll tabs right">▸</button></div>
         <p data-perf-status role="status" hidden></p>
-        ${SP.grid({ id: "perf", ...view, pageSize: 50, sum: sumPerf, toolsBefore: "", tools: `<div class="anchor"><button class="plain-btn" data-view>${svg(I.columns)}Default view ${SP.caret}</button></div>` })}
+        ${SP.grid({ id: "perf", ...view, pageSize: tab === adGroupTab ? 7 : 50, rowsPager: tab === adGroupTab, sum: sumPerf, toolsBefore: "", tools: `<div class="anchor"><button class="plain-btn" data-view>${svg(I.columns)}Default view ${SP.caret}</button></div>` })}
         ${SP.meta("Updated just now")}`;
     },
     wire(root) {
@@ -911,6 +923,16 @@
         if (SP.usesRealData()) delete product._catalog;
       });
       const status = $("[data-perf-status]", root);
+      const grid = SP._grids.perf, viewButton = $("[data-view]", root);
+      const groupGridPrefs = { hidden: new Set(), pageSize: 7 }, otherGridPrefs = { hidden: new Set(), pageSize: 50 };
+      const setGridMode = groups => {
+        Object.assign(grid, groups ? groupGridPrefs : otherGridPrefs, { rowsPager: groups });
+        if (groups) viewButton.dataset.gcols = "perf";
+        else delete viewButton.dataset.gcols;
+      };
+      setGridMode(tab === adGroupTab);
+      root.addEventListener("mouseover", SP.placeProductDetails);
+      root.addEventListener("focusin", SP.placeProductDetails);
       let acceptFilter, adGroupFilter = tab === adGroupTab ? filterId : "", otherFilter = tab === adGroupTab ? "" : filterId;
       const paint = view => {
         Object.assign(SP._grids.perf, { sum: sumPerf }, view, { page: 0 });
@@ -926,7 +948,7 @@
         }
         status.hidden = false;
         status.textContent = groups ? "Loading ad groups…" : "Loading keywords…";
-        paint({ cols: groups ? adGroupCols : perfKeywordCols, rows: [], sortKey: null });
+        paint({ cols: groups ? adGroupPerformanceCols : perfKeywordCols, rows: [], sortKey: null });
         try {
           const asked = filterId;
           const data = groups ? await adGroupPerformance(asked, asins, product._catalogRange)
@@ -965,6 +987,9 @@
         const wasGroups = activeTab === adGroupTab;
         activeTab = e.detail.i;
         if (wasGroups !== (activeTab === adGroupTab)) {
+          const previous = wasGroups ? groupGridPrefs : otherGridPrefs;
+          previous.pageSize = grid.pageSize;
+          setGridMode(!wasGroups);
           if (wasGroups) { adGroupFilter = filterId; filterId = otherFilter; }
           else { otherFilter = filterId; filterId = adGroupFilter; }
           $(".report-filter", root).outerHTML = reportFilterControl();
@@ -977,7 +1002,7 @@
         const st = e.target.closest("[data-st]"); if (st) $(".ptabs", st.parentElement).scrollBy({ left: +st.dataset.st * 200, behavior: "smooth" });
         if (e.target.closest("[data-act=learn]")) SP.modal("Learn", `<div class="video-ph">${svg(I.play)}</div><p>A short walkthrough of this report would play here.</p>`);
         if (e.target.closest("[data-act=filters]")) $("[data-filter-open]", root).click();
-        const v = e.target.closest("[data-view]"); if (v) { e.stopPropagation(); SP.popover(v, [{ label: "Default view" }, { label: "Compact view" }, { label: "Profit view" }], it => (v.firstChild.nextSibling.textContent = it.label)); }
+        const v = e.target.closest("[data-view]"); if (v && activeTab !== adGroupTab) { e.stopPropagation(); SP.popover(v, [{ label: "Default view" }, { label: "Compact view" }, { label: "Profit view" }], it => (v.firstChild.nextSibling.textContent = it.label)); }
         if (e.target.closest("[data-apply]")) { applyReportProducts(product); saveQuery(); }
       });
       if (activeTab === adGroupTab || livePerformanceKeywords(activeTab)) update();

@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { GET as keywordsRoute } from "../../api/ads/keywords.js";
 import { PUT as saveRoute } from "../../api/ads/[settings].js";
 import { AD_GROUP_INSIGHT_DEFAULTS, KEYWORD_HIGH_ACOS_DEFAULTS, KEYWORD_ZERO_DEFAULTS, cleanInsightSettings } from "../../server/ads/insight-settings.js";
+import { refreshAdGroupMetadata } from "../../server/ads/ad-group-metadata.js";
 import { hiddenKeyword, keywordInsight } from "../../server/ads/keywords.js";
 import { normalizeTargets, reportSpec, storeWindow, syncAds } from "../../server/ads/sync.js";
 import { zeroSales } from "../../server/ads/zero-sales.js";
@@ -60,6 +61,7 @@ describe("targeting reports", () => {
         listed.push(path.split("?")[0]);
         if (path === "/sp/keywords/list") return { status: 200, data: { keywords: [] } };
         if (path === "/sp/targets/list") return { status: 200, data: { targetingClauses: [] } };
+        if (path.startsWith("/sd/adGroups?")) return { status: 200, data: [{ campaignId: 11, adGroupId: 12, state: "PAUSED", defaultBid: 0.85 }] };
         if (path.startsWith("/sd/targets?")) return { status: 200, data: [{ campaignId: "11", adGroupId: "12", targetId: "13", state: "enabled", bid: 0.2 }] };
         if (path.startsWith("/sd/productAds?")) {
           expect(method).toBe("GET");
@@ -82,6 +84,9 @@ describe("targeting reports", () => {
     const summary = await syncAds({ db, ads, profileId, products: ["SD_TARGETING"], now: () => Date.UTC(2026, 10, 22, 15), budgetMs: 30_000, sleep: async () => {} });
     expect(summary.errors).toEqual([]);
     expect(listed).toContain("/sd/targets");
+    expect(listed).toContain("/sd/adGroups");
+    const groups = await keywordInsight(db, { profileId, from: "2026-11-21", to: "2026-11-21", settings: { ...defaults(), filters: {} }, groupByAdGroup: true });
+    expect(groups.rows[0]).toMatchObject({ state: "paused", defaultBid: 0.85 });
     const { rows, coverage } = await keywordInsight(db, { profileId, from: "2026-11-21", to: "2026-11-21", settings: { ...defaults(), filters: {} } });
     expect(rows).toEqual([expect.objectContaining({ sponsored: "Display", campaign: "SD-BROAD-VIDEO", keyword: "audiences-likely-interested-in-ad", kind: "target", clicks: 3, spend: 1.1, currentBid: 0.2, state: "enabled", pl: -1.1,
       asin: "B0PRODUCTA", title: "Pink Jump Rope", image: "/api/ads/product-image?asin=B0PRODUCTA" })]);
@@ -97,6 +102,7 @@ describe("targeting reports", () => {
       async request(method, path) {
         if (path === "/sp/keywords/list") return { status: 200, data: { keywords: [] } };
         if (path === "/sp/targets/list") return { status: 200, data: { targetingClauses: [] } };
+        if (path === "/sb/v4/adGroups/list") return { status: 200, data: { adGroups: [{ campaignId: 8, adGroupId: 9, state: "enabled" }] } };
         if (path === "/sb/targets/list") return { status: 200, data: { targets: [{ campaignId: 8, adGroupId: 9, targetId: 13, state: "paused", bid: 1.4 }, { campaignId: 8, adGroupId: 9, targetId: 14, state: "enabled", bid: 0.65 }] } };
         return { status: 200, data: [] };
       },
@@ -247,6 +253,7 @@ describe("Keywords with 0 Sales", () => {
         if (path === "/sp/keywords/list") return { status: 200, data: { keywords: [] } };
         if (path === "/sp/targets/list") return { status: 200, data: { targetingClauses: [] } };
         if (path === "/sb/targets/list") return { status: 200, data: { targets: [] } };
+        if (path === "/sb/v4/adGroups/list") return { status: 200, data: { adGroups: [] } };
         return { status: 200, data: [] };
       },
       async createReport(profile, spec) {
@@ -399,6 +406,36 @@ describe("Ad Groups with High ACOS", () => {
     expect(data.totals).toMatchObject({ units: 5, spend: 150, cpc: 150 / 45, acos: 150 / 112.5 * 100 });
     const visible = await keywordInsight(db, { ...options, settings: { ...settings, hideProductTargets: true } });
     expect(visible.rows.map(r => [r.adGroup, r.spend])).toEqual([["Boundary", 50]]);
+  });
+
+  it("syncs true ad group status and default bid across pages and retains the prior snapshot on failure", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const good = [
+      { campaignId: "c1", adGroupId: "g1", state: "ENABLED", defaultBid: 0.65 },
+      { campaignId: "c1", adGroupId: "g2", state: "PAUSED" },
+    ];
+    const request = vi.fn(async (method, path, { body }) => {
+      expect([method, path]).toEqual(["POST", "/sp/adGroups/list"]);
+      return { status: 200, data: body.nextToken
+        ? { adGroups: [good[1]] } : { adGroups: [good[0]], nextToken: "next" } };
+    });
+    const opts = { products: ["SP_TARGETING"], now: () => Date.UTC(2026, 10, 26) };
+    expect(await refreshAdGroupMetadata(db, { request }, profileId, opts)).toEqual([]);
+    expect(request).toHaveBeenCalledTimes(2);
+    await store(db, "SP_TARGETING", [target("a", 75, { sales: 50, bid: 2 }),
+      target("b", 65, { adGroupId: "g2", sales: 50 }), target("c", 55, { adGroupId: "g3", sales: 50 })]);
+    const report = () => keywordInsight(db, { profileId, from, to, groupByAdGroup: true,
+      settings: AD_GROUP_INSIGHT_DEFAULTS["high-acos-ad-groups"] });
+    expect((await report()).rows.map(group => [group.state, group.defaultBid])).toEqual([["enabled", 0.65], ["paused", null], ["unknown", null]]);
+    request.mockImplementation(async (_method, _path, { body }) => body.nextToken
+      ? { status: 429 } : { status: 200, data: { adGroups: [{ ...good[0], state: "ARCHIVED" }], nextToken: "next" } });
+    expect(await refreshAdGroupMetadata(db, { request }, profileId, { ...opts, now: () => Date.UTC(2026, 10, 27) })).toEqual(["SP_TARGETING ad groups: HTTP 429"]);
+    expect((await report()).rows[0]).toMatchObject({ state: "enabled", defaultBid: 0.65 });
+    const empty = { request: async () => ({ status: 200, data: { adGroups: [] } }) };
+    expect(await refreshAdGroupMetadata(db, empty, profileId, { ...opts, now: () => Date.UTC(2026, 10, 28) })).toEqual([]);
+    request.mockImplementation(async () => ({ status: 200, data: { adGroups: good } }));
+    expect(await refreshAdGroupMetadata(db, { request }, profileId, opts)).toEqual([]);
+    expect((await report()).rows[0]).toMatchObject({ state: "unknown", defaultBid: null });
   });
 
   it("shares saved settings across the authenticated overview and performance routes", async () => {

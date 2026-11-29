@@ -71,3 +71,38 @@ it("requests live ad-group performance for the linked filter, dates and product 
   });
   expect(document.querySelector("[data-filter-label]").textContent).toBe("My live preset");
 });
+
+it("shows product images, status and bid, and uses the overview-style pager and column choices", async () => {
+  const products = [{ asin: "B0PRODUCTA", image: "/api/ads/product-image?asin=B0PRODUCTA" }, { asin: "B0PRODUCTB", image: "/api/ads/product-image?asin=B0PRODUCTB" }];
+  const rows = Array.from({ length: 8 }, (_, i) => ({
+    campaign: "Live campaign", adGroup: `Group ${i + 1}`, products, state: i === 0 ? "paused" : i === 1 ? "enabled" : "unknown",
+    defaultBid: i === 0 ? 0.65 : null, acos: 200 - i, sales: 20, units: 1,
+  }));
+  stubFetch({ "GET /api/ads/keywords": { rows, totals: { units: 8 }, filterId: "", settings: { sort: "acos", dir: "desc" } } });
+  openApp("/Ads/Performance/AdGroups", { realData: true });
+  const gridRows = () => [...document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")];
+  const click = selector => document.querySelector(selector).click();
+  await vi.waitFor(() => expect(gridRows()).toHaveLength(7));
+  expect(gridRows()[0].querySelector(".zero-thumb").getAttribute("src")).toBe(products[0].image);
+  expect(gridRows()[0].querySelector(".zero-count").textContent).toBe("+1");
+  expect(gridRows()[0].querySelector(".ad-group-state").textContent).toBe("Paused");
+  expect(gridRows()[0].textContent).toContain("$0.65");
+  expect(gridRows()[1].querySelector(".ad-group-state").textContent).toBe("Enabled");
+  expect(gridRows()[2].textContent).toContain("Unknown");
+  expect(document.querySelector("[data-gfoot=perf] .zero-pager").textContent).toContain("1–7 of 8");
+  click("[data-gpage=next]");
+  expect(gridRows()).toHaveLength(1);
+  expect(gridRows()[0].textContent).toContain("Group 8");
+  const size = document.querySelector("[data-gpsize]");
+  size.value = "10";
+  size.dispatchEvent(new Event("change", { bubbles: true }));
+  expect(gridRows()).toHaveLength(8);
+  const headers = () => [...document.querySelectorAll("[data-grid=perf] th")].map(th => th.textContent.replace(/[↓↑]/g, "").trim());
+  expect(headers()).toContain("Default bid");
+  click("[data-view]");
+  const option = [...document.querySelectorAll(".popover label")].find(label => label.textContent.trim() === "Default bid").querySelector("input");
+  option.click();
+  expect(headers()).not.toContain("Default bid");
+  option.click();
+  expect(headers()).toContain("Default bid");
+});

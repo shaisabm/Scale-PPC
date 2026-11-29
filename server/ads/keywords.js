@@ -1,6 +1,7 @@
 import { migrate } from "../db.js";
 import { addDays } from "../http.js";
 import { KEYWORD_ZERO_DEFAULTS } from "./insight-settings.js";
+import { adGroupKey } from "./ad-group-metadata.js";
 import { sdProductsQuery } from "./products.js";
 import { TARGETING_PRODUCTS } from "./sync.js";
 import { cents, dayCount, firstAvailable, matchesProductSets, metrics, productList, retentionQuery, within } from "./zero-sales.js";
@@ -30,14 +31,16 @@ function keywordMetrics(r) {
   };
 }
 
-function groupTargets(targets, settings) {
+function groupTargets(targets, settings, metadata) {
   const groups = new Map(), latest = new Map();
   for (const target of targets) {
-    const key = JSON.stringify([target.adProduct, target.campaignId, target.adGroupId]);
+    const key = adGroupKey(target.adProduct, target.campaignId, target.adGroupId);
     let group = groups.get(key);
     if (!group) {
       const { adProduct, sponsored, campaignId, adGroupId, asin } = target;
-      group = { adProduct, sponsored, campaignId, adGroupId, asin, counts: { ...target.counts }, kinds: new Set() };
+      const current = metadata.get(key);
+      group = { adProduct, sponsored, campaignId, adGroupId, asin, counts: { ...target.counts }, kinds: new Set(),
+        state: current?.state || "unknown", defaultBid: current?.default_bid ?? null };
       groups.set(key, group);
     } else {
       for (const metric of Object.keys(group.counts)) group.counts[metric] += target.counts[metric];
@@ -122,7 +125,12 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
       currentBid: entity?.bid ?? (r.bid == null ? null : Number(r.bid)),
     };
   });
-  const all = groupByAdGroup ? groupTargets(targets, settings) : targets;
+  let all = targets;
+  if (groupByAdGroup) {
+    const { rows } = await db.execute({ sql: "SELECT ad_product, campaign_id, ad_group_id, state, default_bid FROM ads_ad_group_metadata WHERE profile_id = ?", args: [profileId] });
+    const metadata = new Map(rows.map(row => [adGroupKey(row.ad_product, row.campaign_id, row.ad_group_id), row]));
+    all = groupTargets(targets, settings, metadata);
+  }
   const matched = all.filter(r => matchesProductSets(r.asin, asins) && Object.entries(settings.filters).every(([k, f]) => within(r[k], f)) && (groupByAdGroup || !hiddenKeyword(settings, r)));
   // Unknown values sort last either way.
   const sign = settings.dir === "asc" ? 1 : -1;

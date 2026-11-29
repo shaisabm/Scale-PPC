@@ -255,8 +255,14 @@
       || (asins.length > 0 && !asins.some(set => set.split(",").every(asin => r.products.some(product => product.asin === asin)))));
     return { ...data, totals: { ...data.totals, budget: data.rows.reduce((sum, row) => sum + row.budget, 0) } };
   };
-  const saveSampleCampaignFilter = settings => localStorage.setItem("sp-ad-filters-campaigns",
-    JSON.stringify({ ...localFilters("campaigns"), [CAMPAIGN_ID]: settings }));
+  const saveSampleCampaignFilter = settings => {
+    try {
+      localStorage.setItem("sp-ad-filters-campaigns", JSON.stringify({ ...localFilters("campaigns"), [CAMPAIGN_ID]: settings }));
+    } catch {
+      // The edit, delete, page size and column order still apply on this page.
+      SP.toast("Could not save the filter in this browser, so it won't be remembered after a reload.");
+    }
+  };
   const zeroRows = data => data.rows.map(r => ({ ...r, p: r.p || null, asin: r.asin || "", image: r.image || null, title: r.title || "", products: r.products || [], sp: r.sponsored }));
   // The product's own image (served by this site's /api), else the sample thumbnail or a placeholder.
   // A row naming several products (an ad group advertising them all) shows the first one's photo with

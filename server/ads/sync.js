@@ -484,6 +484,9 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
     await collect();
   }
   summary.errors.push(...await metadata);
+  // The refresh above starts before this run stores its reports, so a campaign seen for the
+  // first time here has no name or budget yet. List those once the reports are in.
+  if (typeof ads.request === "function") summary.errors.push(...await refreshCampaignMetadata(db, ads, profileId, products, iso(), { missingOnly: true }));
   summary.pending = (await pendingRequests()).length;
 
   // The search term and keyword insights show each product's title and image.

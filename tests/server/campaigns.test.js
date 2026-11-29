@@ -5,7 +5,7 @@ import { refreshCampaignMetadata } from "../../server/ads/campaign-metadata.js";
 import { CAMPAIGN_ACOS_DEFAULTS, CAMPAIGN_ACOS_ID } from "../../server/ads/insight-settings.js";
 import { createSessionToken, SESSION_COOKIE } from "../../server/auth.js";
 import { migrate } from "../../server/db.js";
-import { storeWindow } from "../../server/ads/sync.js";
+import { storeWindow, syncAds } from "../../server/ads/sync.js";
 
 const date = "2026-11-20", profileId = "test-profile";
 const row = (campaignId, asin, cost, sales, units = 1) => ({
@@ -95,6 +95,41 @@ it("keeps synced budgets when the next campaign metadata page fails", async () =
     expect(await refreshCampaignMetadata(db, ads, profileId, ["SP"], date)).toEqual(["SP campaigns: HTTP 429"]);
     const { rows } = await db.execute("SELECT campaign_id, budget FROM ads_campaigns");
     expect(rows).toEqual([{ campaign_id: "high", budget: 20 }]);
+  } finally {
+    db.close();
+  }
+});
+
+it("names a campaign whose performance was stored during the same sync", async () => {
+  const db = await migrate(createClient({ url: ":memory:" }));
+  try {
+    const specs = new Map();
+    let listedAfterStore = false;
+    const ads = {
+      async createReport(_profileId, spec) {
+        const id = `report-${specs.size + 1}`;
+        specs.set(id, spec);
+        return id;
+      },
+      async getReport(_profileId, id) { return { status: "COMPLETED", url: `https://s3.test/${id}` }; },
+      async downloadReport(url) {
+        const spec = specs.get(url.split("/").pop());
+        return spec.configuration.reportTypeId === "spAdvertisedProduct" ? [{
+          date, campaignId: "new-campaign", adGroupId: "group", advertisedAsin: "B0PRODUCTA",
+          impressions: 10, clicks: 1, cost: 1, purchases7d: 0, unitsSoldClicks7d: 0, sales7d: 0,
+        }] : [];
+      },
+      request: vi.fn(async (_method, _path, { body }) => {
+        const stored = await db.execute("SELECT COUNT(*) AS n FROM ads_daily WHERE campaign_id = 'new-campaign'");
+        const ids = body?.campaignIdFilter?.include || [];
+        if (Number(stored.rows[0].n) > 0 && ids.includes("new-campaign")) listedAfterStore = true;
+        return { status: 200, data: { campaigns: [{ campaignId: "new-campaign", name: "New", state: "ENABLED", targetingType: "AUTO", budget: { budget: 12 } }] } };
+      }),
+    };
+    const summary = await syncAds({ db, ads, profileId, products: ["SP"], now: () => Date.UTC(2026, 10, 22, 15), sleep: async () => {} });
+    expect(summary.errors).toEqual([]);
+    expect(listedAfterStore).toBe(true);
+    expect((await db.execute("SELECT name, budget FROM ads_campaigns")).rows).toEqual([{ name: "New", budget: 12 }]);
   } finally {
     db.close();
   }

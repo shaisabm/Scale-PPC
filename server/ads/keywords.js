@@ -67,7 +67,7 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
   // Rows per page: as asked, else the card's saved choice, else 7.
   const pageSize = asked ?? settings.pageSize ?? 7;
   await migrate(db);
-  const [raw, entities, synced, pending, refused, retention, spProducts, sbProducts, sdProducts, productRows] = await db.batch([
+  const [raw, entities, synced, pending, refused, retention, spProducts, sbProducts, sdProducts, productRows, campaignRow] = await db.batch([
     {
       // With exactly one MAX(), SQLite takes the other plain columns (names, text, kind, bid) from
       // the row it picks: the latest day in the range, so renamed campaigns show their new name.
@@ -98,6 +98,7 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
     { sql: "SELECT campaign_id, ad_group_id, asins FROM ads_search_product_history WHERE profile_id = ? AND ad_product = 'SB_SEARCH' AND valid_from <= ? AND valid_to >= ?", args: [profileId, to, from] },
     sdProductsQuery(profileId),
     { sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] },
+    ...(campaignId ? [{ sql: "SELECT name FROM ads_campaigns WHERE profile_id = ? AND campaign_id = ? AND name <> '' LIMIT 1", args: [profileId, campaignId] }] : []),
   ], "read");
   const advertised = new Map();
   const advertise = (product, r, asins) => {
@@ -183,5 +184,6 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
     const list = r.asin ? productList(products, r.asin) : [];
     return { ...r, counts: undefined, lastDate: undefined, title: list[0]?.title || "", image: list[0]?.image || null, products: list };
   });
-  return { from, to, page: at, pageSize, total, totals, rows, coverage, settings };
+  const campaign = campaignId ? String(rows[0]?.campaign || all[0]?.campaign || raw.rows[0]?.campaign_name || campaignRow?.rows[0]?.name || "") : undefined;
+  return { from, to, page: at, pageSize, total, totals, rows, coverage, settings, ...(campaign !== undefined ? { campaign } : {}) };
 }

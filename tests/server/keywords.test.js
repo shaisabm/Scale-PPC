@@ -521,6 +521,7 @@ describe("Ad Groups with High ACOS", () => {
     const res = await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=ad-group-performance&from=${from}&to=${to}&campaignId=c1`));
     expect(res.status).toBe(200);
     const body = await res.json();
+    expect(body.campaign).toBe("Campaign 1");
     expect(body.rows.map(r => [r.campaignId, r.adGroupId, r.adGroup])).toEqual([
       ["c1", "g2", "Broad"],
       ["c1", "g1", "Exact"],

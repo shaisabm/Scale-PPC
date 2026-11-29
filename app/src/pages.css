@@ -159,6 +159,10 @@ small.sub { display: block; font-size: .75rem; color: var(--muted); }
 .pcell .ext { color: var(--body); }
 .grid td a.campaign-link { color: inherit; }
 .grid td a.campaign-link:hover { color: var(--link); text-decoration: underline; }
+.campaign-filter { display: flex; align-items: center; gap: 6px; margin: 0 0 16px; font-size: .9375rem; color: var(--body); }
+.campaign-filter[hidden] { display: none; }
+.campaign-filter-clear { display: inline-flex; align-items: center; padding: 0; border: 0; background: none; color: var(--loss); cursor: pointer; }
+.campaign-filter-clear svg { width: 18px; height: 18px; stroke-width: 2; }
 .rowacts { display: inline-flex; gap: 6px; align-items: center; }
 .rowacts svg { width: 20px; height: 20px; }
 .ic-btn { border: 0; background: none; cursor: pointer; padding: 2px; display: inline-grid; }

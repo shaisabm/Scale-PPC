@@ -297,8 +297,11 @@
     p: P[i % 2], sampleSeed: i + 1, state: i % 3 === 0 ? "paused" : "enabled", defaultBid: i % 2 === 0 ? 0.75 : null,
     sponsored: { SP: "Products", SB: "Brands", SD: "Display" }[campaign.slice(0, 2)],
   }));
-  const sampleAdGroups = (settings = adGroupDefaults(), page = 0, asins = [], campaignId = "") =>
-    sampleInsight(AD_GROUPS, settings, page, r => keywordHidden(settings)(r) || (campaignId && r.campaignId !== campaignId), asins);
+  const sampleAdGroups = (settings = adGroupDefaults(), page = 0, asins = [], campaignId = "") => {
+    const data = sampleInsight(AD_GROUPS, settings, page, r => keywordHidden(settings)(r) || (campaignId && r.campaignId !== campaignId), asins);
+    const campaign = campaignId ? AD_GROUPS.find(r => r.campaignId === campaignId)?.campaign || "" : undefined;
+    return campaign !== undefined ? { ...data, campaign } : data;
+  };
   const zeroRows = data => data.rows.map(r => ({ ...r, p: r.p || null, asin: r.asin || "", image: r.image || null, title: r.title || "", products: r.products || [], sp: r.sponsored }));
   // The product's own image (served by this site's /api), else the sample thumbnail or a placeholder.
   // A row naming several products (an ad group advertising them all) shows the first one's photo with
@@ -1088,6 +1091,7 @@
       const view = detail ? { cols: [...detail.cols, ...performanceMetrics()], rows: [] } : livePerformanceKeywords(tab) ? { cols: perfKeywordCols, rows: [] } : perfView(tab, filterId, SP.productSetSelection(asin));
       return `${learnFilters()}
         ${SP.panel(`<div class="frow">${ctl.range("", 30)}${ctl.products()}${reportFilterControl()}${ctl.apply("Update")}</div>`)}
+        <p class="campaign-filter" data-campaign-filter hidden></p>
         <div class="scrolltabs"><button class="st-arrow" data-st="-1" aria-label="Scroll tabs left">◂</button>${SP.tabs("perf", PERF_DIMS, tab)}<button class="st-arrow" data-st="1" aria-label="Scroll tabs right">▸</button></div>
         <p data-perf-status role="status" hidden></p>
         ${SP.grid({ id: "perf", ...view, pageSize: detail ? 7 : 50, rowsPager: !!detail, sum: sumPerf, toolsBefore: "", tools: `<div class="anchor"><button class="plain-btn" data-view>${svg(I.columns)}Default view ${SP.caret}</button></div>` })}
@@ -1095,7 +1099,7 @@
     },
     wire(root) {
       const initial = performanceQuery(tab);
-      let activeTab = tab, { filterId, campaignId = "" } = initial, latest = 0;
+      let activeTab = tab, { filterId, campaignId = "" } = initial, campaignName = "", latest = 0;
       const product = wireReportProducts(root, initial);
       showRange($("[data-range]", root), initial.from, initial.to);
       root.addEventListener("rangechange", e => {
@@ -1104,7 +1108,15 @@
         if (SP.usesRealData()) delete product._catalog;
         if (activeTab === campaignTab) saveQuery();
       });
-      const status = $("[data-perf-status]", root);
+      const status = $("[data-perf-status]", root), campaignFilter = $("[data-campaign-filter]", root);
+      const paintCampaignFilter = () => {
+        const active = activeTab === adGroupTab && Boolean(campaignId);
+        campaignFilter.hidden = !active;
+        campaignFilter.innerHTML = active
+          ? `<span>Campaign: ${SP.esc(campaignName || campaignId)}</span><button type="button" class="campaign-filter-clear" data-campaign-clear aria-label="Remove campaign filter" title="Remove campaign filter"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M7.5 12h9"/></svg></button>`
+          : "";
+      };
+      paintCampaignFilter();
       const grid = SP._grids.perf, viewButton = $("[data-view]", root);
       const detailPrefs = Object.fromEntries(Object.keys(detailedPerformance).map(key =>
         [key, { hidden: new Set(), pageSize: 7, columnFilters: new Map() }]));
@@ -1144,6 +1156,10 @@
           if (detail) {
             acceptFilter(asked, data.filterId, data.settings);
             if (filterId !== data.filterId) { filterId = data.filterId; writeQuery(); }
+            if (activeTab === adGroupTab && campaignId) {
+              campaignName = data.campaign || data.rows?.[0]?.campaign || campaignName;
+              paintCampaignFilter();
+            }
             paint(detail.view(data, product._catalogRange));
           } else paint(data);
           status.hidden = !data.metadataWarning;
@@ -1177,7 +1193,8 @@
         if (e.detail.id !== "perf") return;
         const previous = activeTab, kind = reportKind(previous);
         activeTab = e.detail.i;
-        if (activeTab !== adGroupTab) campaignId = "";
+        if (activeTab !== adGroupTab) { campaignId = ""; campaignName = ""; }
+        paintCampaignFilter();
         if (kind !== reportKind(activeTab)) {
           gridPrefs(previous).pageSize = grid.pageSize;
           setGridMode(activeTab);
@@ -1189,6 +1206,13 @@
         saveQuery();
       });
       root.addEventListener("click", e => {
+        if (e.target.closest("[data-campaign-clear]")) {
+          campaignId = "";
+          campaignName = "";
+          paintCampaignFilter();
+          saveQuery();
+          return;
+        }
         const campaignAction = e.target.closest("[data-campaign-trend]");
         if (campaignAction) {
           const row = grid.rows[Number(campaignAction.dataset.campaignTrend)];

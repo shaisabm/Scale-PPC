@@ -861,19 +861,23 @@
     const query = new URLSearchParams({ view: "ad-group-performance", filterId, ...range, ...(asins.length ? { asin: asins.join("|") } : {}) });
     return SP.api.get(`/api/ads/keywords?${query}`);
   };
+  const adGroupStateName = value => ({ enabled: "Enabled", paused: "Paused", archived: "Archived" }[value] || "Unknown");
   const adGroupState = value => {
-    const state = { enabled: "Enabled", paused: "Paused", archived: "Archived" }[value];
-    return state ? `<span class="ad-group-state ${value}"><span class="track" aria-hidden="true"></span>${state}</span>`
+    const state = adGroupStateName(value);
+    return state !== "Unknown" ? `<span class="ad-group-state ${value}"><span class="track" aria-hidden="true"></span>${state}</span>`
       : '<span class="muted">Unknown</span>';
   };
   const adGroupPerformanceCols = [
-    reportProductCol, ...adGroupCols, { key: "sponsored", label: "Sponsored", fmt: textCell },
-    { key: "state", label: "Ad group status", fmt: adGroupState },
-    { key: "defaultBid", label: "Default bid", align: "r", fmt: bid => bid == null ? '<span class="muted" title="Default bid unavailable">—</span>' : money(bid) },
+    { ...reportProductCol, filterText: (product, row) => {
+      const products = row.products.length ? row.products : product ? [product] : [];
+      return products.map(p => p.title ? `[${p.asin}] ${p.title}` : p.asin).join(" + ") || row.asin || "Unavailable";
+    } }, ...adGroupCols, { key: "sponsored", label: "Sponsored", fmt: textCell },
+    { key: "state", label: "Ad group status", fmt: adGroupState, filterText: adGroupStateName },
+    { key: "defaultBid", label: "Default bid", align: "r", filterText: bid => bid == null ? "Unavailable" : money(bid), fmt: bid => bid == null ? '<span class="muted" title="Default bid unavailable">—</span>' : money(bid) },
   ];
   const adGroupPerformanceView = data => ({
     cols: [...adGroupPerformanceCols, ...searchMetricCols(["impressions", "clicks", "orders", "units", "sales", "conversion", "spend", "cpc", "ctr", "acos", "roas"])],
-    rows: zeroRows(data), sum: data.totals, sortKey: data.settings.sort, dir: data.settings.dir === "asc" ? 1 : -1,
+    rows: zeroRows(data), sum: rows => rows.length === data.rows.length ? data.totals : searchSum(rows), sortKey: data.settings.sort, dir: data.settings.dir === "asc" ? 1 : -1,
   });
   const livePerformanceKeywords = i => PERF_DIMS[i] === "Keywords" && SP.usesRealData();
   const loadPerformanceKeywords = (filterId, asin, range) => {
@@ -924,7 +928,8 @@
       });
       const status = $("[data-perf-status]", root);
       const grid = SP._grids.perf, viewButton = $("[data-view]", root);
-      const groupGridPrefs = { hidden: new Set(), pageSize: 7 }, otherGridPrefs = { hidden: new Set(), pageSize: 50 };
+      const groupGridPrefs = { hidden: new Set(), pageSize: 7, columnFilters: new Map() };
+      const otherGridPrefs = { hidden: new Set(), pageSize: 50, columnFilters: null };
       const setGridMode = groups => {
         Object.assign(grid, groups ? groupGridPrefs : otherGridPrefs, { rowsPager: groups });
         if (groups) viewButton.dataset.gcols = "perf";
@@ -1092,7 +1097,8 @@
   };
   const searchMetricCols = keys => keys.map(key => {
     const [, , label, format] = ZERO_METRICS.find(([k]) => k === key) || [key, "", "Cost / order", money];
-    return { key, label, align: "r", fmt: v => v == null || (v === 0 && BLANK_ZERO.has(key)) ? "" : format(v) };
+    return { key, label, align: "r", filterText: v => v == null ? "Unavailable" : format(v),
+      fmt: v => v == null || (v === 0 && BLANK_ZERO.has(key)) ? "" : format(v) };
   });
   const searchText = v => SP.esc(v || "—");
   const keywordState = (value, row) => {

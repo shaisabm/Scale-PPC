@@ -106,3 +106,47 @@ it("shows product images, status and bid, and uses the overview-style pager and 
   option.click();
   expect(headers()).toContain("Default bid");
 });
+
+it("filters each Ad Groups column with searchable checkboxes and recalculates totals", async () => {
+  const rows = [
+    { campaign: "Rope launch", adGroup: "Broad", state: "enabled", units: 3, spend: 80, sales: 50, clicks: 40 },
+    { campaign: "Rope launch", adGroup: "Exact", state: "paused", units: 2, spend: 52, sales: 40, clicks: 20 },
+    { campaign: "Fitness promo", adGroup: "Video", state: "enabled", units: 4, spend: 90, sales: 75, clicks: 30 },
+  ];
+  stubFetch({ "GET /api/ads/keywords": { rows, totals: { units: 9, spend: 222 }, filterId: "", settings: { sort: "clicks", dir: "desc" } } });
+  openApp("/Ads/Performance/AdGroups", { realData: true });
+  const rowsShown = () => [...document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")];
+  const click = selector => document.querySelector(selector).click();
+  const buttons = () => document.querySelectorAll("[data-grid=perf] th [data-gfilter]");
+  const sum = () => document.querySelector("[data-grid=perf] .sumrow").textContent;
+  await vi.waitFor(() => expect(rowsShown()).toHaveLength(3));
+  expect(buttons()).toHaveLength(document.querySelectorAll("[data-grid=perf] th").length);
+  expect(document.querySelector('[data-gfilter="p"]')).not.toBeNull();
+  click('[data-gfilter="campaign"]');
+  const search = document.querySelector(".grid-filter-pop input[type=search]");
+  expect(document.activeElement).toBe(search);
+  search.value = "rope";
+  search.dispatchEvent(new Event("input", { bubbles: true }));
+  expect(document.querySelectorAll("[data-gfilter-item]")).toHaveLength(1);
+  click("[data-gfilter-all]");
+  expect(document.querySelector(".grid-filter-count").textContent).toBe("1 item selected");
+  expect(rowsShown()).toHaveLength(3);
+  click("[data-gfilter-apply]");
+  expect(rowsShown().map(row => row.children[2].textContent)).toEqual(["Broad", "Exact"]);
+  expect(sum()).toContain("$132.00");
+  expect(document.querySelector('[data-gfilter="campaign"]').classList.contains("active")).toBe(true);
+  click('[data-gfilter="state"]');
+  const paused = [...document.querySelectorAll(".grid-filter-list label")].find(label => label.textContent.trim() === "Paused");
+  paused.querySelector("input").click();
+  click("[data-gfilter-apply]");
+  expect(rowsShown()).toHaveLength(1);
+  expect(rowsShown()[0].textContent).toContain("Exact");
+  expect(sum()).toContain("$52.00");
+  click('[data-gfilter="campaign"]');
+  click("[data-gfilter-remove]");
+  expect(rowsShown()).toHaveLength(1);
+  click('[data-gfilter="state"]');
+  click("[data-gfilter-remove]");
+  expect(rowsShown()).toHaveLength(3);
+  expect(sum()).toContain("$222.00");
+});

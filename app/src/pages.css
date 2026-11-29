@@ -474,3 +474,19 @@ body.hero .topbar { padding: 0 24px; }
 .ad-group-state.enabled .track { background: #61ad98; }
 .ad-group-state.enabled .track::after { left: 19px; }
 .ad-group-state.paused .track { background: #e5dda0; }
+
+.grid-column-filter { display: inline-flex; padding: 3px; border: 0; border-radius: 4px; background: transparent; cursor: pointer; }
+.grid-column-filter:hover, .grid-column-filter.active { background: #edf3fb; }
+.grid-column-filter.active .fun, .grid-column-filter:hover .fun { fill: var(--link); }
+.popover.grid-filter-pop { position: fixed; z-index: 100; width: min(420px, calc(100vw - 16px)); max-height: min(460px, calc(100dvh - 16px)); display: flex; flex-direction: column; padding: 12px; gap: 6px; overflow: auto; }
+.grid-filter-pop .grid-filter-search { width: 100%; padding-inline: 10px; }
+.grid-filter-pop .grid-filter-search:focus-within { border-color: var(--link); outline: 2px solid #c7dbff; }
+.grid-filter-pop .grid-filter-list { min-height: 0; overflow-y: auto; border-block: 1px solid var(--line); }
+.grid-filter-pop .grid-filter-list label { border-bottom: 1px solid var(--line); white-space: normal; overflow-wrap: anywhere; }
+.grid-filter-pop .grid-filter-list label:last-child { border-bottom: 0; }
+.grid-filter-pop .grid-filter-list p { padding: 0 12px; }
+.grid-filter-pop .grid-filter-count { padding: 8px 4px; font-weight: 600; }
+.grid-filter-pop .grid-filter-actions { display: flex; justify-content: center; flex-wrap: wrap; gap: 8px; }
+.grid-filter-pop .grid-filter-actions button { width: auto; border: 1px solid var(--slate); text-align: center; }
+.grid-filter-pop .grid-filter-actions .btn-dark { background: var(--slate); color: #fff; }
+.grid-filter-pop .grid-filter-actions button:disabled { opacity: .5; cursor: default; }

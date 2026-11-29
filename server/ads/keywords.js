@@ -11,6 +11,56 @@ const SPONSORED = { SP_TARGETING: "Products", SB_TARGETING: "Brands", SD_TARGETI
 const STATE_PRODUCT = { SP_TARGETING: "SP_SEARCH", SB_TARGETING: "SB_SEARCH", SD_TARGETING: "SD" };
 const inList = TARGETING_PRODUCTS.map(() => "?").join(", ");
 
+/** SQL batch statements for targeting report coverage over [from, to]. */
+export function targetingCoverageQueries(profileId, from, to) {
+  return [
+    { sql: `SELECT ad_product, date FROM ads_synced_days WHERE profile_id = ? AND ad_product IN (${inList}) AND date BETWEEN ? AND ?`, args: [profileId, ...TARGETING_PRODUCTS, from, to] },
+    { sql: `SELECT ad_product FROM ads_report_requests WHERE profile_id = ? AND ad_product IN (${inList}) AND status IN ('PENDING', 'PROCESSING') GROUP BY ad_product`, args: [profileId, ...TARGETING_PRODUCTS] },
+    { sql: `SELECT ad_product FROM ads_unsupported WHERE profile_id = ? AND ad_product IN (${inList})`, args: [profileId, ...TARGETING_PRODUCTS] },
+    retentionQuery(profileId),
+  ];
+}
+
+/** Per-targeting-report sync coverage over [from, to]. */
+export function buildTargetingCoverage({ from, to, today, synced, pending, refused, retention }) {
+  const waiting = new Set(pending.rows.map(r => r.ad_product)), unsupported = new Set(refused.rows.map(r => r.ad_product));
+  const retained = new Map(retention.rows.map(r => [String(r.ad_product), String(r.start_date)]));
+  const coverage = {};
+  for (const k of TARGETING_PRODUCTS) {
+    if (unsupported.has(k)) continue;
+    const availableFrom = today ? firstAvailable(today, k, retained) : from;
+    const reportedThrough = today ? addDays(today, -1) : to;
+    const start = from > availableFrom ? from : availableFrom, end = to < reportedThrough ? to : reportedThrough;
+    const days = synced.rows.filter(r => r.ad_product === k && r.date >= start && r.date <= end).length;
+    coverage[k] = { days, expectedDays: dayCount(start, end), pending: waiting.has(k), availableFrom, reportedThrough };
+  }
+  return coverage;
+}
+
+/** SQL batch statements for the products each targeting ad group advertised over [from, to]. */
+export function targetingAdGroupQueries(profileId, from, to) {
+  return [
+    { sql: "SELECT campaign_id, ad_group_id, asin FROM ads_daily WHERE profile_id = ? AND ad_product = 'SP' AND asin <> '' AND date BETWEEN ? AND ? GROUP BY campaign_id, ad_group_id, asin", args: [profileId, from, to] },
+    { sql: "SELECT campaign_id, ad_group_id, asins FROM ads_search_product_history WHERE profile_id = ? AND ad_product = 'SB_SEARCH' AND valid_from <= ? AND valid_to >= ?", args: [profileId, to, from] },
+    sdProductsQuery(profileId),
+  ];
+}
+
+/** Maps `[ad_product, campaign_id, ad_group_id]` JSON keys to sorted, comma-separated ASIN strings. */
+export function buildAdvertisedMap(spProducts, sbProducts, sdProducts) {
+  const advertised = new Map();
+  const advertise = (product, r, asins) => {
+    const k = JSON.stringify([product, String(r.campaign_id), String(r.ad_group_id)]);
+    const set = advertised.get(k) || new Set();
+    for (const asin of asins) if (asin) set.add(asin);
+    advertised.set(k, set);
+  };
+  for (const r of spProducts.rows) advertise("SP_TARGETING", r, [String(r.asin)]);
+  for (const r of sbProducts.rows) advertise("SB_TARGETING", r, String(r.asins).split(","));
+  for (const r of sdProducts.rows) advertise("SD_TARGETING", r, [String(r.asin)]);
+  return new Map([...advertised].map(([k, set]) => [k, [...set].sort().join(",")]));
+}
+
 /** Whether a keyword card's settings leave out a row (with its kind, match type and state). */
 export function hiddenKeyword(settings, r) {
   const target = r.kind !== "keyword";
@@ -88,17 +138,12 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
             WHERE s.profile_id = ?`,
       args: [profileId],
     },
-    { sql: `SELECT ad_product, date FROM ads_synced_days WHERE profile_id = ? AND ad_product IN (${inList}) AND date BETWEEN ? AND ?`, args: [profileId, ...TARGETING_PRODUCTS, from, to] },
-    { sql: `SELECT ad_product FROM ads_report_requests WHERE profile_id = ? AND ad_product IN (${inList}) AND status IN ('PENDING', 'PROCESSING') GROUP BY ad_product`, args: [profileId, ...TARGETING_PRODUCTS] },
-    { sql: `SELECT ad_product FROM ads_unsupported WHERE profile_id = ? AND ad_product IN (${inList})`, args: [profileId, ...TARGETING_PRODUCTS] },
-    retentionQuery(profileId),
+    ...targetingCoverageQueries(profileId, from, to),
     // The products each ad group advertised in these dates: Sponsored Products through the ads that
     // reported, Sponsored Brands through the history of what its ads listed. Sponsored Display
     // reports name no product and its ads list has no history, so its ad groups take the product
     // ads they have enabled now, or, with none enabled, the ones they have.
-    { sql: "SELECT campaign_id, ad_group_id, asin FROM ads_daily WHERE profile_id = ? AND ad_product = 'SP' AND asin <> '' AND date BETWEEN ? AND ? GROUP BY campaign_id, ad_group_id, asin", args: [profileId, from, to] },
-    { sql: "SELECT campaign_id, ad_group_id, asins FROM ads_search_product_history WHERE profile_id = ? AND ad_product = 'SB_SEARCH' AND valid_from <= ? AND valid_to >= ?", args: [profileId, to, from] },
-    sdProductsQuery(profileId),
+    ...targetingAdGroupQueries(profileId, from, to),
     { sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] },
     ...(campaignId ? [{ sql: "SELECT name FROM ads_campaigns WHERE profile_id = ? AND campaign_id = ? AND name <> '' LIMIT 1", args: [profileId, campaignId] }] : []),
     ...(adGroupId ? [{
@@ -110,16 +155,7 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
   const [raw, entities, synced, pending, refused, retention, spProducts, sbProducts, sdProducts, productRows] = batch;
   const campaignRow = campaignId ? batch[10] : null;
   const adGroupRow = adGroupId ? batch[campaignId ? 11 : 10] : null;
-  const advertised = new Map();
-  const advertise = (product, r, asins) => {
-    const k = JSON.stringify([product, String(r.campaign_id), String(r.ad_group_id)]);
-    const set = advertised.get(k) || new Set();
-    for (const asin of asins) set.add(asin);
-    advertised.set(k, set);
-  };
-  for (const r of spProducts.rows) advertise("SP_TARGETING", r, [String(r.asin)]);
-  for (const r of sbProducts.rows) advertise("SB_TARGETING", r, String(r.asins).split(","));
-  for (const r of sdProducts.rows) advertise("SD_TARGETING", r, [String(r.asin)]);
+  const advertised = buildAdvertisedMap(spProducts, sbProducts, sdProducts);
   const products = new Map(productRows.rows.map(r => [String(r.asin), r]));
   const key = (product, campaignId, adGroupId, id) => JSON.stringify([product, String(campaignId), String(adGroupId), String(id)]);
   const current = new Map(entities.rows.map(r => [key(r.ad_product, r.campaign_id, r.ad_group_id, r.keyword_id), r]));
@@ -127,7 +163,7 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
     const entity = current.get(key(STATE_PRODUCT[r.ad_product], r.campaign_id, r.ad_group_id, r.target_id));
     const counts = { impressions: Number(r.impressions), clicks: Number(r.clicks), cost: Number(r.cost), orders: Number(r.orders), units: Number(r.units), sales: Number(r.sales),
       shareImpressions: Number(r.share_impressions), shareSum: Number(r.share_sum) };
-    const asin = [...(advertised.get(JSON.stringify([r.ad_product, String(r.campaign_id), String(r.ad_group_id)])) || [])].sort().join(",");
+    const asin = advertised.get(JSON.stringify([r.ad_product, String(r.campaign_id), String(r.ad_group_id)])) || "";
     return {
       adProduct: r.ad_product, sponsored: SPONSORED[r.ad_product], campaignId: String(r.campaign_id), adGroupId: String(r.ad_group_id), keywordId: String(r.target_id),
       campaign: r.campaign_name, adGroup: r.ad_group_name, keyword: r.target, matchType: r.match_type, kind: r.kind, lastDate: r.last_date, state: entity?.state || "unknown", counts, asin,
@@ -174,19 +210,7 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
   for (const r of shown) for (const k of Object.keys(sum)) sum[k] += r.counts[k];
   const known = shown.filter(r => r.pl != null);
   const totals = { ...keywordMetrics(sum), pl: known.length ? cents(known.reduce((n, r) => n + r.pl, 0)) : null, currentBid: null };
-  const waiting = new Set(pending.rows.map(r => r.ad_product)), unsupported = new Set(refused.rows.map(r => r.ad_product));
-  const retained = new Map(retention.rows.map(r => [String(r.ad_product), String(r.start_date)]));
-  const coverage = {};
-  for (const k of TARGETING_PRODUCTS) {
-    // An ad type Amazon refused for this account has no reports to wait for.
-    if (unsupported.has(k)) continue;
-    // Only the dates Amazon can provide are expected to sync; older ones and today aren't.
-    const availableFrom = today ? firstAvailable(today, k, retained) : from;
-    const reportedThrough = today ? addDays(today, -1) : to;
-    const start = from > availableFrom ? from : availableFrom, end = to < reportedThrough ? to : reportedThrough;
-    const days = synced.rows.filter(r => r.ad_product === k && r.date >= start && r.date <= end).length;
-    coverage[k] = { days, expectedDays: dayCount(start, end), pending: waiting.has(k), availableFrom, reportedThrough };
-  }
+  const coverage = buildTargetingCoverage({ from, to, today, synced, pending, refused, retention });
   // As on the search term cards, title and image are the first product's and `products` lists every
   // product the row's ad group advertised. counts stays server-side; an undefined property is left
   // out of the JSON.

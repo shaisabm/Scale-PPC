@@ -85,6 +85,74 @@ export const TARGETING_PRODUCTS = ["SP_TARGETING", "SB_TARGETING", "SD_TARGETING
 const SB_ADS = "application/vnd.sbadresource.v4+json";
 const LEASE_MS = 2 * 60_000; // How long a sync may go without saving a page before another may take over.
 
+export function sbAdFormat(ad) {
+  if (ad?.ad_format === "video" || ad?.ad_format === "other") return ad.ad_format;
+  if (Array.isArray(ad?.creative?.videoAssetIds) && ad.creative.videoAssetIds.length > 0) return "video";
+  const kind = [ad?.adType, ad?.adFormat, ad?.creativeType, ad?.creative?.type].filter(Boolean).join(" ").toLowerCase();
+  return kind.includes("video") ? "video" : "other";
+}
+
+function groupSbAdFormat(ads) {
+  const enabled = ads.filter(ad => String(ad.state || "").toUpperCase() === "ENABLED");
+  const pool = enabled.length ? enabled : ads;
+  return pool.some(ad => sbAdFormat(ad) === "video") ? "video" : "other";
+}
+
+/**
+ * Fetches Sponsored Brands ad formats for any reported SB ad groups missing from `ads_sb_ad_formats`.
+ * Returns any error messages without failing the caller's report.
+ */
+export async function backfillSbAdFormats(db, ads, profileId, groups, { now = Date.now, timeoutMs = 5000 } = {}) {
+  if (!groups.length) return [];
+  const signal = AbortSignal.timeout(timeoutMs);
+  const stamp = new Date(now()).toISOString();
+  const byId = new Map();
+  for (const g of groups) {
+    const id = String(g.adGroupId);
+    if (!byId.has(id)) byId.set(id, { campaignId: String(g.campaignId), adGroupId: id });
+  }
+  const ids = [...byId.keys()];
+  const errors = [];
+  for (let i = 0; i < ids.length && !signal.aborted; i += 10) {
+    const batch = ids.slice(i, i + 10);
+    const seen = new Set();
+    const collected = new Map(batch.map(id => [id, []]));
+    let nextToken;
+    try {
+      do {
+        const res = await ads.request("POST", "/sb/v4/ads/list", {
+          profileId,
+          signal,
+          contentType: SB_ADS,
+          accept: SB_ADS,
+          body: { maxResults: 100, stateFilter: { include: ["ENABLED", "PAUSED", "ARCHIVED"] }, adGroupIdFilter: { include: batch }, ...(nextToken ? { nextToken } : {}) },
+        });
+        if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+        const page = res.data?.ads;
+        if (!Array.isArray(page)) throw new Error("Invalid ad list response");
+        for (const ad of page) {
+          const id = String(ad.adGroupId ?? "");
+          if (collected.has(id)) collected.get(id).push(ad);
+        }
+        nextToken = res.data.nextToken || null;
+        if (nextToken && seen.has(nextToken)) throw new Error("Repeated pagination token");
+        seen.add(nextToken);
+      } while (nextToken);
+      await db.batch(batch.map(id => {
+        const g = byId.get(id);
+        return {
+          sql: "INSERT OR REPLACE INTO ads_sb_ad_formats (profile_id, campaign_id, ad_group_id, ad_format, synced_at) VALUES (?, ?, ?, ?, ?)",
+          args: [profileId, g.campaignId, g.adGroupId, groupSbAdFormat(collected.get(id)), stamp],
+        };
+      }), "write");
+    } catch (err) {
+      errors.push(`SB ad formats: ${err.message}`);
+      break;
+    }
+  }
+  return errors;
+}
+
 /**
  * Lists Sponsored Brands ads, without changing any, to record which ASINs each ad group advertised
  * on which dates (ads_search_product_history). Each page is saved as it arrives, so a list still
@@ -155,8 +223,8 @@ export async function refreshSbProducts(db, ads, profileId, { timeZone = "Americ
       const [kept] = await db.batch([
         renew(),
         ...(data.ads || []).map(ad => ({
-          sql: `INSERT OR REPLACE INTO ads_sb_ads_scan (profile_id, ad_id, campaign_id, ad_group_id, state, asins, created_ms, updated_ms) SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ${owns}`,
-          args: [profileId, String(ad.adId), String(ad.campaignId), String(ad.adGroupId), String(ad.state || ""), (ad.creative?.asins || []).map(String).join(","), ad.extendedData?.creationDate ?? null, ad.extendedData?.lastUpdateDate ?? null, profileId, owner],
+          sql: `INSERT OR REPLACE INTO ads_sb_ads_scan (profile_id, ad_id, campaign_id, ad_group_id, state, asins, ad_format, created_ms, updated_ms) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${owns}`,
+          args: [profileId, String(ad.adId), String(ad.campaignId), String(ad.adGroupId), String(ad.state || ""), (ad.creative?.asins || []).map(String).join(","), sbAdFormat(ad), ad.extendedData?.creationDate ?? null, ad.extendedData?.lastUpdateDate ?? null, profileId, owner],
         })),
         { sql: "UPDATE ads_product_map_status SET next_token = ?, scan_started_at = ? WHERE profile_id = ? AND ad_product = 'SB_SEARCH' AND lease_owner = ?", args: [nextToken, startedAt, profileId, owner] },
       ], "write");
@@ -174,7 +242,8 @@ export async function refreshSbProducts(db, ads, profileId, { timeZone = "Americ
     const groups = new Map();
     for (const ad of listed.rows) {
       const key = `${ad.campaign_id}|${ad.ad_group_id}`;
-      const g = groups.get(key) || { campaignId: ad.campaign_id, adGroupId: ad.ad_group_id, asins: new Set(), changed: 0, created: Infinity };
+      const g = groups.get(key) || { campaignId: ad.campaign_id, adGroupId: ad.ad_group_id, asins: new Set(), ads: [], changed: 0, created: Infinity };
+      g.ads.push(ad);
       // Only enabled ads serve, but any ad's change can change what the group advertises. An ad
       // without dates counts as changed when the list began, and an enabled one listing no ASINs
       // leaves the group's products unknown.
@@ -187,8 +256,12 @@ export async function refreshSbProducts(db, ads, profileId, { timeZone = "Americ
       g.created = Math.min(g.created, Number(ad.created_ms) || startedMs);
       groups.set(key, g);
     }
-    const stmts = [];
+    const stmts = [], stamp = new Date(now()).toISOString();
     for (const [key, g] of groups) {
+      stmts.push({
+        sql: `INSERT OR REPLACE INTO ads_sb_ad_formats (profile_id, campaign_id, ad_group_id, ad_format, synced_at) SELECT ?, ?, ?, ?, ? WHERE ${owns}`,
+        args: [profileId, g.campaignId, g.adGroupId, groupSbAdFormat(g.ads), stamp, profileId, owner],
+      });
       if (g.unknown || !g.asins.size) continue;
       const asins = [...g.asins].sort().join(","), prev = latest.get(key);
       if (prev && prev.asins === asins && g.changed < Date.parse(prev.observed_at)) {

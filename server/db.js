@@ -128,9 +128,19 @@ const SCHEMA = [
     ad_group_id TEXT NOT NULL,
     state TEXT NOT NULL,
     asins TEXT NOT NULL,
+    ad_format TEXT NOT NULL DEFAULT '',
     created_ms INTEGER,
     updated_ms INTEGER,
     PRIMARY KEY (profile_id, ad_id)
+  )`,
+  // Whether each Sponsored Brands ad group runs video ads ("video" or "other"), from /sb/v4/ads/list.
+  `CREATE TABLE IF NOT EXISTS ads_sb_ad_formats (
+    profile_id TEXT NOT NULL,
+    campaign_id TEXT NOT NULL,
+    ad_group_id TEXT NOT NULL,
+    ad_format TEXT NOT NULL,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, campaign_id, ad_group_id)
   )`,
   // Sponsored Display product ads as last listed: the ASIN each ad advertises, in its ad group. Its
   // reports name no product, so its keywords and targets are matched to products through these.
@@ -265,6 +275,9 @@ export async function migrate(db) {
           "ALTER TABLE ads_product_map_status ADD COLUMN lease_owner TEXT",
           "ALTER TABLE ads_product_map_status ADD COLUMN lease_until INTEGER",
         ]);
+      }
+      if (!(await columns("ads_sb_ads_scan")).includes("ad_format")) {
+        await tx.execute("ALTER TABLE ads_sb_ads_scan ADD COLUMN ad_format TEXT NOT NULL DEFAULT ''");
       }
       await tx.commit();
     } finally {

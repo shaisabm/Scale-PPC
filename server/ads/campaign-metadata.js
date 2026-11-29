@@ -98,7 +98,11 @@ async function refreshCampaigns(db, ads, profileId, product, signal, stamp, ids,
     if (nextToken && seen.has(pageIds)) throw new Error("Repeated campaign page");
     seen.add(pageIds);
     // Keep each good page even if a later page times out or is throttled.
-    await storePage(db, profileId, product, wanted ? fetched.filter(row => wanted.has(String(row.campaignId))) : fetched, stamp, portfolios);
+    const page = wanted ? fetched.filter(row => wanted.has(String(row.campaignId))) : fetched;
+    if (wanted) page.forEach(row => wanted.delete(String(row.campaignId)));
+    await storePage(db, profileId, product, page, stamp, portfolios);
+    // The Display list is unfiltered, so stop reading pages once every reported campaign is found.
+    if (wanted && !wanted.size) return;
   } while (nextToken);
 }
 

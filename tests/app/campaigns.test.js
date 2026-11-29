@@ -100,7 +100,7 @@ it("renders live campaign details in the console's wording", async () => {
   const [video, fixed] = [...document.querySelectorAll("table.grid tbody tr[data-k]")];
   expect(video.textContent).toContain("08-Oct-26");
   expect(video.textContent).toContain("Add end date");
-  expect(video.textContent).toContain("Dynamic Bid Down");
+  expect(video.textContent).toContain("Dynamic Bids Up and Down");
   expect(video.textContent).toContain("Choose an audience");
   expect(video.textContent).toContain("Set");
   expect(video.textContent).toContain("Nab - Campaigns");

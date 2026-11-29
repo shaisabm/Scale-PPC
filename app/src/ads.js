@@ -697,7 +697,7 @@
         c.el = $(c.sel, root);
         c.current = data[c.key];
         c.settings = c.current.settings || c.defaults();
-        c.changes = 0; c.latest = 0; c.pending = 0; c.submits = 0; c.saving = Promise.resolve();
+        c.changes = 0; c.latest = 0; c.pending = 0; c.submits = 0; c.saving = Promise.resolve(); c.deleted = false;
         // The page last asked for, which Previous and Next go on from, so they keep a reset to the first
         // page (new rows per page, dates or settings) that's still loading.
         c.page = c.current.page || 0;
@@ -731,6 +731,7 @@
       // finished and sends the settings as they are then, so it carries every change made before it
       // (a dialog's name and a dragged column order alike) and the last one is what's stored.
       const saveSettings = c => {
+        if (c.deleted) return c.saving;
         c.pending++;
         const request = c.saving.then(() => SP.api.put(c.saveApi, c.settings)).then(saved => { c.accepted = saved.settings || c.accepted; return saved; });
         c.saving = request.catch(() => {}).finally(() => { c.pending--; });
@@ -818,8 +819,13 @@
                 button.disabled = true;
                 const remove = async () => {
                   await c.saving;
-                  if (SP.usesRealData()) await SP.api.delete(campaignFilterUrl);
-                  else saveSampleCampaignFilter(null);
+                  // A save queued while the delete is in flight would put the filter back, so the
+                  // card refuses settings saves until the account confirms the delete.
+                  c.deleted = true;
+                  try {
+                    if (SP.usesRealData()) await SP.api.delete(campaignFilterUrl);
+                    else saveSampleCampaignFilter(null);
+                  } catch (err) { c.deleted = false; throw err; }
                   c.latest++;
                   update(c, { deleted: true });
                   m.remove();
@@ -1016,7 +1022,7 @@
       const target = { auto: "Auto", manual: "Manual" }[row.targeting];
       // Amazon's console wording for each API value; unknown values are readable rather than screaming.
       const strategy = { LEGACY_FOR_SALES: "Dynamic Bid Down", AUTO_FOR_SALES: "Dynamic Bids Up and Down", MANUAL: "Fixed Bid",
-        MAXIMIZE_IMMEDIATE_SALES: "Dynamic Bid Down", MAXIMIZE_VIEWABLE_IMPRESSIONS: "Maximize viewable impressions" };
+        MAXIMIZE_IMMEDIATE_SALES: "Dynamic Bids Up and Down", MAXIMIZE_VIEWABLE_IMPRESSIONS: "Maximize viewable impressions" };
       const strategyName = value => value
         ? strategy[value] || String(value).toLowerCase().replace(/_/g, " ").replace(/^./, letter => letter.toUpperCase())
         : null;

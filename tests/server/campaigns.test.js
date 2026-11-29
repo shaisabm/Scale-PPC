@@ -201,6 +201,21 @@ it("fills missing Sponsored Display details from the display list for reported c
   } finally { db.close(); }
 });
 
+it("stops reading Display pages once the reported campaigns are found", async () => {
+  const db = await migrate(createClient({ url: ":memory:" }));
+  try {
+    await storeWindow(db, { profileId, product: "SD", start: date, end: date, syncedAt: date, rows: [row("sd-reported", "B0PRODUCTA", 20, 10)] });
+    const page = Array.from({ length: 100 }, (_, index) => ({ campaignId: index === 0 ? "sd-reported" : `other-${index}`, name: `Campaign ${index}` }));
+    const ads = { request: vi.fn(async (method, path) => {
+      if (path === "/portfolios/list") return { status: 200, data: { portfolios: [] } };
+      if (!path.startsWith("/sd/campaigns")) throw new Error(`Unexpected request ${method} ${path}`);
+      return { status: 200, data: page };
+    }) };
+    expect(await refreshCampaignMetadata(db, ads, profileId, ["SD"], date, { missingOnly: true, range: { from: date, to: date } })).toEqual([]);
+    expect(ads.request.mock.calls.filter(([, path]) => path.startsWith("/sd/campaigns")).length).toBe(1);
+  } finally { db.close(); }
+});
+
 it("stores an untouched audience and bid adjustment as unset so the console wording can show", async () => {
   const db = await migrate(createClient({ url: ":memory:" }));
   try {

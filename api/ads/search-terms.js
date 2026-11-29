@@ -55,9 +55,9 @@ export async function GET(request) {
     let metadataWarning;
     if (!overview && ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(key => process.env[key])) {
       await migrate(db);
-      const errors = await refreshCampaignMetadata(db, createAdsClient(adsConfig()), profileId, ["SB"], new Date().toISOString(),
+      const errors = await refreshCampaignMetadata(db, createAdsClient(adsConfig()), profileId, ["SP", "SB", "SD"], new Date().toISOString(),
         { missingOnly: true, range: query });
-      if (errors.length) metadataWarning = "Sponsored Brands campaign details could not be refreshed. Showing stored data.";
+      if (errors.length) metadataWarning = "Campaign details could not be refreshed. Showing stored data.";
     }
     return json({ metadataWarning, ...await campaignPerformance(db, { ...query, profileId, settings: filters[filterId] || ALL_CAMPAIGNS, overview }), filterId });
   }

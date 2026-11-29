@@ -38,6 +38,11 @@ it("opens the High ACOS filter on Campaigns and uses settings edited on the over
     "Campaign bidding strategy", "Audience segment", "Audience bid adjustment", "Portfolio", "Impressions", "Clicks", "Orders",
     "Units", "Sales", "Conversion", "Spend", "CPC", "CTR", "ACOS", "ROAS"]);
   expect(rows[0].textContent).toContain("Dynamic Bid Down");
+  expect(rows[0].textContent).toContain("25-Sep-26");
+  expect(rows[0].textContent).toContain("Add end date");
+  expect(rows[0].textContent).toContain("Choose an audience");
+  expect(rows[0].textContent).toContain("Set");
+  expect(rows[0].textContent).toContain("Sample campaigns");
   expect(rows[0].textContent).toContain("$20.00");
   expect(document.querySelector("[data-view]").dataset.gcols).toBe("perf");
   expect(document.querySelector("[data-gfilter=state]")).toBeTruthy();
@@ -73,4 +78,37 @@ it("applies a sample campaign edit when the browser blocks saving it", async () 
     setItem.mockRestore();
     localStorage.removeItem("sp-ad-filters-campaigns");
   }
+});
+
+it("renders live campaign details in the console's wording", async () => {
+  const { stubFetch, stubNavigation } = await import("./load-app.js");
+  stubNavigation();
+  const campaign = (overrides) => ({ state: "enabled", targeting: "manual", budget: 15, impressions: 1000, clicks: 20, orders: 2, units: 2,
+    sales: 50, conversion: 2, spend: 25, cpc: 1.25, ctr: 2, acos: 50, roas: 2, ...overrides });
+  stubFetch({ "GET /api/ads/search-terms": {
+    page: 0, pageSize: 50, total: 2, totals: {}, coverage: { SP: { days: 30, expectedDays: 30 }, SB: { days: 30, expectedDays: 30 } },
+    settings: { name: "Campaigns", description: "", showTracked: true, hideAsins: true, hideKeywords: true, sort: "acos", dir: "desc", filters: {}, track: [], order: [] },
+    rows: [
+      campaign({ adProduct: "SB", campaignId: "sb-1", campaign: "SB | Jump Rope | Video",
+        details: { v: 2, startDate: "2026-10-08", biddingStrategy: "MAXIMIZE_IMMEDIATE_SALES", audienceSegment: null, audienceBidAdjustment: null, portfolio: "Nab - Campaigns" } }),
+      campaign({ adProduct: "SP", campaignId: "sp-1", campaign: "SP | Training Rope | Exact", targeting: "manual",
+        details: { v: 2, startDate: "2026-09-25", endDate: "2026-12-31", biddingStrategy: "MANUAL", audienceSegment: "REMARKETING", audienceBidAdjustment: 15, portfolio: "Shai - Campaigns" } }),
+    ],
+  } });
+  openApp("/Ads/Performance/Campaigns", { env: "production", realData: true });
+  await vi.waitFor(() => expect(document.querySelectorAll("table.grid tbody tr[data-k]")).toHaveLength(2));
+  const [video, fixed] = [...document.querySelectorAll("table.grid tbody tr[data-k]")];
+  expect(video.textContent).toContain("08-Oct-26");
+  expect(video.textContent).toContain("Add end date");
+  expect(video.textContent).toContain("Dynamic Bid Down");
+  expect(video.textContent).toContain("Choose an audience");
+  expect(video.textContent).toContain("Set");
+  expect(video.textContent).toContain("Nab - Campaigns");
+  expect(fixed.textContent).toContain("25-Sep-26");
+  expect(fixed.textContent).toContain("31-Dec-26");
+  expect(fixed.textContent).toContain("Fixed Bid");
+  expect(fixed.textContent).toContain("REMARKETING");
+  expect(fixed.textContent).toContain("+15%");
+  expect(fixed.textContent).toContain("Shai - Campaigns");
+  expect(document.body.textContent).not.toContain("MAXIMIZE_IMMEDIATE_SALES");
 });

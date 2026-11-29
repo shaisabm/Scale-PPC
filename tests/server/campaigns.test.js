@@ -29,7 +29,8 @@ it("aggregates campaign reports and shares the editable filter between the card 
     await db.execute({ sql: "INSERT INTO ads_products VALUES (?, ?, ?, ?, ?)",
       args: [profileId, "B0PRODUCTA", "Rope bundle", "https://example.test/rope.jpg", date] });
     const ads = { request: vi.fn(async (method, path, { body }) => {
-      if (path.startsWith("/sd/")) return { status: 200, data: [{ campaignId: "auto", name: "Display", state: "enabled", budget: 35 }] };
+      if (path === "/portfolios/list") return { status: 200, data: { portfolios: [{ portfolioId: "10", name: "Nab - Campaigns" }] } };
+      if (path.startsWith("/sd/")) return { status: 200, data: [{ campaignId: "auto", name: "Display", state: "enabled", budget: 35, startDate: "20261001", portfolioId: 10 }] };
       expect(method).toBe("POST");
       expect(body.campaignIdFilter.include).toContain("auto");
       expect(body.campaignIdFilter.include).toContain("manual");
@@ -41,7 +42,7 @@ it("aggregates campaign reports and shares the editable filter between the card 
       } };
     }) };
     expect(await refreshCampaignMetadata(db, ads, profileId, ["SP", "SD"], date)).toEqual([]);
-    expect(ads.request).toHaveBeenCalledTimes(3);
+    expect(ads.request.mock.calls.filter(([, path]) => path.startsWith("/sp/")).length).toBe(2);
 
     const request = (view, method = "GET", body, signedIn = true) => new Request(
       `https://app.test/api/ads/search-terms?view=${view}&kind=campaigns&filterId=${CAMPAIGN_ACOS_ID}&from=${date}&to=${date}`,
@@ -55,7 +56,7 @@ it("aggregates campaign reports and shares the editable filter between the card 
     ]);
     expect(result.rows[0]).toMatchObject({
       state: "paused", targeting: "auto",
-      details: { budgetType: "DAILY", startDate: "2026-09-25", biddingStrategy: "LEGACY_FOR_SALES", portfolio: "10" },
+      details: { budgetType: "DAILY", startDate: "2026-09-25", biddingStrategy: "LEGACY_FOR_SALES", portfolio: "Nab - Campaigns" },
       asin: "B0PRODUCTA,B0PRODUCTB", image: "/api/ads/product-image?asin=B0PRODUCTA",
       products: [{ asin: "B0PRODUCTA", title: "Rope bundle", image: "/api/ads/product-image?asin=B0PRODUCTA" },
         { asin: "B0PRODUCTB", title: "", image: null }],
@@ -162,7 +163,8 @@ it("fills missing SB states within the report dates using at most ten campaign I
   try {
     const campaigns = Array.from({ length: 23 }, (_, i) => row(String(i), "", 200, 100));
     await storeWindow(db, { profileId, product: "SB", start: date, end: date, syncedAt: date, rows: campaigns });
-    const ads = { request: vi.fn(async (_method, _path, { body }) => {
+    const ads = { request: vi.fn(async (_method, path, { body }) => {
+      if (path === "/portfolios/list") return { status: 200, data: { portfolios: [] } };
       const ids = body.campaignIdFilter.include;
       return ids.length > 10 ? { status: 400 } : { status: 200,
         data: { campaigns: ids.map(campaignId => ({ campaignId, state: "ENABLED", budget: 10, startDate: date })) } };
@@ -173,6 +175,46 @@ it("fills missing SB states within the report dates using at most ten campaign I
     expect(await refresh({ from: date, to: date })).toEqual([]);
     expect((await db.execute("SELECT COUNT(*) AS n FROM ads_campaigns WHERE state = 'enabled' AND budget = 10")).rows[0].n).toBe(23);
     await refresh({ from: date, to: date });
-    expect(ads.request).toHaveBeenCalledTimes(3);
+    expect(ads.request.mock.calls.filter(([, path]) => path === "/sb/v4/campaigns/list").length).toBe(3);
+    expect(ads.request).toHaveBeenCalledTimes(4);
+  } finally { db.close(); }
+});
+
+it("fills missing Sponsored Display details from the display list for reported campaigns only", async () => {
+  const db = await migrate(createClient({ url: ":memory:" }));
+  try {
+    await storeWindow(db, { profileId, product: "SD", start: date, end: date, syncedAt: date, rows: [row("sd-reported", "B0PRODUCTA", 20, 10)] });
+    const ads = { request: vi.fn(async (method, path) => {
+      if (path === "/portfolios/list") return { status: 200, data: { portfolios: [{ portfolioId: "10", name: "Shai - Campaigns" }] } };
+      if (!path.startsWith("/sd/campaigns")) throw new Error(`Unexpected request ${method} ${path}`);
+      expect(method).toBe("GET");
+      return { status: 200, data: [
+        { campaignId: "unreported", name: "Unreported", state: "enabled", budget: 5 },
+        { campaignId: "sd-reported", name: "Reported", state: "enabled", budget: 5, startDate: "20261016", portfolioId: 10 },
+      ] };
+    }) };
+    expect(await refreshCampaignMetadata(db, ads, profileId, ["SD"], date, { missingOnly: true, range: { from: date, to: date } })).toEqual([]);
+    const result = await db.execute("SELECT campaign_id, details FROM ads_campaigns ORDER BY campaign_id");
+    expect(result.rows.map(stored => stored.campaign_id)).toEqual(["sd-reported"]);
+    expect(JSON.parse(result.rows[0].details)).toMatchObject({ startDate: "2026-10-16", portfolio: "Shai - Campaigns" });
+    expect(JSON.parse(result.rows[0].details).endDate).toBeUndefined();
+  } finally { db.close(); }
+});
+
+it("stores an untouched audience and bid adjustment as unset so the console wording can show", async () => {
+  const db = await migrate(createClient({ url: ":memory:" }));
+  try {
+    await storeWindow(db, { profileId, product: "SB", start: date, end: date, syncedAt: date, rows: [row("sb-video", "B0PRODUCTA", 20, 10)] });
+    const ads = { request: vi.fn(async (method, path) => {
+      if (path === "/portfolios/list") return { status: 200, data: { portfolios: [] } };
+      expect(method).toBe("POST");
+      return { status: 200, data: { campaigns: [{ campaignId: "sb-video", state: "ENABLED", startDate: "2026-10-08",
+        bidding: { bidOptimization: false, bidOptimizationStrategy: "MAXIMIZE_IMMEDIATE_SALES",
+          shopperCohortBidAdjustments: [{ shopperCohortType: "AUDIENCE_SEGMENT", percentage: 0, audienceSegments: [{ audienceId: "1" }] }] } }] } };
+    }) };
+    await refreshCampaignMetadata(db, ads, profileId, ["SB"], date, { missingOnly: true, range: { from: date, to: date } });
+    const stored = (await db.execute("SELECT details FROM ads_campaigns")).rows[0];
+    expect(JSON.parse(stored.details)).toMatchObject({ biddingStrategy: "MAXIMIZE_IMMEDIATE_SALES",
+      audienceSegment: null, audienceBidAdjustment: null });
   } finally { db.close(); }
 });

@@ -984,11 +984,14 @@
     const query = new URLSearchParams({ view: "campaigns", filterId, ...range, ...(asins.length ? { asin: asins.join("|") } : {}) });
     return SP.api.get(`${CAMPAIGN_API}?${query}`);
   };
+  // Amazon's console shows campaign dates as 19-Oct-26.
   const campaignDate = value => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(value || "")) return "—";
-    return SP.shortDate(new Date(`${value}T12:00:00`));
+    return SP.dash(new Date(`${value}T12:00:00`));
   };
+  const endDate = value => value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? campaignDate(value) : "Add end date";
   const reportValue = value => SP.esc(value ?? "—");
+  const audienceName = value => Array.isArray(value) ? value.join(", ") : value;
   const campaignPerformanceCols = [
     { key: "actions", label: "Actions", muted: true, filterable: false, fmt: (_, row) =>
       `<button class="ad-group-trend-action" type="button" data-campaign-details="${row.detailIndex}" aria-label="Details for ${SP.esc(row.campaign)}" title="Campaign details">${svg(I.table)}</button>` },
@@ -998,10 +1001,11 @@
     { key: "campaign", label: "Campaign", w: 240, fmt: textCell },
     { key: "budget", label: "Daily budget", align: "r", fmt: v => v == null ? "—" : money(v), filterText: v => v == null ? "Unavailable" : money(v) },
     { key: "startDate", label: "Start Date", fmt: campaignDate, filterText: campaignDate },
-    { key: "endDate", label: "End Date", fmt: campaignDate, filterText: campaignDate },
+    { key: "endDate", label: "End Date", fmt: endDate, filterText: endDate },
     { key: "biddingStrategy", label: "Campaign bidding strategy", fmt: reportValue },
-    { key: "audienceSegment", label: "Audience segment", fmt: reportValue },
-    { key: "audienceBidAdjustment", label: "Audience bid adjustment", align: "r", fmt: v => v == null ? "—" : [v].flat().map(n => `${SP.esc(n)}%`).join(", ") },
+    { key: "audienceSegment", label: "Audience segment", fmt: v => audienceName(v) ? SP.esc(audienceName(v)) : "Choose an audience" },
+    { key: "audienceBidAdjustment", label: "Audience bid adjustment", align: "r",
+      fmt: v => v == null || v === 0 ? "Set" : [v].flat().map(n => `${n > 0 ? "+" : ""}${SP.esc(n)}%`).join(", ") },
     { key: "portfolio", label: "Portfolio", fmt: reportValue },
   ];
   const campaignPerformanceView = data => ({
@@ -1010,9 +1014,14 @@
       const details = row.details || {};
       const adProduct = row.adProduct;
       const target = { auto: "Auto", manual: "Manual" }[row.targeting];
-      const strategy = { LEGACY_FOR_SALES: "Dynamic Bid Down", AUTO_FOR_SALES: "Dynamic Bids Up and Down", MANUAL: "Fixed bids" };
+      // Amazon's console wording for each API value; unknown values are readable rather than screaming.
+      const strategy = { LEGACY_FOR_SALES: "Dynamic Bid Down", AUTO_FOR_SALES: "Dynamic Bids Up and Down", MANUAL: "Fixed Bid",
+        MAXIMIZE_IMMEDIATE_SALES: "Dynamic Bid Down", MAXIMIZE_VIEWABLE_IMPRESSIONS: "Maximize viewable impressions" };
+      const strategyName = value => value
+        ? strategy[value] || String(value).toLowerCase().replace(/_/g, " ").replace(/^./, letter => letter.toUpperCase())
+        : null;
       return { ...row, ...details, detailIndex, campaignType: [adProduct, target].filter(Boolean).join(" "),
-        biddingStrategy: strategy[details.biddingStrategy] || details.biddingStrategy,
+        biddingStrategy: strategyName(details.biddingStrategy),
         budget: details.budgetType?.toUpperCase().includes("LIFETIME") ? null : row.budget };
     }),
     sum: rows => ({ ...searchSum(rows), budget: rows.every(row => row.budget != null)

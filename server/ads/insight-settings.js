@@ -145,18 +145,40 @@ export const UNIQUE_WORD_ZERO_DEFAULTS = Object.freeze({
   pageSize: 7,
 });
 
+export const CAMPAIGN_METRICS = [...WORD_METRICS, "budget"];
+export const CAMPAIGN_HIDES = ["hideManual", "hideAuto", "hidePaused", "hideEnabled"];
+export const CAMPAIGN_ACOS_ID = "high-acos-campaigns";
+export const CAMPAIGN_ACOS_DEFAULTS = Object.freeze({
+  name: "Campaigns with High ACOS",
+  description: "Reduce daily budget to reduce advertising spend. Automate budget adjustments based on performance with Automation.",
+  showTracked: true,
+  hideManual: false,
+  hideAuto: false,
+  hidePaused: false,
+  hideEnabled: false,
+  sort: "acos",
+  dir: "desc",
+  filters: { acos: { min: 80 }, spend: { min: 150 } },
+  track: ["units", "acos", "spend", "budget"],
+  order: ["campaign", "budget", "units", "spend", "acos"],
+  pageSize: 7,
+});
+export const CAMPAIGN_INSIGHT_DEFAULTS = { [CAMPAIGN_ACOS_ID]: CAMPAIGN_ACOS_DEFAULTS };
+
 // Each card starts from its own defaults until its settings are saved.
 export const SEARCH_INSIGHT_DEFAULTS = { "zero-sales": ZERO_DEFAULTS, "high-acos": ACOS_DEFAULTS, performing: PERFORMING_DEFAULTS };
 export const KEYWORD_INSIGHT_DEFAULTS = { "zero-sales-keywords": KEYWORD_ZERO_DEFAULTS, "high-acos-keywords": KEYWORD_HIGH_ACOS_DEFAULTS };
 export const WORD_INSIGHT_DEFAULTS = { "missing-title-words": MISSING_TITLE_DEFAULTS, "unique-word-zero-sales": UNIQUE_WORD_ZERO_DEFAULTS };
-export const INSIGHT_DEFAULTS = { ...SEARCH_INSIGHT_DEFAULTS, ...KEYWORD_INSIGHT_DEFAULTS, ...WORD_INSIGHT_DEFAULTS };
+export const INSIGHT_DEFAULTS = { ...SEARCH_INSIGHT_DEFAULTS, ...KEYWORD_INSIGHT_DEFAULTS, ...WORD_INSIGHT_DEFAULTS, ...CAMPAIGN_INSIGHT_DEFAULTS };
 
 // What a card's settings may name: search term, keyword and word cards differ in metrics, columns
 // and what they can hide.
 const SEARCH_SPEC = { metrics: ZERO_METRICS, columns: ZERO_COLUMNS, hides: ["hideAsins", "hideKeywords"] };
 const KEYWORD_SPEC = { metrics: KEYWORD_METRICS, columns: KEYWORD_COLUMNS, hides: KEYWORD_HIDES };
 const WORD_SPEC = { metrics: WORD_METRICS, columns: WORD_COLUMNS, hides: ["hideAsins", "hideInTitle"] };
-const specOf = defaults => (Object.values(KEYWORD_INSIGHT_DEFAULTS).includes(defaults) ? KEYWORD_SPEC
+const CAMPAIGN_SPEC = { metrics: CAMPAIGN_METRICS, columns: ["campaign", ...CAMPAIGN_METRICS], hides: CAMPAIGN_HIDES };
+const specOf = defaults => (defaults === CAMPAIGN_ACOS_DEFAULTS ? CAMPAIGN_SPEC
+  : Object.values(KEYWORD_INSIGHT_DEFAULTS).includes(defaults) ? KEYWORD_SPEC
   : Object.values(WORD_INSIGHT_DEFAULTS).includes(defaults) ? WORD_SPEC : SEARCH_SPEC);
 
 /**

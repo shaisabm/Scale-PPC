@@ -2,6 +2,12 @@ import { createClient } from "@libsql/client";
 
 // Turso (libSQL). Every statement is idempotent, so migrate() can run on each cold start.
 const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS ads_campaigns (
+    profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, campaign_id TEXT NOT NULL,
+    name TEXT NOT NULL, state TEXT NOT NULL, targeting TEXT NOT NULL, budget REAL,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_product, campaign_id)
+  )`,
   `CREATE TABLE IF NOT EXISTS ads_keyword_states (
     profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, kind TEXT NOT NULL,
     campaign_id TEXT NOT NULL, ad_group_id TEXT NOT NULL, keyword_id TEXT NOT NULL,

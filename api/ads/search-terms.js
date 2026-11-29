@@ -1,4 +1,5 @@
-import { SEARCH_INSIGHT_DEFAULTS as INSIGHT_DEFAULTS, WORD_INSIGHT_DEFAULTS, cleanInsightSettings, customFilterId, deleteReportFilter, listReportFilters, loadZeroSettings, reportFilterDeleted, saveReportFilter } from "../../server/ads/insight-settings.js";
+import { ALL_CAMPAIGNS, campaignPerformance } from "../../server/ads/campaigns.js";
+import { SEARCH_INSIGHT_DEFAULTS as INSIGHT_DEFAULTS, WORD_INSIGHT_DEFAULTS, CAMPAIGN_INSIGHT_DEFAULTS, CAMPAIGN_ACOS_ID, cleanInsightSettings, customFilterId, deleteReportFilter, listReportFilters, loadZeroSettings, reportFilterDeleted, saveReportFilter } from "../../server/ads/insight-settings.js";
 import { listAdsProductCatalog } from "../../server/ads/products.js";
 import { searchTerms, ALL_TERMS } from "../../server/ads/search-terms.js";
 import { ALL_WORDS, mainWords, wordInsight } from "../../server/ads/words.js";
@@ -11,7 +12,8 @@ import { json } from "../../server/http.js";
 // Search terms page. With view=words, the words of those search terms by product for the Main words
 // page, optionally with a word filterId; with view=word-insight, one page (page, pageSize) of a word
 // insight card's words, which needs its filterId. With view=catalog, the advertised products for
-// pickers (optionally scoped to dates). With view=filters, list, save or delete report filters.
+// pickers (optionally scoped to dates). With view=campaigns or campaign-insight, campaign performance
+// for the report or overview. With view=filters, list, save or delete report filters.
 export async function GET(request) {
   const denied = requireUser(request);
   if (denied) return denied;
@@ -33,6 +35,22 @@ export async function GET(request) {
   }
   const query = insightQuery(params);
   let filterId = params.get("filterId") || "";
+  if (view === "campaigns" || view === "campaign-insight") {
+    const overview = view === "campaign-insight";
+    if (!query || (overview && filterId !== CAMPAIGN_ACOS_ID) ||
+        (filterId && !Object.hasOwn(CAMPAIGN_INSIGHT_DEFAULTS, filterId) && !customFilterId(filterId))) {
+      return json({ error: "Invalid campaign filters." }, 400);
+    }
+    const profileId = process.env.AMAZON_ADS_PROFILE_ID;
+    if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
+    const db = getDb();
+    const filters = filterId ? await listReportFilters(db, profileId, "campaigns", CAMPAIGN_INSIGHT_DEFAULTS) : {};
+    if (!Object.hasOwn(filters, filterId)) {
+      if (overview) return json({ deleted: true });
+      filterId = "";
+    }
+    return json({ ...await campaignPerformance(db, { ...query, profileId, settings: filters[filterId] || ALL_CAMPAIGNS, overview }), filterId });
+  }
   const words = view === "words" || view === "word-insight"; // catalog handled above
   const defaults = words ? WORD_INSIGHT_DEFAULTS : INSIGHT_DEFAULTS;
   if (!query || (view && !words) || (filterId && !Object.hasOwn(defaults, filterId) && !customFilterId(filterId)) || (view === "word-insight" && !Object.hasOwn(defaults, filterId))) return json({ error: "Invalid search term filters." }, 400);
@@ -51,7 +69,7 @@ export async function GET(request) {
   return json({ ...await report(db, { profileId, ...query, settings }), filterId });
 }
 
-const reportDefaults = kind => kind === "search" ? INSIGHT_DEFAULTS : kind === "words" ? WORD_INSIGHT_DEFAULTS : null;
+const reportDefaults = kind => kind === "search" ? INSIGHT_DEFAULTS : kind === "words" ? WORD_INSIGHT_DEFAULTS : kind === "campaigns" ? CAMPAIGN_INSIGHT_DEFAULTS : null;
 
 export async function PUT(request) {
   const denied = requireUser(request);

@@ -1,0 +1,72 @@
+import { createClient } from "@libsql/client";
+import { expect, it, vi } from "vitest";
+import { GET, PUT, DELETE } from "../../api/ads/search-terms.js";
+import { refreshCampaignMetadata } from "../../server/ads/campaign-metadata.js";
+import { CAMPAIGN_ACOS_DEFAULTS, CAMPAIGN_ACOS_ID } from "../../server/ads/insight-settings.js";
+import { createSessionToken, SESSION_COOKIE } from "../../server/auth.js";
+import { migrate } from "../../server/db.js";
+import { storeWindow } from "../../server/ads/sync.js";
+
+const date = "2026-11-20", profileId = "test-profile";
+const row = (campaignId, asin, cost, sales, units = 1) => ({
+  date, campaignId, adGroupId: "ad-group", asin, impressions: 1000, clicks: 10, cost, sales, units, orders: units,
+});
+
+it("aggregates campaign reports and shares the editable filter between the card and drilldown", async () => {
+  const db = await migrate(createClient({ url: ":memory:" }));
+  try {
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", profileId);
+    vi.stubEnv("SESSION_SECRET", "secret");
+    vi.spyOn(await import("../../server/db.js"), "getDb").mockReturnValue(db);
+    await storeWindow(db, { profileId, product: "SP", start: date, end: date, syncedAt: date, rows: [
+      row("auto", "B0PRODUCTA", 130, 50, 2), row("auto", "B0PRODUCTB", 70, 50, 3),
+      row("manual", "B0PRODUCTA", 150, 187.5), row("low-acos", "B0PRODUCTA", 300, 450),
+      row("low-spend", "B0PRODUCTA", 149.99, 50), row("no-sales", "B0PRODUCTA", 200, 0, 0),
+    ] });
+    await storeWindow(db, { profileId, product: "SD", start: date, end: date, syncedAt: date, rows: [
+      row("auto", "", 160, 100),
+    ] });
+    const ads = { request: vi.fn(async (method, path, { body }) => {
+      if (path.startsWith("/sd/")) return { status: 200, data: [{ campaignId: "auto", name: "Display", state: "enabled", budget: 35 }] };
+      expect(method).toBe("POST");
+      return { status: 200, data: body.nextToken ? {
+        campaigns: [{ campaignId: "manual", name: "Manual", state: "ENABLED", targetingType: "MANUAL", budget: { budget: 10 } }],
+      } : {
+        nextToken: "next", campaigns: [{ campaignId: "auto", name: "Auto", state: "PAUSED", targetingType: "AUTO", budget: { budget: 20 } }],
+      } };
+    }) };
+    expect(await refreshCampaignMetadata(db, ads, profileId, ["SP", "SD"], date)).toEqual([]);
+    expect(ads.request).toHaveBeenCalledTimes(3);
+
+    const request = (view, method = "GET", body, signedIn = true) => new Request(
+      `https://app.test/api/ads/search-terms?view=${view}&kind=campaigns&filterId=${CAMPAIGN_ACOS_ID}&from=${date}&to=${date}`,
+      { method, headers: signedIn ? { cookie: `${SESSION_COOKIE}=${createSessionToken("secret")}` } : {}, body: JSON.stringify(body) },
+    );
+    expect((await GET(request("campaigns", "GET", undefined, false))).status).toBe(401);
+    const result = await (await GET(request("campaign-insight"))).json();
+    expect(result.settings.filters).toEqual({ acos: { min: 80 }, spend: { min: 150 } });
+    expect(result.rows.map(r => [r.campaign, r.budget, r.units, r.spend, r.acos])).toEqual([
+      ["Auto", 20, 5, 200, 200], ["Display", 35, 1, 160, 160], ["Manual", 10, 1, 150, 80],
+    ]);
+    expect(result.totals).toMatchObject({ spend: 510, budget: 65, units: 7 });
+    expect(result.totals.acos).toBeCloseTo(510 / 387.5 * 100);
+    const productRequest = request("campaign-insight");
+    const product = await (await GET(new Request(productRequest.url + "&asin=B0PRODUCTB", { headers: productRequest.headers }))).json();
+    expect(product.rows.map(r => r.campaign)).toEqual(["Auto"]);
+
+    expect((await PUT(request("filters", "PUT", { ...CAMPAIGN_ACOS_DEFAULTS, hidePaused: true, filters: { ...CAMPAIGN_ACOS_DEFAULTS.filters, budget: { max: 20 } } }))).status).toBe(200);
+    for (const view of ["campaign-insight", "campaigns"]) {
+      const updated = await (await GET(request(view))).json();
+      expect(updated.rows.map(r => r.campaign)).toEqual(["Manual"]);
+    }
+    expect((await DELETE(request("filters", "DELETE"))).status).toBe(200);
+    expect(await (await GET(request("campaign-insight"))).json()).toEqual({ deleted: true });
+    const report = await (await GET(request("campaigns"))).json();
+    expect(report.filterId).toBe("");
+    expect(report.total).toBe(6);
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    db.close();
+  }
+});

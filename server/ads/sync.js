@@ -1,3 +1,4 @@
+import { refreshCampaignMetadata } from "./campaign-metadata.js";
 import { randomUUID } from "node:crypto";
 import { migrate } from "../db.js";
 import { addDays, todayIn } from "../http.js";
@@ -416,7 +417,10 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
     }
   }
 
+  const metadata = typeof ads.request === "function"
+    ? refreshCampaignMetadata(db, ads, profileId, products, iso()) : Promise.resolve([]);
   await collect();
+  summary.errors.push(...await metadata);
   // Search term details and keyword insights both show keyword states.
   if (products.some(p => SEARCH_PRODUCTS.includes(p) || TARGETING_PRODUCTS.includes(p)) && typeof ads.request === "function") {
     summary.errors.push(...await refreshKeywordStates(db, ads, profileId, { now, products }));

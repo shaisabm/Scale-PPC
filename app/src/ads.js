@@ -61,15 +61,18 @@
   const WORD_ZERO_TERMS = [
     ["jump ropes for women", 8140, 42, -35.07], ["battle rope with counter", 5950, 29, -31.2], ["cordless jump rope with counter", 9200, 36, -40.1],
   ];
-  const insightIds = { st0: "zero-sales", acos: "high-acos", perf: "performing", kw0: "zero-sales-keywords", kwa: "high-acos-keywords", mw: "missing-title-words", uw: "unique-word-zero-sales" };
+  const CAMPAIGN_ID = "high-acos-campaigns";
+  const CAMPAIGN_API = "/api/ads/search-terms";
+  const CAMPAIGN_PATH = "/Ads/Performance/Campaigns";
+  const campaignFilterUrl = `${CAMPAIGN_API}?view=filters&kind=campaigns&filterId=${CAMPAIGN_ID}`;
+  const insightIds = { st0: "zero-sales", acos: "high-acos", perf: "performing", kw0: "zero-sales-keywords", kwa: "high-acos-keywords", mw: "missing-title-words", uw: "unique-word-zero-sales", ca: CAMPAIGN_ID };
   const WORD_INSIGHT_CARDS = new Set(["mw", "uw"]);
-  // Search term cards open the Search terms report, keyword cards the Performance report's Keywords
-  // tab and word cards the Main words report, filtered by the card and for its dates.
+  // Insight cards open their reports with the card’s filter, dates and selected products.
   const insightLink = (id, range = {}, asins = []) => {
     const initial = SP.rangeFor("Last 30 Days");
-    return `${id.startsWith("kw") ? "/Ads/Performance/Keywords" : WORD_INSIGHT_CARDS.has(id) ? "/Ads/MainKeywords" : "/Ads/SearchTerms"}?${new URLSearchParams({ filterId: insightIds[id], from: range.from || SP.iso(initial.from), to: range.to || SP.iso(initial.to), ...(asins.length ? { asin: asins.join("|") } : {}) })}`;
+    return `${id === "ca" ? CAMPAIGN_PATH : id.startsWith("kw") ? "/Ads/Performance/Keywords" : WORD_INSIGHT_CARDS.has(id) ? "/Ads/MainKeywords" : "/Ads/SearchTerms"}?${new URLSearchParams({ filterId: insightIds[id], from: range.from || SP.iso(initial.from), to: range.to || SP.iso(initial.to), ...(asins.length ? { asin: asins.join("|") } : {}) })}`;
   };
-  const CARD_ATTRS = { st0: "data-zero-card", acos: "data-hacos-card", perf: "data-perf-card", kw0: "data-kw-card", kwa: "data-kwa-card", mw: "data-words-card", uw: "data-uw-card" };
+  const CARD_ATTRS = { st0: "data-zero-card", acos: "data-hacos-card", perf: "data-perf-card", kw0: "data-kw-card", kwa: "data-kwa-card", mw: "data-words-card", uw: "data-uw-card", ca: "data-campaign-card" };
   const card = (title, body, tip, id, range) => `<section class="icard" ${CARD_ATTRS[id]}><header><h3>${title}</h3><button class="link-btn" data-edit="${id}">${svg(I.pencil)}Edit</button><a href="${insightLink(id, range)}" class="see">See details ${svg(I.chevronR)}</a></header><div class="icard-body">${body}</div><footer>${tip}</footer></section>`;
   const reports = [["/Ads/Performance", "Performance", "Spend, sales and conversion by product, campaign, keyword and more."], ["/Ads/SearchTerms", "Search terms", "What shoppers typed before clicking your ads."], ["/Ads/BestMetrics", "Best metrics", "Keywords with the strongest results."], ["/Ads/CompetingKeywords", "Competing keywords", "Keywords where your own ads compete."], ["/Ads/NegativeKeywords", "Negative keywords", "Negatives across campaigns."], ["/Ads/MainKeywords", "Main words", "The words that drive each product."], ["/Ads/DeadKeywords", "Dead keywords", "Keywords with no impressions."], ["/Ads/AdvertisingTrend", "Advertising trend", "Week-by-week advertising results."], ["/Ads/SearchTermTrend", "Search term trend", "How one search term performs over time."]];
 
@@ -104,6 +107,18 @@
   // Word cards list the words of search terms; they have no P&L or break even bid.
   const WORD_METRICS = ZERO_METRICS.filter(([k]) => !["pl", "breakEvenBid"].includes(k));
   const WORD_SPEC = { metrics: WORD_METRICS, hides: [["hideAsins", "Hide ASINs"], ["hideInTitle", "Hide words if they appear in Title"]] };
+  const CAMPAIGN_METRICS = [...WORD_METRICS, ["budget", "Budget", "Budget", money]];
+  const CAMPAIGN_SPEC = { metrics: CAMPAIGN_METRICS, hides: [["hideManual", "Hide manual campaigns"], ["hideAuto", "Hide auto campaigns"],
+    ["hidePaused", "Hide paused campaigns"], ["hideEnabled", "Hide enabled campaigns"]] };
+  const CAMPAIGN_DEFAULTS = {
+    name: "Campaigns with High ACOS", description: "Reduce daily budget to reduce advertising spend. Automate budget adjustments based on performance with Automation.",
+    showTracked: true, hideManual: false, hideAuto: false, hidePaused: false, hideEnabled: false,
+    sort: "acos", dir: "desc", filters: { acos: { min: 80 }, spend: { min: 150 } },
+    track: ["units", "acos", "spend", "budget"], order: ["campaign", "budget", "units", "spend", "acos"], pageSize: 7,
+  };
+  const campaignFilters = { [CAMPAIGN_ID]: CAMPAIGN_DEFAULTS };
+  const campaignDefaults = () => structuredClone(CAMPAIGN_DEFAULTS);
+  const ALL_CAMPAIGNS = { ...CAMPAIGN_DEFAULTS, sort: "spend", filters: {} };
   // Words with 3 or more orders and 8% conversion or more that the product's title doesn't have, most orders first.
   const MISSING_TITLE_DEFAULTS = { name: "Missing good Word In Title", description: "[Tip]: Consider adding relevant keyword with high traffic and conversion to your product title for boosting their organic ranking.", showTracked: true, hideAsins: true, hideInTitle: true, sort: "orders", dir: "desc", filters: { orders: { min: 3 }, conversion: { min: 8 } }, track: ["clicks", "orders", "conversion"], order: [], pageSize: 7 };
   const missingTitleDefaults = () => JSON.parse(JSON.stringify(MISSING_TITLE_DEFAULTS));
@@ -220,6 +235,24 @@
   const samplePerf = (settings = performingDefaults(), page = 0, asins = []) => sampleInsight(PERFORMING_TERMS.map(acosRow), settings, page, searchHidden(settings), asins);
   const sampleKeywords = (settings = keywordDefaults(), page = 0, asins = []) => sampleInsight(KEYWORDS.map(keywordRow), settings, page, keywordHidden(settings), asins);
   const sampleKeywordAcos = (settings = keywordAcosDefaults(), page = 0, asins = []) => sampleInsight(ACOS_KEYWORDS.map(keywordRow), settings, page, keywordHidden(settings), asins);
+  /** @type {[string, number, number, number, number, string, string][]} */
+  const CAMPAIGNS = [
+    ["SL | Rope Bundle | Both | US | SPA | Loose Match", 20, 3, 222.34, 75.97, "auto", "enabled"],
+    ["SL | Rope Bundle | Black | US | SPA | All Match", 10, 6, 184.18, 153.95, "auto", "paused"],
+    ["SP | Training Rope | Exact", 30, 12, 178, 260, "manual", "enabled"],
+    ["SB | Jump Rope | Video", 15, 2, 90, 50, "manual", "enabled"],
+  ];
+  const campaignHidden = s => r => (s.hideManual && r.targeting === "manual") || (s.hideAuto && r.targeting === "auto")
+    || (s.hidePaused && r.state === "paused") || (s.hideEnabled && r.state === "enabled");
+  const sampleCampaigns = (settings = campaignDefaults(), page = 0, asins = []) => {
+    const rows = CAMPAIGNS.map(([campaign, budget, units, spend, sales, targeting, state], i) => ({
+      ...acosRow([campaign, 10000, 250, spend, sales, units], i), campaign, budget, targeting, state,
+    }));
+    const data = sampleInsight(rows, settings, page, campaignHidden(settings), asins);
+    return { ...data, totals: { ...data.totals, budget: data.rows.reduce((sum, row) => sum + row.budget, 0) } };
+  };
+  const saveSampleCampaignFilter = settings => localStorage.setItem("sp-ad-filters-campaigns",
+    JSON.stringify({ ...localFilters("campaigns"), [CAMPAIGN_ID]: settings }));
   const zeroRows = data => data.rows.map(r => ({ ...r, p: r.p || null, asin: r.asin || "", image: r.image || null, title: r.title || "", products: r.products || [], sp: r.sponsored }));
   // The product's own image (served by this site's /api), else the sample thumbnail or a placeholder.
   // A row naming several products (an ad group advertising them all) shows the first one's photo with
@@ -298,6 +331,12 @@
   // A word card that couldn't load says why, and the other cards still show.
   const wordBody = (data, s, id) => (data.error ? `<div class="zero-status" data-zero-status>Words couldn't load: ${SP.esc(data.error)}</div>`
     : `${zeroStatus(data)}${SP.grid({ id, search: false, noFoot: true, cls: "fit", reorder: true, cols: wordCols(s), rows: zeroRows(data), sum: data.totals, below: zeroPager(data) })}`);
+  const campaignBase = [{ key: "campaign", label: "Campaign", w: 240, fmt: textCell }];
+  const campaignBody = (data, settings, id) => data.error
+    ? `<div class="zero-status" role="alert">${SP.esc(data.error)}</div>`
+    : SP.grid({ id, search: false, noFoot: true, cls: "fit", reorder: true,
+      cols: insightCols(settings, campaignBase, CAMPAIGN_METRICS), rows: data.rows, sum: data.totals,
+      below: data.total > data.pageSize || data.pageSize !== 7 ? zeroPager(data) : "" });
   // The edit dialog for a card's settings: its metrics (`spec.metrics`) and what it can hide (`spec.hides`).
   const zeroEdit = (s, spec = SEARCH_SPEC) => {
     const sorts = spec.metrics.filter(([k]) => !UNAVAILABLE.has(k)).flatMap(([k, label]) => ["desc", "asc"].map(dir => `<option value="${k}:${dir}" ${s.sort === k && s.dir === dir ? "selected" : ""}>${SP.esc(k === "spend" ? "Cost" : label)} in ${dir === "desc" ? "Descending" : "Ascending"} Order</option>`)).join("");
@@ -510,14 +549,17 @@
       const r = SP.rangeFor("Last 30 Days"), rangeQ = `from=${SP.iso(r.from)}&to=${SP.iso(r.to)}`;
       const catalog = SP.usesRealData() ? SP.api.get(`/api/ads/search-terms?view=catalog&${rangeQ}`).then(d => d.products).catch(() => []) : Promise.resolve(sampleProductCatalog());
       if (!SP.usesRealData()) {
-        return catalog.then(products => ({ products, st0: sampleZero(), acos: sampleAcos(), perf: samplePerf(), kw0: sampleKeywords(), kwa: sampleKeywordAcos(), mw: sampleWords(), uw: sampleUniqueWords() }));
+        const settings = sampleFilter("campaigns", CAMPAIGN_ID, campaignFilters, null);
+        const ca = settings ? sampleCampaigns(settings) : { deleted: true };
+        return catalog.then(products => ({ products, st0: sampleZero(), acos: sampleAcos(), perf: samplePerf(), kw0: sampleKeywords(), kwa: sampleKeywordAcos(), mw: sampleWords(), uw: sampleUniqueWords(), ca }));
       }
       const q = new URLSearchParams({ from: SP.iso(r.from), to: SP.iso(r.to), page: "0" });
-      // The keyword and word cards load on their own, so if one fails the other cards still show.
+      // Each keyword, word and campaign card handles its own load error.
       const keywords = filterId => SP.api.get(`/api/ads/keywords?filterId=${filterId}&${q}`).catch(err => ({ error: err.message }));
       const words = filterId => SP.api.get(`/api/ads/search-terms?view=word-insight&filterId=${filterId}&${q}`).catch(err => ({ error: err.message }));
-      return Promise.all([catalog, SP.api.get(`/api/ads/zero-sales?${q}`), SP.api.get(`/api/ads/high-acos?${q}`), SP.api.get(`/api/ads/performing?${q}`), keywords("zero-sales-keywords"), keywords("high-acos-keywords"), words("missing-title-words"), words("unique-word-zero-sales")])
-        .then(([products, st0, acos, perf, kw0, kwa, mw, uw]) => ({ products, st0, acos, perf, kw0, kwa, mw, uw }));
+      const campaigns = SP.api.get(`${CAMPAIGN_API}?view=campaign-insight&filterId=${CAMPAIGN_ID}&${q}`).catch(err => ({ error: err.message }));
+      return Promise.all([catalog, SP.api.get(`/api/ads/zero-sales?${q}`), SP.api.get(`/api/ads/high-acos?${q}`), SP.api.get(`/api/ads/performing?${q}`), keywords("zero-sales-keywords"), keywords("high-acos-keywords"), words("missing-title-words"), words("unique-word-zero-sales"), campaigns])
+        .then(([products, st0, acos, perf, kw0, kwa, mw, uw, ca]) => ({ products, st0, acos, perf, kw0, kwa, mw, uw, ca }));
     },
     render(data) {
       const zs = data.st0.settings || zeroDefaults(), as = data.acos.settings || acosDefaults(), ps = data.perf.settings || performingDefaults(), ks = data.kw0.settings || keywordDefaults();
@@ -529,6 +571,8 @@
       const c5 = keywordBody(data.kwa, ka, "i5");
       const c6 = wordBody(data.mw, ws, "i6");
       const c7 = wordBody(data.uw, us, "i7");
+      const cs = data.ca?.settings || campaignDefaults();
+      const campaigns = data.ca && !data.ca.deleted ? card(SP.esc(cs.name), campaignBody(data.ca, cs, "i8"), SP.esc(cs.description), "ca", data.ca) : "";
       const insights = `${SP.panel(`<div class="frow">${ctl.range("", 30, "Last 30 Days")}${ctl.products()}${ctl.apply()}</div>`, "")}
         ${card(SP.esc(zs.name), c1, SP.esc(zs.description), "st0", data.st0)}
         ${card(SP.esc(as.name), c2, SP.esc(as.description), "acos", data.acos)}
@@ -536,7 +580,8 @@
         ${card(SP.esc(ks.name), c4, SP.esc(ks.description), "kw0", data.kw0)}
         ${card(SP.esc(ka.name), c5, SP.esc(ka.description), "kwa", data.kwa)}
         ${card(SP.esc(ws.name), c6, SP.esc(ws.description), "mw", data.mw)}
-        ${card(SP.esc(us.name), c7, SP.esc(us.description), "uw", data.uw)}`;
+        ${card(SP.esc(us.name), c7, SP.esc(us.description), "uw", data.uw)}
+        ${campaigns}`;
       const avail = `<div class="reports">${reports.map(([h, t, d]) => `<a class="report" href="${h}"><b>${t}</b><span>${d}</span></a>`).join("")}</div>`;
       return `${SP.tabs("ai", ["Actionable insights", "Available reports"])}${SP.panels("ai", [insights, avail])}`;
     },
@@ -570,6 +615,9 @@
         mw: { key: "mw", sel: "[data-words-card]", grid: "i6", api: "/api/ads/search-terms", params: { view: "word-insight", filterId: "missing-title-words" }, saveApi: "/api/ads/missing-title-words-settings", defaults: missingTitleDefaults, sample: sampleWords, body: wordBody, spec: WORD_SPEC },
         uw: { key: "uw", sel: "[data-uw-card]", grid: "i7", api: "/api/ads/search-terms", params: { view: "word-insight", filterId: "unique-word-zero-sales" }, saveApi: "/api/ads/unique-word-zero-sales-settings", defaults: uniqueWordZeroDefaults, sample: sampleUniqueWords, body: wordBody, spec: WORD_SPEC },
       };
+      if (data.ca && !data.ca.deleted) cards.ca = { key: "ca", sel: "[data-campaign-card]", grid: "i8", api: CAMPAIGN_API,
+        params: { view: "campaign-insight", filterId: CAMPAIGN_ID }, saveApi: campaignFilterUrl,
+        defaults: campaignDefaults, sample: sampleCampaigns, body: campaignBody, spec: CAMPAIGN_SPEC };
       const cardSel = Object.values(cards).map(c => c.sel).join(",");
       for (const c of Object.values(cards)) {
         c.el = $(c.sel, root);
@@ -592,6 +640,7 @@
       };
       // Settings can change the columns, so the whole card is redrawn.
       const update = (c, next) => {
+        if (next.deleted) { c.el.remove(); delete cards[c.key]; return; }
         c.current = next;
         if (next.settings) c.settings = next.settings;
         $("a.see", c.el).href = insightLink(c.key, range, appliedAsins());
@@ -662,7 +711,10 @@
             if (error) { SP.toast(error); return false; }
             // The dialog doesn't show the column order or rows per page, so saving keeps them.
             const next = { ...read, order: c.settings.order || [], pageSize: c.settings.pageSize || 7 };
-            if (!SP.usesRealData()) { c.settings = next; fetchPage(c, 0); return; }
+            if (!SP.usesRealData()) {
+              if (c.key === "ca") saveSampleCampaignFilter(next);
+              c.settings = next; fetchPage(c, 0); return;
+            }
             // Applied here first, so a save made meanwhile includes it. If the account refuses it and
             // nothing was submitted from the dialog since, its fields go back to what the account last
             // accepted (a later submit carries them all again); the column order stays either way, and
@@ -677,6 +729,26 @@
             });
             return false;
           });
+          if (c.key === "ca") {
+            $("[data-ok]", dialog).insertAdjacentHTML("beforebegin", '<button type="button" class="btn-outline" data-filter-delete>Delete</button>');
+            $("[data-filter-delete]", dialog).addEventListener("click", () => {
+              dialog.remove();
+              SP.modal("Delete filter", `<p>Delete “${SP.esc(c.settings.name)}”?</p>`, m => {
+                const button = $("[data-ok]", m);
+                button.disabled = true;
+                const remove = async () => {
+                  await c.saving;
+                  if (SP.usesRealData()) await SP.api.delete(campaignFilterUrl);
+                  else saveSampleCampaignFilter(null);
+                  c.latest++;
+                  update(c, { deleted: true });
+                  m.remove();
+                };
+                remove().catch(err => { button.disabled = false; SP.toast(err.message); });
+                return false;
+              }, "Delete");
+            });
+          }
           $("[data-z=sort]", dialog).value = `${c.settings.sort}:${c.settings.dir}`;
         }
         // The pager acts on the card it sits in; a sync, on every card.
@@ -713,6 +785,7 @@
         c.settings = { ...c.settings, pageSize: Number(size.value) };
         c.changes++;
         if (SP.usesRealData()) saveSettings(c).catch(err => SP.toast(err.message));
+        else if (c.key === "ca") saveSampleCampaignFilter(c.settings);
         fetchPage(c, 0);
       });
       // A dragged header redraws the card with its new column order, then saves it with the card's
@@ -724,6 +797,7 @@
         c.changes++;
         update(c, { ...c.current, settings: c.settings });
         if (SP.usesRealData()) saveSettings(c).catch(err => SP.toast(err.message));
+        else if (c.key === "ca") saveSampleCampaignFilter(c.settings);
       });
       // A shared ad group's product panel is fixed to the page beside the photo (CSS shows it), so the
       // table's scrolling wrapper can't clip it. It goes on the right, or the left if there's no room.
@@ -775,7 +849,7 @@
       rows = perfKeywordRows(kept.rows);
     } else {
       if (i !== 0) {
-        const names = { "Ad types": ["Sponsored Products", "Sponsored Brands", "Sponsored Display"], Portfolios: ["Main portfolio", "No portfolio"], Campaigns: ["SP-AUTO-RANK", "SP-EXACT-RANK", "SB-VIDEO-BRAND", "SD-BROAD-VIDEO"], "Ad groups": ["Auto", "Exact", "Broad", "Video"], "Product ads": P.slice(0, 2).map(p => p.sku), Keywords: ["training rope", "jump rope for women", "home gym equipment", "cordless battle rope"], "Match types": ["Exact", "Phrase", "Broad", "Auto"], Placements: ["Top of search", "Detail pages", "Rest of search"] }[dim];
+        const names = { "Ad types": ["Sponsored Products", "Sponsored Brands", "Sponsored Display"], Portfolios: ["Main portfolio", "No portfolio"], "Ad groups": ["Auto", "Exact", "Broad", "Video"], "Product ads": P.slice(0, 2).map(p => p.sku), Keywords: ["training rope", "jump rope for women", "home gym equipment", "cordless battle rope"], "Match types": ["Exact", "Phrase", "Broad", "Auto"], Placements: ["Top of search", "Detail pages", "Rest of search"] }[dim];
         const rng = SP.rng(i + 3);
         cols = [{ key: "name", label: dim.replace(/s$/, ""), filter: true }, ...perfCols.slice(2)];
         rows = names.map((name, index) => {
@@ -802,6 +876,22 @@
     });
   };
 
+  const isCampaignTab = i => PERF_DIMS[i] === "Campaigns";
+  const campaignView = data => ({
+    cols: insightCols({ showTracked: true, track: CAMPAIGN_METRICS.map(([key]) => key), order: CAMPAIGN_DEFAULTS.order }, campaignBase, CAMPAIGN_METRICS),
+    rows: data.rows, sum: campaignSum, sortKey: data.settings.sort, dir: data.settings.dir === "asc" ? 1 : -1,
+  });
+  const sampleCampaignReport = query => {
+    const settings = sampleFilter("campaigns", query.filterId, campaignFilters, ALL_CAMPAIGNS);
+    return { ...sampleCampaigns({ ...settings, pageSize: CAMPAIGNS.length }, 0, SP.productSetSelection(query.asin)),
+      filterId: settings === ALL_CAMPAIGNS ? "" : query.filterId };
+  };
+  const loadCampaignReport = query => SP.api.get(`${CAMPAIGN_API}?${new URLSearchParams({ view: "campaigns", ...query })}`);
+  const campaignSum = rows => {
+    const budgets = rows.filter(row => row.budget != null);
+    return { ...searchSum(rows), budget: budgets.length ? budgets.reduce((sum, row) => sum + row.budget, 0) : null };
+  };
+
   const performanceQuery = () => {
     const params = new URLSearchParams(location.search);
     const id = params.get("filterId") || "", range = SP.rangeFor("Last 30 Days");
@@ -814,33 +904,58 @@
   const performancePage = tab => ({
     title: "Performance",
     render() {
-      const { filterId, asin } = performanceQuery();
-      const view = livePerformanceKeywords(tab) ? { cols: perfKeywordCols, rows: [] } : perfView(tab, filterId, SP.productSetSelection(asin));
+      const campaigns = isCampaignTab(tab);
+      const { filterId, asin } = campaigns ? detailsQuery("campaigns", campaignFilters) : performanceQuery();
+      const view = campaigns ? campaignView(SP.usesRealData() ? { rows: [], settings: ALL_CAMPAIGNS } : sampleCampaignReport({ filterId, asin }))
+        : livePerformanceKeywords(tab) ? { cols: perfKeywordCols, rows: [] } : perfView(tab, filterId, SP.productSetSelection(asin));
       return `${learnFilters()}
-        ${SP.panel(`<div class="frow">${ctl.range("", 30)}${ctl.products()}${reportFilterControl()}${ctl.apply("Update")}</div>`)}
+        ${SP.panel(`<div class="frow">${ctl.range("", 30)}${ctl.products()}<div data-performance-filter ${campaigns ? "hidden" : ""}>${reportFilterControl()}</div><div data-campaign-filter ${campaigns ? "" : "hidden"}>${reportFilterControl()}</div>${ctl.apply("Update")}</div>`)}
         <div class="scrolltabs"><button class="st-arrow" data-st="-1" aria-label="Scroll tabs left">◂</button>${SP.tabs("perf", PERF_DIMS, tab)}<button class="st-arrow" data-st="1" aria-label="Scroll tabs right">▸</button></div>
         <p data-perf-status role="status" hidden></p>
-        ${SP.grid({ id: "perf", ...view, pageSize: 50, sum: sumPerf, toolsBefore: "", tools: `<div class="anchor"><button class="plain-btn" data-view>${svg(I.columns)}Default view ${SP.caret}</button></div>` })}
+        ${SP.grid({ id: "perf", sum: sumPerf, ...view, pageSize: 50, toolsBefore: "", tools: `<div class="anchor"><button class="plain-btn" data-view>${svg(I.columns)}Default view ${SP.caret}</button></div>` })}
         ${SP.meta("Updated just now")}`;
     },
     wire(root) {
-      const initial = performanceQuery();
-      let activeTab = tab, { filterId } = initial, latest = 0;
+      const initialCampaign = isCampaignTab(tab);
+      const initial = initialCampaign ? detailsQuery("campaigns", campaignFilters) : performanceQuery();
+      let activeTab = tab, filterId = initialCampaign ? "" : initial.filterId, campaignId = initialCampaign ? initial.filterId : "", latest = 0;
       const product = wireReportProducts(root, initial);
       showRange($("[data-range]", root), initial.from, initial.to);
       root.addEventListener("rangechange", e => {
         const { from, to } = e.detail;
         product._catalogRange = { from, to };
         if (SP.usesRealData()) delete product._catalog;
+        if (isCampaignTab(activeTab)) saveQuery();
       });
       const status = $("[data-perf-status]", root);
       const paint = view => {
-        Object.assign(SP._grids.perf, view, { page: 0 });
+        Object.assign(SP._grids.perf, { sum: sumPerf }, view, { page: 0 });
         SP.refreshGrid("perf");
       };
       const update = async () => {
         const request = ++latest, asins = [...product._applied];
         status.hidden = true;
+        if (isCampaignTab(activeTab)) {
+          const query = { ...product._catalogRange, filterId: campaignId, asin: asins.join("|") };
+          if (!SP.usesRealData()) {
+            paint(campaignView(sampleCampaignReport(query)));
+            return;
+          }
+          status.hidden = false;
+          status.textContent = "Loading campaigns…";
+          paint(campaignView({ rows: [], settings: ALL_CAMPAIGNS }));
+          try {
+            const data = await loadCampaignReport(query);
+            if (request !== latest || !root.isConnected) return;
+            acceptCampaign(campaignId, data.filterId, data.settings);
+            if (campaignId !== data.filterId) { campaignId = data.filterId; writeQuery(); }
+            paint(campaignView(data));
+            status.hidden = true;
+          } catch (err) {
+            if (request === latest) status.textContent = err.message;
+          }
+          return;
+        }
         if (!livePerformanceKeywords(activeTab)) {
           paint(perfView(activeTab, filterId, asins));
           return;
@@ -857,33 +972,50 @@
           if (request === latest) status.textContent = err.message;
         }
       };
-      const saveQuery = () => {
+      const writeQuery = () => {
         const url = new URL(location.href), asin = [...product._applied].join("|");
-        if (filterId) url.searchParams.set("filterId", filterId); else url.searchParams.delete("filterId");
+        const campaigns = isCampaignTab(activeTab);
+        const id = campaigns ? campaignId : filterId;
+        if (campaigns) url.pathname = CAMPAIGN_PATH;
+        else if (url.pathname.toLowerCase() === CAMPAIGN_PATH.toLowerCase()) {
+          url.pathname = activeTab === PERF_DIMS.indexOf("Keywords") ? "/Ads/Performance/Keywords" : "/Ads/Performance";
+        }
+        if (id) url.searchParams.set("filterId", id); else url.searchParams.delete("filterId");
         if (asin) url.searchParams.set("asin", asin); else url.searchParams.delete("asin");
         for (const [name, value] of Object.entries(product._catalogRange)) url.searchParams.set(name, value);
         history.replaceState(null, "", url);
-        update();
       };
-      wireReportFilter(root, { kind: "performance", spec: PERFORMANCE_SPEC, defaults: performanceFilters, initialId: filterId,
+      const saveQuery = () => { writeQuery(); update(); };
+      const performanceControl = $("[data-performance-filter]", root);
+      const campaignControl = $("[data-campaign-filter]", root);
+      const acceptCampaign = wireReportFilter(campaignControl, { kind: "campaigns", spec: CAMPAIGN_SPEC, defaults: campaignFilters,
+        initialId: campaignId, onSelect: id => { campaignId = id; saveQuery(); } });
+      wireReportFilter(performanceControl, { kind: "performance", spec: PERFORMANCE_SPEC, defaults: performanceFilters, initialId: filterId,
         onSelect: id => { filterId = id; saveQuery(); } });
       root.addEventListener("tab", e => {
         if (e.detail.id !== "perf") return;
+        SP.closePops();
+        const wasCampaigns = isCampaignTab(activeTab);
         activeTab = e.detail.i;
-        update();
+        const campaigns = isCampaignTab(activeTab);
+        performanceControl.hidden = campaigns;
+        campaignControl.hidden = !campaigns;
+        if (campaigns !== wasCampaigns) saveQuery();
+        else update();
       });
       root.addEventListener("click", e => {
         const st = e.target.closest("[data-st]"); if (st) $(".ptabs", st.parentElement).scrollBy({ left: +st.dataset.st * 200, behavior: "smooth" });
         if (e.target.closest("[data-act=learn]")) SP.modal("Learn", `<div class="video-ph">${svg(I.play)}</div><p>A short walkthrough of this report would play here.</p>`);
-        if (e.target.closest("[data-act=filters]")) $("[data-filter-open]", root).click();
+        if (e.target.closest("[data-act=filters]")) $("[data-filter-open]", isCampaignTab(activeTab) ? campaignControl : performanceControl).click();
         const v = e.target.closest("[data-view]"); if (v) { e.stopPropagation(); SP.popover(v, [{ label: "Default view" }, { label: "Compact view" }, { label: "Profit view" }], it => (v.firstChild.nextSibling.textContent = it.label)); }
         if (e.target.closest("[data-apply]")) { applyReportProducts(product); saveQuery(); }
       });
-      if (livePerformanceKeywords(activeTab)) update();
+      if (livePerformanceKeywords(activeTab) || (initialCampaign && SP.usesRealData())) update();
     },
   });
   SP.pages["/Ads/Performance"] = performancePage(0);
   // Not in the Ads menu, so it names the Performance item's icon itself.
+  SP.pages[CAMPAIGN_PATH] = { ...performancePage(PERF_DIMS.indexOf("Campaigns")), icon: "table", iconColor: "#9b84d6" };
   SP.pages["/Ads/Performance/Keywords"] = { ...performancePage(PERF_DIMS.indexOf("Keywords")), icon: "table", iconColor: "#9b84d6" };
 
   function wireDetailsReport(root, initial, config) {

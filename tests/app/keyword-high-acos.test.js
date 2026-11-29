@@ -87,10 +87,12 @@ describe("Performance report's Keywords tab", () => {
     stubNavigation();
     vi.stubGlobal("fetch", vi.fn());
     openApp("/Ads/Performance/Keywords?filterId=high-acos-keywords&from=2026-10-28&to=2026-11-26", { env: "preview", realData: false });
-    await vi.waitFor(() => expect(document.querySelector("[data-grid=perf]")).not.toBeNull());
+    await vi.waitFor(() => expect(document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")).toHaveLength(7));
     expect(document.querySelector("[data-filter-label]").textContent).toBe("Keywords with High ACOS");
-    const rows = [...document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")];
-    expect(rows).toHaveLength(8);
+    expect(document.querySelector("[data-gfoot=perf] .zero-pager").textContent).toContain("1–7 of 8");
     expect(document.querySelector("[data-grid=perf] tbody").textContent).not.toContain("loose-match");
+    document.querySelector("[data-gpage=next]").click();
+    expect(document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")).toHaveLength(1);
+    expect(document.querySelector("[data-grid=perf] tbody").textContent).toContain("workout equipment for women");
   });
 });

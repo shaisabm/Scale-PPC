@@ -332,5 +332,5 @@ it("filters sample keywords when opening /Ads/Performance/Keywords/Index with ad
   document.querySelector("[data-ad-group-clear]").click();
   expect(banner.hidden).toBe(true);
   expect(new URLSearchParams(location.search).has("adgroupId")).toBe(false);
-  expect(document.querySelector('[data-grid="perf"] tbody').textContent).toContain("jump rope for women");
+  await vi.waitFor(() => expect(document.querySelector('[data-grid="perf"] tbody').textContent).toContain("jump rope for women"));
 });

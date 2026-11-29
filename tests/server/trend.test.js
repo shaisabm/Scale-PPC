@@ -126,4 +126,25 @@ describe("ad group PPC trend", () => {
     expect(trend.days).toEqual([{ adProduct: "SP", date: from, impressions: 20, clicks: 2, cost: 15, orders: 2, units: 2, sales: 50 }]);
     expect(trend.synced.SP.ranges).toEqual([[from, "2026-11-04"], [to, to]]);
   });
+
+  it("filters to a single keyword or target when view=keyword", async () => {
+    vi.stubEnv("SESSION_SECRET", "secret");
+    vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", PROFILE);
+    const d = await db();
+    const from = "2026-11-03", to = "2026-11-07";
+    const target = (targetId, cost) => ({
+      ...row(from, 20), adGroupId: "2", targetId, target: `kw-${targetId}`, kind: "keyword", matchType: "exact", bid: null, topShare: null,
+      campaignName: "Campaign", adGroupName: "Group", cost,
+    });
+    await storeWindow(d, { profileId: PROFILE, product: "SP_TARGETING", start: from, end: from, rows: [target("k1", 12), target("k2", 30)], syncedAt: "2026-11-08T12:00:00Z" });
+    const trend = await targetingTrend(d, { profileId: PROFILE, adProduct: "SP_TARGETING", campaignId: "1", adGroupId: "2", targetId: "k1", from, to });
+    expect(trend.days).toEqual([{ adProduct: "SP_TARGETING", date: from, impressions: 10, clicks: 1, cost: 12, orders: 1, units: 1, sales: 20 }]);
+
+    const request = params => new Request(`https://app.test/api/ads/trend?${params}`,
+      { headers: { cookie: `${SESSION_COOKIE}=${createSessionToken("secret")}` } });
+    expect((await trendRoute(request(`view=keyword&adProduct=SP_TARGETING&campaignId=1&adGroupId=2&targetId=k1&from=${from}&to=${to}`))).status).toBe(200);
+    expect((await trendRoute(request(`view=keyword&adProduct=SP_TARGETING&campaignId=1&adGroupId=2&targetId=&from=${from}&to=${to}`))).status).toBe(400);
+    vi.unstubAllEnvs();
+  });
 });

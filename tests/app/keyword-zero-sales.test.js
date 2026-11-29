@@ -190,14 +190,169 @@ describe("Performance report's Keywords tab", () => {
     stubNavigation();
     vi.stubGlobal("fetch", vi.fn());
     openApp("/Ads/Performance/Keywords?filterId=zero-sales-keywords&from=2026-10-28&to=2026-11-26", { env: "preview", realData: false });
-    await vi.waitFor(() => expect(document.querySelector("[data-grid=perf]")).not.toBeNull());
+    await vi.waitFor(() => expect(document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")).toHaveLength(7));
     expect(document.querySelector("#page-title-text").textContent).toBe("Performance");
     expect(document.querySelector("[data-tabs=perf] button.on").textContent).toBe("Keywords");
     expect(document.querySelector("[data-filter-label]").textContent).toBe("Keywords with 0 Sales");
-    const rows = [...document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")];
-    expect(rows).toHaveLength(8);
-    expect([...document.querySelectorAll("[data-grid=perf] thead th")].slice(0, 3).map(th => th.textContent.replace(/[↓↑]/g, "").trim())).toEqual(["Campaign", "Ad group", "Keyword"]);
+    expect(document.querySelector("[data-gfoot=perf] .zero-pager").textContent).toContain("1–7 of 8");
+    const headers = [...document.querySelectorAll("[data-grid=perf] thead th")].map(th => th.firstChild.textContent.trim());
+    expect(headers).toEqual(["Details", "Actions", "Product", "Keyword", "Keyword status", "Current bid", "Portfolio", "Strategy", "Campaign", "Sponsored", "Ad group", "Match",
+      "Impressions", "Clicks", "Orders", "Units", "Sales", "Conversion", "Spend", "CPC", "CTR", "ACOS", "ROAS", "TOS impression share", "P&L", "Last activity"]);
     expect(document.querySelector("[data-grid=perf] tbody").textContent).not.toContain("close-match");
+    // Expanding Details in sample mode opens the nested search terms table with its pager.
+    document.querySelector("[data-grid=perf] [data-gdet]").click();
+    const detailRow = document.querySelector("[data-grid=perf] tr.detrow");
+    expect(detailRow).not.toBeNull();
+    const subHeaders = [...detailRow.querySelectorAll("thead th")].map(th => th.firstChild.textContent.trim());
+    expect(subHeaders).toEqual(["Search term", "Clicks", "Orders", "Units", "Sales", "Conversion", "Cost", "CPC", "ACOS", "ROAS", "Last activity"]);
+    expect(detailRow.querySelector(".pager").textContent).toContain("Items 1 to 10 of 12");
+  });
+
+  it("loads search terms lazily on Details click, renders them in the nested table, and caches the result", async () => {
+    stubNavigation();
+    const one = { asin: "B0PRODUCTA", title: "Pink Jump Rope", image: "/api/ads/product-image?asin=B0PRODUCTA" };
+    const rows = [
+      { adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c1", campaign: "SL | Rope | Auto", adGroupId: "g1", adGroup: "Auto",
+        keywordId: "k1", keyword: "close-match", kind: "auto", matchType: "", state: "enabled", currentBid: 1.1,
+        portfolio: "Nab - Campaigns", biddingStrategy: "LEGACY_FOR_SALES", lastDate: "2026-11-28",
+        impressions: 7019, clicks: 42, orders: 4, units: 4, spend: 47.49, sales: 102.96, cpc: 1.13, ctr: 0.6, conversion: 9.52, acos: 46.12, roas: 2.17, topShare: 0.01, pl: null,
+        asin: one.asin, title: one.title, image: one.image, products: [one] },
+    ];
+    const searchTerms = Array.from({ length: 12 }, (_, i) => ({
+      term: i === 0 ? "exercise equipment" : `search term ${i}`,
+      clicks: 9 + i,
+      orders: i < 2 ? 1 : 0,
+      units: i < 2 ? 1 : 0,
+      sales: i < 2 ? 25.99 : 0,
+      conversion: i < 2 ? 11.11 : 0,
+      spend: 10.31,
+      cpc: 1.15,
+      acos: i < 2 ? 39.67 : null,
+      roas: i < 2 ? 2.52 : 0,
+      lastSeen: "2026-11-28",
+    }));
+    const fetch = stubFetch({});
+    const baseFetch = fetch.getMockImplementation();
+    fetch.mockImplementation((url, init) => {
+      const parsed = new URL(url, location.origin);
+      if (parsed.pathname !== "/api/ads/keywords") return baseFetch(url, init);
+      if (parsed.searchParams.get("view") === "search-terms") {
+        return Promise.resolve(Response.json({ from: "2026-11-01", to: "2026-11-28", rows: searchTerms, detailComplete: true }));
+      }
+      return Promise.resolve(Response.json({
+        from: "2026-11-01", to: "2026-11-28", filterId: "", settings: { sort: "clicks", dir: "desc" },
+        rows, totals: { impressions: 7019, clicks: 42, orders: 4, units: 4, spend: 47.49, sales: 102.96 },
+      }));
+    });
+    openApp("/Ads/Performance/Keywords?from=2026-11-01&to=2026-11-28", { env: "production", realData: true });
+    await vi.waitFor(() => expect(document.querySelector("[data-grid=perf] [data-gdet]")).not.toBeNull());
+    document.querySelector("[data-grid=perf] [data-gdet]").click();
+    expect(document.querySelector("[data-grid=perf] [data-gdet]").textContent.trim()).toBe("Hide details");
+    await vi.waitFor(() => expect(document.querySelector("[data-grid=perf] tr.detrow tbody").textContent).toContain("exercise equipment"));
+    const searchCall = fetch.mock.calls.filter(([url]) => new URL(url, location.origin).searchParams.get("view") === "search-terms");
+    expect(searchCall).toHaveLength(1);
+    expect(Object.fromEntries(new URL(searchCall[0][0], location.origin).searchParams)).toEqual({
+      view: "search-terms", adProduct: "SP_TARGETING", campaignId: "c1", adGroupId: "g1", keywordId: "k1", from: "2026-11-01", to: "2026-11-28",
+    });
+    const detailRow = document.querySelector("[data-grid=perf] tr.detrow");
+    expect(detailRow.textContent).toContain("28-Nov-26");
+    expect(detailRow.querySelector(".pager").textContent).toContain("Items 1 to 10 of 12");
+    detailRow.querySelector("[data-gpage=next]").click();
+    expect(detailRow.querySelector(".pager").textContent).toContain("Items 11 to 12 of 12");
+
+    // Collapsing and re-opening reuses cached search terms without another fetch.
+    document.querySelector("[data-grid=perf] [data-gdet]").click();
+    expect(document.querySelector("[data-grid=perf] tr.detrow")).toBeNull();
+    document.querySelector("[data-grid=perf] [data-gdet]").click();
+    expect(document.querySelector("[data-grid=perf] tr.detrow tbody").textContent).toContain("exercise equipment");
+    expect(fetch.mock.calls.filter(([url]) => new URL(url, location.origin).searchParams.get("view") === "search-terms")).toHaveLength(1);
+  });
+
+  it("shows product images, keyword status, metadata, column filters, pager, column picker and PPC trends on Keywords", async () => {
+    stubNavigation();
+    const one = { asin: "B0PRODUCTA", title: "Pink Jump Rope", image: "/api/ads/product-image?asin=B0PRODUCTA" };
+    const two = { asin: "B0PRODUCTB", title: "Black Jump Rope", image: "/api/ads/product-image?asin=B0PRODUCTB" };
+    const rows = [
+      { adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c1", campaign: "SL | Rope | Exact", adGroupId: "g1", adGroup: "Exact",
+        keywordId: "k1", keyword: "jump rope for women", kind: "keyword", matchType: "exact", state: "enabled", currentBid: 1.14,
+        portfolio: "Shai - Campaigns", biddingStrategy: "LEGACY_FOR_SALES", lastDate: "2026-11-28",
+        impressions: 1000, clicks: 40, orders: 0, units: 0, spend: 45, sales: 0, cpc: 1.125, ctr: 4, conversion: 0, acos: null, roas: 0, topShare: 12.5, pl: -45,
+        asin: one.asin, title: one.title, image: one.image, products: [one] },
+      { adProduct: "SB_TARGETING", sponsored: "Brands", campaignId: "c2", campaign: "SB | Rope | Bundle", adGroupId: "g2", adGroup: "Bundle Video",
+        keywordId: "k2", keyword: "battle rope", kind: "keyword", matchType: "broad", state: "paused", currentBid: null,
+        portfolio: "Nab - Campaigns", biddingStrategy: null, lastDate: "2026-11-27",
+        impressions: 500, clicks: 20, orders: 1, units: 1, spend: 30, sales: 25, cpc: 1.5, ctr: 4, conversion: 5, acos: 120, roas: 0.83, topShare: 20, pl: null,
+        asin: `${one.asin},${two.asin}`, title: one.title, image: one.image, products: [one, two] },
+      ...Array.from({ length: 6 }, (_, i) => ({
+        adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c1", campaign: "SL | Rope | Exact", adGroupId: "g1", adGroup: "Exact",
+        keywordId: `extra-${i}`, keyword: `extra keyword ${i}`, kind: "keyword", matchType: "phrase", state: "enabled", currentBid: 0.8,
+        portfolio: "Shai - Campaigns", biddingStrategy: "MANUAL", lastDate: "2026-11-26",
+        impressions: 200, clicks: 10 - i, orders: 0, units: 0, spend: 10, sales: 0, cpc: 1, ctr: 5, conversion: 0, acos: null, roas: 0, topShare: null, pl: -10,
+        asin: one.asin, title: one.title, image: one.image, products: [one],
+      })),
+    ];
+    const fetch = stubFetch({
+      "GET /api/ads/keywords": {
+        from: "2026-11-01", to: "2026-11-28", filterId: "", settings: { sort: "clicks", dir: "desc" },
+        rows, totals: { impressions: 2700, clicks: 105, orders: 1, units: 1, spend: 135, sales: 25, cpc: 1.29, ctr: 3.89, conversion: 0.95, acos: 540, roas: 0.19, topShare: 15, pl: -105 },
+      },
+      "GET /api/ads/trend": {
+        from: "2026-09-14", to: "2026-11-28", synced: { SP_TARGETING: { ranges: [["2026-11-25", "2026-11-28"]] } },
+        days: [
+          { date: "2026-11-25", adProduct: "SP_TARGETING", impressions: 400, clicks: 20, cost: 20, orders: 1, units: 1, sales: 25 },
+          { date: "2026-11-28", adProduct: "SP_TARGETING", impressions: 600, clicks: 20, cost: 25, orders: 1, units: 1, sales: 50 },
+        ],
+      },
+    });
+    openApp("/Ads/Performance/Keywords?from=2026-11-01&to=2026-11-28", { env: "production", realData: true });
+    const gridRows = () => [...document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")];
+    const click = selector => document.querySelector(selector).click();
+    await vi.waitFor(() => expect(gridRows()).toHaveLength(7));
+    expect(gridRows()[0].querySelector(".zero-thumb").getAttribute("src")).toBe(one.image);
+    expect(gridRows()[0].querySelector(".ad-group-state").textContent).toBe("Enabled");
+    expect(gridRows()[0].textContent).toContain("$1.14");
+    expect(gridRows()[0].textContent).toContain("Shai - Campaigns");
+    expect(gridRows()[0].textContent).toContain("Dynamic Bid Down");
+    expect(gridRows()[0].querySelector("a.campaign-link").getAttribute("href")).toBe("/Ads/Performance/AdGroups/Index?from=2026-11-01&to=2026-11-28&campaignId=c1");
+    expect(gridRows()[0].textContent).toContain("12.50%");
+    expect(gridRows()[0].textContent).toContain("($45.00)");
+    expect(gridRows()[0].textContent).toContain("28-Nov-26");
+    expect(gridRows()[1].querySelector(".zero-count").textContent).toBe("+1");
+    expect(gridRows()[1].querySelector(".ad-group-state").textContent).toBe("Paused");
+    expect(gridRows()[1].textContent).toContain("Nab - Campaigns");
+    expect(gridRows()[1].textContent).toContain("27-Nov-26");
+    expect(document.querySelector("[data-gfoot=perf] .zero-pager").textContent).toContain("1–7 of 8");
+
+    // Column filter on Keyword status recalculates totals including TOS share and P&L.
+    click('[data-gfilter="state"]');
+    const enabledOption = [...document.querySelectorAll(".grid-filter-list label")].find(l => l.textContent.trim() === "Enabled");
+    enabledOption.querySelector("input").click();
+    click("[data-gfilter-apply]");
+    expect(document.querySelector("[data-gfoot=perf] .zero-pager").textContent).toContain("1–7 of 7");
+    expect(document.querySelector("[data-grid=perf] .sumrow").textContent).toContain("($105.00)");
+    click('[data-gfilter="state"]');
+    click("[data-gfilter-remove]");
+
+    // Default view toggles column visibility.
+    expect(document.querySelector("[data-view]").dataset.gcols).toBe("perf");
+    click("[data-view]");
+    const bidCol = [...document.querySelectorAll(".popover label")].find(l => l.textContent.trim() === "Current bid").querySelector("input");
+    bidCol.click();
+    expect([...document.querySelectorAll("[data-grid=perf] th")].map(th => th.firstChild.textContent.trim())).not.toContain("Current bid");
+    bidCol.click();
+
+    // Actions opens the keyword PPC trends modal.
+    document.querySelector('[aria-label="PPC trends for jump rope for women"]').click();
+    const modal = document.querySelector(".ad-group-trend-modal");
+    expect(modal.querySelector(".ad-group-trend-name").textContent).toContain("jump rope for women");
+    expect(Object.fromEntries(new URL(fetch.mock.lastCall[0], location.origin).searchParams)).toMatchObject({
+      view: "keyword", adProduct: "SP_TARGETING", campaignId: "c1", adGroupId: "g1", targetId: "k1",
+    });
+    modal.querySelector("[data-k=cols]").value = "2";
+    modal.querySelector("[data-k=days]").value = "2";
+    modal.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(modal.querySelector('tr[data-metric=ppcSales] .sumcol').textContent).toBe("$75.00"));
+    modal.querySelector(".modal-head button").click();
   });
 
   it("keeps the plain report on /Ads/Performance", async () => {

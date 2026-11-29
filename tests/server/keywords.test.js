@@ -1,11 +1,12 @@
 import { createClient } from "@libsql/client";
 import { describe, expect, it, vi } from "vitest";
 import { GET as keywordsRoute } from "../../api/ads/keywords.js";
+import { GET as searchTermsRoute, PUT as putFilterRoute, DELETE as deleteFilterRoute } from "../../api/ads/search-terms.js";
 import { PUT as saveRoute } from "../../api/ads/[settings].js";
 import { AD_GROUP_INSIGHT_DEFAULTS, KEYWORD_HIGH_ACOS_DEFAULTS, KEYWORD_ZERO_DEFAULTS, cleanInsightSettings } from "../../server/ads/insight-settings.js";
 import { refreshAdGroupMetadata } from "../../server/ads/ad-group-metadata.js";
-import { hiddenKeyword, keywordInsight } from "../../server/ads/keywords.js";
-import { normalizeTargets, reportSpec, storeWindow, syncAds } from "../../server/ads/sync.js";
+import { hiddenKeyword, keywordInsight, keywordSearchTerms } from "../../server/ads/keywords.js";
+import { normalizeRows, normalizeSearchDetails, normalizeTargets, reportSpec, storeWindow, syncAds } from "../../server/ads/sync.js";
 import { zeroSales } from "../../server/ads/zero-sales.js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
 import { getDb, migrate } from "../../server/db.js";
@@ -563,6 +564,106 @@ describe("Ad Groups with High ACOS", () => {
       expect(emptyRange.rows).toEqual([]);
 
       expect((await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=performance&from=${from}&to=${to}&adgroupId=360688712476539&sponsoredType=9`))).status).toBe(400);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("includes campaign portfolio, strategy and last activity, and manages custom keyword report filters", async () => {
+    vi.stubEnv("SESSION_SECRET", "secret");
+    vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
+    const profile = "keyword-performance-filters";
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", profile);
+    try {
+      const db = await migrate(getDb());
+      await storeWindow(db, { profileId: profile, product: "SP_TARGETING", start: "2026-11-20", end: to, syncedAt: "now", rows: [
+        target("a", 30, { date: "2026-11-20", campaignId: "c1", text: "low spend", clicks: 15 }),
+        target("b", 45, { date: to, campaignId: "c1", text: "high spend", clicks: 25 }),
+      ] });
+      await db.execute({
+        sql: "INSERT INTO ads_campaigns VALUES (?, 'SP', 'c1', 'Campaign 1', 'enabled', 'manual', 20, 'now', ?)",
+        args: [profile, JSON.stringify({ portfolio: "Shai - Campaigns", biddingStrategy: "LEGACY_FOR_SALES" })],
+      });
+
+      const listRes = await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=performance&from=2026-11-20&to=${to}`));
+      expect(listRes.status).toBe(200);
+      const list = await listRes.json();
+      expect(list.rows).toMatchObject([
+        { keywordId: "b", portfolio: "Shai - Campaigns", biddingStrategy: "LEGACY_FOR_SALES", lastDate: to },
+        { keywordId: "a", portfolio: "Shai - Campaigns", biddingStrategy: "LEGACY_FOR_SALES", lastDate: "2026-11-20" },
+      ]);
+
+      const customId = "custom-11111111-1111-1111-1111-111111111111";
+      const filterUrl = `https://app.test/api/ads/search-terms?view=filters&kind=keywords&filterId=${customId}`;
+      const put = await putFilterRoute(new Request(filterUrl, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", cookie: `${SESSION_COOKIE}=${createSessionToken("secret")}` },
+        body: JSON.stringify({ ...KEYWORD_ZERO_DEFAULTS, name: "Spend >= 40", filters: { spend: { min: 40 } } }),
+      }));
+      expect(put.status).toBe(200);
+
+      const filtered = await (await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=performance&from=2026-11-20&to=${to}&filterId=${customId}`))).json();
+      expect(filtered.filterId).toBe(customId);
+      expect(filtered.rows.map(r => r.keywordId)).toEqual(["b"]);
+
+      const filters = await (await searchTermsRoute(signedIn("https://app.test/api/ads/search-terms?view=filters&kind=keywords"))).json();
+      expect(filters.filters[customId].name).toBe("Spend >= 40");
+
+      const delBuiltin = await deleteFilterRoute(new Request("https://app.test/api/ads/search-terms?view=filters&kind=keywords&filterId=zero-sales-keywords", {
+        method: "DELETE", headers: { cookie: `${SESSION_COOKIE}=${createSessionToken("secret")}` },
+      }));
+      expect(delBuiltin.status).toBe(200);
+      const cleared = await (await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=performance&from=2026-11-20&to=${to}&filterId=zero-sales-keywords`))).json();
+      expect(cleared.filterId).toBe("");
+      // Overview card still works after deleting the filter from the report.
+      const card = await (await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?filterId=zero-sales-keywords&from=2026-11-20&to=${to}`))).json();
+      expect(card.filterId).toBe("zero-sales-keywords");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("returns search terms triggered by one keyword from view=search-terms", async () => {
+    vi.stubEnv("SESSION_SECRET", "secret");
+    vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
+    const profile = "keyword-search-terms";
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", profile);
+    try {
+      const db = await migrate(getDb());
+      const raw = (overrides = {}) => ({
+        date: to, campaignId: "c1", campaignName: "C1", adGroupId: "g1", adGroupName: "G1",
+        keywordId: "k1", keyword: "close-match", matchType: "TARGETING_EXPRESSION_PREDEFINED",
+        searchTerm: "exercise equipment", impressions: 100, clicks: 9, cost: 10.31,
+        purchases7d: 1, unitsSoldClicks7d: 1, sales7d: 25.99, ...overrides,
+      });
+      const raws = [
+        raw({ date: "2026-11-21", searchTerm: "smart home gym", clicks: 1, cost: 1.1, sales7d: 24.99 }),
+        raw({ date: "2026-11-25", searchTerm: "battle rope", clicks: 1, cost: 1.21, purchases7d: 0, unitsSoldClicks7d: 0, sales7d: 0 }),
+        raw({ date: to, searchTerm: "exercise equipment" }),
+        raw({ date: to, keywordId: "k2", searchTerm: "other keyword term" }),
+      ];
+      await storeWindow(db, {
+        profileId: profile, product: "SP_SEARCH", start: "2026-11-21", end: to, syncedAt: "now",
+        rows: normalizeRows("SP_SEARCH", raws), detailRows: normalizeSearchDetails("SP_SEARCH", raws),
+      });
+
+      const direct = await keywordSearchTerms(db, { profileId: profile, adProduct: "SP_TARGETING", campaignId: "c1", adGroupId: "g1", keywordId: "k1", from: "2026-11-21", to });
+      expect(direct.detailComplete).toBe(true);
+      expect(direct.rows.map(r => [r.term, r.orders, r.clicks, r.lastSeen])).toEqual([
+        ["exercise equipment", 1, 9, to],
+        ["smart home gym", 1, 1, "2026-11-21"],
+        ["battle rope", 0, 1, "2026-11-25"],
+      ]);
+
+      const routeRes = await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=search-terms&adProduct=SP_TARGETING&campaignId=c1&adGroupId=g1&keywordId=k1&from=2026-11-21&to=${to}`));
+      expect(routeRes.status).toBe(200);
+      expect((await routeRes.json()).rows).toHaveLength(3);
+
+      const sdRes = await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=search-terms&adProduct=SD_TARGETING&campaignId=c1&adGroupId=g1&keywordId=k1&from=2026-11-21&to=${to}`));
+      expect(sdRes.status).toBe(200);
+      expect(await sdRes.json()).toMatchObject({ rows: [], unsupported: true });
+
+      expect((await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=search-terms&adProduct=SP_TARGETING&campaignId=c1&adGroupId=g1&from=2026-11-21&to=${to}`))).status).toBe(400);
     } finally {
       vi.unstubAllEnvs();
     }

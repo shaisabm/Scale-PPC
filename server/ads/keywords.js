@@ -7,6 +7,8 @@ import { TARGETING_PRODUCTS } from "./sync.js";
 import { cents, dayCount, firstAvailable, matchesProductSets, metrics, productList, retentionQuery, within } from "./zero-sales.js";
 
 const SPONSORED = { SP_TARGETING: "Products", SB_TARGETING: "Brands", SD_TARGETING: "Display" };
+const CAMPAIGN_PRODUCT = { SP_TARGETING: "SP", SB_TARGETING: "SB", SD_TARGETING: "SD" };
+const SEARCH_PRODUCT = { SP_TARGETING: "SP_SEARCH", SB_TARGETING: "SB_SEARCH" };
 // ads_keyword_states keeps Sponsored Products and Brands entities under their search report's name.
 const STATE_PRODUCT = { SP_TARGETING: "SP_SEARCH", SB_TARGETING: "SB_SEARCH", SD_TARGETING: "SD" };
 const inList = TARGETING_PRODUCTS.map(() => "?").join(", ");
@@ -100,6 +102,7 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
     { sql: "SELECT campaign_id, ad_group_id, asins FROM ads_search_product_history WHERE profile_id = ? AND ad_product = 'SB_SEARCH' AND valid_from <= ? AND valid_to >= ?", args: [profileId, to, from] },
     sdProductsQuery(profileId),
     { sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] },
+    { sql: "SELECT ad_product, campaign_id, name, state, details FROM ads_campaigns WHERE profile_id = ?", args: [profileId] },
     ...(campaignId ? [{ sql: "SELECT name FROM ads_campaigns WHERE profile_id = ? AND campaign_id = ? AND name <> '' LIMIT 1", args: [profileId, campaignId] }] : []),
     ...(adGroupId ? [{
       sql: `SELECT ad_group_name AS name FROM ads_targets_daily WHERE profile_id = ? AND ad_group_id = ?
@@ -107,9 +110,10 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
       args: [profileId, adGroupId, ...(adProduct ? [adProduct] : [])],
     }] : []),
   ], "read");
-  const [raw, entities, synced, pending, refused, retention, spProducts, sbProducts, sdProducts, productRows] = batch;
-  const campaignRow = campaignId ? batch[10] : null;
-  const adGroupRow = adGroupId ? batch[campaignId ? 11 : 10] : null;
+  const [raw, entities, synced, pending, refused, retention, spProducts, sbProducts, sdProducts, productRows, campaignMeta] = batch;
+  const campaignRow = campaignId ? batch[11] : null;
+  const adGroupRow = adGroupId ? batch[campaignId ? 12 : 11] : null;
+  const campaigns = new Map(campaignMeta.rows.map(c => [`${c.ad_product}|${c.campaign_id}`, c]));
   const advertised = new Map();
   const advertise = (product, r, asins) => {
     const k = JSON.stringify([product, String(r.campaign_id), String(r.ad_group_id)]);
@@ -125,12 +129,19 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
   const current = new Map(entities.rows.map(r => [key(r.ad_product, r.campaign_id, r.ad_group_id, r.keyword_id), r]));
   const targets = raw.rows.map(r => {
     const entity = current.get(key(STATE_PRODUCT[r.ad_product], r.campaign_id, r.ad_group_id, r.target_id));
+    const camp = campaigns.get(`${CAMPAIGN_PRODUCT[r.ad_product]}|${r.campaign_id}`);
+    let details = {};
+    if (camp?.details) {
+      try { details = JSON.parse(camp.details); } catch { details = {}; }
+    }
     const counts = { impressions: Number(r.impressions), clicks: Number(r.clicks), cost: Number(r.cost), orders: Number(r.orders), units: Number(r.units), sales: Number(r.sales),
       shareImpressions: Number(r.share_impressions), shareSum: Number(r.share_sum) };
     const asin = [...(advertised.get(JSON.stringify([r.ad_product, String(r.campaign_id), String(r.ad_group_id)])) || [])].sort().join(",");
     return {
       adProduct: r.ad_product, sponsored: SPONSORED[r.ad_product], campaignId: String(r.campaign_id), adGroupId: String(r.ad_group_id), keywordId: String(r.target_id),
-      campaign: r.campaign_name, adGroup: r.ad_group_name, keyword: r.target, matchType: r.match_type, kind: r.kind, lastDate: r.last_date, state: entity?.state || "unknown", counts, asin,
+      campaign: r.campaign_name || camp?.name || String(r.campaign_id), adGroup: r.ad_group_name || String(r.ad_group_id),
+      keyword: r.target, matchType: r.match_type, kind: r.kind, lastDate: r.last_date, state: entity?.state || "unknown",
+      portfolio: details.portfolio ?? null, biddingStrategy: details.biddingStrategy ?? null, counts, asin,
       ...keywordMetrics(counts),
       // The bid the ads list gives now, else (for a target using its ad group's default bid, or one
       // not listed yet) the bid last reported in the range.
@@ -192,11 +203,56 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
   // out of the JSON.
   const rows = shown.map(r => {
     const list = r.asin ? productList(products, r.asin) : [];
-    return { ...r, counts: undefined, lastDate: undefined, title: list[0]?.title || "", image: list[0]?.image || null, products: list };
+    return { ...r, counts: undefined, title: list[0]?.title || "", image: list[0]?.image || null, products: list };
   });
   const campaign = campaignId ? String(rows[0]?.campaign || all[0]?.campaign || raw.rows[0]?.campaign_name || campaignRow?.rows[0]?.name || "") : undefined;
   const adGroup = adGroupId ? String(rows[0]?.adGroup || all[0]?.adGroup || raw.rows[0]?.ad_group_name || adGroupRow?.rows[0]?.name || "") : undefined;
   return { from, to, page: at, pageSize, total, totals, rows, coverage, settings,
     ...(campaign !== undefined ? { campaign } : {}),
     ...(adGroup !== undefined ? { adGroup } : {}) };
+}
+
+/** Aggregated search terms triggered by one keyword or target over the chosen dates. */
+export async function keywordSearchTerms(db, { profileId, adProduct, campaignId, adGroupId, keywordId, from, to }) {
+  await migrate(db);
+  if (adProduct === "SD_TARGETING") return { from, to, rows: [], detailComplete: true, unsupported: true };
+  const searchProduct = SEARCH_PRODUCT[adProduct];
+  if (!searchProduct) return { from, to, rows: [], detailComplete: true };
+  const [terms, missing] = await db.batch([
+    {
+      sql: `SELECT search_term,
+                   SUM(impressions) AS impressions, SUM(clicks) AS clicks,
+                   SUM(cost) AS cost, SUM(orders) AS orders, SUM(units) AS units, SUM(sales) AS sales,
+                   MAX(date) AS last_date
+            FROM ads_search_term_details_daily t
+            WHERE profile_id = ? AND ad_product = ? AND campaign_id = ? AND ad_group_id = ? AND keyword_id = ?
+              AND date BETWEEN ? AND ?
+              AND EXISTS (
+                SELECT 1 FROM ads_search_detail_days d JOIN ads_synced_days s
+                ON s.profile_id = d.profile_id AND s.ad_product = d.ad_product AND s.date = d.date AND s.synced_at = d.synced_at
+                WHERE d.profile_id = t.profile_id AND d.ad_product = t.ad_product AND d.date = t.date
+              )
+            GROUP BY search_term`,
+      args: [profileId, searchProduct, campaignId, adGroupId, keywordId, from, to],
+    },
+    {
+      sql: `SELECT 1 FROM ads_synced_days s
+            WHERE s.profile_id = ? AND s.ad_product = ? AND s.date BETWEEN ? AND ?
+              AND NOT EXISTS (
+                SELECT 1 FROM ads_search_detail_days d
+                WHERE d.profile_id = s.profile_id AND d.ad_product = s.ad_product AND d.date = s.date AND d.synced_at = s.synced_at
+              )
+            LIMIT 1`,
+      args: [profileId, searchProduct, from, to],
+    },
+  ], "read");
+  const rows = terms.rows.map(r => ({
+    term: r.search_term,
+    lastSeen: r.last_date,
+    ...metrics({
+      impressions: Number(r.impressions), clicks: Number(r.clicks), cost: Number(r.cost),
+      orders: Number(r.orders), units: Number(r.units), sales: Number(r.sales), adProduct: searchProduct,
+    }),
+  })).sort((a, b) => b.orders - a.orders || b.clicks - a.clicks || b.spend - a.spend || a.term.localeCompare(b.term));
+  return { from, to, rows, detailComplete: missing.rows.length === 0 };
 }

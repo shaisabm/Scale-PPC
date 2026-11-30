@@ -444,8 +444,9 @@
   const gridTableMarkup = g => `${gridColGroup(g)}${gridHead(g)}<tbody>${gridBody(g)}</tbody>`;
   SP.grid = cfg => {
     const id = cfg.id || `g${++gid}`;
-    grids[id] = { ...cfg, id, q: "", sortKey: cfg.sortKey || null, dir: cfg.dir || -1, hidden: new Set(), colWidths: cfg.colWidths || new Map(), page: 0, checked: new Set(), open: new Set() };
+    grids[id] = { ...cfg, id, q: "", sortKey: cfg.sortKey || null, dir: cfg.dir || -1, hidden: new Set(), colWidths: cfg.colWidths || new Map(), page: cfg.page || 0, checked: new Set(), open: new Set() };
     const g = grids[id];
+    g.page = Math.max(0, Math.min(g.page, Math.ceil(gridRows(g).length / (g.pageSize || 1e9)) - 1));
     const search = cfg.instantSearch === false ? "" : `<label class="instant">${SP.svg(I.search)}<input placeholder="Instant search" data-gsearch="${id}" aria-label="Instant search"></label>`;
     const tools = cfg.search === false ? "" : `<div class="grid-tools">${cfg.toolsBefore || ""}${search}${cfg.columns ? `<div class="anchor"><button class="plain-btn" data-gcols="${id}">${SP.svg(I.columns)}Columns</button></div>` : ""}${cfg.tools || ""}</div>`;
     const width = gridTableWidth(g);

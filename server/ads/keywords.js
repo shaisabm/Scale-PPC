@@ -153,7 +153,7 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
     ...(campaignId ? [{ sql: "SELECT name FROM ads_campaigns WHERE profile_id = ? AND campaign_id = ? AND name <> '' LIMIT 1", args: [profileId, campaignId] }] : []),
     ...(adGroupId ? [{
       sql: `SELECT ad_group_name AS name FROM ads_targets_daily WHERE profile_id = ? AND ad_group_id = ?
-            ${adProduct ? "AND ad_product = ?" : ""} AND ad_group_name <> '' ORDER BY date DESC LIMIT 1`,
+            ${adProduct ? "AND ad_product = ?" : ""} AND TRIM(ad_group_name) <> '' ORDER BY date DESC LIMIT 1`,
       args: [profileId, adGroupId, ...(adProduct ? [adProduct] : [])],
     }] : []),
   ], "read");
@@ -181,9 +181,12 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
       shareImpressions: Number(r.share_impressions), shareSum: Number(r.share_sum) };
     const agMeta = metadata.get(adGroupKey(r.ad_product, r.campaign_id, r.ad_group_id));
     const asin = advertised.get(JSON.stringify([r.ad_product, String(r.campaign_id), String(r.ad_group_id)])) || "";
+    const reportedCampaign = String(r.campaign_name || "").trim();
+    const reportedAdGroup = String(r.ad_group_name || "").trim();
     return {
       adProduct: r.ad_product, sponsored: SPONSORED[r.ad_product], campaignId: String(r.campaign_id), adGroupId: String(r.ad_group_id), keywordId: String(r.target_id),
-      campaign: r.campaign_name || camp?.name || String(r.campaign_id), adGroup: r.ad_group_name || String(r.ad_group_id),
+      campaign: reportedCampaign ? r.campaign_name : camp?.name || campaignRow?.rows[0]?.name || String(r.campaign_id),
+      adGroup: reportedAdGroup ? r.ad_group_name : adGroupRow?.rows[0]?.name || String(r.ad_group_id),
       keyword: r.target, matchType: r.match_type, kind: r.kind, lastDate: r.last_date, state: entity?.state || "unknown",
       campaignState: camp?.state || "unknown", adGroupState: agMeta?.state || "unknown",
       portfolio: details.portfolio ?? null, biddingStrategy: details.biddingStrategy ?? null, counts, asin,
@@ -234,7 +237,10 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
   // out of the JSON.
   const rows = shown.map(r => {
     const list = r.asin ? productList(products, r.asin) : [];
-    return { ...r, counts: undefined, title: list[0]?.title || "", image: list[0]?.image || null, products: list };
+    return {
+      ...r, counts: undefined, title: list[0]?.title || "", image: list[0]?.image || null, products: list,
+      ...(groupByAdGroup ? {} : { shareImpressions: r.counts.shareImpressions, shareSum: r.counts.shareSum }),
+    };
   });
   const campaign = campaignId ? String(rows[0]?.campaign || all[0]?.campaign || raw.rows[0]?.campaign_name || campaignRow?.rows[0]?.name || "") : undefined;
   const adGroup = adGroupId ? String(rows[0]?.adGroup || all[0]?.adGroup || raw.rows[0]?.ad_group_name || adGroupRow?.rows[0]?.name || "") : undefined;
@@ -244,12 +250,12 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
 }
 
 /** Aggregated search terms triggered by one keyword or target over the chosen dates. */
-export async function keywordSearchTerms(db, { profileId, adProduct, campaignId, adGroupId, keywordId, from, to }) {
+export async function keywordSearchTerms(db, { profileId, adProduct, campaignId, adGroupId, keywordId, from, to, today }) {
   await migrate(db);
   if (adProduct === "SD_TARGETING") return { from, to, rows: [], detailComplete: true, unsupported: true };
   const searchProduct = SEARCH_PRODUCT[adProduct];
   if (!searchProduct) return { from, to, rows: [], detailComplete: true };
-  const [terms, missing] = await db.batch([
+  const [terms, missing, synced, pending, refused, retention] = await db.batch([
     {
       sql: `SELECT search_term,
                    SUM(impressions) AS impressions, SUM(clicks) AS clicks,
@@ -276,7 +282,32 @@ export async function keywordSearchTerms(db, { profileId, adProduct, campaignId,
             LIMIT 1`,
       args: [profileId, searchProduct, from, to],
     },
+    {
+      sql: "SELECT date FROM ads_synced_days WHERE profile_id = ? AND ad_product = ? AND date BETWEEN ? AND ?",
+      args: [profileId, searchProduct, from, to],
+    },
+    {
+      sql: "SELECT 1 FROM ads_report_requests WHERE profile_id = ? AND ad_product = ? AND status IN ('PENDING', 'PROCESSING') LIMIT 1",
+      args: [profileId, searchProduct],
+    },
+    {
+      sql: "SELECT 1 FROM ads_unsupported WHERE profile_id = ? AND ad_product = ? LIMIT 1",
+      args: [profileId, searchProduct],
+    },
+    retentionQuery(profileId),
   ], "read");
+  const retained = new Map(retention.rows.map(r => [String(r.ad_product), String(r.start_date)]));
+  const coverage = {};
+  let detailComplete = missing.rows.length === 0;
+  if (!refused.rows.length) {
+    const availableFrom = today ? firstAvailable(today, searchProduct, retained) : from;
+    const reportedThrough = today ? addDays(today, -1) : to;
+    const start = from > availableFrom ? from : availableFrom, end = to < reportedThrough ? to : reportedThrough;
+    const expectedDays = dayCount(start, end);
+    const days = synced.rows.filter(r => r.date >= start && r.date <= end).length;
+    coverage[searchProduct] = { days, expectedDays, pending: pending.rows.length > 0, availableFrom, reportedThrough };
+    if (days < expectedDays) detailComplete = false;
+  }
   const rows = terms.rows.map(r => ({
     term: r.search_term,
     lastSeen: r.last_date,
@@ -285,5 +316,5 @@ export async function keywordSearchTerms(db, { profileId, adProduct, campaignId,
       orders: Number(r.orders), units: Number(r.units), sales: Number(r.sales), adProduct: searchProduct,
     }),
   })).sort((a, b) => b.orders - a.orders || b.clicks - a.clicks || b.spend - a.spend || a.term.localeCompare(b.term));
-  return { from, to, rows, detailComplete: missing.rows.length === 0 };
+  return { from, to, rows, detailComplete, coverage };
 }

@@ -45,7 +45,7 @@ export async function GET(request) {
       return json({ error: "Choose a keyword and a date range." }, 400);
     }
     if (!process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Amazon Ads is not configured." }, 500);
-    return json(await keywordSearchTerms(getDb(), { profileId: process.env.AMAZON_ADS_PROFILE_ID, adProduct, campaignId, adGroupId, keywordId, from: query.from, to: query.to }));
+    return json(await keywordSearchTerms(getDb(), { profileId: process.env.AMAZON_ADS_PROFILE_ID, adProduct, campaignId, adGroupId, keywordId, from: query.from, to: query.to, today: query.today }));
   }
   const matchTypes = view === "match-types";
   const groupByAdGroup = view === "ad-group-insight" || view === "ad-group-performance";

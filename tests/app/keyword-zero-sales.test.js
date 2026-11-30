@@ -473,4 +473,199 @@ describe("Performance report's Keywords tab", () => {
     expect(rows()).toHaveLength(1);
     expect(new URLSearchParams(location.search).get("filterId")).toBe("zero-orders");
   });
+
+  it("clamps sample search-term dates, keeps ACOS keywords when filter is cleared, and computes sample unfiltered topShare", async () => {
+    stubNavigation();
+    openApp("/Ads/Performance/Keywords?filterId=zero-sales-keywords&from=2026-11-26&to=2026-11-26", { env: "preview", realData: false });
+    await vi.waitFor(() => expect(document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")).toHaveLength(5));
+
+    // Unfiltering combines KEYWORDS and ACOS_KEYWORDS and calculates TOS impression share in footer totals.
+    document.querySelector("[data-filter-clear]").click();
+    await vi.waitFor(() => expect(document.querySelector("[data-gfoot=perf] .zero-pager").textContent).toContain("1–7 of 15"));
+    const headerIndex = label => [...document.querySelectorAll("[data-grid=perf] thead th")].findIndex(th => th.firstChild.textContent.trim() === label);
+    const tosCell = document.querySelector(`[data-grid=perf] tr.sumrow td:nth-child(${headerIndex("TOS impression share") + 1})`);
+    expect(tosCell.textContent).toMatch(/^\d+\.\d{2}%$/);
+    const searchInput = document.querySelector("[data-gsearch=perf]");
+    searchInput.value = "loose-match";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(document.querySelector("[data-grid=perf] tbody").textContent).toContain("loose-match");
+    searchInput.value = "";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+
+    // Expanding Details on a 1-day range keeps every activity date on that day.
+    document.querySelector("[data-grid=perf] [data-gdet]").click();
+    const detailDates = [...document.querySelectorAll("[data-grid=perf] tr.detrow tbody tr[data-k] td:last-child")].map(td => td.textContent);
+    expect(detailDates.every(date => date === "26-Nov-26")).toBe(true);
+  });
+
+  it("weights filtered TOS impression share by eligible shareImpressions and keeps loaded range + fresh search terms on update", async () => {
+    stubNavigation();
+    let keywordCalls = 0, searchCalls = 0, releaseLoad;
+    const rows = [
+      { adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c1", campaign: "C1", campaignState: "enabled", adGroupId: "g1", adGroup: "G1", adGroupState: "enabled",
+        keywordId: "k1", keyword: "rope alpha", kind: "keyword", matchType: "exact", state: "enabled", currentBid: 1,
+        impressions: 400, clicks: 20, orders: 1, units: 1, spend: 20, sales: 40, cpc: 1, ctr: 5, conversion: 5, acos: 50, roas: 2,
+        topShare: 20, shareImpressions: 100, shareSum: 2000, pl: null, lastDate: "2026-11-20", asin: "B0PRODUCTA", title: "Pink", image: null, products: [] },
+      { adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c1", campaign: "C1", campaignState: "enabled", adGroupId: "g1", adGroup: "G1", adGroupState: "enabled",
+        keywordId: "k2", keyword: "rope beta", kind: "keyword", matchType: "exact", state: "enabled", currentBid: 1,
+        impressions: 100, clicks: 10, orders: 0, units: 0, spend: 10, sales: 0, cpc: 1, ctr: 10, conversion: 0, acos: null, roas: 0,
+        topShare: 50, shareImpressions: 100, shareSum: 5000, pl: -10, lastDate: "2026-11-20", asin: "B0PRODUCTA", title: "Pink", image: null, products: [] },
+      { adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c1", campaign: "C1", campaignState: "enabled", adGroupId: "g1", adGroup: "G1", adGroupState: "enabled",
+        keywordId: "k3", keyword: "other gamma", kind: "keyword", matchType: "broad", state: "enabled", currentBid: 1,
+        impressions: 200, clicks: 5, orders: 0, units: 0, spend: 5, sales: 0, cpc: 1, ctr: 2.5, conversion: 0, acos: null, roas: 0,
+        topShare: null, shareImpressions: 0, shareSum: 0, pl: -5, lastDate: "2026-11-20", asin: "B0PRODUCTA", title: "Pink", image: null, products: [] },
+    ];
+    const fetch = stubFetch({});
+    const baseFetch = fetch.getMockImplementation();
+    fetch.mockImplementation((url, init) => {
+      const parsed = new URL(url, location.origin);
+      if (parsed.pathname === "/api/ads/trend") return Promise.resolve(Response.json({ from: "2026-11-01", to: "2026-11-20", synced: {}, days: [] }));
+      if (parsed.pathname !== "/api/ads/keywords") return baseFetch(url, init);
+      if (parsed.searchParams.get("view") === "search-terms") {
+        searchCalls++;
+        if (searchCalls === 1) return Promise.resolve(Response.json({ from: "2026-11-01", to: "2026-11-20", rows: [{ term: "stale term", clicks: 1, orders: 0, units: 0, sales: 0, conversion: 0, spend: 1, cpc: 1, acos: null, roas: 0, lastSeen: "2026-11-20" }], detailComplete: true, coverage: { SP_SEARCH: { days: 20, expectedDays: 20 } } }));
+        return Promise.resolve(Response.json({ from: "2026-11-01", to: "2026-11-20", rows: [], detailComplete: false, coverage: { SP_SEARCH: { days: 0, expectedDays: 20 } } }));
+      }
+      keywordCalls++;
+      if (keywordCalls === 1) {
+        return new Promise(resolve => {
+          releaseLoad = () => resolve(Response.json({
+            from: "2026-11-01", to: "2026-11-20", filterId: "", settings: { sort: "clicks", dir: "desc" },
+            rows, totals: { impressions: 700, clicks: 35, orders: 1, units: 1, spend: 35, sales: 40, cpc: 1, ctr: 5, conversion: 2.86, acos: 87.5, roas: 1.14, topShare: 35, pl: -15 },
+          }));
+        });
+      }
+      return Promise.resolve(Response.json({
+        from: "2026-11-01", to: "2026-11-20", filterId: "", settings: { sort: "clicks", dir: "desc" },
+        rows, totals: { impressions: 700, clicks: 35, orders: 1, units: 1, spend: 35, sales: 40, cpc: 1, ctr: 5, conversion: 2.86, acos: 87.5, roas: 1.14, topShare: 35, pl: -15 },
+      }));
+    });
+
+    openApp("/Ads/Performance/Keywords?from=2026-11-01&to=2026-11-20", { env: "production", realData: true });
+    await vi.waitFor(() => expect(releaseLoad).toBeTypeOf("function"));
+    // Mutate picker range while initial report is still loading.
+    document.querySelector(".page-ads").dispatchEvent(new CustomEvent("rangechange", { detail: { from: "2026-10-01", to: "2026-10-15" } }));
+    releaseLoad();
+    await vi.waitFor(() => expect(document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")).toHaveLength(3));
+
+    // Filtered footer weights by eligible shareImpressions (7000 / 200 = 35.00%), not total impressions (26.00%).
+    const search = document.querySelector("[data-gsearch=perf]");
+    search.value = "rope";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    const headerIndex = label => [...document.querySelectorAll("[data-grid=perf] thead th")].findIndex(th => th.firstChild.textContent.trim() === label);
+    expect(document.querySelector(`[data-grid=perf] tr.sumrow td:nth-child(${headerIndex("TOS impression share") + 1})`).textContent).toBe("35.00%");
+
+    // Trend action and Details expansion use the loaded report range ("2026-11-01".."2026-11-20"), not the uncommitted picker change.
+    document.querySelector("[data-keyword-trend]").click();
+    await vi.waitFor(() => expect(fetch.mock.calls.some(([u]) => String(u).includes("/api/ads/trend") && String(u).includes("to=2026-11-20"))).toBe(true));
+    document.querySelector(".modal [data-close]").click();
+
+    document.querySelector("[data-grid=perf] [data-gdet]").click();
+    await vi.waitFor(() => expect(document.querySelector("[data-grid=perf] tr.detrow tbody").textContent).toContain("stale term"));
+    expect(new URL(fetch.mock.calls.find(([u]) => String(u).includes("view=search-terms"))[0], location.origin).searchParams.get("to")).toBe("2026-11-20");
+
+    // Re-applying clears keywordSearchCache so re-expanding fetches updated search terms and renders unsynced coverage message.
+    document.querySelector(".page-ads").dispatchEvent(new CustomEvent("rangechange", { detail: { from: "2026-11-01", to: "2026-11-20" } }));
+    document.querySelector("[data-apply]").click();
+    await vi.waitFor(() => expect(keywordCalls).toBe(2));
+    await vi.waitFor(() => expect(document.querySelector("[data-grid=perf] [data-gdet]")).not.toBeNull());
+    document.querySelector("[data-grid=perf] [data-gdet]").click();
+    await vi.waitFor(() => expect(document.querySelector("[data-grid=perf] tr.detrow")?.textContent).toContain("Search term reports for some dates are not synced yet."));
+    expect(searchCalls).toBe(2);
+    expect(document.querySelector("[data-grid=perf] tr.detrow tbody").textContent).toContain("Search term reports are not synced for the selected dates.");
+  });
+
+  it("retains nested search-term filter, sort, page and column widths across parent refreshes and resets on collapse or data change", async () => {
+    stubNavigation();
+    const rows = [
+      { adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c1", campaign: "C1", campaignState: "enabled", adGroupId: "g1", adGroup: "G1", adGroupState: "enabled",
+        keywordId: "k1", keyword: "rope one", kind: "keyword", matchType: "exact", state: "enabled", currentBid: 1,
+        impressions: 500, clicks: 30, orders: 2, units: 2, spend: 30, sales: 50, cpc: 1, ctr: 6, conversion: 6.67, acos: 60, roas: 1.67,
+        topShare: 15, shareImpressions: 500, shareSum: 7500, pl: null, lastDate: "2026-11-28", asin: "B0PRODUCTA", title: "Pink", image: null, products: [] },
+      { adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c1", campaign: "C1", campaignState: "enabled", adGroupId: "g1", adGroup: "G1", adGroupState: "enabled",
+        keywordId: "k2", keyword: "rope two", kind: "keyword", matchType: "exact", state: "enabled", currentBid: 0.9,
+        impressions: 200, clicks: 10, orders: 0, units: 0, spend: 10, sales: 0, cpc: 1, ctr: 5, conversion: 0, acos: null, roas: 0,
+        topShare: null, shareImpressions: 0, shareSum: 0, pl: -10, lastDate: "2026-11-28", asin: "B0PRODUCTA", title: "Pink", image: null, products: [] },
+    ];
+    let terms = Array.from({ length: 14 }, (_, i) => ({
+      term: `term ${String(i + 1).padStart(2, "0")}`,
+      clicks: i + 1,
+      orders: i < 2 ? 1 : 0,
+      units: i < 2 ? 1 : 0,
+      sales: i < 2 ? 25 : 0,
+      conversion: i < 2 ? 10 : 0,
+      spend: i + 1,
+      cpc: 1,
+      acos: i < 2 ? 10 : null,
+      roas: i < 2 ? 10 : 0,
+      lastSeen: "2026-11-28",
+    }));
+    const fetch = stubFetch({});
+    const baseFetch = fetch.getMockImplementation();
+    fetch.mockImplementation((url, init) => {
+      const parsed = new URL(url, location.origin);
+      if (parsed.pathname !== "/api/ads/keywords") return baseFetch(url, init);
+      if (parsed.searchParams.get("view") === "search-terms") {
+        return Promise.resolve(Response.json({ from: "2026-11-01", to: "2026-11-28", rows: terms, detailComplete: true, coverage: { SP_SEARCH: { days: 28, expectedDays: 28 } } }));
+      }
+      return Promise.resolve(Response.json({
+        from: "2026-11-01", to: "2026-11-28", filterId: "", settings: { sort: "clicks", dir: "desc" },
+        rows, totals: { impressions: 700, clicks: 40, orders: 2, units: 2, spend: 40, sales: 50 },
+      }));
+    });
+
+    const SP = openApp("/Ads/Performance/Keywords?from=2026-11-01&to=2026-11-28", { env: "production", realData: true });
+    await vi.waitFor(() => expect(document.querySelector("[data-grid=perf] [data-gdet]")).not.toBeNull());
+    document.querySelector("[data-grid=perf] [data-gdet]").click();
+    await vi.waitFor(() => expect(document.querySelector("[data-grid=perf] tr.detrow tbody").textContent).toContain("term 01"));
+
+    const detRow = () => document.querySelector("[data-grid=perf] tr.detrow");
+    const subTable = () => detRow().querySelector("table.grid");
+    const subRows = () => [...subTable().querySelectorAll("tbody tr[data-k]")];
+
+    // Apply numeric filter clicks >= 3 (12 rows), sort ascending by clicks, go to page 2, and resize term column.
+    detRow().querySelector('[data-gfilter="clicks"]').click();
+    const pop = document.querySelector(".grid-num-filter-pop");
+    pop.querySelector('[data-gfilter-val="0"]').value = "3";
+    pop.querySelector('[data-gfilter-val="0"]').dispatchEvent(new Event("input", { bubbles: true }));
+    pop.querySelector("[data-gfilter-apply]").click();
+    detRow().querySelector('[data-gsort="clicks"]').click();
+    detRow().querySelector('[data-gsort="clicks"]').click();
+    detRow().querySelector('[data-gpage="next"]').click();
+    const handle = detRow().querySelector('[data-gresize="term"]');
+    handle.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, clientX: 100 }));
+    document.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 160 }));
+    handle.closest("th").dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: 160 }));
+    expect(detRow().querySelector(".zero-pager").textContent).toContain("11–12 of 12");
+    expect(subRows().map(tr => tr.children[0].textContent)).toEqual(["term 13", "term 14"]);
+    expect(subTable().classList.contains("is-resized")).toBe(true);
+    expect(subTable().querySelector('col[data-gcol-w="term"]').style.width).toBe("240px");
+
+    // Parent refresh (e.g. toggling a parent column or sorting parent) keeps all nested grid state intact.
+    document.querySelector('[data-grid=perf] [data-gsort="impressions"]').click();
+    expect(detRow().querySelector('[data-gfilter="clicks"]').classList.contains("active")).toBe(true);
+    expect(detRow().querySelector('[data-gsort="clicks"]').classList.contains("sorted")).toBe(true);
+    expect(detRow().querySelector('[data-gsort="clicks"] .arr').textContent).toBe("↑");
+    expect(detRow().querySelector(".zero-pager").textContent).toContain("11–12 of 12");
+    expect(subRows().map(tr => tr.children[0].textContent)).toEqual(["term 13", "term 14"]);
+    expect(subTable().classList.contains("is-resized")).toBe(true);
+    expect(subTable().querySelector('col[data-gcol-w="term"]').style.width).toBe("240px");
+
+    // Collapsing and re-expanding resets nested state even when cached search-term data is reused.
+    document.querySelector('[data-grid=perf] [data-gdet="0"]').click();
+    expect(document.querySelector("[data-grid=perf] tr.detrow")).toBeNull();
+    document.querySelector('[data-grid=perf] [data-gdet="0"]').click();
+    expect(detRow().querySelector('[data-gfilter="clicks"]').classList.contains("active")).toBe(false);
+    expect(detRow().querySelector('[data-gsort="orders"]').classList.contains("sorted")).toBe(true);
+    expect(detRow().querySelector(".zero-pager").textContent).toContain("1–10 of 14");
+    expect(subTable().classList.contains("is-resized")).toBe(false);
+
+    // Changing the row's search-term data resets nested state across refresh.
+    detRow().querySelector('[data-gpage="next"]').click();
+    expect(detRow().querySelector(".zero-pager").textContent).toContain("11–14 of 14");
+    terms = terms.slice(0, 12);
+    SP._grids.perf.rows.find(r => r._k === "0")._searchTerms = { from: "2026-11-01", to: "2026-11-28", rows: terms, detailComplete: true, coverage: { SP_SEARCH: { days: 28, expectedDays: 28 } } };
+    SP.refreshGrid("perf");
+    expect(detRow().querySelector(".zero-pager").textContent).toContain("1–10 of 12");
+  });
 });

@@ -660,6 +660,12 @@ describe("Ad Groups with High ACOS", () => {
       expect(routeRes.status).toBe(200);
       expect((await routeRes.json()).rows).toHaveLength(3);
 
+      const emptyCovered = await keywordSearchTerms(db, { profileId: profile, adProduct: "SP_TARGETING", campaignId: "c1", adGroupId: "g1", keywordId: "missing", from: "2026-11-21", to });
+      expect(emptyCovered).toMatchObject({ rows: [], detailComplete: true, coverage: { SP_SEARCH: { days: 6, expectedDays: 6 } } });
+
+      const unsynced = await keywordSearchTerms(db, { profileId: profile, adProduct: "SP_TARGETING", campaignId: "c1", adGroupId: "g1", keywordId: "k1", from: "2026-11-01", to: "2026-11-05" });
+      expect(unsynced).toMatchObject({ rows: [], detailComplete: false, coverage: { SP_SEARCH: { days: 0, expectedDays: 5 } } });
+
       const sdRes = await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=search-terms&adProduct=SD_TARGETING&campaignId=c1&adGroupId=g1&keywordId=k1&from=2026-11-21&to=${to}`));
       expect(sdRes.status).toBe(200);
       expect(await sdRes.json()).toMatchObject({ rows: [], unsupported: true });
@@ -668,5 +674,27 @@ describe("Ad Groups with High ACOS", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("falls back to non-blank ad group lookup on blank reported name and returns eligible share sums", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await store(db, "SP_TARGETING", [
+      target("share", 20, { date: "2026-11-21", adGroupId: "g-name", adGroupName: "Named Group", topShare: 20, impressions: 100 }),
+      target("share", 30, { date: to, adGroupId: "g-name", adGroupName: "   ", topShare: null, impressions: 300 }),
+    ], "2026-11-21", to);
+    const res = await keywordInsight(db, {
+      profileId,
+      from: "2026-11-21",
+      to,
+      adGroupId: "g-name",
+      settings: { ...KEYWORD_ZERO_DEFAULTS, filters: {} },
+    });
+    expect(res.rows[0]).toMatchObject({
+      adGroup: "Named Group",
+      impressions: 400,
+      topShare: 20,
+      shareImpressions: 100,
+      shareSum: 2000,
+    });
   });
 });

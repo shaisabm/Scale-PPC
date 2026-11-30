@@ -997,7 +997,7 @@
     const dim = PERF_DIMS[i];
     let cols = perfCols, rows = perfRows;
     if (i !== 0) {
-      const names = { "Ad types": ["Sponsored Products", "Sponsored Brands", "Sponsored Display"], Portfolios: ["Main portfolio", "No portfolio"], Campaigns: ["SP-AUTO-RANK", "SP-EXACT-RANK", "SB-VIDEO-BRAND", "SD-BROAD-VIDEO"], "Ad groups": ["Auto", "Exact", "Broad", "Video"], "Product ads": P.slice(0, 2).map(p => p.sku), Keywords: ["training rope", "jump rope for women", "home gym equipment", "cordless battle rope"], "Match types": ["Exact", "Phrase", "Broad", "Auto"], Placements: ["Top of search", "Detail pages", "Rest of search"] }[dim];
+      const names = { "Ad types": ["Sponsored Products", "Sponsored Brands", "Sponsored Display"], Portfolios: ["Main portfolio", "No portfolio"], Campaigns: ["SP-AUTO-RANK", "SP-EXACT-RANK", "SB-VIDEO-BRAND", "SD-BROAD-VIDEO"], "Ad groups": ["Auto", "Exact", "Broad", "Video"], "Product ads": P.slice(0, 2).map(p => p.sku), Keywords: ["training rope", "jump rope for women", "home gym equipment", "cordless battle rope"], Placements: ["Top of search", "Detail pages", "Rest of search"] }[dim];
       const rng = SP.rng(i + 3);
       cols = [{ key: "name", label: dim.replace(/s$/, ""), filter: true }, ...perfCols.slice(2)];
       rows = names.map((name, index) => {
@@ -1012,6 +1012,72 @@
 
   const campaignTab = PERF_DIMS.indexOf("Campaigns");
   const adGroupTab = PERF_DIMS.indexOf("Ad groups"), keywordTab = PERF_DIMS.indexOf("Keywords");
+  const matchTypeTab = PERF_DIMS.indexOf("Match types");
+  const ALL_MATCH_TYPES = {
+    name: "All match types", description: "", showTracked: true,
+    sort: "spend", dir: "desc", filters: {}, track: [], order: [], pageSize: 7,
+  };
+  const matchTypeFilters = {
+    "spend-10-match-types": { ...ALL_MATCH_TYPES, name: "Spend ≥ $10", filters: { spend: { min: 10 } } },
+    "acos-100-match-types": { ...ALL_MATCH_TYPES, name: "ACOS ≥ 100%", filters: { acos: { min: 100 } } },
+    "zero-orders-match-types": { ...ALL_MATCH_TYPES, name: "Zero orders", filters: { orders: { max: 0 } } },
+  };
+  const MATCH_TYPE_SPEC = { metrics: WORD_METRICS, hides: [] };
+  /** @type {[string, number | "duo", number, number, number, number, number][]} */
+  const MATCH_TYPE_SAMPLES = [
+    ["SP Broad", 0, 4800, 29, 1, 25.99, 22.10],
+    ["SP Broad", 1, 3195, 19, 1, 25.99, 15.30],
+    ["Auto Close Match", 0, 16500, 104, 3, 77.97, 98.12],
+    ["Auto Close Match", 1, 11094, 70, 2, 51.98, 69.30],
+    ["SB Video Broad", "duo", 39137, 254, 8, 204.92, 264.07],
+    ["Auto Loose Match", 0, 18938, 129, 2, 51.98, 116.53],
+    ["Auto Loose Match", 1, 12000, 80, 2, 49.98, 72.00],
+    ["SP Exact", 0, 14273, 38, 1, 25.99, 43.47],
+    ["SP Exact", 1, 8000, 20, 0, 0, 22.00],
+    ["SP Phrase", 0, 3139, 24, 0, 0, 16.57],
+    ["SP Product Expanded", 1, 1657, 16, 0, 0, 8.04],
+    ["SP Category", 0, 109, 0, 0, 0, 0],
+    ["Auto Complements", 1, 348, 4, 0, 0, 4.30],
+    ["Auto Substitutes", 0, 2428, 27, 0, 0, 28.09],
+    ["SP Product", 1, 1825, 17, 0, 0, 19.00],
+  ];
+  const sampleMatchTypes = (settings = ALL_MATCH_TYPES, asins = []) => {
+    const grouped = new Map();
+    for (const [matchType, productKey, impressions, clicks, orders, sales, spend] of MATCH_TYPE_SAMPLES) {
+      const asin = productKey === "duo" ? `${P[0].asin},${P[1].asin}` : P[productKey].asin;
+      if (!matchesSampleAsins({ asin }, asins)) continue;
+      const acc = grouped.get(matchType) || { matchType, impressions: 0, clicks: 0, orders: 0, units: 0, sales: 0, spend: 0 };
+      acc.impressions += impressions;
+      acc.clicks += clicks;
+      acc.orders += orders;
+      acc.units += orders;
+      acc.sales += sales;
+      acc.spend += spend;
+      grouped.set(matchType, acc);
+    }
+    const rows = [...grouped.values()].map(acc => ({ matchType: acc.matchType, ...searchSum([acc]) }));
+    const data = sampleInsight(rows, { ...settings, pageSize: Math.max(1, rows.length) }, 0, () => false);
+    return { ...data, totals: searchSum(data.rows) };
+  };
+  const loadMatchTypePerformance = (filterId, asins, range) => {
+    if (!SP.usesRealData()) {
+      const settings = sampleFilter("match-types", filterId, matchTypeFilters, ALL_MATCH_TYPES);
+      return Promise.resolve({ ...sampleMatchTypes(settings, asins),
+        filterId: settings === ALL_MATCH_TYPES ? "" : filterId });
+    }
+    const query = new URLSearchParams({ view: "match-types", filterId, ...range, ...(asins.length ? { asin: asins.join("|") } : {}) });
+    return SP.api.get(`/api/ads/keywords?${query}`);
+  };
+  const matchTypePerformanceCols = [
+    { key: "matchType", label: "Match Type", fmt: textCell },
+  ];
+  const matchTypePerformanceView = data => ({
+    cols: [...matchTypePerformanceCols, ...performanceMetrics()],
+    rows: data.rows || [],
+    sum: rows => rows.length === (data.rows || []).length ? data.totals : searchSum(rows),
+    sortKey: data.settings?.sort || "spend",
+    dir: data.settings?.dir === "asc" ? 1 : -1,
+  });
   const adGroupPerformance = (filterId, asins, range, campaignId = "") => {
     if (!SP.usesRealData()) {
       const settings = sampleFilter("ad-groups", filterId, adGroupFilters, { ...AD_GROUP_DEFAULTS, filters: {} });
@@ -1297,6 +1363,9 @@
       gridCols: () => [...keywordPerformanceCols, ...performanceMetrics(), ...keywordTrailingCols],
       details: row => keywordSearchTermGrid(row, `kw-terms-${row._k}`),
       load: loadKeywordPerformance, view: keywordPerformanceView, loading: "Loading keywords…" },
+    [matchTypeTab]: { kind: "match-types", spec: MATCH_TYPE_SPEC, defaults: matchTypeFilters, path: "/Ads/Performance/MatchTypes",
+      gridCols: () => [...matchTypePerformanceCols, ...performanceMetrics()],
+      load: loadMatchTypePerformance, view: matchTypePerformanceView, loading: "Loading match types…" },
   };
 
   const performanceQuery = tab => {
@@ -1373,8 +1442,8 @@
       const grid = SP._grids.perf, viewButton = $("[data-view]", root);
       const keywordSearchCache = new Map();
       const detailPrefs = Object.fromEntries(Object.keys(detailedPerformance).map(key =>
-        [key, { hidden: new Set(), pageSize: 7, columnFilters: new Map(), open: new Set(), details: detailedPerformance[key].details || null }]));
-      const otherGridPrefs = { hidden: new Set(), pageSize: 50, columnFilters: null, open: new Set(), details: null };
+        [key, { hidden: new Set(), pageSize: 7, columnFilters: new Map(), colWidths: new Map(), open: new Set(), details: detailedPerformance[key].details || null }]));
+      const otherGridPrefs = { hidden: new Set(), pageSize: 50, columnFilters: null, colWidths: new Map(), open: new Set(), details: null };
       const gridPrefs = index => detailPrefs[index] || otherGridPrefs;
       const setGridMode = index => {
         Object.assign(grid, gridPrefs(index), { rowsPager: !!detailPrefs[index] });
@@ -1476,7 +1545,9 @@
           ? location.pathname
           : activeTab === keywordTab && location.pathname.toLowerCase() === "/ads/performance/keywords/index"
             ? location.pathname
-            : detailedPerformance[activeTab]?.path || (activeTab === keywordTab ? "/Ads/Performance/Keywords" : "/Ads/Performance");
+            : activeTab === matchTypeTab && location.pathname.toLowerCase() === "/ads/performance/matchtypes/index"
+              ? location.pathname
+              : detailedPerformance[activeTab]?.path || (activeTab === keywordTab ? "/Ads/Performance/Keywords" : "/Ads/Performance");
         history.replaceState(null, "", url);
       };
       const saveQuery = () => { writeQuery(); update(); };
@@ -1568,6 +1639,8 @@
   SP.pages[CAMPAIGN_PATH] = { ...performancePage(campaignTab), icon: "table", iconColor: "#9b84d6" };
   SP.pages["/Ads/Performance/AdGroups"] = { ...performancePage(adGroupTab), icon: "table", iconColor: "#9b84d6" };
   SP.pages["/Ads/Performance/AdGroups/Index"] = SP.pages["/Ads/Performance/AdGroups"];
+  SP.pages["/Ads/Performance/MatchTypes"] = { ...performancePage(matchTypeTab), icon: "table", iconColor: "#9b84d6" };
+  SP.pages["/Ads/Performance/MatchTypes/Index"] = SP.pages["/Ads/Performance/MatchTypes"];
 
   function wireDetailsReport(root, initial, config) {
     const { kind, path, defaults, spec, load, results, status } = config;

@@ -150,3 +150,39 @@ it("uses numeric comparison filters (And/Or, >=, <=, Has value, Has no value) fo
   expect(shown()).toEqual(["alpha", "beta", "gamma", "delta"]);
   host.remove();
 });
+
+it("lets table columns be resized by dragging their right edge and keeps widths across sort refreshes", async () => {
+  stubFetch({});
+  const SP = openApp("/");
+  const host = document.createElement("div");
+  document.body.append(host);
+  SP.wireCommon(host);
+  host.innerHTML = SP.grid({
+    id: "resizable",
+    rows: [{ _k: "1", name: "Beta", clicks: 10 }, { _k: "2", name: "Alpha", clicks: 20 }],
+    cols: [{ key: "name", label: "Name", w: 160 }, { key: "clicks", label: "Clicks", align: "r" }],
+    sortKey: "clicks",
+    dir: -1,
+    noFoot: true,
+  });
+
+  const table = () => host.querySelector('[data-grid="resizable"]');
+  const nameHandle = () => host.querySelector('[data-gresize="name"]');
+  const nameTh = nameHandle().closest("th");
+  nameHandle().dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, clientX: 200 }));
+  expect(table().classList.contains("is-resized")).toBe(true);
+  expect(table().style.width).toBe("280px");
+  document.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 260 }));
+  expect(table().querySelector('col[data-gcol-w="name"]').style.width).toBe("220px");
+  expect(table().style.width).toBe("340px");
+  nameTh.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: 260 }));
+  // Trailing click on the resized header does not trigger a sort, while clicking Name afterwards sorts normally.
+  nameTh.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  expect(SP._grids.resizable.sortKey).toBe("clicks");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  host.querySelector('[data-gsort="name"]').click();
+  expect(SP._grids.resizable.sortKey).toBe("name");
+  expect(table().classList.contains("is-resized")).toBe(true);
+  expect(table().querySelector('col[data-gcol-w="name"]').style.width).toBe("220px");
+  host.remove();
+});

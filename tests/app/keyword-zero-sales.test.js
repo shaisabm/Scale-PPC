@@ -492,9 +492,13 @@ describe("Performance report's Keywords tab", () => {
     searchInput.value = "";
     searchInput.dispatchEvent(new Event("input", { bubbles: true }));
 
-    // Expanding Details on a 1-day range keeps every activity date on that day.
+    // Expanding Details on a 1-day range keeps every activity date on that day, including keyword Last activity.
+    const rowDates = [...document.querySelectorAll("[data-grid=perf] tbody tr[data-k] td:last-child")].map(td => td.textContent);
+    expect(rowDates.length).toBeGreaterThan(0);
+    expect(rowDates.every(date => date === "26-Nov-26")).toBe(true);
     document.querySelector("[data-grid=perf] [data-gdet]").click();
     const detailDates = [...document.querySelectorAll("[data-grid=perf] tr.detrow tbody tr[data-k] td:last-child")].map(td => td.textContent);
+    expect(detailDates.length).toBeGreaterThan(0);
     expect(detailDates.every(date => date === "26-Nov-26")).toBe(true);
   });
 
@@ -667,5 +671,71 @@ describe("Performance report's Keywords tab", () => {
     SP._grids.perf.rows.find(r => r._k === "0")._searchTerms = { from: "2026-11-01", to: "2026-11-28", rows: terms, detailComplete: true, coverage: { SP_SEARCH: { days: 28, expectedDays: 28 } } };
     SP.refreshGrid("perf");
     expect(detRow().querySelector(".zero-pager").textContent).toContain("1–10 of 12");
+  });
+
+  it("discards stale search-term responses from earlier report generations and surfaces unavailable ranges", async () => {
+    stubNavigation();
+    let releaseStaleSearch, searchCalls = 0;
+    const rows = [
+      { adProduct: "SB_TARGETING", sponsored: "Brands", campaignId: "c1", campaign: "C1", campaignState: "enabled", adGroupId: "g1", adGroup: "G1", adGroupState: "enabled",
+        keywordId: "k1", keyword: "rope sb", kind: "keyword", matchType: "broad", state: "enabled", currentBid: 1,
+        impressions: 300, clicks: 15, orders: 0, units: 0, spend: 15, sales: 0, cpc: 1, ctr: 5, conversion: 0, acos: null, roas: 0,
+        topShare: null, shareImpressions: 0, shareSum: 0, pl: -15, lastDate: "2026-11-27", asin: "B0PRODUCTA", title: "Pink", image: null, products: [] },
+    ];
+    const fetch = stubFetch({});
+    const baseFetch = fetch.getMockImplementation();
+    fetch.mockImplementation((url, init) => {
+      const parsed = new URL(url, location.origin);
+      if (parsed.pathname !== "/api/ads/keywords") return baseFetch(url, init);
+      if (parsed.searchParams.get("view") === "search-terms") {
+        searchCalls++;
+        if (searchCalls === 1) {
+          return new Promise(resolve => {
+            releaseStaleSearch = () => resolve(Response.json({
+              from: "2026-11-27", to: "2026-11-27",
+              rows: [{ term: "stale from gen 1", clicks: 1, orders: 0, units: 0, sales: 0, conversion: 0, spend: 1, cpc: 1, acos: null, roas: 0, lastSeen: "2026-11-27" }],
+              detailComplete: true, coverage: { SB_SEARCH: { days: 1, expectedDays: 1 } },
+            }));
+          });
+        }
+        if (searchCalls === 2) {
+          return Promise.resolve(Response.json({
+            from: "2026-11-27", to: "2026-11-27", rows: [], detailComplete: false,
+            coverage: { SB_SEARCH: { days: 0, expectedDays: 0, reportedThrough: "2026-11-26" } },
+          }));
+        }
+        return Promise.resolve(Response.json({
+          from: "2026-11-27", to: "2026-11-27", rows: [], detailComplete: false,
+          coverage: { SB_SEARCH: { days: 0, expectedDays: 0, unsupported: true } },
+        }));
+      }
+      return Promise.resolve(Response.json({
+        from: "2026-11-27", to: "2026-11-27", filterId: "", settings: { sort: "clicks", dir: "desc" },
+        rows, totals: { impressions: 300, clicks: 15, orders: 0, units: 0, spend: 15, sales: 0 },
+      }));
+    });
+
+    openApp("/Ads/Performance/Keywords?from=2026-11-27&to=2026-11-27", { env: "production", realData: true });
+    await vi.waitFor(() => expect(document.querySelector("[data-grid=perf] [data-gdet]")).not.toBeNull());
+
+    // Expand in generation 1, then reload report before it resolves; resolving gen 1 must not pollute gen 2 cache.
+    document.querySelector("[data-grid=perf] [data-gdet]").click();
+    await vi.waitFor(() => expect(releaseStaleSearch).toBeTypeOf("function"));
+    document.querySelector("[data-apply]").click();
+    await vi.waitFor(() => expect(document.querySelector("[data-grid=perf] [data-gdet]")).not.toBeNull());
+    releaseStaleSearch();
+    await Promise.resolve();
+
+    document.querySelector("[data-grid=perf] [data-gdet]").click();
+    await vi.waitFor(() => expect(searchCalls).toBe(2));
+    await vi.waitFor(() => expect(document.querySelector("[data-grid=perf] tr.detrow")?.textContent).toContain("Amazon hasn't reported search terms after 26 Nov 26 yet."));
+    expect(document.querySelector("[data-grid=perf] tr.detrow").textContent).toContain("Search term reports are not yet available for the selected dates.");
+
+    // Refused SB_SEARCH renders account unavailability message rather than empty terms.
+    document.querySelector("[data-apply]").click();
+    await vi.waitFor(() => expect(document.querySelector("[data-grid=perf] [data-gdet]")).not.toBeNull());
+    document.querySelector("[data-grid=perf] [data-gdet]").click();
+    await vi.waitFor(() => expect(searchCalls).toBe(3));
+    await vi.waitFor(() => expect(document.querySelector("[data-grid=perf] tr.detrow")?.textContent).toContain("Sponsored Brands search term reports are not available for this account."));
   });
 });

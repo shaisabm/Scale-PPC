@@ -463,18 +463,36 @@ describe("Ad Groups with High ACOS", () => {
     });
     vi.stubGlobal("fetch", fetch);
     const request = () => signedIn(`https://app.test/api/ads/keywords?view=ad-group-performance&from=${from}&to=${to}`);
-    const values = async () => {
+    const body = async () => {
       const result = await keywordsRoute(request());
       expect(result.status).toBe(200);
-      return (await result.json()).rows.map(row => [row.adGroupId, row.state, row.defaultBid, row.spend]);
+      return result.json();
     };
-    expect(await values()).toEqual([["g1", "unknown", null, 75], ["g2", "unknown", null, 62]]);
+    const values = async () => (await body()).rows.map(row => [row.adGroupId, row.state, row.defaultBid, row.spend]);
+    const failed = await body();
+    expect(failed.rows.map(row => [row.adGroupId, row.state, row.defaultBid, row.spend])).toEqual([["g1", "unknown", null, 75], ["g2", "unknown", null, 62]]);
+    expect(failed.metadataWarning).toBe("Ad group details could not be refreshed. Showing stored data.");
     fail = false;
     const expected = [["g1", "enabled", 0.65, 75], ["g2", "paused", null, 62]];
-    expect(await values()).toEqual(expected);
+    const recovered = await body();
+    expect(recovered.metadataWarning).toBeUndefined();
+    expect(recovered.rows.map(row => [row.adGroupId, row.state, row.defaultBid, row.spend])).toEqual(expected);
     fetch.mockClear();
     expect(await values()).toEqual(expected);
     expect(fetch).not.toHaveBeenCalled();
+
+    const db = getDb();
+    await storeWindow(db, { profileId: profile, product: "SP_TARGETING", start: to, end: to,
+      rows: [
+        target("first", 75, { sales: 50, bid: 2 }),
+        target("second", 62, { adGroupId: "g2", sales: 50, bid: 3 }),
+        target("third", 90, { adGroupId: "g3", sales: 50, bid: 1 }),
+      ], syncedAt: "now" });
+    const backfillMetadata = vi.fn(async () => { throw new Error("lookup boom"); });
+    const threw = await keywordInsight(db, { profileId: profile, from, to, groupByAdGroup: true, backfillMetadata });
+    expect(backfillMetadata).toHaveBeenCalledTimes(1);
+    expect(threw.rows.map(row => [row.adGroupId, row.state])).toEqual([["g3", "unknown"], ["g1", "enabled"], ["g2", "paused"]]);
+    expect(threw.metadataWarning).toBe("Ad group details could not be refreshed. Showing stored data.");
   });
 
   it("shares saved settings across the authenticated overview and performance routes", async () => {
@@ -665,6 +683,13 @@ describe("Ad Groups with High ACOS", () => {
 
       const unsynced = await keywordSearchTerms(db, { profileId: profile, adProduct: "SP_TARGETING", campaignId: "c1", adGroupId: "g1", keywordId: "k1", from: "2026-11-01", to: "2026-11-05" });
       expect(unsynced).toMatchObject({ rows: [], detailComplete: false, coverage: { SP_SEARCH: { days: 0, expectedDays: 5 } } });
+
+      const notReportedYet = await keywordSearchTerms(db, { profileId: profile, adProduct: "SP_TARGETING", campaignId: "c1", adGroupId: "g1", keywordId: "k1", from: "2026-11-27", to: "2026-11-27", today: "2026-11-27" });
+      expect(notReportedYet).toMatchObject({ rows: [], detailComplete: false, coverage: { SP_SEARCH: { days: 0, expectedDays: 0, reportedThrough: "2026-11-26" } } });
+
+      await db.execute({ sql: "INSERT INTO ads_unsupported VALUES (?, 'SB_SEARCH', 'refused', 'now')", args: [profile] });
+      const refusedSearch = await keywordSearchTerms(db, { profileId: profile, adProduct: "SB_TARGETING", campaignId: "c1", adGroupId: "g1", keywordId: "k1", from: "2026-11-21", to });
+      expect(refusedSearch).toMatchObject({ rows: [], detailComplete: false, coverage: { SB_SEARCH: { days: 0, expectedDays: 6, unsupported: true } } });
 
       const sdRes = await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=search-terms&adProduct=SD_TARGETING&campaignId=c1&adGroupId=g1&keywordId=k1&from=2026-11-21&to=${to}`));
       expect(sdRes.status).toBe(200);

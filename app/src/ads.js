@@ -203,8 +203,15 @@
     ["Products", `SP-EXACT-RANK - ${P[0].asin}`, "Exact", "weighted jump rope", "keyword", "exact", "enabled", 5400, 60, 51.11, 99.97, 4, 0.8],
     ["Brands", "SBV - TRAINING ROPE VIDEO - Blue", "TRAINING ROPE VIDEO", "battle ropes", "keyword", "broad", "enabled", 1500, 14, 12.4, 9.99, 1, 1.1],
   ];
+  const clampRangeDate = (i, range, mod = 7) => {
+    const end = range?.to || SP.iso(SP.lastDate);
+    const from = range?.from && range.from <= end ? range.from : end;
+    const spanDays = Math.max(0, Math.round((Date.parse(`${end}T12:00:00Z`) - Date.parse(`${from}T12:00:00Z`)) / 86_400_000));
+    const dayOffset = -(i % Math.min(mod, spanDays + 1));
+    return SP.iso(SP.addDays(new Date(`${end}T12:00:00`), dayOffset));
+  };
   // The product is the one the campaign names, else one of the two.
-  const keywordRow = ([sponsored, campaign, adGroup, keyword, kind, matchType, state, impressions, clicks, spend, sales, orders, currentBid], i) => {
+  const keywordRow = ([sponsored, campaign, adGroup, keyword, kind, matchType, state, impressions, clicks, spend, sales, orders, currentBid], i, range = null) => {
     const campaignIndex = i % CAMPAIGNS.length;
     return {
       p: P.slice(0, 2).find(p => campaign.includes(p.asin)) || P[i % 2],
@@ -220,7 +227,7 @@
       pl: orders ? null : -spend, breakEvenBid: null, currentBid,
       portfolio: i % 2 === 0 ? "Nab - Campaigns" : "Shai - Campaigns",
       biddingStrategy: sponsored === "Products" ? "LEGACY_FOR_SALES" : null,
-      lastDate: SP.iso(SP.lastDate),
+      lastDate: clampRangeDate(i, range),
     };
   };
   // Which rows a card's settings leave out: ASINs or keywords for search term cards; ASINs or words
@@ -344,7 +351,7 @@
     SB_TARGETING: "2", SB: "2", Brands: "2",
     SD_TARGETING: "3", SD: "3", Display: "3",
   };
-  const sampleAdGroupKeywords = group => {
+  const sampleAdGroupKeywords = (group, range = null) => {
     const parts = group.kind === "auto"
       ? [group.adGroup.toLowerCase().replace(/\s+/g, "-"), "substitutes"]
       : group.kind === "target"
@@ -372,7 +379,7 @@
         topShare: group.sponsored === "Display" ? null : clicks / impressions * 1000,
         pl: orders ? null : -spend, currentBid: group.defaultBid ?? 0.85,
         portfolio: "Sample campaigns", biddingStrategy: group.adProduct === "SP" ? "LEGACY_FOR_SALES" : null,
-        lastDate: SP.iso(SP.lastDate),
+        lastDate: clampRangeDate(i, range),
       };
     });
   };
@@ -1227,18 +1234,18 @@
   const keywordFilters = { "zero-sales-keywords": KEYWORD_ZERO_DEFAULTS, "high-acos-keywords": KEYWORD_HIGH_ACOS_DEFAULTS };
   const ALL_KEYWORDS = { ...KEYWORD_ZERO_DEFAULTS, name: "", description: "", hideAutoTargets: false, sort: "clicks", dir: "desc", filters: {}, track: [], order: [] };
   const loadKeywordPerformance = (filterId, asins, range, { adGroupId = "", sponsoredType = "" } = {}) => {
-    const category = keywordCategory(sponsoredType);
+    const category = sponsoredType || !adGroupId ? keywordCategory(sponsoredType) : null;
     if (!SP.usesRealData()) {
       const settings = sampleFilter("keywords", filterId, keywordFilters, ALL_KEYWORDS);
       const activeId = settings === ALL_KEYWORDS ? "" : filterId;
       if (adGroupId) {
         const group = AD_GROUPS.find(g => g.adGroupId === adGroupId && (!sponsoredType || SPONSORED_TYPE[g.adProduct] === sponsoredType));
-        const source = group ? sampleAdGroupKeywords(group) : [];
+        const source = group ? sampleAdGroupKeywords(group, range) : [];
         const data = sampleInsight(source, { ...settings, pageSize: Math.max(1, source.length) }, 0, keywordHidden(settings), asins);
         return Promise.resolve({ ...data, filterId: activeId, adGroup: group?.adGroup || "" });
       }
-      const rows = [...KEYWORDS.map((r, i) => keywordRow(r, i)), ...ACOS_KEYWORDS.map((r, i) => keywordRow(r, i + KEYWORDS.length))]
-        .filter(r => r.sponsored === category.sponsored);
+      const rows = [...KEYWORDS.map((r, i) => keywordRow(r, i, range)), ...ACOS_KEYWORDS.map((r, i) => keywordRow(r, i + KEYWORDS.length, range))]
+        .filter(r => !category || r.sponsored === category.sponsored);
       const data = sampleInsight(rows, { ...settings, pageSize: Math.max(1, rows.length) }, 0, keywordHidden(settings), asins);
       return Promise.resolve({ ...data, filterId: activeId });
     }
@@ -1248,7 +1255,7 @@
       ...range,
       ...(asins.length ? { asin: asins.join("|") } : {}),
       ...(adGroupId ? { adGroupId } : {}),
-      sponsoredType: category.id,
+      ...(category ? { sponsoredType: category.id } : {}),
     });
     return SP.api.get(`/api/ads/keywords?${query}`);
   };
@@ -1278,15 +1285,13 @@
     }
     const end = range?.to || SP.iso(SP.lastDate);
     const from = range?.from && range.from <= end ? range.from : end;
-    const spanDays = Math.max(0, Math.round((Date.parse(`${end}T12:00:00Z`) - Date.parse(`${from}T12:00:00Z`)) / 86_400_000));
     const base = [...PERFORMING_TERMS, ...ACOS_TERMS].slice(0, 12).map(([term, imp, clicks, spend, sales, orders], i) => {
       const zero = row.orders === 0 || i >= 4;
       const ord = zero ? 0 : orders;
       const sl = zero ? 0 : sales;
       const sp = zero ? +(spend * 0.4).toFixed(2) : spend;
       const cl = Math.max(1, zero ? Math.min(clicks, 9) : clicks);
-      const dayOffset = -(i % Math.min(7, spanDays + 1));
-      const lastSeen = SP.iso(SP.addDays(new Date(`${end}T12:00:00`), dayOffset));
+      const lastSeen = clampRangeDate(i, { from, to: end });
       return {
         term: i === 0 && row.keyword ? `${row.keyword} best` : term,
         impressions: imp, clicks: cl, orders: ord, units: ord, spend: sp, sales: sl,
@@ -1332,13 +1337,27 @@
       }
     }
     const covEntries = Object.entries(res.coverage || {});
+    const refused = covEntries.find(([, c]) => c.unsupported);
+    if (refused) {
+      const [adProduct] = refused;
+      return `<div class="detpanel"><p class="muted">${SP.esc(SEARCH_TYPES[adProduct] || adProduct)} search term reports are not available for this account.</p></div>`;
+    }
+    const outOfRange = covEntries.find(([, c]) => c.expectedDays === 0);
     const unsynced = covEntries.some(([, c]) => c.days < c.expectedDays);
     const pending = covEntries.some(([, c]) => c.pending);
-    const note = res.detailComplete === false
-      ? `<p class="muted">${unsynced
-        ? (pending ? "Search term reports for some dates are still being prepared." : "Search term reports for some dates are not synced yet.")
-        : "Search term details for some dates are awaiting a report refresh."}</p>`
-      : "";
+    const notReportedYet = Boolean(outOfRange && outOfRange[1].reportedThrough && res.to > outOfRange[1].reportedThrough);
+    const note = outOfRange
+      ? `<p class="muted">${notReportedYet ? `Amazon hasn't reported search terms after ${day(outOfRange[1].reportedThrough)} yet.` : `Amazon only keeps recent search terms from ${day(outOfRange[1].availableFrom)}.`}</p>`
+      : res.detailComplete === false
+        ? `<p class="muted">${unsynced
+          ? (pending ? "Search term reports for some dates are still being prepared." : "Search term reports for some dates are not synced yet.")
+          : "Search term details for some dates are awaiting a report refresh."}</p>`
+        : "";
+    const empty = outOfRange
+      ? (notReportedYet ? "Search term reports are not yet available for the selected dates." : "Selected dates are outside Amazon's search term report retention window.")
+      : res.detailComplete === false
+        ? (unsynced ? "Search term reports are not synced for the selected dates." : "Search term details are awaiting a report refresh for the selected dates.")
+        : "No search terms found for this keyword in the selected dates.";
     return `<div class="detpanel keyword-search-detail">${note}${SP.grid({
       id: gridId,
       search: false,
@@ -1350,9 +1369,7 @@
       sortKey: state ? state.sortKey : "orders",
       dir: state ? state.dir : -1,
       ...(state ? { _detailState: state } : {}),
-      empty: res.detailComplete === false
-        ? (unsynced ? "Search term reports are not synced for the selected dates." : "Search term details are awaiting a report refresh for the selected dates.")
-        : "No search terms found for this keyword in the selected dates.",
+      empty,
       cols: [
         { key: "term", label: "Search term", w: 180, fmt: searchText },
         ...searchMetricCols(["clicks", "orders", "units", "sales", "conversion"]),
@@ -1421,9 +1438,9 @@
   const performancePage = tab => ({
     title: "Performance",
     render() {
-      const { filterId, asin, sponsoredType } = performanceQuery(tab);
+      const { filterId, asin, adGroupId, sponsoredType } = performanceQuery(tab);
       const detail = detailedPerformance[tab];
-      const kwType = Math.max(0, KEYWORD_CATEGORIES.findIndex(c => c.id === sponsoredType));
+      const kwType = sponsoredType ? Math.max(0, KEYWORD_CATEGORIES.findIndex(c => c.id === sponsoredType)) : adGroupId ? -1 : 0;
       const view = detail ? { cols: detail.gridCols(), rows: [], ...(detail.details ? { details: detail.details } : {}) } : perfView(tab, filterId, SP.productSetSelection(asin));
       return `${learnFilters()}
         ${SP.panel(`<div class="frow">${ctl.range("", 30)}${ctl.products()}${reportFilterControl()}${ctl.apply("Update")}</div>`)}
@@ -1438,7 +1455,7 @@
     wire(root) {
       const initial = performanceQuery(tab);
       let activeTab = tab, { filterId, campaignId = "", adGroupId = "", sponsoredType = "" } = initial, campaignName = "", adGroupName = "", latest = 0;
-      let kwType = Math.max(0, KEYWORD_CATEGORIES.findIndex(c => c.id === sponsoredType));
+      let kwType = sponsoredType ? Math.max(0, KEYWORD_CATEGORIES.findIndex(c => c.id === sponsoredType)) : adGroupId ? -1 : 0;
       const product = wireReportProducts(root, initial);
       showRange($("[data-range]", root), initial.from, initial.to);
       root.addEventListener("rangechange", e => {
@@ -1474,7 +1491,7 @@
       paintKwSubtabs();
       const grid = SP._grids.perf, viewButton = $("[data-view]", root);
       const keywordSearchCache = new Map(), keywordDetailStates = new Map();
-      let reportRange = { ...product._catalogRange };
+      let reportRange = { ...product._catalogRange }, searchGen = 0;
       const detailPrefs = Object.fromEntries(Object.keys(detailedPerformance).map(key =>
         [key, { hidden: new Set(), pageSize: 7, columnFilters: new Map(), colWidths: new Map(), open: new Set(), details: detailedPerformance[key].details || null }]));
       detailPrefs[keywordTab].details = row => keywordSearchTermGrid(row, `kw-terms-${row._k}`, keywordDetailStates);
@@ -1508,13 +1525,16 @@
         }
         delete row._searchTermsError;
         row._searchTermsLoading = true;
+        const gen = searchGen;
         loadKeywordSearchTerms(row, rowRange).then(data => {
           row._searchTermsLoading = false;
+          if (gen !== searchGen) return;
           row._searchTerms = data;
           keywordSearchCache.set(cacheKey, data);
           if (root.isConnected && activeTab === keywordTab && grid.rows.includes(row)) SP.refreshGrid("perf");
         }, err => {
           row._searchTermsLoading = false;
+          if (gen !== searchGen) return;
           row._searchTermsError = err.message;
           if (root.isConnected && activeTab === keywordTab && grid.rows.includes(row)) SP.refreshGrid("perf");
         });
@@ -1531,6 +1551,7 @@
       };
       const update = async () => {
         const request = ++latest, asins = [...product._applied], range = { ...product._catalogRange };
+        searchGen++;
         keywordSearchCache.clear();
         keywordDetailStates.clear();
         status.hidden = true;
@@ -1545,7 +1566,7 @@
         paint({ cols: detail.gridCols(), rows: [], sortKey: null, ...(detail.details ? { details: detail.details } : {}) });
         try {
           const asked = filterId;
-          const activeType = activeTab === keywordTab ? KEYWORD_CATEGORIES[kwType].id : sponsoredType;
+          const activeType = activeTab === keywordTab && kwType >= 0 ? KEYWORD_CATEGORIES[kwType].id : sponsoredType;
           const data = await detail.load(asked, asins, range, { campaignId, adGroupId, sponsoredType: activeType });
           if (request !== latest || !root.isConnected) return;
           acceptFilter(asked, data.filterId, data.settings);
@@ -1576,7 +1597,8 @@
         if (activeTab === keywordTab && adGroupId) {
           url.searchParams.set("adgroupId", adGroupId);
           url.searchParams.delete("adGroupId");
-          url.searchParams.set("sponsoredType", KEYWORD_CATEGORIES[kwType].id);
+          if (kwType >= 0) url.searchParams.set("sponsoredType", KEYWORD_CATEGORIES[kwType].id);
+          else url.searchParams.delete("sponsoredType");
         } else {
           url.searchParams.delete("adgroupId");
           url.searchParams.delete("adGroupId");
@@ -1643,6 +1665,8 @@
           adGroupId = "";
           sponsoredType = "";
           adGroupName = "";
+          kwType = 0;
+          paintKwSubtabs();
           paintAdGroupFilter();
           saveQuery();
           return;

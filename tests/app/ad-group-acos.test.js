@@ -337,3 +337,35 @@ it("filters sample keywords when opening /Ads/Performance/Keywords/Index with ad
   expect(new URLSearchParams(location.search).has("adgroupId")).toBe(false);
   await vi.waitFor(() => expect(document.querySelector('[data-grid="perf"] tbody').textContent).toContain("jump rope for women"));
 });
+
+it("keeps omitted sponsoredType unconstrained for ad-group URLs while respecting explicit sponsoredType", async () => {
+  const fetch = stubFetch({
+    "GET /api/ads/keywords": () => {
+      const parsed = new URL(fetch.mock.calls.at(-1)[0], location.origin);
+      const st = parsed.searchParams.get("sponsoredType");
+      const rows = [
+        { adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c1", campaign: "C1", adGroupId: "444", adGroup: "Shared Group", keywordId: "k1", keyword: "sp term", kind: "keyword", matchType: "exact", state: "enabled", clicks: 20, spend: 15 },
+        { adProduct: "SB_TARGETING", sponsored: "Brands", campaignId: "c2", campaign: "C2", adGroupId: "444", adGroup: "Shared Group", keywordId: "k2", keyword: "sb term", kind: "keyword", matchType: "broad", state: "enabled", clicks: 15, spend: 12 },
+      ].filter(r => !st || (st === "1" ? r.sponsored === "Products" : r.sponsored === "Brands"));
+      return { from: "2026-11-22", to: "2026-11-28", adGroup: "Shared Group", filterId: "", settings: { sort: "clicks", dir: "desc" }, rows, totals: {} };
+    },
+  });
+
+  // Without sponsoredType: omits sponsoredType from API request and URL, leaves subtab neutral.
+  openApp("/Ads/Performance/Keywords/Index?from=2026-11-22&to=2026-11-28&adgroupId=444", { env: "production", realData: true });
+  await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="perf"] tbody tr[data-k]')).toHaveLength(2));
+  const firstParams = new URL(fetch.mock.calls[0][0], location.origin).searchParams;
+  expect(firstParams.get("adGroupId")).toBe("444");
+  expect(firstParams.has("sponsoredType")).toBe(false);
+  expect(document.querySelector("[data-tabs=kw-types] button.on")).toBeNull();
+  expect(new URLSearchParams(location.search).has("sponsoredType")).toBe(false);
+
+  // With sponsoredType=2: selects Sponsored Brands subtab and passes sponsoredType=2.
+  fetch.mockClear();
+  openApp("/Ads/Performance/Keywords/Index?from=2026-11-22&to=2026-11-28&adgroupId=444&sponsoredType=2", { env: "production", realData: true });
+  await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="perf"] tbody tr[data-k]')).toHaveLength(1));
+  const secondParams = new URL(fetch.mock.calls[0][0], location.origin).searchParams;
+  expect(secondParams.get("sponsoredType")).toBe("2");
+  expect(document.querySelector("[data-tabs=kw-types] button.on").textContent).toBe("Sponsored Brands");
+  expect(document.querySelector('[data-grid="perf"] tbody').textContent).toContain("sb term");
+});

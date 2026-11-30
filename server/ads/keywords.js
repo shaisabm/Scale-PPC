@@ -211,17 +211,23 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
   // last page instead, so the card keeps its rows and pager.
   const at = Math.min(page, Math.max(0, Math.ceil(total / pageSize) - 1));
   const shown = matched.slice(at * pageSize, (at + 1) * pageSize);
+  let metadataWarning;
   if (backfillMetadata) {
     const missing = shown.filter(row => !metadata.has(adGroupKey(row.adProduct, row.campaignId, row.adGroupId)));
     if (missing.length) {
-      await backfillMetadata(missing);
-      metadata = await loadMetadata();
-      for (const row of missing) {
-        const current = metadata.get(adGroupKey(row.adProduct, row.campaignId, row.adGroupId));
-        if (current) {
-          row.adGroupState = current.state;
-          if (groupByAdGroup) { row.state = current.state; row.defaultBid = current.default_bid; }
+      try {
+        const errors = await backfillMetadata(missing);
+        if (errors?.length) metadataWarning = "Ad group details could not be refreshed. Showing stored data.";
+        metadata = await loadMetadata();
+        for (const row of missing) {
+          const current = metadata.get(adGroupKey(row.adProduct, row.campaignId, row.adGroupId));
+          if (current) {
+            row.adGroupState = current.state;
+            if (groupByAdGroup) { row.state = current.state; row.defaultBid = current.default_bid; }
+          }
         }
+      } catch {
+        metadataWarning = "Ad group details could not be refreshed. Showing stored data.";
       }
     }
   }
@@ -245,6 +251,7 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
   const campaign = campaignId ? String(rows[0]?.campaign || all[0]?.campaign || raw.rows[0]?.campaign_name || campaignRow?.rows[0]?.name || "") : undefined;
   const adGroup = adGroupId ? String(rows[0]?.adGroup || all[0]?.adGroup || raw.rows[0]?.ad_group_name || adGroupRow?.rows[0]?.name || "") : undefined;
   return { from, to, page: at, pageSize, total, totals, rows, coverage, settings,
+    ...(metadataWarning ? { metadataWarning } : {}),
     ...(campaign !== undefined ? { campaign } : {}),
     ...(adGroup !== undefined ? { adGroup } : {}) };
 }
@@ -297,17 +304,23 @@ export async function keywordSearchTerms(db, { profileId, adProduct, campaignId,
     retentionQuery(profileId),
   ], "read");
   const retained = new Map(retention.rows.map(r => [String(r.ad_product), String(r.start_date)]));
-  const coverage = {};
-  let detailComplete = missing.rows.length === 0;
-  if (!refused.rows.length) {
-    const availableFrom = today ? firstAvailable(today, searchProduct, retained) : from;
-    const reportedThrough = today ? addDays(today, -1) : to;
-    const start = from > availableFrom ? from : availableFrom, end = to < reportedThrough ? to : reportedThrough;
-    const expectedDays = dayCount(start, end);
-    const days = synced.rows.filter(r => r.date >= start && r.date <= end).length;
-    coverage[searchProduct] = { days, expectedDays, pending: pending.rows.length > 0, availableFrom, reportedThrough };
-    if (days < expectedDays) detailComplete = false;
-  }
+  const availableFrom = today ? firstAvailable(today, searchProduct, retained) : from;
+  const reportedThrough = today ? addDays(today, -1) : to;
+  const start = from > availableFrom ? from : availableFrom, end = to < reportedThrough ? to : reportedThrough;
+  const expectedDays = dayCount(start, end);
+  const days = synced.rows.filter(r => r.date >= start && r.date <= end).length;
+  const refusedProduct = refused.rows.length > 0;
+  const coverage = {
+    [searchProduct]: {
+      days,
+      expectedDays,
+      pending: pending.rows.length > 0,
+      availableFrom,
+      reportedThrough,
+      ...(refusedProduct ? { unsupported: true } : {}),
+    },
+  };
+  const detailComplete = !refusedProduct && expectedDays > 0 && days >= expectedDays && missing.rows.length === 0;
   const rows = terms.rows.map(r => ({
     term: r.search_term,
     lastSeen: r.last_date,

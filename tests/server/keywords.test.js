@@ -4,7 +4,7 @@ import { GET as keywordsRoute } from "../../api/ads/keywords.js";
 import { GET as searchTermsRoute, PUT as putFilterRoute, DELETE as deleteFilterRoute } from "../../api/ads/search-terms.js";
 import { PUT as saveRoute } from "../../api/ads/[settings].js";
 import { AD_GROUP_INSIGHT_DEFAULTS, KEYWORD_HIGH_ACOS_DEFAULTS, KEYWORD_ZERO_DEFAULTS, cleanInsightSettings } from "../../server/ads/insight-settings.js";
-import { refreshAdGroupMetadata } from "../../server/ads/ad-group-metadata.js";
+import { backfillAdGroupMetadata, refreshAdGroupMetadata } from "../../server/ads/ad-group-metadata.js";
 import { hiddenKeyword, keywordInsight, keywordSearchTerms } from "../../server/ads/keywords.js";
 import { normalizeRows, normalizeSearchDetails, normalizeTargets, reportSpec, storeWindow, syncAds } from "../../server/ads/sync.js";
 import { zeroSales } from "../../server/ads/zero-sales.js";
@@ -438,6 +438,26 @@ describe("Ad Groups with High ACOS", () => {
     request.mockImplementation(async () => ({ status: 200, data: { adGroups: good } }));
     expect(await refreshAdGroupMetadata(db, { request }, profileId, opts)).toEqual([]);
     expect((await report()).rows[0]).toMatchObject({ state: "unknown", defaultBid: null });
+  });
+
+  it("reports cancellation between backfill chunks while keeping completed chunk writes", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const controller = new AbortController();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
+    try {
+      const groups = Array.from({ length: 101 }, (_, i) => ({ adProduct: "SP_TARGETING", campaignId: "c1", adGroupId: `g${i + 1}` }));
+      const request = vi.fn(async () => {
+        controller.abort(new Error("Timed out"));
+        return { status: 200, data: { adGroups: [{ campaignId: "c1", adGroupId: "g1", state: "ENABLED", defaultBid: 0.75 }] } };
+      });
+      const errors = await backfillAdGroupMetadata(db, { request }, profileId, groups);
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(errors).toEqual(["SP_TARGETING ad groups: Timed out"]);
+      const saved = await db.execute({ sql: "SELECT ad_group_id, state, default_bid FROM ads_ad_group_metadata WHERE profile_id = ?", args: [profileId] });
+      expect(saved.rows).toEqual([expect.objectContaining({ ad_group_id: "g1", state: "enabled", default_bid: 0.75 })]);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
   });
 
   it("fills missing group metadata on the first signed-in report and reuses it afterward", async () => {

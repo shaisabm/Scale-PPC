@@ -715,16 +715,19 @@ describe("Performance report's Keywords tab", () => {
       }));
     });
 
-    openApp("/Ads/Performance/Keywords?from=2026-11-27&to=2026-11-27", { env: "production", realData: true });
+    const SP = openApp("/Ads/Performance/Keywords?from=2026-11-27&to=2026-11-27", { env: "production", realData: true });
     await vi.waitFor(() => expect(document.querySelector("[data-grid=perf] [data-gdet]")).not.toBeNull());
 
     // Expand in generation 1, then reload report before it resolves; resolving gen 1 must not pollute gen 2 cache.
+    const staleRow = SP._grids.perf.rows[0];
     document.querySelector("[data-grid=perf] [data-gdet]").click();
+    expect(staleRow._searchTermsLoading).toBe(true);
     await vi.waitFor(() => expect(releaseStaleSearch).toBeTypeOf("function"));
     document.querySelector("[data-apply]").click();
     await vi.waitFor(() => expect(document.querySelector("[data-grid=perf] [data-gdet]")).not.toBeNull());
     releaseStaleSearch();
-    await Promise.resolve();
+    await vi.waitFor(() => expect(staleRow._searchTermsLoading).toBe(false));
+    expect(staleRow._searchTerms).toBeUndefined();
 
     document.querySelector("[data-grid=perf] [data-gdet]").click();
     await vi.waitFor(() => expect(searchCalls).toBe(2));

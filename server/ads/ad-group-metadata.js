@@ -74,8 +74,9 @@ export async function backfillAdGroupMetadata(db, ads, profileId, groups, { now 
     const keys = new Map(groups.filter(group => group.adProduct === source.product)
       .map(group => [adGroupKey(group.adProduct, group.campaignId, group.adGroupId), group.adGroupId]));
     const ids = [...new Set(keys.values())];
-    for (let i = 0; i < ids.length && !signal.aborted; i += 100) {
+    for (let i = 0; i < ids.length; i += 100) {
       try {
+        if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("Ad group lookup cancelled");
         const rows = await listAdGroups(ads, source, profileId, signal, ids.slice(i, i + 100));
         const statements = [...rows].filter(([key]) => keys.has(key)).map(([key, row]) => ({
           sql: `INSERT INTO ads_ad_group_metadata SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${latestSnapshot}

@@ -1,9 +1,12 @@
 import { createAdsClient } from "../../server/amazon/ads.js";
 import { adsConfig } from "../../server/config.js";
 import { backfillAdGroupMetadata } from "../../server/ads/ad-group-metadata.js";
-import { AD_GROUP_INSIGHT_DEFAULTS, KEYWORD_INSIGHT_DEFAULTS, MATCH_TYPE_INSIGHT_DEFAULTS, customFilterId, listReportFilters, loadZeroSettings, reportFilterDeleted } from "../../server/ads/insight-settings.js";
+import { refreshCampaignMetadata } from "../../server/ads/campaign-metadata.js";
+import { AD_GROUP_INSIGHT_DEFAULTS, KEYWORD_INSIGHT_DEFAULTS, MATCH_TYPE_INSIGHT_DEFAULTS, PRODUCT_AD_INSIGHT_DEFAULTS, customFilterId, listReportFilters, loadZeroSettings, reportFilterDeleted } from "../../server/ads/insight-settings.js";
 import { keywordInsight, keywordSearchTerms } from "../../server/ads/keywords.js";
 import { matchTypePerformance } from "../../server/ads/match-types.js";
+import { ALL_PRODUCT_ADS, productAdsPerformance, updateProductAdStates } from "../../server/ads/product-ads.js";
+import { refreshProductAds, refreshProducts } from "../../server/ads/products.js";
 import { TARGETING_PRODUCTS, backfillSbAdFormats } from "../../server/ads/sync.js";
 import { insightQuery } from "../../server/ads/zero-sales.js";
 import { requireUser } from "../../server/auth.js";
@@ -48,22 +51,23 @@ export async function GET(request) {
     return json(await keywordSearchTerms(getDb(), { profileId: process.env.AMAZON_ADS_PROFILE_ID, adProduct, campaignId, adGroupId, keywordId, from: query.from, to: query.to, today: query.today }));
   }
   const matchTypes = view === "match-types";
+  const productAds = view === "product-ads";
   const groupByAdGroup = view === "ad-group-insight" || view === "ad-group-performance";
-  const performance = matchTypes || view === "performance" || view === "ad-group-performance";
-  const defaults = matchTypes ? MATCH_TYPE_INSIGHT_DEFAULTS : groupByAdGroup ? AD_GROUP_INSIGHT_DEFAULTS : KEYWORD_INSIGHT_DEFAULTS;
-  const reportKind = matchTypes ? "match-types" : groupByAdGroup ? "ad-groups" : "keywords";
+  const performance = matchTypes || productAds || view === "performance" || view === "ad-group-performance";
+  const defaults = matchTypes ? MATCH_TYPE_INSIGHT_DEFAULTS : productAds ? PRODUCT_AD_INSIGHT_DEFAULTS : groupByAdGroup ? AD_GROUP_INSIGHT_DEFAULTS : KEYWORD_INSIGHT_DEFAULTS;
+  const reportKind = matchTypes ? "match-types" : productAds ? "product-ads" : groupByAdGroup ? "ad-groups" : "keywords";
   const allowReportFilters = performance;
   let filterId = params.get("filterId") || (performance ? "" : groupByAdGroup ? "high-acos-ad-groups" : "zero-sales-keywords");
   const builtin = Object.hasOwn(defaults, filterId);
   const custom = allowReportFilters && customFilterId(filterId);
   if (!query || (filterId && !builtin && !custom)) {
-    return json({ error: matchTypes ? "Invalid match type filters." : groupByAdGroup ? "Invalid ad group filters." : "Invalid keyword filters." }, 400);
+    return json({ error: matchTypes ? "Invalid match type filters." : productAds ? "Invalid product ad filters." : groupByAdGroup ? "Invalid ad group filters." : "Invalid keyword filters." }, 400);
   }
   const sponsoredType = view === "performance" ? (params.get("sponsoredType") || "").trim() : "";
   if (sponsoredType && !Object.hasOwn(SPONSORED_AD_PRODUCT, sponsoredType)) return json({ error: "Invalid ad type." }, 400);
   if (!process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Amazon Ads is not configured." }, 500);
   const db = getDb(), profileId = process.env.AMAZON_ADS_PROFILE_ID;
-  const defaultSettings = { filters: {}, sort: matchTypes ? "spend" : "clicks", dir: "desc" };
+  const defaultSettings = productAds ? ALL_PRODUCT_ADS : { filters: {}, sort: matchTypes ? "spend" : "clicks", dir: "desc" };
   const resolved = await resolveFilterSettings(db, profileId, { kind: reportKind, defaults, filterId, allowReportFilters, defaultSettings });
   filterId = resolved.filterId;
   const settings = resolved.settings;
@@ -72,6 +76,22 @@ export async function GET(request) {
       ? groups => backfillSbAdFormats(db, createAdsClient(adsConfig()), profileId, groups) : undefined;
     return json({ ...await matchTypePerformance(db, { profileId, ...query, settings, backfillSbFormats }), filterId });
   }
+  if (productAds) {
+    const backfillMetadata = hasAdsCreds()
+      ? async ({ missingEntities, missingCampaigns, missingGroups }) => {
+        const ads = createAdsClient(adsConfig());
+        const errors = [];
+        if (missingEntities) {
+          errors.push(...await refreshProductAds(db, ads, profileId));
+          try { await refreshProducts(db, ads, profileId); } catch (err) { errors.push(err.message); }
+        }
+        if (missingCampaigns) errors.push(...await refreshCampaignMetadata(db, ads, profileId, ["SP", "SD"], new Date().toISOString(), { missingOnly: true }));
+        if (missingGroups.length) errors.push(...await backfillAdGroupMetadata(db, ads, profileId, missingGroups));
+        return errors;
+      }
+      : undefined;
+    return json({ ...await productAdsPerformance(db, { profileId, ...query, settings, backfillMetadata }), filterId });
+  }
   const backfillMetadata = performance && hasAdsCreds()
     ? groups => backfillAdGroupMetadata(db, createAdsClient(adsConfig()), profileId, groups) : undefined;
   const campaignId = view === "ad-group-performance" ? (params.get("campaignId") || "").trim() : "";
@@ -79,4 +99,30 @@ export async function GET(request) {
   const adProduct = sponsoredType ? SPONSORED_AD_PRODUCT[sponsoredType] : "";
   return json({ ...await keywordInsight(db, { profileId, ...query, settings, groupByAdGroup, campaignId, adGroupId, adProduct, backfillMetadata,
     ...(performance ? { page: 0, pageSize: Number.MAX_SAFE_INTEGER } : {}) }), filterId });
+}
+
+export async function POST(request) {
+  const denied = requireUser(request);
+  if (denied) return denied;
+  const view = new URL(request.url).searchParams.get("view");
+  if (view !== "product-ads") return json({ error: "Unsupported action." }, 404);
+  if (!process.env.AMAZON_ADS_PROFILE_ID || !hasAdsCreds()) {
+    return json({ error: "Amazon Ads is not configured." }, 500);
+  }
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== "object") return json({ error: "Invalid request body." }, 400);
+  try {
+    const result = await updateProductAdStates(getDb(), createAdsClient(adsConfig()), process.env.AMAZON_ADS_PROFILE_ID, {
+      items: body.items,
+      state: body.state,
+      humanApproved: true,
+    });
+    if (!result.updated.length && result.failed.length) {
+      return json({ error: result.failed[0].error || "Product ad update failed.", ...result }, 400);
+    }
+    return json(result);
+  } catch (err) {
+    const status = /^Blocked\b/.test(err.message) ? 403 : /^(Choose|Select|Update|Each)/.test(err.message) ? 400 : 502;
+    return json({ error: err.message }, status);
+  }
 }

@@ -2,7 +2,7 @@ import { refreshCampaignMetadata } from "./campaign-metadata.js";
 import { randomUUID } from "node:crypto";
 import { migrate } from "../db.js";
 import { addDays, todayIn } from "../http.js";
-import { refreshProducts, refreshSdProductAds } from "./products.js";
+import { refreshProducts, refreshProductAds } from "./products.js";
 import { refreshAdGroupMetadata } from "./ad-group-metadata.js";
 import { refreshKeywordStates } from "./keyword-states.js";
 
@@ -15,8 +15,8 @@ export const REPORTS = {
     adProduct: "SPONSORED_PRODUCTS",
     reportTypeId: "spAdvertisedProduct",
     groupBy: ["advertiser"],
-    columns: ["date", "campaignId", "adGroupId", "advertisedAsin", "impressions", "clicks", "cost", "purchases7d", "unitsSoldClicks7d", "sales7d"],
-    row: r => ({ campaignId: r.campaignId, adGroupId: r.adGroupId, asin: r.advertisedAsin, orders: r.purchases7d, units: r.unitsSoldClicks7d, sales: r.sales7d }),
+    columns: ["date", "campaignId", "adGroupId", "adId", "advertisedAsin", "advertisedSku", "impressions", "clicks", "cost", "purchases7d", "unitsSoldClicks7d", "sales7d"],
+    row: r => ({ campaignId: r.campaignId, adGroupId: r.adGroupId, adId: r.adId, asin: r.advertisedAsin, sku: r.advertisedSku, orders: r.purchases7d, units: r.unitsSoldClicks7d, sales: r.sales7d }),
   },
   SB: {
     historyDays: 60,
@@ -76,11 +76,20 @@ export const REPORTS = {
     columns: ["date", "campaignId", "campaignName", "adGroupId", "adGroupName", "targetingId", "targetingExpression", "targetingText", "impressions", "clicks", "cost", "purchases", "unitsSold", "sales"],
     row: r => ({ campaignId: r.campaignId, adGroupId: r.adGroupId, targetId: r.targetingId, target: r.targetingText ?? r.targetingExpression, type: "TARGETING_EXPRESSION", bid: null, topShare: null, orders: r.purchases, units: r.unitsSold, sales: r.sales }),
   },
+  SD_PRODUCT_ADS: {
+    historyDays: 60,
+    adProduct: "SPONSORED_DISPLAY",
+    reportTypeId: "sdAdvertisedProduct",
+    groupBy: ["advertiser"],
+    columns: ["date", "campaignId", "adGroupId", "adId", "promotedAsin", "promotedSku", "impressions", "clicks", "cost", "purchases", "unitsSold", "sales"],
+    row: r => ({ campaignId: r.campaignId, adGroupId: r.adGroupId, adId: r.adId, asin: r.promotedAsin, sku: r.promotedSku, orders: r.purchases, units: r.unitsSold, sales: r.sales }),
+  },
 };
 
 export const CAMPAIGN_PRODUCTS = ["SP", "SB", "SD"];
 export const SEARCH_PRODUCTS = ["SP_SEARCH", "SB_SEARCH"];
 export const TARGETING_PRODUCTS = ["SP_TARGETING", "SB_TARGETING", "SD_TARGETING"];
+export const PRODUCT_AD_PRODUCTS = ["SD_PRODUCT_ADS"];
 export const SHARE_PRODUCTS = ["SP_TARGETING", "SB_TARGETING"];
 export const SHARE_PRESETS = [7, 14, 30];
 const SHARE_HISTORY_DAYS = 14;
@@ -482,6 +491,33 @@ export function normalizeRows(product, rows) {
   return [...out.values()];
 }
 
+/** Product-ad report rows -> one row per date/campaign/ad group/adId/ASIN/SKU with summed metrics. */
+export function normalizeProductAds(product, rows) {
+  const pick = REPORTS[product].row;
+  const out = new Map();
+  for (const raw of rows || []) {
+    const r = pick(raw);
+    const row = {
+      date: raw.date,
+      campaignId: String(r.campaignId ?? ""),
+      adGroupId: String(r.adGroupId ?? ""),
+      adId: String(r.adId ?? raw.adId ?? ""),
+      asin: String(r.asin ?? ""),
+      sku: String(r.sku ?? raw.advertisedSku ?? ""),
+    };
+    const key = JSON.stringify([row.date, row.campaignId, row.adGroupId, row.adId, row.asin, row.sku]);
+    const acc = out.get(key) || { ...row, impressions: 0, clicks: 0, cost: 0, orders: 0, units: 0, sales: 0 };
+    acc.impressions += num(raw.impressions);
+    acc.clicks += num(raw.clicks);
+    acc.cost += num(raw.cost);
+    acc.orders += num(r.orders);
+    acc.units += num(r.units);
+    acc.sales += num(r.sales);
+    out.set(key, acc);
+  }
+  return [...out.values()];
+}
+
 /**
  * Requests one window's report. When Amazon answers that the report type doesn't go back that
  * far, the window starts at the earliest date Amazon gives instead, or is skipped (null), and
@@ -501,13 +537,21 @@ async function requestReport(ads, profileId, product, w, remember) {
 }
 
 /** Replaces one window's rows and marks its days as stored, in one transaction. */
-export async function storeWindow(db, { profileId, product, start, end, rows, syncedAt, detailRows }) {
+export async function storeWindow(db, { profileId, product, start, end, rows, syncedAt, detailRows, productAdRows }) {
+  const productAd = PRODUCT_AD_PRODUCTS.includes(product);
   const search = SEARCH_PRODUCTS.includes(product), targeting = TARGETING_PRODUCTS.includes(product);
-  const table = search ? "ads_search_terms_daily" : targeting ? "ads_targets_daily" : "ads_daily";
-  const stmts = [{ sql: `DELETE FROM ${table} WHERE profile_id = ? AND ad_product = ? AND date BETWEEN ? AND ?`, args: [profileId, product, start, end] }];
+  const dailyAdProduct = product === "SD_PRODUCT_ADS" ? "SD" : product;
+  const table = productAd ? "ads_product_ads_daily" : search ? "ads_search_terms_daily" : targeting ? "ads_targets_daily" : "ads_daily";
+  const stmts = [{ sql: `DELETE FROM ${table} WHERE profile_id = ? AND ad_product = ? AND date BETWEEN ? AND ?`, args: [profileId, dailyAdProduct, start, end] }];
+  const pushProductAd = (adProduct, r) => stmts.push({
+    sql: `INSERT INTO ads_product_ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, ad_id, asin, sku, impressions, clicks, cost, orders, units, sales)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    args: [profileId, adProduct, r.date, r.campaignId, r.adGroupId, r.adId ?? "", r.asin ?? "", r.sku ?? "", r.impressions, r.clicks, r.cost, r.orders, r.units, r.sales],
+  });
   for (const r of rows) {
     if (r.date < start || r.date > end) continue;
-    stmts.push(targeting ? {
+    if (productAd) pushProductAd(dailyAdProduct, r);
+    else stmts.push(targeting ? {
       sql: `INSERT INTO ads_targets_daily (profile_id, ad_product, date, campaign_id, ad_group_id, target_id, campaign_name, ad_group_name, target, match_type, kind, bid, top_share, impressions, clicks, cost, orders, units, sales)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       args: [profileId, product, r.date, r.campaignId, r.adGroupId, r.targetId, r.campaignName, r.adGroupName, r.target, r.matchType, r.kind, r.bid, r.topShare, r.impressions, r.clicks, r.cost, r.orders, r.units, r.sales],
@@ -518,6 +562,13 @@ export async function storeWindow(db, { profileId, product, start, end, rows, sy
       sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       args: [profileId, product, r.date, r.campaignId, r.adGroupId, r.asin, r.impressions, r.clicks, r.cost, r.orders, r.units, r.sales],
     });
+  }
+  if (product === "SP" && productAdRows) {
+    stmts.push({ sql: "DELETE FROM ads_product_ads_daily WHERE profile_id = ? AND ad_product = 'SP' AND date BETWEEN ? AND ?", args: [profileId, start, end] });
+    for (const r of productAdRows) {
+      if (r.date < start || r.date > end) continue;
+      pushProductAd("SP", r);
+    }
   }
   if (search) {
     stmts.push({ sql: "DELETE FROM ads_search_term_details_daily WHERE profile_id = ? AND ad_product = ? AND date BETWEEN ? AND ?", args: [profileId, product, start, end] });
@@ -532,6 +583,8 @@ export async function storeWindow(db, { profileId, product, start, end, rows, sy
   }
   for (let d = start; d <= end; d = addDays(d, 1)) {
     if (search && detailRows) stmts.push({ sql: "INSERT OR REPLACE INTO ads_search_detail_days VALUES (?, ?, ?, ?)", args: [profileId, product, d, syncedAt] });
+    if (product === "SP" && productAdRows) stmts.push({ sql: "INSERT OR REPLACE INTO ads_product_ad_days VALUES (?, 'SP', ?, ?)", args: [profileId, d, syncedAt] });
+    if (productAd) stmts.push({ sql: "INSERT OR REPLACE INTO ads_product_ad_days VALUES (?, ?, ?, ?)", args: [profileId, dailyAdProduct, d, syncedAt] });
     stmts.push({ sql: "INSERT OR REPLACE INTO ads_synced_days (profile_id, ad_product, date, synced_at) VALUES (?, ?, ?, ?)", args: [profileId, product, d, syncedAt] });
   }
   await db.batch(stmts, "write");
@@ -569,9 +622,12 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
             summary.stored++;
             summary.rows += rows.length;
           } else {
-            const rows = TARGETING_PRODUCTS.includes(req.ad_product) ? normalizeTargets(req.ad_product, rawRows) : normalizeRows(req.ad_product, rawRows);
+            const rows = TARGETING_PRODUCTS.includes(req.ad_product) ? normalizeTargets(req.ad_product, rawRows)
+              : PRODUCT_AD_PRODUCTS.includes(req.ad_product) ? normalizeProductAds(req.ad_product, rawRows)
+              : normalizeRows(req.ad_product, rawRows);
             const detailRows = req.search_details ? normalizeSearchDetails(req.ad_product, rawRows) : undefined;
-            await storeWindow(db, { profileId, product: req.ad_product, start: req.start_date, end: req.end_date, rows, syncedAt: iso(), detailRows });
+            const productAdRows = req.ad_product === "SP" ? normalizeProductAds("SP", rawRows) : undefined;
+            await storeWindow(db, { profileId, product: req.ad_product, start: req.start_date, end: req.end_date, rows, syncedAt: iso(), detailRows, productAdRows });
             await setStatus(req.report_id, "STORED");
             summary.stored++;
             summary.rows += rows.length;
@@ -602,18 +658,23 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
   if (products.some(p => SEARCH_PRODUCTS.includes(p) || TARGETING_PRODUCTS.includes(p)) && typeof ads.request === "function") {
     summary.errors.push(...await refreshKeywordStates(db, ads, profileId, { now, products }));
   }
-  // Sponsored Display keywords and targets show the products their ad group advertises.
-  if (products.includes("SD_TARGETING") && typeof ads.request === "function") {
-    try { await refreshSdProductAds(db, ads, profileId, { now }); }
-    catch (err) { summary.errors.push(`SD product ads: ${err.message}`); }
+  // Product ad states (SP + SD) for Product Ads and Sponsored Display targeting insights.
+  const listSpProductAds = products.some(p => PRODUCT_AD_PRODUCTS.includes(p));
+  const listSdProductAds = products.some(p => ["SD_TARGETING", ...PRODUCT_AD_PRODUCTS].includes(p));
+  if ((listSpProductAds || listSdProductAds) && typeof ads.request === "function") {
+    const adProductsToList = [...(listSpProductAds ? ["SP"] : []), ...(listSdProductAds ? ["SD_TARGETING"] : [])];
+    summary.errors.push(...await refreshProductAds(db, ads, profileId, { now, products: adProductsToList }));
   }
 
   const lastDate = addDays(todayIn(timeZone, now()), -1);
   const pending = await pendingRequests();
+  const trackSpProductAdDays = products.some(p => PRODUCT_AD_PRODUCTS.includes(p));
   for (const product of products) {
     const stored = await db.execute({ sql: SEARCH_PRODUCTS.includes(product)
       ? `SELECT s.date, s.synced_at FROM ads_synced_days s JOIN ads_search_detail_days d ON d.profile_id = s.profile_id AND d.ad_product = s.ad_product AND d.date = s.date AND d.synced_at = s.synced_at WHERE s.profile_id = ? AND s.ad_product = ?`
-      : "SELECT date, synced_at FROM ads_synced_days WHERE profile_id = ? AND ad_product = ?", args: [profileId, product] });
+      : product === "SP" && trackSpProductAdDays
+        ? `SELECT s.date, s.synced_at FROM ads_synced_days s JOIN ads_product_ad_days d ON d.profile_id = s.profile_id AND d.ad_product = s.ad_product AND d.date = s.date AND d.synced_at = s.synced_at WHERE s.profile_id = ? AND s.ad_product = ?`
+        : "SELECT date, synced_at FROM ads_synced_days WHERE profile_id = ? AND ad_product = ?", args: [profileId, product] });
     const synced = new Map(stored.rows.map(r => [r.date, r.synced_at]));
     try {
       let accepted = false;
@@ -700,12 +761,13 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
   if (typeof ads.request === "function") summary.errors.push(...await refreshCampaignMetadata(db, ads, profileId, products, iso(), { missingOnly: true }));
   summary.pending = (await pendingRequests()).length;
 
-  if (products.some(p => TARGETING_PRODUCTS.includes(p)) && typeof ads.request === "function") {
-    summary.errors.push(...await refreshAdGroupMetadata(db, ads, profileId, { now, products }));
+  if ((products.some(p => TARGETING_PRODUCTS.includes(p)) || products.some(p => PRODUCT_AD_PRODUCTS.includes(p))) && typeof ads.request === "function") {
+    const groupProducts = [...new Set([...products.filter(p => TARGETING_PRODUCTS.includes(p)), ...(products.includes("SD_PRODUCT_ADS") ? ["SP_TARGETING", "SD_TARGETING"] : [])])];
+    summary.errors.push(...await refreshAdGroupMetadata(db, ads, profileId, { now, products: groupProducts }));
   }
 
-  // The search term and keyword insights show each product's title and image.
-  if (products.some(p => SEARCH_PRODUCTS.includes(p) || p === "SD_TARGETING") && typeof ads.request === "function") {
+  // The search term, keyword and product ads insights show each product's title and image.
+  if (products.some(p => SEARCH_PRODUCTS.includes(p) || PRODUCT_AD_PRODUCTS.includes(p) || p === "SD_TARGETING") && typeof ads.request === "function") {
     try { await refreshProducts(db, ads, profileId, iso()); }
     catch (err) { summary.errors.push(`Product details: ${err.message}`); }
   }

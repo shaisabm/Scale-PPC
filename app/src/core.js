@@ -350,7 +350,7 @@
   SP.productSetSelection = value => [...new Set(String(value || "").split("|").map(SP.productSetKey).filter(Boolean))];
   const catalogQuery = pb => {
     const r = pb._catalogRange;
-    return r?.from && r?.to ? `&from=${encodeURIComponent(r.from)}&to=${encodeURIComponent(r.to)}` : "";
+    return (r?.from && r?.to ? `&from=${encodeURIComponent(r.from)}&to=${encodeURIComponent(r.to)}` : "") + (pb._individual ? "&individual=1" : "");
   };
   const loadProductCatalog = pb => {
     if (pb._catalog?.length) return Promise.resolve(pb._catalog);
@@ -380,8 +380,11 @@
     pb._sel ||= new Set(pb._applied || []);
     const pop = document.createElement("div");
     pop.className = "popover multi products-pop";
+    const infoTip = pb._individual
+      ? "Each choice is an individual product (ASIN). Selecting a product isolates that product's ad rows and metrics."
+      : "Each choice is an advertised product set (one ASIN or several together). Rows must match a selected set exactly.";
     pop.innerHTML = `<label class="instant product-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" data-product-search aria-label="Instant search"></label>`
-      + `<p class="product-pick-hd">Select products (up to ${PRODUCT_PICK_LIMIT}): <span class="info-ico" title="Each choice is an advertised product set (one ASIN or several together). Rows must match a selected set exactly.">${SP.svg(I.info)}</span></p>`
+      + `<p class="product-pick-hd">Select products (up to ${PRODUCT_PICK_LIMIT}): <span class="info-ico" title="${SP.esc(infoTip)}">${SP.svg(I.info)}</span></p>`
       + `<button type="button" data-product-clear>Clear product selection</button><div class="product-pick-list"></div>`;
     const host = anchor.parentElement || anchor;
     host.appendChild(pop);
@@ -493,14 +496,16 @@
     }
     const th = c => {
       const sorted = g.sortKey === c.key;
-      const filter = g.columnFilters && c.filterable !== false ? `<button type="button" class="grid-column-filter${g.columnFilters.has(c.key) ? " active" : ""}" data-gfilter="${SP.esc(c.key)}" aria-expanded="false" aria-label="Filter ${SP.esc(c.label)}${g.columnFilters.has(c.key) ? " (active)" : ""}">${SP.svg(I.funnel, "fun")}</button>`
+      const plainLabel = c.label.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() || c.key;
+      const filter = g.columnFilters && c.filterable !== false ? `<button type="button" class="grid-column-filter${g.columnFilters.has(c.key) ? " active" : ""}" data-gfilter="${SP.esc(c.key)}" aria-expanded="false" aria-label="Filter ${SP.esc(plainLabel)}${g.columnFilters.has(c.key) ? " (active)" : ""}">${SP.svg(I.funnel, "fun")}</button>`
         : c.filter && !c.muted ? SP.svg(I.funnel, "fun") : "";
       const tools = c.muted && !filter ? "" : `<span class="th-tools">${c.sort === false || c.muted ? "" : `<span class="arr ${sorted ? "on" : ""}">${sorted && g.dir > 0 ? "↑" : "↓"}</span>`}${filter}</span>`;
-      const plainLabel = c.label.replace(/<[^>]+>/g, " ").trim() || c.key;
       const resizer = g.resize === false ? "" : `<span class="col-resizer" data-gresize="${SP.esc(c.key)}" role="separator" aria-orientation="vertical" aria-label="Resize ${SP.esc(plainLabel)} column"></span>`;
       return `<th class="${c.align || "l"} ${c.muted ? "muted" : ""} ${sorted ? "sorted" : ""}" ${c.sort === false || c.muted ? "" : `data-gsort="${c.key}"`}${g.reorder ? ` draggable="true" data-gcol="${c.key}"` : ""} style="${!g.colWidths?.size && c.w ? `min-width:${c.w}px` : ""}">${c.label}${tools}${resizer}</th>`;
     };
-    return `<thead>${top}<tr>${g.check ? `<th class="c"><input type="checkbox" data-gall aria-label="Select all"></th>` : ""}${g.details ? `<th class="l muted">Details</th>` : ""}${cols.map(th).join("")}</tr></thead>`;
+    const filtered = g.check ? gridRows(g) : [];
+    const allChecked = g.check && filtered.length > 0 && filtered.every((r, i) => g.checked.has(r._k ?? `${i}`));
+    return `<thead>${top}<tr>${g.check ? `<th class="c"><input type="checkbox" data-gall ${allChecked ? "checked" : ""} aria-label="Select all"></th>` : ""}${g.details ? `<th class="l muted">Details</th>` : ""}${cols.map(th).join("")}</tr></thead>`;
   }
   function gridRows(g) {
     let rows = g.rows.slice();
@@ -707,8 +712,10 @@
     t.style.width = gridTableWidth(g);
     t.innerHTML = gridTableMarkup(g);
     SP.$(`[data-gfoot="${id}"]`).innerHTML = gridFoot(g);
+    t.dispatchEvent(new CustomEvent("gridrefresh", { bubbles: true, detail: { id } }));
   };
   SP.gridChecked = id => [...grids[id].checked];
+  SP.gridFilteredRows = id => (grids[id] ? gridRows(grids[id]) : []);
 
   // ---------- Trend table (metrics down, periods across) ----------
   const HEAT = ["", "#fbe3e3", "#f6caca", "#f0b0b0", "#ea9a9a"];
@@ -963,7 +970,18 @@
       const all = e.target.closest("[data-gall]");
       if (all) { const g = grids[all.closest("[data-grid]").dataset.grid]; g.checked = all.checked ? new Set(gridRows(g).map((r, i) => r._k ?? `${i}`)) : new Set(); SP.refreshGrid(g.id); SP.$(`[data-grid="${g.id}"] [data-gall]`).checked = all.checked; return; }
       const ck = e.target.closest("[data-gchk]");
-      if (ck) { const g = grids[ck.closest("[data-grid]").dataset.grid]; ck.checked ? g.checked.add(ck.dataset.gchk) : g.checked.delete(ck.dataset.gchk); return; }
+      if (ck) {
+        const g = grids[ck.closest("[data-grid]").dataset.grid];
+        ck.checked ? g.checked.add(ck.dataset.gchk) : g.checked.delete(ck.dataset.gchk);
+        const allBox = SP.$(`[data-grid="${g.id}"] [data-gall]`);
+        if (allBox) {
+          const filtered = gridRows(g);
+          const count = filtered.filter((r, i) => g.checked.has(r._k ?? `${i}`)).length;
+          allBox.checked = filtered.length > 0 && count === filtered.length;
+          allBox.indeterminate = count > 0 && count < filtered.length;
+        }
+        return;
+      }
       const ps = e.target.closest("[data-gpsize]");
       if (ps) { const g = grids[ps.closest("[data-gfoot]").dataset.gfoot]; g.pageSize = +ps.value; g.page = 0; SP.refreshGrid(g.id); return; }
       const f = e.target.closest(".file input");

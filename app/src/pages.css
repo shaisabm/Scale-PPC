@@ -529,3 +529,14 @@ body.hero .topbar { padding: 0 24px; }
 .ad-group-trend-modal .ad-group-trend-name { margin-block: 16px; overflow-wrap: anywhere; }
 .ad-group-trend-modal .trend-wrap { margin: 16px 0 0; }
 .ad-group-trend-modal .achart { max-width: 100%; }
+
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+.product-ad-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.product-ad-info .sub { color: var(--muted); font-size: .78rem; }
+.product-ad-toggle { padding: 0; border: 0; background: none; font: inherit; color: inherit; cursor: pointer; }
+.product-ad-toggle:disabled { opacity: .6; cursor: wait; }
+.page-ads .plain-btn.bulk { height: 38px; padding: 0 12px; border: 1px solid var(--border); border-radius: .5rem; background: #fff; color: var(--body); }
+.page-ads .plain-btn.bulk:disabled { color: #c4cbd3; cursor: default; }
+.popover.bulkmenu .bdot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 8px; vertical-align: middle; background: #c9ced6; }
+.popover.bulkmenu .bdot.on { background: #61ad98; }
+.popover.bulkmenu .bdot.off { background: #e5dda0; }

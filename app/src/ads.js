@@ -240,6 +240,7 @@
     || (r.state === "paused" && (r.kind === "keyword" ? s.hidePausedKeywords : s.hidePausedTargets));
   const sampleRowSet = r => (r.asin ? SP.productSetKey(r.asin) : r.p?.asin ? SP.productSetKey(r.p.asin) : "");
   const matchesSampleAsins = (r, sets) => !sets?.length || sets.some(s => sampleRowSet(r) === SP.productSetKey(s));
+  const sampleIndividualCatalog = () => SP.PRODUCTS.map(p => ({ ...p, products: [p] }));
   const sampleProductCatalog = () => {
     const [a, b] = SP.PRODUCTS;
     const duo = `${a.asin},${b.asin}`;
@@ -403,7 +404,12 @@
     return r.image ? `<img class="zero-thumb" src="${SP.esc(r.image)}" alt="${SP.esc(r.title || r.asin)}" title="${SP.esc(r.title || r.asin)}" loading="lazy">`
       : p ? SP.thumb(p, "sm") : `<span class="zero-product" title="${SP.esc(r.asin)}" aria-label="Product image unavailable">▣</span>`;
   };
-  const SEARCH_TYPES = { SP_SEARCH: "Sponsored Products", SB_SEARCH: "Sponsored Brands", SP_TARGETING: "Sponsored Products", SB_TARGETING: "Sponsored Brands", SD_TARGETING: "Sponsored Display" };
+  const SEARCH_TYPES = {
+    SP: "Sponsored Products",
+    SD_PRODUCT_ADS: "Sponsored Display",
+    SP_SEARCH: "Sponsored Products", SB_SEARCH: "Sponsored Brands",
+    SP_TARGETING: "Sponsored Products", SB_TARGETING: "Sponsored Brands", SD_TARGETING: "Sponsored Display",
+  };
   const day = iso => SP.shortDate(new Date(`${iso}T12:00:00`));
   // A date button showing `from` to `to` as the preset they are ("Last 30 Days: …"), if any.
   const showRange = (button, from, to) => {
@@ -696,12 +702,14 @@
     };
   }
 
-  const wireReportProducts = (root, query) => {
+  const wireReportProducts = (root, query, { individual = false } = {}) => {
     const button = $("[data-products]", root);
-    button._applied = new Set(SP.productSetSelection(query.asin));
+    const initialSets = SP.productSetSelection(query.asin);
+    button._individual = individual;
+    button._applied = new Set(individual ? initialSets.flatMap(s => s.split(",")).filter(Boolean) : initialSets);
     button._sel = new Set(button._applied);
     button._catalogRange = { from: query.from, to: query.to };
-    if (!SP.usesRealData()) button._catalog = sampleProductCatalog();
+    if (!SP.usesRealData()) button._catalog = individual ? sampleIndividualCatalog() : sampleProductCatalog();
     SP.syncProductLabel(button);
     return button;
   };
@@ -1037,7 +1045,7 @@
   };
 
   const campaignTab = PERF_DIMS.indexOf("Campaigns");
-  const adGroupTab = PERF_DIMS.indexOf("Ad groups"), keywordTab = PERF_DIMS.indexOf("Keywords");
+  const adGroupTab = PERF_DIMS.indexOf("Ad groups"), productAdTab = PERF_DIMS.indexOf("Product ads"), keywordTab = PERF_DIMS.indexOf("Keywords");
   const matchTypeTab = PERF_DIMS.indexOf("Match types");
   const ALL_MATCH_TYPES = {
     name: "All match types", description: "", showTracked: true,
@@ -1402,12 +1410,183 @@
     sortKey: data.settings?.sort || "clicks",
     dir: data.settings?.dir === "asc" ? 1 : -1,
   });
+  const ALL_PRODUCT_ADS = {
+    name: "All product ads", description: "", showTracked: true,
+    hidePaused: false, hideEnabled: false,
+    sort: "spend", dir: "desc", filters: {}, track: [], order: [], pageSize: 7,
+  };
+  const productAdFilters = {
+    "spend-10-product-ads": { ...ALL_PRODUCT_ADS, name: "Spend ≥ $10", filters: { spend: { min: 10 } } },
+    "acos-100-product-ads": { ...ALL_PRODUCT_ADS, name: "ACOS ≥ 100%", filters: { acos: { min: 100 } } },
+    "zero-orders-product-ads": { ...ALL_PRODUCT_ADS, name: "Zero orders", filters: { orders: { max: 0 } } },
+  };
+  const PRODUCT_AD_SPEC = {
+    metrics: ZERO_METRICS,
+    hides: [["hidePaused", "Hide paused product ads"], ["hideEnabled", "Hide enabled product ads"]],
+  };
+  /** @type {[string, number, string, string, string, string, string, string, string, string, string, string, number, number, number, number, number, number, number][]} */
+  const sampleProductAdSeed = [
+    ["pa-1", 0, "SP", "SP Manual", "Nab - Campaigns", "1", "SP | Rope Bundle -ALL | MNL", "enabled", "10", "Exact", "enabled", "enabled", 19880, 142, 3, 3, 77.97, 123.98, 0],
+    ["pa-2", 1, "SP", "SP Manual", "Nab - Campaigns", "1", "SP | Rope Bundle -ALL | MNL", "enabled", "10", "Exact", "enabled", "enabled", 1410, 10, 0, 0, 0, 9.04, 0],
+    ["pa-3", 0, "SP", "SP Auto", "Nab - Campaigns", "2", "SP | Rope Bundle | Auto", "paused", "11", "Close match", "enabled", "enabled", 9647, 68, 1, 1, 25.99, 68.99, 1],
+    ["pa-4", 1, "SP", "SP Auto", "Nab - Campaigns", "2", "SP | Rope Bundle | Auto", "paused", "11", "Close match", "enabled", "paused", 959, 2, 0, 0, 0, 2.14, 1],
+    ["pa-5", 0, "SP", "SP Manual", "Nab - Campaigns", "3", "SP | Rope Bundle -ALL | Broad", "enabled", "12", "Broad", "enabled", "enabled", 38390, 260, 9, 9, 230.91, 221.51, 0],
+    ["pa-6", 1, "SP", "SP Manual", "Nab - Campaigns", "3", "SP | Rope Bundle -ALL | Broad", "enabled", "12", "Broad", "enabled", "enabled", 1981, 5, 0, 0, 0, 3.93, 0],
+    ["pa-7", 0, "SP", "SP Manual", "Nab - Campaigns", "3", "SP | Rope Bundle -ALL | Broad", "enabled", "13", "Selling Keyword", "paused", "enabled", 42, 0, 0, 0, 0, 0, 0],
+    ["pa-8", 1, "SP", "SP Manual", "Nab - Campaigns", "3", "SP | Rope Bundle -ALL | Broad", "enabled", "13", "Selling Keyword", "paused", "paused", 0, 0, 0, 0, 0, 0, -1],
+    ["pa-9", 2, "SD", "SD", "Shai - Campaigns", "4", "SD | Jump Rope | Views", "enabled", "14", "Views remarketing", "enabled", "enabled", 1840, 14, 1, 1, 14.99, 11.2, 2],
+  ];
+  const sampleProductAdStates = new Map();
+  const buildSampleProductAds = range => sampleProductAdSeed.map(([adId, pIdx, adProduct, type, portfolio, campaignId, campaign, campaignState, adGroupId, adGroup, adGroupState, state, impressions, clicks, orders, units, sales, spend, dayOffset]) => {
+    const prod = P[pIdx];
+    const currentState = sampleProductAdStates.get(`${adProduct}|${adId}`) || state;
+    const ratio = (a, b, k = 1) => (b ? (a / b) * k : null);
+    return {
+      adId,
+      adProduct,
+      sponsored: adProduct === "SD" ? "Display" : "Products",
+      type,
+      portfolio,
+      campaignId,
+      campaign,
+      campaignState,
+      adGroupId,
+      adGroup,
+      adGroupState,
+      state: currentState,
+      p: prod,
+      asin: prod.asin,
+      sku: prod.sku,
+      title: prod.title,
+      image: null,
+      products: [{ asin: prod.asin, title: prod.title, image: null }],
+      impressions,
+      clicks,
+      orders,
+      units,
+      sales,
+      spend,
+      cpc: ratio(spend, clicks),
+      ctr: ratio(clicks, impressions, 100),
+      conversion: ratio(orders, clicks, 100),
+      acos: ratio(spend, sales, 100),
+      roas: ratio(sales, spend),
+      pl: orders === 0 && spend > 0 ? -spend : null,
+      breakEvenBid: null,
+      lastDate: dayOffset >= 0 ? clampRangeDate(dayOffset, range) : null,
+    };
+  });
+  const productAdSum = rows => {
+    const sum = { impressions: 0, clicks: 0, orders: 0, units: 0, spend: 0, sales: 0 };
+    let plKnown = 0, plTotal = 0;
+    for (const r of rows) {
+      sum.impressions += Number(r.impressions || 0);
+      sum.clicks += Number(r.clicks || 0);
+      sum.orders += Number(r.orders || 0);
+      sum.units += Number(r.units || 0);
+      sum.spend += Number(r.spend || 0);
+      sum.sales += Number(r.sales || 0);
+      if (r.pl != null) { plKnown++; plTotal += Number(r.pl); }
+    }
+    const round2 = v => Math.round(v * 100) / 100;
+    const ratio = (a, b, scale = 1) => (b ? (a / b) * scale : null);
+    return {
+      ...sum,
+      spend: round2(sum.spend),
+      sales: round2(sum.sales),
+      ctr: ratio(sum.clicks, sum.impressions, 100),
+      cpc: ratio(sum.spend, sum.clicks),
+      conversion: ratio(sum.orders, sum.clicks, 100),
+      acos: ratio(sum.spend, sum.sales, 100),
+      roas: ratio(sum.sales, sum.spend),
+      pl: plKnown ? round2(plTotal) : null,
+      breakEvenBid: null,
+      lastDate: null,
+    };
+  };
+  const sampleProductAds = (settings = ALL_PRODUCT_ADS, asins = [], range = null) => {
+    const selected = new Set(asins.filter(a => a && !a.includes(",")).map(a => SP.productSetKey(a)));
+    const all = buildSampleProductAds(range).filter(r =>
+      (!selected.size || selected.has(SP.productSetKey(r.asin)))
+      && !(settings.hidePaused && r.state === "paused")
+      && !(settings.hideEnabled && r.state === "enabled"),
+    );
+    const data = sampleInsight(all, { ...settings, pageSize: Math.max(1, all.length) }, 0, () => false);
+    return { ...data, totals: productAdSum(data.rows), coverage: {}, hasSbCampaigns: false };
+  };
+  const loadProductAdPerformance = (filterId, asins, range) => {
+    if (!SP.usesRealData()) {
+      const settings = sampleFilter("product-ads", filterId, productAdFilters, ALL_PRODUCT_ADS);
+      return Promise.resolve({ ...sampleProductAds(settings, asins, range),
+        filterId: settings === ALL_PRODUCT_ADS ? "" : filterId });
+    }
+    const individualAsins = asins.flatMap(a => a.split(",")).filter(Boolean);
+    const query = new URLSearchParams({ view: "product-ads", filterId, ...range, ...(individualAsins.length ? { asin: individualAsins.join("|") } : {}) });
+    return SP.api.get(`/api/ads/keywords?${query}`);
+  };
+  const productAdRowKey = row => [row.adProduct || "", row.campaignId || "", row.adGroupId || "", row.adId || `${row.asin || ""}~${row.sku || ""}`]
+    .map(v => encodeURIComponent(String(v))).join("|");
+  const productAdInfoCell = (_, row) => {
+    const sub = [row.asin, row.sku].filter(Boolean).join(", ");
+    return `<div class="product-ad-info">${row.title ? `<span class="clamp2">${SP.esc(row.title)}</span>` : ""}${sub ? `<small class="sub">${SP.esc(sub)}</small>` : ""}</div>`;
+  };
+  const productAdFilterText = (_, row) => {
+    const id = [row.asin, row.sku].filter(Boolean).join(", ");
+    return row.title ? (id ? `${row.title} (${id})` : row.title) : id || "Unavailable";
+  };
+  const productAdStateCell = (value, row) => {
+    const state = normalizeEntityState(value);
+    const label = adGroupStateName(state);
+    if (state === "enabled" || state === "paused") {
+      const action = state === "enabled" ? "Pause" : "Enable";
+      return `<button type="button" class="ad-group-state product-ad-toggle ${state}" data-product-ad-toggle="${SP.esc(row._k)}" role="switch" aria-checked="${state === "enabled"}" aria-label="${SP.esc(`${action} product ad ${row.asin || row.adId}`)}" ${row._updating ? "disabled" : ""}><span class="track" aria-hidden="true"></span>${label}</button>`;
+    }
+    return adGroupState(state);
+  };
+  const productAdPerformanceCols = [
+    { key: "state", label: "Product ad status", fmt: productAdStateCell, filterText: adGroupStateName },
+    { key: "p", label: "Product", muted: true, sort: false, filterable: false, fmt: zeroProduct },
+    { key: "asin", label: "ASIN", w: 220, fmt: productAdInfoCell, filterText: productAdFilterText },
+    { key: "type", label: "Type", fmt: textCell },
+    { key: "portfolio", label: "Portfolio", fmt: reportValue, filterText: v => v || "Unavailable" },
+    { key: "campaign", label: "Campaign", w: 220, fmt: (v, row) => row.campaignId
+      ? `<a class="campaign-link clamp2" href="${SP.esc(campaignAdGroupsLink(row))}">${SP.esc(v ?? "")}</a>`
+      : textCell(v) },
+    { key: "campaignState", label: '<span class="entity-dot enabled" title="Campaign state" aria-hidden="true"></span><span class="sr-only">Campaign state</span>', w: 56, align: "c", numeric: false,
+      fmt: v => entityStateDot(v, "Campaign"), filterText: adGroupStateName },
+    { key: "adGroup", label: "Ad group", w: 190, fmt: (v, row) => row.adGroupId
+      ? `<a class="campaign-link ad-group-link clamp2" href="${SP.esc(adGroupKeywordsLink(row))}">${SP.esc(v ?? "")}</a>`
+      : textCell(v) },
+    { key: "adGroupState", label: '<span class="entity-dot enabled" title="Ad group state" aria-hidden="true"></span><span class="sr-only">Ad group state</span>', w: 56, align: "c", numeric: false,
+      fmt: v => entityStateDot(v, "Ad group"), filterText: adGroupStateName },
+  ];
+  const productAdTrailingCols = [
+    { key: "pl", label: "P&amp;L", align: "r", filterText: v => v == null ? "Unavailable" : money(v), fmt: v => v == null ? "" : pl(v) },
+    { key: "breakEvenBid", label: "Break-even bid", align: "r", filterText: v => v == null ? "Unavailable" : money(v), fmt: v => v == null ? "" : money(v) },
+    { key: "lastDate", label: "Last activity", numeric: false, fmt: campaignDate, filterText: campaignDateFilter },
+  ];
+  const productAdPerformanceView = (data, range) => ({
+    cols: [...productAdPerformanceCols, ...performanceMetrics(), ...productAdTrailingCols],
+    rows: zeroRows(data).map(row => ({
+      ...row,
+      _k: productAdRowKey(row),
+      rangeFrom: data.from || range?.from || "",
+      rangeTo: data.to || range?.to || "",
+    })),
+    sum: rows => rows.length === (data.rows || []).length && data.totals ? data.totals : productAdSum(rows),
+    sortKey: data.settings?.sort || "spend",
+    dir: data.settings?.dir === "asc" ? 1 : -1,
+  });
   /** @type {Record<number, { kind: string, spec: any, defaults: Record<string, any>, path: string, gridCols: () => any[], details?: (row: any) => string, load: (id: string, asins: string[], range: { from: string, to: string }, scope?: { campaignId?: string, adGroupId?: string, sponsoredType?: string }) => Promise<any>, view: (data: any, range: { from: string, to: string }, detailStates?: Map<string, any>) => any, loading: string }>} */
   const detailedPerformance = {
     [adGroupTab]: { kind: "ad-groups", spec: AD_GROUP_SPEC, defaults: adGroupFilters, path: "/Ads/Performance/AdGroups",
       gridCols: () => [...adGroupPerformanceCols, ...performanceMetrics()],
       load: (id, asins, range, { campaignId = "" } = {}) => adGroupPerformance(id, asins, range, campaignId),
       view: adGroupPerformanceView, loading: "Loading ad groups…" },
+    [productAdTab]: { kind: "product-ads", spec: PRODUCT_AD_SPEC, defaults: productAdFilters, path: "/Ads/Performance/ProductAds",
+      gridCols: () => [...productAdPerformanceCols, ...performanceMetrics(), ...productAdTrailingCols],
+      load: (id, asins, range) => loadProductAdPerformance(id, asins, range),
+      view: productAdPerformanceView, loading: "Loading product ads…" },
     [campaignTab]: { kind: "campaigns", spec: CAMPAIGN_SPEC, defaults: campaignFilters, path: CAMPAIGN_PATH,
       gridCols: () => [...campaignPerformanceCols, ...performanceMetrics()],
       load: (id, asins, range) => loadCampaignPerformance(id, asins, range),
@@ -1451,15 +1630,16 @@
         <p class="campaign-filter" data-ad-group-filter hidden></p>
         <div class="scrolltabs"><button class="st-arrow" data-st="-1" aria-label="Scroll tabs left">◂</button>${SP.tabs("perf", PERF_DIMS, tab)}<button class="st-arrow" data-st="1" aria-label="Scroll tabs right">▸</button></div>
         <div data-kw-subtabs ${tab === keywordTab ? "" : "hidden"}>${SP.tabs("kw-types", KEYWORD_CATEGORIES.map(c => c.label), kwType, "sub")}</div>
+        <div data-perf-notices></div>
         <p data-perf-status role="status" hidden></p>
-        <div data-perf-results>${SP.grid({ id: "perf", ...view, pageSize: detail ? 7 : 50, rowsPager: !!detail, sum: sumPerf, toolsBefore: "", tools: `<div class="anchor"><button class="plain-btn" data-view>${svg(I.columns)}Default view ${SP.caret}</button></div>` })}</div>
+        <div data-perf-results>${SP.grid({ id: "perf", ...view, check: tab === productAdTab, pageSize: detail ? 7 : 50, rowsPager: !!detail, sum: sumPerf, toolsBefore: "", tools: `<div class="anchor" data-bulk-wrap ${tab === productAdTab ? "" : "hidden"}><button type="button" class="plain-btn bulk" data-product-ads-bulk disabled><span data-bulk-label>Bulk edit</span> ${SP.caret}</button></div><div class="anchor"><button class="plain-btn" data-view>${svg(I.columns)}Default view ${SP.caret}</button></div>` })}</div>
         ${SP.meta("Updated just now")}`;
     },
     wire(root) {
       const initial = performanceQuery(tab);
       let activeTab = tab, { filterId, campaignId = "", adGroupId = "", sponsoredType = "" } = initial, campaignName = "", adGroupName = "", latest = 0;
       let kwType = sponsoredType ? Math.max(0, KEYWORD_CATEGORIES.findIndex(c => c.id === sponsoredType)) : adGroupId ? -1 : 0;
-      const product = wireReportProducts(root, initial);
+      const product = wireReportProducts(root, initial, { individual: tab === productAdTab });
       showRange($("[data-range]", root), initial.from, initial.to);
       root.addEventListener("rangechange", e => {
         const { from, to } = e.detail;
@@ -1467,7 +1647,8 @@
         if (SP.usesRealData()) delete product._catalog;
         if (activeTab === campaignTab) saveQuery();
       });
-      const status = $("[data-perf-status]", root), campaignFilter = $("[data-campaign-filter]", root), adGroupFilter = $("[data-ad-group-filter]", root), kwSubtabs = $("[data-kw-subtabs]", root);
+      const status = $("[data-perf-status]", root), notices = $("[data-perf-notices]", root), campaignFilter = $("[data-campaign-filter]", root), adGroupFilter = $("[data-ad-group-filter]", root), kwSubtabs = $("[data-kw-subtabs]", root);
+      const bulkWrap = $("[data-bulk-wrap]", root), bulkBtn = $("[data-product-ads-bulk]", root), bulkLabel = $("[data-bulk-label]", root);
       const paintKwSubtabs = () => {
         kwSubtabs.hidden = activeTab !== keywordTab;
         $$("[data-tabs=kw-types] button", kwSubtabs).forEach((b, i) => b.classList.toggle("on", i === kwType));
@@ -1496,14 +1677,24 @@
       const keywordSearchCache = new Map(), keywordDetailStates = new Map();
       let reportRange = { ...product._catalogRange }, searchGen = 0;
       const detailPrefs = Object.fromEntries(Object.keys(detailedPerformance).map(key =>
-        [key, { hidden: new Set(), pageSize: 7, columnFilters: new Map(), colWidths: new Map(), open: new Set(), details: detailedPerformance[key].details || null }]));
+        [key, { check: Number(key) === productAdTab, hidden: new Set(), pageSize: 7, columnFilters: new Map(), colWidths: new Map(), open: new Set(), details: detailedPerformance[key].details || null }]));
       detailPrefs[keywordTab].details = row => keywordSearchTermGrid(row, `kw-terms-${row._k}`, keywordDetailStates);
-      const otherGridPrefs = { hidden: new Set(), pageSize: 50, columnFilters: null, colWidths: new Map(), open: new Set(), details: null };
+      const otherGridPrefs = { check: false, hidden: new Set(), pageSize: 50, columnFilters: null, colWidths: new Map(), open: new Set(), details: null };
       const gridPrefs = index => detailPrefs[index] || otherGridPrefs;
+      const syncBulk = () => {
+        const onProductAds = activeTab === productAdTab;
+        if (bulkWrap) bulkWrap.hidden = !onProductAds;
+        if (!bulkBtn || !bulkLabel) return;
+        if (!onProductAds) { bulkBtn.disabled = true; bulkLabel.textContent = "Bulk edit"; return; }
+        const checked = SP.gridFilteredRows("perf").filter((r, i) => grid.checked.has(r._k ?? `${i}`));
+        bulkBtn.disabled = checked.length === 0;
+        bulkLabel.textContent = checked.length ? `Bulk edit ${checked.length} product ad${checked.length > 1 ? "s" : ""}` : "Bulk edit";
+      };
       const setGridMode = index => {
         Object.assign(grid, gridPrefs(index), { rowsPager: !!detailPrefs[index] });
         if (detailPrefs[index]) viewButton.dataset.gcols = "perf";
         else delete viewButton.dataset.gcols;
+        syncBulk();
       };
       setGridMode(tab);
       root.addEventListener("click", e => {
@@ -1549,8 +1740,22 @@
       let acceptFilter;
       const paint = view => {
         grid.open.clear();
+        grid.checked?.clear();
         Object.assign(SP._grids.perf, { sum: sumPerf }, view, { page: 0 });
         SP.refreshGrid("perf");
+      };
+      const paintProductAdNotices = data => {
+        if (!notices) return;
+        if (activeTab !== productAdTab) { notices.innerHTML = ""; return; }
+        const parts = [];
+        if (SP.usesRealData()) {
+          const syncNote = zeroStatus(data, { what: "product ads", reports: "Product ad reports" });
+          if (syncNote) parts.push(syncNote);
+          if (data.hasSbCampaigns) {
+            parts.push('<div class="zero-status">Sponsored Brands campaigns are excluded: Amazon Ads API does not provide per-product-ad performance reports for Sponsored Brands.</div>');
+          }
+        }
+        notices.innerHTML = parts.join("");
       };
       const update = async () => {
         const request = ++latest, asins = [...product._applied], range = { ...product._catalogRange };
@@ -1558,6 +1763,7 @@
         keywordSearchCache.clear();
         keywordDetailStates.clear();
         status.hidden = true;
+        if (notices) notices.innerHTML = "";
         const detail = detailedPerformance[activeTab];
         if (!detail) {
           reportRange = range;
@@ -1584,6 +1790,7 @@
           }
           reportRange = { from: data.from || range.from, to: data.to || range.to };
           paint(detail.view(data, range, keywordDetailStates));
+          paintProductAdNotices(data);
           status.hidden = !data.metadataWarning;
           if (data.metadataWarning) status.textContent = data.metadataWarning;
         } catch (err) {
@@ -1611,11 +1818,13 @@
         }
         url.pathname = activeTab === adGroupTab && location.pathname.toLowerCase() === "/ads/performance/adgroups/index"
           ? location.pathname
-          : activeTab === keywordTab && location.pathname.toLowerCase() === "/ads/performance/keywords/index"
+          : activeTab === productAdTab && location.pathname.toLowerCase() === "/ads/performance/productads/index"
             ? location.pathname
-            : activeTab === matchTypeTab && location.pathname.toLowerCase() === "/ads/performance/matchtypes/index"
+            : activeTab === keywordTab && location.pathname.toLowerCase() === "/ads/performance/keywords/index"
               ? location.pathname
-              : detailedPerformance[activeTab]?.path || (activeTab === keywordTab ? "/Ads/Performance/Keywords" : "/Ads/Performance");
+              : activeTab === matchTypeTab && location.pathname.toLowerCase() === "/ads/performance/matchtypes/index"
+                ? location.pathname
+                : detailedPerformance[activeTab]?.path || (activeTab === keywordTab ? "/Ads/Performance/Keywords" : "/Ads/Performance");
         history.replaceState(null, "", url);
       };
       const saveQuery = () => { writeQuery(); update(); };
@@ -1643,6 +1852,17 @@
         activeTab = e.detail.i;
         if (activeTab !== adGroupTab) { campaignId = ""; campaignName = ""; }
         if (activeTab !== keywordTab) { adGroupId = ""; sponsoredType = ""; adGroupName = ""; kwType = 0; }
+        const nowIndividual = activeTab === productAdTab;
+        if (product._individual !== nowIndividual) {
+          product._individual = nowIndividual;
+          if (nowIndividual) {
+            product._applied = new Set([...product._applied].flatMap(s => s.split(",")).filter(Boolean));
+            product._sel = new Set([...product._sel].flatMap(s => s.split(",")).filter(Boolean));
+            SP.syncProductLabel(product);
+          }
+          if (!SP.usesRealData()) product._catalog = nowIndividual ? sampleIndividualCatalog() : sampleProductCatalog();
+          else delete product._catalog;
+        }
         paintCampaignFilter();
         paintAdGroupFilter();
         paintKwSubtabs();
@@ -1656,7 +1876,88 @@
         }
         saveQuery();
       });
+      const applyProductAdState = async (targetRows, targetState, clearChecked = false) => {
+        const actionable = targetRows.filter(r => r && r.adId && ["enabled", "paused"].includes(r.state));
+        if (!actionable.length) {
+          SP.toast("Selected product ads cannot be updated.");
+          return;
+        }
+        if (!SP.usesRealData()) {
+          for (const r of actionable) {
+            r.state = targetState;
+            sampleProductAdStates.set(`${r.adProduct}|${r.adId}`, targetState);
+          }
+          if (clearChecked) grid.checked.clear();
+          SP.refreshGrid("perf");
+          SP.toast(`${targetState === "enabled" ? "Enabled" : "Paused"} ${actionable.length} product ad${actionable.length > 1 ? "s" : ""}.`);
+          return;
+        }
+        for (const r of actionable) r._updating = true;
+        SP.refreshGrid("perf");
+        try {
+          const res = await SP.api.post("/api/ads/keywords?view=product-ads", {
+            items: actionable.map(r => ({ adProduct: r.adProduct, adId: r.adId })),
+            state: targetState,
+          });
+          const updatedMap = new Map((res.updated || []).map(u => [`${u.adProduct}|${u.adId}`, u.state]));
+          for (const r of actionable) {
+            delete r._updating;
+            const nextState = updatedMap.get(`${r.adProduct}|${r.adId}`);
+            if (nextState) r.state = nextState;
+          }
+          if (clearChecked) grid.checked.clear();
+          SP.refreshGrid("perf");
+          if (res.failed?.length) {
+            SP.toast(`Updated ${res.updated?.length || 0}; ${res.failed.length} failed: ${res.failed[0].error || "error"}`);
+          } else {
+            const count = res.updated?.length || actionable.length;
+            SP.toast(`${targetState === "enabled" ? "Enabled" : "Paused"} ${count} product ad${count > 1 ? "s" : ""}.`);
+          }
+        } catch (err) {
+          for (const r of actionable) delete r._updating;
+          SP.refreshGrid("perf");
+          SP.toast(err.message);
+        }
+      };
+      root.addEventListener("change", syncBulk);
+      root.addEventListener("input", syncBulk);
+      root.addEventListener("gridrefresh", syncBulk);
       root.addEventListener("click", e => {
+        const syncBtn = e.target.closest("[data-zero-sync]");
+        if (syncBtn) {
+          syncBtn.disabled = true;
+          syncBtn.textContent = "Syncing with Amazon Ads…";
+          SP.api.post("/api/sync/ads").then(summary => {
+            SP.toast(syncMessage(summary));
+            if (root.isConnected) update();
+          }, err => {
+            SP.toast(err.message);
+            if (root.isConnected) { syncBtn.disabled = false; syncBtn.textContent = "Sync now"; }
+          });
+          return;
+        }
+        const toggleBtn = e.target.closest("[data-product-ad-toggle]");
+        if (toggleBtn && activeTab === productAdTab) {
+          const row = grid.rows.find(r => r._k === toggleBtn.dataset.productAdToggle);
+          if (row && !row._updating) {
+            const nextState = row.state === "enabled" ? "paused" : "enabled";
+            applyProductAdState([row], nextState, false);
+          }
+          return;
+        }
+        const bulk = e.target.closest("[data-product-ads-bulk]");
+        if (bulk && !bulk.disabled && activeTab === productAdTab) {
+          e.stopPropagation();
+          const selectedRows = SP.gridFilteredRows("perf").filter((r, i) => grid.checked.has(r._k ?? `${i}`));
+          const pop = SP.popover(bulk, [
+            { label: '<span class="bdot on"></span>Enable product ads', state: "enabled" },
+            { label: '<span class="bdot off"></span>Pause product ads', state: "paused" },
+          ], it => {
+            applyProductAdState(selectedRows, it.state, true);
+          });
+          pop.classList.add("bulkmenu");
+          return;
+        }
         if (e.target.closest("[data-campaign-clear]")) {
           campaignId = "";
           campaignName = "";
@@ -1709,6 +2010,8 @@
   SP.pages[CAMPAIGN_PATH] = { ...performancePage(campaignTab), icon: "table", iconColor: "#9b84d6" };
   SP.pages["/Ads/Performance/AdGroups"] = { ...performancePage(adGroupTab), icon: "table", iconColor: "#9b84d6" };
   SP.pages["/Ads/Performance/AdGroups/Index"] = SP.pages["/Ads/Performance/AdGroups"];
+  SP.pages["/Ads/Performance/ProductAds"] = { ...performancePage(productAdTab), icon: "table", iconColor: "#9b84d6" };
+  SP.pages["/Ads/Performance/ProductAds/Index"] = SP.pages["/Ads/Performance/ProductAds"];
   SP.pages["/Ads/Performance/MatchTypes"] = { ...performancePage(matchTypeTab), icon: "table", iconColor: "#9b84d6" };
   SP.pages["/Ads/Performance/MatchTypes/Index"] = SP.pages["/Ads/Performance/MatchTypes"];
 

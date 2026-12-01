@@ -20,7 +20,7 @@ const SCHEMA = [
   )`,
   `CREATE TABLE IF NOT EXISTS ads_ad_group_metadata (
     profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, campaign_id TEXT NOT NULL, ad_group_id TEXT NOT NULL,
-    state TEXT NOT NULL, default_bid REAL, synced_at TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, default_bid REAL, synced_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, ad_product, campaign_id, ad_group_id)
   )`,
   `CREATE TABLE IF NOT EXISTS ads_ad_group_metadata_sync (
@@ -167,6 +167,44 @@ const SCHEMA = [
     synced_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, ad_id)
   )`,
+  // Current product ads (Sponsored Products and Sponsored Display) in every state, from the product ads lists.
+  `CREATE TABLE IF NOT EXISTS ads_product_ads (
+    profile_id TEXT NOT NULL,
+    ad_product TEXT NOT NULL,
+    ad_id TEXT NOT NULL,
+    campaign_id TEXT NOT NULL,
+    ad_group_id TEXT NOT NULL,
+    asin TEXT NOT NULL,
+    sku TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_product, ad_id)
+  )`,
+  // Daily performance at individual product-ad grain (campaign, ad group, adId, ASIN, SKU).
+  `CREATE TABLE IF NOT EXISTS ads_product_ads_daily (
+    profile_id TEXT NOT NULL,
+    ad_product TEXT NOT NULL,
+    date TEXT NOT NULL,
+    campaign_id TEXT NOT NULL,
+    ad_group_id TEXT NOT NULL,
+    ad_id TEXT NOT NULL DEFAULT '',
+    asin TEXT NOT NULL DEFAULT '',
+    sku TEXT NOT NULL DEFAULT '',
+    impressions INTEGER NOT NULL DEFAULT 0,
+    clicks INTEGER NOT NULL DEFAULT 0,
+    cost REAL NOT NULL DEFAULT 0,
+    orders INTEGER NOT NULL DEFAULT 0,
+    units INTEGER NOT NULL DEFAULT 0,
+    sales REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (profile_id, ad_product, date, campaign_id, ad_group_id, ad_id, asin, sku)
+  )`,
+  `CREATE TABLE IF NOT EXISTS ads_product_ad_days (
+    profile_id TEXT NOT NULL,
+    ad_product TEXT NOT NULL,
+    date TEXT NOT NULL,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_product, date)
+  )`,
   // Titles and image URLs of advertised products, from the Ads API product metadata lookup.
   `CREATE TABLE IF NOT EXISTS ads_products (
     profile_id TEXT NOT NULL,
@@ -295,6 +333,9 @@ export async function migrate(db) {
       if (!(await columns("ads_sb_ads_scan")).includes("ad_format")) {
         await tx.execute("ALTER TABLE ads_sb_ads_scan ADD COLUMN ad_format TEXT NOT NULL DEFAULT ''");
         await tx.execute("UPDATE ads_product_map_status SET next_token = NULL, scan_started_at = NULL WHERE ad_product = 'SB_SEARCH' AND scan_started_at IS NOT NULL");
+      }
+      if (!(await columns("ads_ad_group_metadata")).includes("name")) {
+        await tx.execute("ALTER TABLE ads_ad_group_metadata ADD COLUMN name TEXT NOT NULL DEFAULT ''");
       }
       await tx.commit();
     } finally {

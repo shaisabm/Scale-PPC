@@ -2,7 +2,13 @@ import { normalizeProductSet, productList } from "./zero-sales.js";
 
 const METADATA_REQUEST = "application/vnd.productmetadatarequest.v1+json";
 const METADATA_RESPONSE = "application/vnd.productmetadataresponse.v1+json";
+const SP_PRODUCT_AD_MEDIA = "application/vnd.spProductAd.v3+json";
 const PAGE = 300;
+const PRODUCT_AD_STATES = new Set(["enabled", "paused", "archived"]);
+const normalizeAdState = value => {
+  const s = String(value || "").toLowerCase();
+  return PRODUCT_AD_STATES.has(s) ? s : "unknown";
+};
 
 /**
  * Titles and image URLs for every ASIN the stored ads data mentions, from the read-only product
@@ -11,8 +17,12 @@ const PAGE = 300;
 export async function refreshProducts(db, ads, profileId, at = new Date().toISOString()) {
   // History rows list an ad group's ASINs comma-separated; a group advertising several needs them all.
   const known = await db.execute({
-    sql: "SELECT DISTINCT asin FROM ads_daily WHERE profile_id = ? AND asin <> '' UNION SELECT asins FROM ads_search_product_history WHERE profile_id = ? UNION SELECT asin FROM ads_sd_product_ads WHERE profile_id = ?",
-    args: [profileId, profileId, profileId],
+    sql: `SELECT DISTINCT asin FROM ads_daily WHERE profile_id = ? AND asin <> ''
+          UNION SELECT asins FROM ads_search_product_history WHERE profile_id = ?
+          UNION SELECT asin FROM ads_sd_product_ads WHERE profile_id = ?
+          UNION SELECT asin FROM ads_product_ads WHERE profile_id = ? AND asin <> ''
+          UNION SELECT asin FROM ads_product_ads_daily WHERE profile_id = ? AND asin <> ''`,
+    args: [profileId, profileId, profileId, profileId, profileId],
   });
   const asins = [...new Set(known.rows.flatMap(r => String(r.asin).split(",")))].sort();
   const stmts = [];
@@ -36,6 +46,12 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
 }
 
 const SD_PAGE = 100;
+const SP_PAGE = 100;
+
+const productAdInsert = (profileId, adProduct, ad, at) => ({
+  sql: "INSERT OR REPLACE INTO ads_product_ads (profile_id, ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  args: [profileId, adProduct, String(ad.adId), String(ad.campaignId), String(ad.adGroupId), String(ad.asin), String(ad.sku || ""), normalizeAdState(ad.state), at],
+});
 
 /**
  * The product each Sponsored Display ad advertises, in every state, from the read-only product ads
@@ -52,17 +68,71 @@ export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, 
     if (data.length < SD_PAGE) break;
   }
   const at = new Date(now()).toISOString();
-  const stmts = [{ sql: "DELETE FROM ads_sd_product_ads WHERE profile_id = ?", args: [profileId] }];
+  const stmts = [
+    { sql: "DELETE FROM ads_sd_product_ads WHERE profile_id = ?", args: [profileId] },
+    { sql: "DELETE FROM ads_product_ads WHERE profile_id = ? AND ad_product = 'SD'", args: [profileId] },
+  ];
   // An ad for a landing page rather than a product has no ASIN.
-  for (const ad of listed.filter(a => a.asin)) {
+  const valid = listed.filter(a => a.asin);
+  for (const ad of valid) {
     if (ad.adId == null || ad.campaignId == null || ad.adGroupId == null) throw new Error("Missing ad identity");
     stmts.push({
       sql: "INSERT OR REPLACE INTO ads_sd_product_ads (profile_id, ad_id, campaign_id, ad_group_id, asin, state, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      args: [profileId, String(ad.adId), String(ad.campaignId), String(ad.adGroupId), String(ad.asin), String(ad.state || "").toLowerCase(), at],
+      args: [profileId, String(ad.adId), String(ad.campaignId), String(ad.adGroupId), String(ad.asin), normalizeAdState(ad.state), at],
     });
+    stmts.push(productAdInsert(profileId, "SD", ad, at));
   }
   await db.batch(stmts, "write");
-  return stmts.length - 1;
+  return valid.length;
+}
+
+/**
+ * Current Sponsored Products product ads in every state, from the read-only product ads list.
+ * Keeps the previous snapshot if any page fails.
+ */
+export async function refreshSpProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000 } = {}) {
+  const signal = AbortSignal.timeout(timeoutMs);
+  const listed = [], seen = new Set();
+  let nextToken;
+  do {
+    const { status, data } = await ads.request("POST", "/sp/productAds/list", {
+      profileId,
+      signal,
+      accept: SP_PRODUCT_AD_MEDIA,
+      contentType: SP_PRODUCT_AD_MEDIA,
+      body: { maxResults: SP_PAGE, stateFilter: { include: ["ENABLED", "PAUSED", "ARCHIVED"] }, ...(nextToken ? { nextToken } : {}) },
+    });
+    if (status !== 200) throw new Error(`HTTP ${status}`);
+    const page = data?.productAds;
+    if (!Array.isArray(page)) throw new Error("Invalid list response");
+    listed.push(...page);
+    nextToken = data.nextToken || null;
+    if (nextToken && seen.has(nextToken)) throw new Error("Repeated pagination token");
+    seen.add(nextToken);
+  } while (nextToken);
+  const at = new Date(now()).toISOString();
+  const stmts = [{ sql: "DELETE FROM ads_product_ads WHERE profile_id = ? AND ad_product = 'SP'", args: [profileId] }];
+  const valid = listed.filter(a => a.asin || a.sku);
+  for (const ad of valid) {
+    if (ad.adId == null || ad.campaignId == null || ad.adGroupId == null) throw new Error("Missing ad identity");
+    stmts.push(productAdInsert(profileId, "SP", { ...ad, asin: ad.asin || "" }, at));
+  }
+  await db.batch(stmts, "write");
+  return valid.length;
+}
+
+/** Refreshes product ad entity lists (SP and SD), returning any non-fatal errors. */
+export async function refreshProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000, products } = {}) {
+  const errors = [];
+  if (!products || products.includes("SP")) {
+    try { await refreshSpProductAds(db, ads, profileId, { now, timeoutMs }); }
+    catch (err) { errors.push(`SP product ads: ${err.message}`); }
+  }
+  if (!products || products.some(p => ["SD", "SD_TARGETING", "SD_PRODUCT_ADS"].includes(p))) {
+    try { await refreshSdProductAds(db, ads, profileId, { now, timeoutMs }); }
+    catch (err) { errors.push(`SD product ads: ${err.message}`); }
+  }
+  return errors;
 }
 
 // Amazon's product image hosts. Anything else is refused, so the image route can't be pointed
@@ -77,46 +147,87 @@ export const sdProductsQuery = profileId => ({
 });
 
 /** Advertised product sets (one or more ASINs) for pickers, optionally limited to a date range. */
-export async function listAdsProductCatalog(db, profileId, { from, to } = {}) {
+export async function listAdsProductCatalog(db, profileId, { from, to, individual = false } = {}) {
   const sets = new Set();
   const dated = from && to;
-  const [history, sp, sd] = await db.batch([
-    {
-      sql: `SELECT ad_product, campaign_id, ad_group_id, asins FROM ads_search_product_history
-            WHERE profile_id = ? AND asins <> ''${dated ? " AND valid_from <= ? AND valid_to >= ?" : ""}`,
-      args: dated ? [profileId, to, from] : [profileId],
-    },
-    {
-      sql: `SELECT GROUP_CONCAT(DISTINCT asin) AS asins FROM ads_daily
-            WHERE profile_id = ? AND ad_product = 'SP' AND asin <> ''${dated ? " AND date BETWEEN ? AND ?" : ""}
-            GROUP BY campaign_id, ad_group_id`,
-      args: dated ? [profileId, from, to] : [profileId],
-    },
-    sdProductsQuery(profileId),
-  ], "read");
-  // Search terms use historical sets, while keyword rows use the union for the ad group.
-  for (const row of history.rows) sets.add(normalizeProductSet(row.asins));
-  for (const row of sp.rows) sets.add(normalizeProductSet(row.asins));
-  const addGroupSets = (rows, column) => {
-    const groups = new Map();
-    for (const row of rows) {
-      const key = JSON.stringify([row.campaign_id, row.ad_group_id]);
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key).push(row[column]);
-    }
-    for (const asins of groups.values()) sets.add(normalizeProductSet(asins.join(",")));
-  };
-  addGroupSets(history.rows.filter(row => row.ad_product === "SB_SEARCH"), "asins");
-  addGroupSets(sd.rows, "asin");
+  const skus = new Map();
+  if (individual) {
+    const [dailyAds, entityAds, spDaily, sdAds] = await db.batch([
+      {
+        sql: `SELECT DISTINCT asin, sku FROM ads_product_ads_daily
+              WHERE profile_id = ? AND asin <> ''${dated ? " AND date BETWEEN ? AND ?" : ""}`,
+        args: dated ? [profileId, from, to] : [profileId],
+      },
+      {
+        sql: "SELECT DISTINCT asin, sku FROM ads_product_ads WHERE profile_id = ? AND asin <> '' AND state IN ('enabled', 'paused')",
+        args: [profileId],
+      },
+      {
+        sql: `SELECT DISTINCT asin FROM ads_daily
+              WHERE profile_id = ? AND ad_product = 'SP' AND asin <> ''${dated ? " AND date BETWEEN ? AND ?" : ""}`,
+        args: dated ? [profileId, from, to] : [profileId],
+      },
+      {
+        sql: "SELECT DISTINCT asin FROM ads_sd_product_ads WHERE profile_id = ? AND asin <> '' AND state IN ('enabled', 'paused')",
+        args: [profileId],
+      },
+    ], "read");
+    const addSingle = (rawAsin, rawSku = "") => {
+      for (const part of String(rawAsin || "").split(",")) {
+        const asin = normalizeProductSet(part);
+        if (!asin) continue;
+        sets.add(asin);
+        const sku = String(rawSku || "").trim();
+        if (sku) {
+          if (!skus.has(asin)) skus.set(asin, new Set());
+          skus.get(asin).add(sku);
+        }
+      }
+    };
+    for (const row of dailyAds.rows) addSingle(row.asin, row.sku);
+    for (const row of entityAds.rows) addSingle(row.asin, row.sku);
+    for (const row of spDaily.rows) addSingle(row.asin);
+    for (const row of sdAds.rows) addSingle(row.asin);
+  } else {
+    const [history, sp, sd] = await db.batch([
+      {
+        sql: `SELECT ad_product, campaign_id, ad_group_id, asins FROM ads_search_product_history
+              WHERE profile_id = ? AND asins <> ''${dated ? " AND valid_from <= ? AND valid_to >= ?" : ""}`,
+        args: dated ? [profileId, to, from] : [profileId],
+      },
+      {
+        sql: `SELECT GROUP_CONCAT(DISTINCT asin) AS asins FROM ads_daily
+              WHERE profile_id = ? AND ad_product = 'SP' AND asin <> ''${dated ? " AND date BETWEEN ? AND ?" : ""}
+              GROUP BY campaign_id, ad_group_id`,
+        args: dated ? [profileId, from, to] : [profileId],
+      },
+      sdProductsQuery(profileId),
+    ], "read");
+    // Search terms use historical sets, while keyword rows use the union for the ad group.
+    for (const row of history.rows) sets.add(normalizeProductSet(row.asins));
+    for (const row of sp.rows) sets.add(normalizeProductSet(row.asins));
+    const addGroupSets = (rows, column) => {
+      const groups = new Map();
+      for (const row of rows) {
+        const key = JSON.stringify([row.campaign_id, row.ad_group_id]);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(row[column]);
+      }
+      for (const asins of groups.values()) sets.add(normalizeProductSet(asins.join(",")));
+    };
+    addGroupSets(history.rows.filter(row => row.ad_product === "SB_SEARCH"), "asins");
+    addGroupSets(sd.rows, "asin");
+  }
   const { rows: productRows } = await db.execute({ sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] });
   const products = new Map(productRows.map(r => [String(r.asin), r]));
   const hue = asin => [...asin].reduce((n, c) => n + c.charCodeAt(0), 0) % 360;
   return [...sets].filter(Boolean).sort().map(asin => {
     const list = productList(products, asin);
     const title = list.map(p => p.title).filter(Boolean).join(" + ") || asin.replaceAll(",", " + ");
+    const skuList = individual && skus.has(asin) ? [...skus.get(asin)].sort() : [];
     return {
       asin,
-      sku: "",
+      sku: skuList.join(", "),
       title,
       short: asin.replaceAll(",", " + "),
       products: list,

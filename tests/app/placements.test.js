@@ -34,8 +34,8 @@ it("renders sample placements in the Ad Groups table format with filters, paging
   document.querySelector("[data-products]").click();
   document.querySelector('.product-pick-row input[data-asin="DEMO1001AA"]').click();
   document.querySelector("[data-apply]").click();
-  await vi.waitFor(() => expect(gridRows()).toHaveLength(7));
-  expect(document.querySelector('[data-grid="perf"] .sumrow').textContent).toContain("$223.54");
+  await vi.waitFor(() => expect(gridRows()).toHaveLength(6));
+  expect(document.querySelector('[data-grid="perf"] .sumrow').textContent).toContain("$204.18");
 
   // Built-in report filter updates rows and URL.
   document.querySelector("[data-products]").click();
@@ -58,9 +58,9 @@ it("loads live placements, supports search, column filters, column toggling, cam
     { asin: "B0PRODUCTB", title: "Rope Pink", image: "/api/ads/product-image?asin=B0PRODUCTB" },
   ];
   const rows = [
-    { adProduct: "SP", campaignId: "c1", campaign: "SL | Rope Bundle | Black | US | SPA | All Match", state: "enabled", targeting: "auto", campaignType: "Auto", portfolio: "Nab - Campaigns", placement: "Rest of Search", rawPlacement: "Other on-Amazon", placementValue: 10, impressions: 9592, clicks: 67, orders: 3, units: 3, sales: 76.97, conversion: 4.48, spend: 74.8, cpc: 1.12, ctr: 0.7, acos: 97.18, roas: 1.03, image: products[0].image, products: [products[0]] },
-    { adProduct: "SP", campaignId: "c2", campaign: "SL | Rope Bundle | Both | US | SPA | Close Match", state: "paused", targeting: "auto", campaignType: "Auto", portfolio: "Shai - Campaigns", placement: "Rest of Search", rawPlacement: "Other on-Amazon", placementValue: 15, impressions: 18879, clicks: 127, orders: 3, units: 3, sales: 77.97, conversion: 2.36, spend: 113.56, cpc: 0.89, ctr: 0.67, acos: 145.65, roas: 0.69, image: products[0].image, products },
-    { adProduct: "SP", campaignId: "c3", campaign: "SP | Cordless Battle Ropes -ALL | MNL", state: "enabled", targeting: "manual", campaignType: "Manual", portfolio: "Nab - Campaigns", placement: "Top of Search", rawPlacement: "Top of Search on-Amazon", placementValue: null, impressions: 34, clicks: 1, orders: 1, units: 1, sales: 25.99, conversion: 100, spend: 0.97, cpc: 0.97, ctr: 2.94, acos: 3.73, roas: 26.79, image: products[1].image, products: [products[1]] },
+    { adProduct: "SP", campaignId: "c1", campaign: "SL | Rope Bundle | Black | US | SPA | All Match", state: "enabled", targeting: "auto", campaignType: "SP Auto", portfolio: "Nab - Campaigns", placement: "Rest of Search", rawPlacement: "Other on-Amazon", placementValue: 10, impressions: 9592, clicks: 67, orders: 3, units: 3, sales: 76.97, conversion: 4.48, spend: 74.8, cpc: 1.12, ctr: 0.7, acos: 97.18, roas: 1.03, image: products[0].image, products: [products[0]] },
+    { adProduct: "SP", campaignId: "c2", campaign: "SL | Rope Bundle | Both | US | SPA | Close Match", state: "paused", targeting: "auto", campaignType: "SP Auto", portfolio: "Shai - Campaigns", placement: "Rest of Search", rawPlacement: "Other on-Amazon", placementValue: 15, impressions: 18879, clicks: 127, orders: 3, units: 3, sales: 77.97, conversion: 2.36, spend: 113.56, cpc: 0.89, ctr: 0.67, acos: 145.65, roas: 0.69, image: products[0].image, products },
+    { adProduct: "SP", campaignId: "c3", campaign: "SP | Cordless Battle Ropes -ALL | MNL", state: "enabled", targeting: "manual", campaignType: "SP Manual", portfolio: "Nab - Campaigns", placement: "Top of Search", rawPlacement: "Top of Search on-Amazon", placementValue: null, impressions: 34, clicks: 1, orders: 1, units: 1, sales: 25.99, conversion: 100, spend: 0.97, cpc: 0.97, ctr: 2.94, acos: 3.73, roas: 26.79, image: products[1].image, products: [products[1]] },
   ];
   const fetch = stubFetch({
     "GET /api/ads/keywords": {
@@ -163,11 +163,11 @@ it("shows a sync notice with Sync now when placement reports are not synced yet"
     if (parsed.pathname === "/api/ads/keywords" && parsed.searchParams.get("view") === "placements") {
       return Promise.resolve(Response.json({
         from: "2026-11-01", to: "2026-11-08",
-        rows: synced ? [{ adProduct: "SP", campaignId: "c1", campaign: "Camp 1", state: "enabled", targeting: "auto", campaignType: "Auto", portfolio: "Nab", placement: "Top of Search", placementValue: 10, impressions: 100, clicks: 5, orders: 1, units: 1, sales: 25, spend: 5, cpc: 1, ctr: 5, conversion: 20, acos: 20, roas: 5, products: [] }] : [],
+        rows: synced ? [{ adProduct: "SP", campaignId: "c1", campaign: "Camp 1", state: "enabled", targeting: "auto", campaignType: "SP Auto", portfolio: "Nab", placement: "Top of Search", placementValue: 10, impressions: 100, clicks: 5, orders: 1, units: 1, sales: 25, spend: 5, cpc: 1, ctr: 5, conversion: 20, acos: 20, roas: 5, products: [] }] : [],
         totals: {},
         coverage: synced
-          ? { SP_PLACEMENT: { days: 8, expectedDays: 8, pending: false } }
-          : { SP_PLACEMENT: { days: 0, expectedDays: 8, pending: false } },
+          ? { SP_PLACEMENT: { days: 8, expectedDays: 8, pending: false }, SB_PLACEMENT: { days: 8, expectedDays: 8, pending: false } }
+          : { SP_PLACEMENT: { days: 0, expectedDays: 8, pending: false }, SB_PLACEMENT: { days: 0, expectedDays: 8, pending: false } },
         filterId: "",
         settings: { sort: "orders", dir: "desc", filters: {} },
       }));

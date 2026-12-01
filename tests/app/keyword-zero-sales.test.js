@@ -321,7 +321,7 @@ describe("Performance report's Keywords tab", () => {
         rows, totals: { impressions: 2700, clicks: 105, orders: 1, units: 1, spend: 135, sales: 25, cpc: 1.29, ctr: 3.89, conversion: 0.95, acos: 540, roas: 0.19, topShare: 15, pl: -105 },
       },
       "GET /api/ads/trend": {
-        from: "2026-09-14", to: "2026-11-28", synced: { SP_TARGETING: { ranges: [["2026-11-25", "2026-11-28"]] } },
+        from: "2026-09-14", to: "2026-11-28", synced: { SP_TARGETING: { ranges: [["2026-11-23", "2026-11-28"]] } },
         days: [
           { date: "2026-11-25", adProduct: "SP_TARGETING", impressions: 400, clicks: 20, cost: 20, orders: 1, units: 1, sales: 25 },
           { date: "2026-11-28", adProduct: "SP_TARGETING", impressions: 600, clicks: 20, cost: 25, orders: 1, units: 1, sales: 50 },
@@ -385,10 +385,12 @@ describe("Performance report's Keywords tab", () => {
     expect(Object.fromEntries(new URL(fetch.mock.lastCall[0], location.origin).searchParams)).toMatchObject({
       view: "keyword", adProduct: "SP_TARGETING", campaignId: "c1", adGroupId: "g1", targetId: "k1",
     });
-    modal.querySelector("[data-k=cols]").value = "2";
+    modal.querySelector("[data-k=cols]").value = "3";
     modal.querySelector("[data-k=days]").value = "2";
     modal.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await vi.waitFor(() => expect(modal.querySelector('tr[data-metric=ppcSales] .sumcol').textContent).toBe("$75.00"));
+    expect(modal.querySelector("table.trend").textContent).not.toContain("—");
+    expect(modal.querySelector('tr[data-metric=acos] td.heat').textContent).toBe("");
     modal.querySelector(".modal-head button").click();
   });
 

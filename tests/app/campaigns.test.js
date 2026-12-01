@@ -153,7 +153,8 @@ it("opens PPC trends for the clicked live campaign and reapplies period controls
   expect(query()).toEqual({ view: "campaign", adProduct: "SP", campaignId: "142", from: "2026-09-14", to: "2026-11-08" });
   expect(modal.querySelector(".ad-group-trend-name").textContent).toBe("Selected campaign");
   await vi.waitFor(() => expect(modal.querySelector("[role=status]").textContent).toContain("No fully synced periods"));
-  expect(modal.querySelector('tr[data-metric=ppcSales] .sumcol').textContent).toBe("—");
+  expect(modal.querySelector('tr[data-metric=ppcSales] .sumcol').textContent).toBe("");
+  expect(modal.querySelector("table.trend").textContent).not.toContain("—");
   modal.querySelector("[data-k=cols]").value = "2";
   modal.querySelector("[data-k=days]").value = "2";
   modal.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));

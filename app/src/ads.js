@@ -2078,8 +2078,9 @@
     const sum = shown.length ? total(days.filter(d => shown.some(c => d.date >= c.from && d.date <= c.to)), adProduct, "", "9999-12-31") : null;
     return { cols, sum };
   }
-  const trendTable = ({ cols, sum }) => SP.trend({
+  const trendTable = ({ cols, sum }, { nullText } = /** @type {{ nullText?: string }} */ ({})) => SP.trend({
     corner: "Metrics", analysis: { width: 104, height: 36 }, heads: cols.map(c => ({ top: SP.dd(c.start), bottom: SP.dd(c.end) })),
+    ...(nullText !== undefined ? { nullText } : {}),
     rows: LIVE_METRICS.map(([label, key, fmt, heat]) => ({ label, key, fmt, heat, summary: sum?.[key], values: cols.map(c => c.p?.[key]) })),
   });
   const liveTrend = (st, data, adProduct) => trendTable(trendColumns(st, data, adProduct));
@@ -2144,7 +2145,7 @@
             { name: "PPC spend", type: "line", color: "#b95b30", values: trend.cols.map(c => c.p?.ppcCost ?? null) },
           ],
         }) : "";
-        content.innerHTML = chart + trendTable(trend);
+        content.innerHTML = chart + trendTable(trend, { nullText: "" });
         SP.paintHeat(content);
         status.textContent = trend.sum ? "" : "No fully synced periods for this date range.";
         status.hidden = Boolean(trend.sum);

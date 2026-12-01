@@ -724,7 +724,7 @@
         const t = (v - lo) / (hi - lo); const bad = r.heat === "down" ? t : 1 - t;
         return bad > 0.85 ? 4 : bad > 0.6 ? 3 : bad > 0.4 ? 2 : bad > 0.25 ? 1 : 0;
       };
-      const f = v => (v == null ? '<span title="No data for these dates">—</span>' : r.fmt ? r.fmt(v) : SP.int(v));
+      const f = v => (v == null ? (cfg.nullText ?? '<span title="No data for these dates">—</span>') : r.fmt ? r.fmt(v) : SP.int(v));
       const neg = v => (r.negRed && v < 0 ? " neg" : "");
       const spark = cfg.analysis ? `<td class="c">${sparkBars(vals, cfg.analysis)}</td>` : "";
       const cl = r.hl ? (v => (v >= (r.hl) ? ' style="background:#f6ee3f"' : "")) : (() => "");

@@ -75,7 +75,8 @@ it("requests live ad-group performance for the linked filter, dates and product 
 it("shows product images, status and bid, and uses the overview-style pager and column choices", async () => {
   const products = [{ asin: "B0PRODUCTA", image: "/api/ads/product-image?asin=B0PRODUCTA" }, { asin: "B0PRODUCTB", image: "/api/ads/product-image?asin=B0PRODUCTB" }];
   const rows = Array.from({ length: 8 }, (_, i) => ({
-    campaign: "Live campaign", adGroup: `Group ${i + 1}`, products, state: i === 0 ? "paused" : i === 1 ? "enabled" : "unknown",
+    campaign: "Live campaign", campaignState: i === 0 ? "paused" : "enabled",
+    adGroup: `Group ${i + 1}`, products, state: i === 0 ? "paused" : i === 1 ? "enabled" : "unknown",
     defaultBid: i === 0 ? 0.65 : null, acos: 200 - i, sales: 20, units: 1,
   }));
   stubFetch({ "GET /api/ads/keywords": { rows, totals: { units: 8 }, filterId: "", settings: { sort: "acos", dir: "desc" } } });
@@ -85,9 +86,13 @@ it("shows product images, status and bid, and uses the overview-style pager and 
   await vi.waitFor(() => expect(gridRows()).toHaveLength(7));
   expect(gridRows()[0].querySelector(".zero-thumb").getAttribute("src")).toBe(products[0].image);
   expect(gridRows()[0].querySelector(".zero-count").textContent).toBe("+1");
+  expect([...gridRows()[0].querySelectorAll(".entity-dot")].map(dot => dot.className)).toEqual(["entity-dot paused", "entity-dot paused"]);
   expect(gridRows()[0].querySelector(".ad-group-state").textContent).toBe("Paused");
   expect(gridRows()[0].textContent).toContain("$0.65");
+  expect([...gridRows()[1].querySelectorAll(".entity-dot")].map(dot => dot.className)).toEqual(["entity-dot enabled", "entity-dot enabled"]);
   expect(gridRows()[1].querySelector(".ad-group-state").textContent).toBe("Enabled");
+  expect(gridRows()[1].textContent).not.toContain("—");
+  expect(gridRows()[1].children[6].textContent).toBe("");
   expect(gridRows()[2].textContent).toContain("Unknown");
   expect(document.querySelector("[data-gfoot=perf] .zero-pager").textContent).toContain("1–7 of 8");
   click("[data-gpage=next]");
@@ -176,7 +181,8 @@ it("opens PPC trends for the clicked group and reapplies period controls", async
   expect(query()).toEqual({ view: "ad-group", adProduct: "SP_TARGETING", campaignId: "142", adGroupId: "789", from: "2026-09-14", to: "2026-11-08" });
   expect(modal.querySelector(".ad-group-trend-name").textContent).toContain("Selected group");
   await vi.waitFor(() => expect(modal.querySelector("[role=status]").textContent).toContain("No fully synced periods"));
-  expect(modal.querySelector('tr[data-metric=ppcSales] .sumcol').textContent).toBe("—");
+  expect(modal.querySelector('tr[data-metric=ppcSales] .sumcol').textContent).toBe("");
+  expect(modal.querySelector("table.trend").textContent).not.toContain("—");
   modal.querySelector("[data-k=cols]").value = "2";
   modal.querySelector("[data-k=days]").value = "2";
   modal.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
@@ -332,5 +338,37 @@ it("filters sample keywords when opening /Ads/Performance/Keywords/Index with ad
   document.querySelector("[data-ad-group-clear]").click();
   expect(banner.hidden).toBe(true);
   expect(new URLSearchParams(location.search).has("adgroupId")).toBe(false);
-  expect(document.querySelector('[data-grid="perf"] tbody').textContent).toContain("jump rope for women");
+  await vi.waitFor(() => expect(document.querySelector('[data-grid="perf"] tbody').textContent).toContain("jump rope for women"));
+});
+
+it("keeps omitted sponsoredType unconstrained for ad-group URLs while respecting explicit sponsoredType", async () => {
+  const fetch = stubFetch({
+    "GET /api/ads/keywords": () => {
+      const parsed = new URL(fetch.mock.calls.at(-1)[0], location.origin);
+      const st = parsed.searchParams.get("sponsoredType");
+      const rows = [
+        { adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c1", campaign: "C1", adGroupId: "444", adGroup: "Shared Group", keywordId: "k1", keyword: "sp term", kind: "keyword", matchType: "exact", state: "enabled", clicks: 20, spend: 15 },
+        { adProduct: "SB_TARGETING", sponsored: "Brands", campaignId: "c2", campaign: "C2", adGroupId: "444", adGroup: "Shared Group", keywordId: "k2", keyword: "sb term", kind: "keyword", matchType: "broad", state: "enabled", clicks: 15, spend: 12 },
+      ].filter(r => !st || (st === "1" ? r.sponsored === "Products" : r.sponsored === "Brands"));
+      return { from: "2026-11-22", to: "2026-11-28", adGroup: "Shared Group", filterId: "", settings: { sort: "clicks", dir: "desc" }, rows, totals: {} };
+    },
+  });
+
+  // Without sponsoredType: omits sponsoredType from API request and URL, leaves subtab neutral.
+  openApp("/Ads/Performance/Keywords/Index?from=2026-11-22&to=2026-11-28&adgroupId=444", { env: "production", realData: true });
+  await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="perf"] tbody tr[data-k]')).toHaveLength(2));
+  const firstParams = new URL(fetch.mock.calls[0][0], location.origin).searchParams;
+  expect(firstParams.get("adGroupId")).toBe("444");
+  expect(firstParams.has("sponsoredType")).toBe(false);
+  expect(document.querySelector("[data-tabs=kw-types] button.on")).toBeNull();
+  expect(new URLSearchParams(location.search).has("sponsoredType")).toBe(false);
+
+  // With sponsoredType=2: selects Sponsored Brands subtab and passes sponsoredType=2.
+  fetch.mockClear();
+  openApp("/Ads/Performance/Keywords/Index?from=2026-11-22&to=2026-11-28&adgroupId=444&sponsoredType=2", { env: "production", realData: true });
+  await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="perf"] tbody tr[data-k]')).toHaveLength(1));
+  const secondParams = new URL(fetch.mock.calls[0][0], location.origin).searchParams;
+  expect(secondParams.get("sponsoredType")).toBe("2");
+  expect(document.querySelector("[data-tabs=kw-types] button.on").textContent).toBe("Sponsored Brands");
+  expect(document.querySelector('[data-grid="perf"] tbody').textContent).toContain("sb term");
 });

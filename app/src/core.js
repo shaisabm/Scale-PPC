@@ -444,8 +444,9 @@
   const gridTableMarkup = g => `${gridColGroup(g)}${gridHead(g)}<tbody>${gridBody(g)}</tbody>`;
   SP.grid = cfg => {
     const id = cfg.id || `g${++gid}`;
-    grids[id] = { ...cfg, id, q: "", sortKey: cfg.sortKey || null, dir: cfg.dir || -1, hidden: new Set(), colWidths: cfg.colWidths || new Map(), page: 0, checked: new Set(), open: new Set() };
+    grids[id] = { ...cfg, id, q: "", sortKey: cfg.sortKey || null, dir: cfg.dir || -1, hidden: new Set(), colWidths: cfg.colWidths || new Map(), page: cfg.page || 0, checked: new Set(), open: new Set() };
     const g = grids[id];
+    g.page = Math.max(0, Math.min(g.page, Math.ceil(gridRows(g).length / (g.pageSize || 1e9)) - 1));
     const search = cfg.instantSearch === false ? "" : `<label class="instant">${SP.svg(I.search)}<input placeholder="Instant search" data-gsearch="${id}" aria-label="Instant search"></label>`;
     const tools = cfg.search === false ? "" : `<div class="grid-tools">${cfg.toolsBefore || ""}${search}${cfg.columns ? `<div class="anchor"><button class="plain-btn" data-gcols="${id}">${SP.svg(I.columns)}Columns</button></div>` : ""}${cfg.tools || ""}</div>`;
     const width = gridTableWidth(g);
@@ -453,6 +454,31 @@
   };
   const visCols = g => g.cols.filter(c => !g.hidden.has(c.key));
   const columnFilterValue = (column, row) => String(column.filterText ? column.filterText(row[column.key], row) : row[column.key] ?? "Unavailable");
+  const isNumericColumn = (column, rows) => {
+    if (typeof column.numeric === "boolean") return column.numeric;
+    if (column.align === "r") return true;
+    const vals = rows.map(r => r[column.key]).filter(v => v != null && v !== "");
+    return vals.length > 0 && vals.every(v => typeof v === "number" && Number.isFinite(v));
+  };
+  const numericRuleActive = rule => rule && (rule.op === "has" || rule.op === "none" || (rule.val !== "" && Number.isFinite(Number(rule.val))));
+  const matchesNumericRule = (column, raw, rule) => {
+    const present = raw != null && raw !== "" && Number.isFinite(Number(raw)) && !(column.blankZero && Number(raw) === 0);
+    if (rule.op === "has") return present;
+    if (rule.op === "none") return !present;
+    if (!present) return false;
+    const num = Number(raw), target = Number(rule.val);
+    if (!Number.isFinite(target)) return false;
+    return rule.op === "gte" ? num + 1e-9 >= target : num - 1e-9 <= target;
+  };
+  const matchesColumnFilter = (column, row, filter) => {
+    if (filter instanceof Set) return filter.has(columnFilterValue(column, row));
+    const active = [filter?.c1, filter?.c2].filter(numericRuleActive);
+    if (!active.length) return true;
+    const raw = row[column.key];
+    if (active.length === 1) return matchesNumericRule(column, raw, active[0]);
+    const a = matchesNumericRule(column, raw, active[0]), b = matchesNumericRule(column, raw, active[1]);
+    return filter.join === "or" ? (a || b) : (a && b);
+  };
   function gridHead(g) {
     const cols = visCols(g);
     let top = "";
@@ -481,7 +507,7 @@
     if (g.q) { const q = g.q.toLowerCase(); rows = rows.filter(r => Object.values(r).some(v => typeof v !== "object" && String(v).toLowerCase().includes(q)) || (r.p && `${r.p.title} ${r.p.asin} ${r.p.sku}`.toLowerCase().includes(q))); }
     if (g.columnFilters?.size) {
       const columns = g.cols.filter(column => g.columnFilters.has(column.key));
-      rows = rows.filter(row => columns.every(column => g.columnFilters.get(column.key).has(columnFilterValue(column, row))));
+      rows = rows.filter(row => columns.every(column => matchesColumnFilter(column, row, g.columnFilters.get(column.key))));
     }
     if (g.sortKey) rows.sort((a, b) => {
       const x = a[g.sortKey], y = b[g.sortKey];
@@ -540,80 +566,136 @@
     }
     return `<p>Items 1 to ${n} of ${n}</p>${g.footExtra ? g.footExtra(gridRows(g)) : ""}`;
   }
+  const NUMERIC_OPS = [
+    ["gte", ">= More than or equal to"],
+    ["lte", "<= Less than or equal to"],
+    ["has", "Has value"],
+    ["none", "Has no value"],
+  ];
   function openGridColumnFilter(button, g) {
     const column = g.cols.find(c => c.key === button.dataset.gfilter);
     const wasOpen = button.getAttribute("aria-expanded") === "true";
     SP.closePops();
     if (!column || wasOpen) return;
-    const selected = new Set(g.columnFilters.get(column.key) || []);
-    // Keep applied choices available to remove even if a newly loaded range has no matching rows.
-    const values = [...new Set([...g.rows.map(row => columnFilterValue(column, row)), ...selected])]
-      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
     const pop = document.createElement("div");
-    pop.className = "popover multi grid-filter-pop";
+    const numeric = isNumericColumn(column, g.rows);
+    pop.className = `popover multi grid-filter-pop${numeric ? " grid-num-filter-pop" : ""}`;
     filterButtons.set(pop, button);
-    pop.innerHTML = `<label class="instant grid-filter-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" aria-label="Search ${SP.esc(column.label)} values"></label>
-      <label class="grid-filter-all"><input type="checkbox" data-gfilter-all> Select All</label>
-      <div class="grid-filter-list"></div>
-      <div class="grid-filter-count" role="status"></div>
-      <div class="grid-filter-actions"><button type="button" class="btn-dark" data-gfilter-apply>Apply filter</button>
-      <button type="button" class="btn-outline" data-gfilter-remove>Remove filter</button></div>`;
-    document.body.append(pop);
-    button.setAttribute("aria-expanded", "true");
-    const search = SP.$("input[type=search]", pop), list = SP.$(".grid-filter-list", pop);
-    const all = SP.$("[data-gfilter-all]", pop), count = SP.$(".grid-filter-count", pop), apply = SP.$("[data-gfilter-apply]", pop);
-    let visible = values;
-    const updateCount = () => {
-      const checked = visible.filter(value => selected.has(value)).length;
-      all.checked = visible.length > 0 && checked === visible.length;
-      all.indeterminate = checked > 0 && checked < visible.length;
-      all.disabled = visible.length === 0;
-      count.textContent = `${selected.size} ${selected.size === 1 ? "item" : "items"} selected`;
-      apply.disabled = selected.size === 0;
-    };
-    const draw = () => {
-      const q = search.value.trim().toLowerCase();
-      visible = values.filter(value => value.toLowerCase().includes(q));
-      list.innerHTML = visible.map((value, index) => `<label><input type="checkbox" data-gfilter-item="${index}" ${selected.has(value) ? "checked" : ""}> <span>${SP.esc(value)}</span></label>`).join("")
-        || '<p class="muted">No matching values.</p>';
-      updateCount();
-    };
-    const finish = remove => {
+    const finish = (remove, value) => {
       if (remove) g.columnFilters.delete(column.key);
-      else g.columnFilters.set(column.key, selected);
+      else g.columnFilters.set(column.key, value);
       SP.closePops();
       g.page = 0;
       SP.refreshGrid(g.id);
       SP.$(`[data-grid="${g.id}"] [data-gfilter="${column.key}"]`)?.focus();
     };
-    search.addEventListener("input", draw);
-    pop.addEventListener("change", e => {
-      const item = e.target.closest("[data-gfilter-item]");
-      if (e.target === all) {
-        for (const value of visible) all.checked ? selected.add(value) : selected.delete(value);
-        draw();
-      } else if (item) {
-        const value = visible[Number(item.dataset.gfilterItem)];
-        if (item.checked) selected.add(value); else selected.delete(value);
+    let focusTarget;
+    if (numeric) {
+      const saved = g.columnFilters.get(column.key);
+      const c1 = saved?.c1 || { op: "gte", val: "" }, c2 = saved?.c2 || { op: "gte", val: "" }, join = saved?.join || "and";
+      const opOpts = cur => NUMERIC_OPS.map(([v, label]) => `<option value="${v}"${v === cur ? " selected" : ""}>${SP.esc(label)}</option>`).join("");
+      pop.innerHTML = `<p class="grid-num-title">Show items with value that:</p>
+        <div class="grid-num-cond"><select data-gfilter-op="0" aria-label="First condition">${opOpts(c1.op)}</select>
+        <input type="number" step="any" data-gfilter-val="0" aria-label="First value" value="${SP.esc(c1.val)}"></div>
+        <select class="grid-num-join" data-gfilter-join aria-label="Combine conditions">
+        <option value="and"${join === "and" ? " selected" : ""}>And</option><option value="or"${join === "or" ? " selected" : ""}>Or</option></select>
+        <div class="grid-num-cond"><select data-gfilter-op="1" aria-label="Second condition">${opOpts(c2.op)}</select>
+        <input type="number" step="any" data-gfilter-val="1" aria-label="Second value" value="${SP.esc(c2.val)}"></div>
+        <div class="grid-filter-actions"><button type="button" class="btn-dark" data-gfilter-apply>Apply filter</button>
+        <button type="button" class="btn-outline" data-gfilter-remove>Remove filter</button></div>`;
+      document.body.append(pop);
+      button.setAttribute("aria-expanded", "true");
+      const ops = [SP.$('[data-gfilter-op="0"]', pop), SP.$('[data-gfilter-op="1"]', pop)];
+      const vals = [SP.$('[data-gfilter-val="0"]', pop), SP.$('[data-gfilter-val="1"]', pop)];
+      const joinSel = SP.$("[data-gfilter-join]", pop), apply = SP.$("[data-gfilter-apply]", pop);
+      const readRule = i => ({ op: ops[i].value, val: vals[i].disabled ? "" : vals[i].value.trim() });
+      const sync = () => {
+        ops.forEach((sel, i) => {
+          const needVal = sel.value === "gte" || sel.value === "lte";
+          vals[i].disabled = !needVal;
+          if (!needVal) vals[i].value = "";
+        });
+        apply.disabled = ![readRule(0), readRule(1)].some(numericRuleActive);
+      };
+      pop.addEventListener("input", sync);
+      pop.addEventListener("change", sync);
+      pop.addEventListener("click", e => {
+        e.stopPropagation();
+        if (e.target.closest("[data-gfilter-apply]") && !apply.disabled) {
+          finish(false, { kind: "number", join: joinSel.value, c1: readRule(0), c2: readRule(1) });
+        }
+        if (e.target.closest("[data-gfilter-remove]")) finish(true);
+      });
+      pop.addEventListener("keydown", e => {
+        if (e.key === "Enter" && e.target.matches("[data-gfilter-val]") && !apply.disabled) {
+          e.preventDefault();
+          finish(false, { kind: "number", join: joinSel.value, c1: readRule(0), c2: readRule(1) });
+        }
+      });
+      sync();
+      focusTarget = ops[0];
+    } else {
+      const existing = g.columnFilters.get(column.key);
+      const selected = new Set(existing instanceof Set ? existing : []);
+      // Keep applied choices available to remove even if a newly loaded range has no matching rows.
+      const values = [...new Set([...g.rows.map(row => columnFilterValue(column, row)), ...selected])]
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      pop.innerHTML = `<label class="instant grid-filter-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" aria-label="Search ${SP.esc(column.label)} values"></label>
+        <label class="grid-filter-all"><input type="checkbox" data-gfilter-all> Select All</label>
+        <div class="grid-filter-list"></div>
+        <div class="grid-filter-count" role="status"></div>
+        <div class="grid-filter-actions"><button type="button" class="btn-dark" data-gfilter-apply>Apply filter</button>
+        <button type="button" class="btn-outline" data-gfilter-remove>Remove filter</button></div>`;
+      document.body.append(pop);
+      button.setAttribute("aria-expanded", "true");
+      const search = SP.$("input[type=search]", pop), list = SP.$(".grid-filter-list", pop);
+      const all = SP.$("[data-gfilter-all]", pop), count = SP.$(".grid-filter-count", pop), apply = SP.$("[data-gfilter-apply]", pop);
+      let visible = values;
+      const updateCount = () => {
+        const checked = visible.filter(value => selected.has(value)).length;
+        all.checked = visible.length > 0 && checked === visible.length;
+        all.indeterminate = checked > 0 && checked < visible.length;
+        all.disabled = visible.length === 0;
+        count.textContent = `${selected.size} ${selected.size === 1 ? "item" : "items"} selected`;
+        apply.disabled = selected.size === 0;
+      };
+      const draw = () => {
+        const q = search.value.trim().toLowerCase();
+        visible = values.filter(value => value.toLowerCase().includes(q));
+        list.innerHTML = visible.map((value, index) => `<label><input type="checkbox" data-gfilter-item="${index}" ${selected.has(value) ? "checked" : ""}> <span>${SP.esc(value)}</span></label>`).join("")
+          || '<p class="muted">No matching values.</p>';
         updateCount();
-      }
-    });
-    pop.addEventListener("click", e => {
-      e.stopPropagation();
-      if (e.target.closest("[data-gfilter-apply]")) finish(false);
-      if (e.target.closest("[data-gfilter-remove]")) finish(true);
-    });
+      };
+      search.addEventListener("input", draw);
+      pop.addEventListener("change", e => {
+        const item = e.target.closest("[data-gfilter-item]");
+        if (e.target === all) {
+          for (const value of visible) all.checked ? selected.add(value) : selected.delete(value);
+          draw();
+        } else if (item) {
+          const value = visible[Number(item.dataset.gfilterItem)];
+          if (item.checked) selected.add(value); else selected.delete(value);
+          updateCount();
+        }
+      });
+      pop.addEventListener("click", e => {
+        e.stopPropagation();
+        if (e.target.closest("[data-gfilter-apply]")) finish(false, selected);
+        if (e.target.closest("[data-gfilter-remove]")) finish(true);
+      });
+      draw();
+      focusTarget = search;
+    }
     pop.addEventListener("keydown", e => {
       if (e.key !== "Escape") return;
       e.stopPropagation();
       SP.closePops();
       button.focus();
     });
-    draw();
     const at = button.getBoundingClientRect(), roomBelow = innerHeight - at.bottom;
     pop.style.left = `${Math.max(8, Math.min(at.left, innerWidth - pop.offsetWidth - 8))}px`;
     pop.style.top = `${roomBelow >= pop.offsetHeight + 8 ? at.bottom + 6 : Math.max(8, at.top - pop.offsetHeight - 6)}px`;
-    search.focus();
+    focusTarget.focus();
   }
 
   SP.refreshGrid = id => {
@@ -642,7 +724,7 @@
         const t = (v - lo) / (hi - lo); const bad = r.heat === "down" ? t : 1 - t;
         return bad > 0.85 ? 4 : bad > 0.6 ? 3 : bad > 0.4 ? 2 : bad > 0.25 ? 1 : 0;
       };
-      const f = v => (v == null ? '<span title="No data for these dates">—</span>' : r.fmt ? r.fmt(v) : SP.int(v));
+      const f = v => (v == null ? (cfg.nullText ?? '<span title="No data for these dates">—</span>') : r.fmt ? r.fmt(v) : SP.int(v));
       const neg = v => (r.negRed && v < 0 ? " neg" : "");
       const spark = cfg.analysis ? `<td class="c">${sparkBars(vals, cfg.analysis)}</td>` : "";
       const cl = r.hl ? (v => (v >= (r.hl) ? ' style="background:#f6ee3f"' : "")) : (() => "");

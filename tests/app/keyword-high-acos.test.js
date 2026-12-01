@@ -83,14 +83,22 @@ describe("Keywords with High ACOS card", () => {
 });
 
 describe("Performance report's Keywords tab", () => {
-  it("opens with the High ACOS filter picked and the sample keywords it keeps", async () => {
+  it("opens with the High ACOS filter picked and divides keywords across Sponsored Products, Brands and Display", async () => {
     stubNavigation();
     vi.stubGlobal("fetch", vi.fn());
     openApp("/Ads/Performance/Keywords?filterId=high-acos-keywords&from=2026-10-28&to=2026-11-26", { env: "preview", realData: false });
-    await vi.waitFor(() => expect(document.querySelector("[data-grid=perf]")).not.toBeNull());
+    await vi.waitFor(() => expect(document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")).toHaveLength(5));
     expect(document.querySelector("[data-filter-label]").textContent).toBe("Keywords with High ACOS");
-    const rows = [...document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")];
-    expect(rows).toHaveLength(8);
+    expect(document.querySelector("[data-gfoot=perf] .zero-pager").textContent).toContain("1–5 of 5");
     expect(document.querySelector("[data-grid=perf] tbody").textContent).not.toContain("loose-match");
+
+    const kwTab = name => [...document.querySelectorAll("[data-tabs=kw-types] button")].find(b => b.textContent === name).click();
+    kwTab("Sponsored Brands");
+    await vi.waitFor(() => expect(document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")).toHaveLength(2));
+    expect(document.querySelector("[data-grid=perf] tbody").textContent).toContain("jump rope with counter");
+
+    kwTab("Sponsored Display");
+    await vi.waitFor(() => expect(document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")).toHaveLength(1));
+    expect(document.querySelector("[data-grid=perf] tbody").textContent).toContain("audiences-likely-interested-in-ad");
   });
 });

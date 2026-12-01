@@ -24,13 +24,16 @@ describe('keyword states', () => {
       return { status: 200, data: path.includes('startIndex=0') ? Array.from({ length: 100 }, (_, i) => entity('enabled', String(i))) : [entity('paused', '100')] };
     }) };
     expect(await refreshKeywordStates(db, ads, 'profile')).toEqual([]);
+    await db.execute("INSERT INTO ads_campaigns (profile_id, ad_product, campaign_id, name, state, targeting, synced_at) VALUES ('profile', 'SP', 'campaign', 'SP Camp', 'paused', 'manual', 'now')");
+    await db.execute("INSERT INTO ads_ad_group_metadata (profile_id, ad_product, campaign_id, ad_group_id, state, default_bid, synced_at) VALUES ('profile', 'SP_TARGETING', 'campaign', 'group', 'enabled', 0.5, 'now')");
     const details = ['1', '2', '3', 'missing'].map(keywordId => ({ campaignId: 'campaign', adGroupId: 'group', keywordId }));
     const rows = [{ adProduct: 'SP_SEARCH', details }, { adProduct: 'SB_SEARCH', details: [{ ...details[0], keywordId: '100' }] }];
     await addKeywordStates(db, 'profile', rows);
     expect(details.map(d => d.state)).toEqual(['enabled', 'archived', 'paused', 'unknown']);
+    expect(details[0]).toMatchObject({ campaignState: 'paused', adGroupState: 'enabled' });
     expect(rows[1].details[0].state).toBe('paused');
     await addKeywordStates(db, 'other-profile', rows);
-    expect(details.every(d => d.state === 'unknown')).toBe(true);
+    expect(details.every(d => d.state === 'unknown' && d.campaignState === 'unknown' && d.adGroupState === 'unknown')).toBe(true);
     // Sponsored Display targets are kept under their ad type, and each entity's bid alongside.
     expect((await db.execute("SELECT state FROM ads_keyword_states WHERE ad_product = 'SD' AND keyword_id = '7'")).rows[0].state).toBe('paused');
     expect((await db.execute("SELECT ad_product, keyword_id, bid FROM ads_keyword_bids WHERE ad_product IN ('SP_SEARCH', 'SD') AND keyword_id IN ('1', '7') ORDER BY keyword_id")).rows.map(r => ({ ...r })))

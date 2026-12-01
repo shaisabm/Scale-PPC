@@ -24,8 +24,8 @@ function syncedRanges(rows) {
 }
 
 // Use the same report table as the row's page: ads_daily for campaigns (SP, SB, SD) and
-// ads_targets_daily for ad groups and targeting-level campaign queries.
-export async function targetingTrend(db, { profileId, adProduct, campaignId, adGroupId, from, to }) {
+// ads_targets_daily for ad groups, keywords, and targeting-level campaign queries.
+export async function targetingTrend(db, { profileId, adProduct, campaignId, adGroupId, targetId, from, to }) {
   await migrate(db);
   const table = TARGETING_PRODUCTS.includes(adProduct) ? "ads_targets_daily" : "ads_daily";
   const [days, stored] = await db.batch([
@@ -33,9 +33,11 @@ export async function targetingTrend(db, { profileId, adProduct, campaignId, adG
       sql: `SELECT ad_product, date, SUM(impressions) AS impressions, SUM(clicks) AS clicks, SUM(cost) AS cost,
                    SUM(orders) AS orders, SUM(units) AS units, SUM(sales) AS sales
             FROM ${table} WHERE profile_id = ? AND ad_product = ? AND campaign_id = ?
-              ${adGroupId ? "AND ad_group_id = ?" : ""} AND date BETWEEN ? AND ?
+              ${adGroupId ? "AND ad_group_id = ?" : ""}
+              ${targetId ? "AND target_id = ?" : ""}
+              AND date BETWEEN ? AND ?
             GROUP BY ad_product, date ORDER BY date`,
-      args: [profileId, adProduct, campaignId, ...(adGroupId ? [adGroupId] : []), from, to],
+      args: [profileId, adProduct, campaignId, ...(adGroupId ? [adGroupId] : []), ...(targetId ? [targetId] : []), from, to],
     },
     {
       sql: "SELECT ad_product, date, synced_at FROM ads_synced_days WHERE profile_id = ? AND ad_product = ? AND date BETWEEN ? AND ? ORDER BY date",

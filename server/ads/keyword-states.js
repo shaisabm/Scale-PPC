@@ -61,13 +61,24 @@ export async function refreshKeywordStates(db, ads, profileId, { now = Date.now,
   return errors;
 }
 
+const CAMPAIGN_PRODUCT = { SP_SEARCH: "SP", SB_SEARCH: "SB" };
+const GROUP_PRODUCT = { SP_SEARCH: "SP_TARGETING", SB_SEARCH: "SB_TARGETING" };
+
 export async function addKeywordStates(db, profileId, rows) {
-  const result = await db.execute({ sql: "SELECT * FROM ads_keyword_states WHERE profile_id = ?", args: [profileId] });
+  const [keywordRows, campaignRows, groupRows] = await db.batch([
+    { sql: "SELECT * FROM ads_keyword_states WHERE profile_id = ?", args: [profileId] },
+    { sql: "SELECT ad_product, campaign_id, state FROM ads_campaigns WHERE profile_id = ?", args: [profileId] },
+    { sql: "SELECT ad_product, campaign_id, ad_group_id, state FROM ads_ad_group_metadata WHERE profile_id = ?", args: [profileId] },
+  ], "read");
   const key = (product, campaign, group, keyword) => JSON.stringify([product, campaign, group, keyword]);
-  const states = new Map(result.rows.map(r => [key(r.ad_product, r.campaign_id, r.ad_group_id, r.keyword_id), r]));
+  const states = new Map(keywordRows.rows.map(r => [key(r.ad_product, r.campaign_id, r.ad_group_id, r.keyword_id), r]));
+  const campaigns = new Map(campaignRows.rows.map(r => [JSON.stringify([r.ad_product, r.campaign_id]), r.state]));
+  const groups = new Map(groupRows.rows.map(r => [JSON.stringify([r.ad_product, r.campaign_id, r.ad_group_id]), r.state]));
   for (const row of rows) for (const detail of row.details) {
     const entity = states.get(key(row.adProduct, detail.campaignId, detail.adGroupId, detail.keywordId));
     detail.state = entity?.state || "unknown";
     detail.stateUpdatedAt = entity?.synced_at || null;
+    detail.campaignState = campaigns.get(JSON.stringify([CAMPAIGN_PRODUCT[row.adProduct], detail.campaignId])) || "unknown";
+    detail.adGroupState = groups.get(JSON.stringify([GROUP_PRODUCT[row.adProduct], detail.campaignId, detail.adGroupId])) || "unknown";
   }
 }

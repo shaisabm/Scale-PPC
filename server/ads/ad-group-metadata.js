@@ -70,12 +70,13 @@ export async function refreshAdGroupMetadata(db, ads, profileId, { products, now
 // the whole account. Keep each lookup bounded and retain report metrics if Amazon is unavailable.
 export async function backfillAdGroupMetadata(db, ads, profileId, groups, { now = Date.now, timeoutMs = 5000 } = {}) {
   const stamp = new Date(now()).toISOString(), signal = AbortSignal.timeout(timeoutMs);
-  await Promise.all(sources.map(async source => {
+  const results = await Promise.all(sources.map(async source => {
     const keys = new Map(groups.filter(group => group.adProduct === source.product)
       .map(group => [adGroupKey(group.adProduct, group.campaignId, group.adGroupId), group.adGroupId]));
     const ids = [...new Set(keys.values())];
-    for (let i = 0; i < ids.length && !signal.aborted; i += 100) {
+    for (let i = 0; i < ids.length; i += 100) {
       try {
+        if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("Ad group lookup cancelled");
         const rows = await listAdGroups(ads, source, profileId, signal, ids.slice(i, i + 100));
         const statements = [...rows].filter(([key]) => keys.has(key)).map(([key, row]) => ({
           sql: `INSERT INTO ads_ad_group_metadata SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${latestSnapshot}
@@ -85,10 +86,12 @@ export async function backfillAdGroupMetadata(db, ads, profileId, groups, { now 
           args: [...metadataArgs(profileId, key, row, stamp), profileId, source.product, stamp],
         }));
         if (statements.length) await db.batch(statements, "write");
-      } catch {
+      } catch (err) {
         // A failing list must not break the report or block lookup for the other ad products.
-        break;
+        return `${source.product} ad groups: ${err.message}`;
       }
     }
+    return null;
   }));
+  return results.filter(Boolean);
 }

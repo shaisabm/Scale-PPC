@@ -2,9 +2,9 @@ import { createAdsClient } from "../../server/amazon/ads.js";
 import { adsConfig } from "../../server/config.js";
 import { backfillAdGroupMetadata } from "../../server/ads/ad-group-metadata.js";
 import { AD_GROUP_INSIGHT_DEFAULTS, KEYWORD_INSIGHT_DEFAULTS, MATCH_TYPE_INSIGHT_DEFAULTS, customFilterId, listReportFilters, loadZeroSettings, reportFilterDeleted } from "../../server/ads/insight-settings.js";
-import { keywordInsight } from "../../server/ads/keywords.js";
+import { keywordInsight, keywordSearchTerms } from "../../server/ads/keywords.js";
 import { matchTypePerformance } from "../../server/ads/match-types.js";
-import { backfillSbAdFormats } from "../../server/ads/sync.js";
+import { TARGETING_PRODUCTS, backfillSbAdFormats } from "../../server/ads/sync.js";
 import { insightQuery } from "../../server/ads/zero-sales.js";
 import { requireUser } from "../../server/auth.js";
 import { getDb } from "../../server/db.js";
@@ -36,12 +36,23 @@ export async function GET(request) {
   if (denied) return denied;
   const params = new URL(request.url).searchParams, query = insightQuery(params);
   const view = params.get("view");
+  if (view === "search-terms") {
+    const adProduct = (params.get("adProduct") || "").trim();
+    const campaignId = (params.get("campaignId") || "").trim();
+    const adGroupId = (params.get("adGroupId") || "").trim();
+    const keywordId = (params.get("keywordId") || "").trim();
+    if (!query || !TARGETING_PRODUCTS.includes(adProduct) || !campaignId || !adGroupId || !keywordId) {
+      return json({ error: "Choose a keyword and a date range." }, 400);
+    }
+    if (!process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Amazon Ads is not configured." }, 500);
+    return json(await keywordSearchTerms(getDb(), { profileId: process.env.AMAZON_ADS_PROFILE_ID, adProduct, campaignId, adGroupId, keywordId, from: query.from, to: query.to, today: query.today }));
+  }
   const matchTypes = view === "match-types";
   const groupByAdGroup = view === "ad-group-insight" || view === "ad-group-performance";
   const performance = matchTypes || view === "performance" || view === "ad-group-performance";
   const defaults = matchTypes ? MATCH_TYPE_INSIGHT_DEFAULTS : groupByAdGroup ? AD_GROUP_INSIGHT_DEFAULTS : KEYWORD_INSIGHT_DEFAULTS;
-  const reportKind = matchTypes ? "match-types" : "ad-groups";
-  const allowReportFilters = matchTypes || view === "ad-group-performance";
+  const reportKind = matchTypes ? "match-types" : groupByAdGroup ? "ad-groups" : "keywords";
+  const allowReportFilters = performance;
   let filterId = params.get("filterId") || (performance ? "" : groupByAdGroup ? "high-acos-ad-groups" : "zero-sales-keywords");
   const builtin = Object.hasOwn(defaults, filterId);
   const custom = allowReportFilters && customFilterId(filterId);
@@ -61,7 +72,7 @@ export async function GET(request) {
       ? groups => backfillSbAdFormats(db, createAdsClient(adsConfig()), profileId, groups) : undefined;
     return json({ ...await matchTypePerformance(db, { profileId, ...query, settings, backfillSbFormats }), filterId });
   }
-  const backfillMetadata = view === "ad-group-performance" && hasAdsCreds()
+  const backfillMetadata = performance && hasAdsCreds()
     ? groups => backfillAdGroupMetadata(db, createAdsClient(adsConfig()), profileId, groups) : undefined;
   const campaignId = view === "ad-group-performance" ? (params.get("campaignId") || "").trim() : "";
   const adGroupId = view === "performance" ? (params.get("adGroupId") || params.get("adgroupId") || "").trim() : "";

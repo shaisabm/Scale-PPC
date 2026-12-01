@@ -1,11 +1,12 @@
 import { createClient } from "@libsql/client";
 import { describe, expect, it, vi } from "vitest";
 import { GET as keywordsRoute } from "../../api/ads/keywords.js";
+import { GET as searchTermsRoute, PUT as putFilterRoute, DELETE as deleteFilterRoute } from "../../api/ads/search-terms.js";
 import { PUT as saveRoute } from "../../api/ads/[settings].js";
 import { AD_GROUP_INSIGHT_DEFAULTS, KEYWORD_HIGH_ACOS_DEFAULTS, KEYWORD_ZERO_DEFAULTS, cleanInsightSettings } from "../../server/ads/insight-settings.js";
-import { refreshAdGroupMetadata } from "../../server/ads/ad-group-metadata.js";
-import { hiddenKeyword, keywordInsight } from "../../server/ads/keywords.js";
-import { normalizeTargets, reportSpec, storeWindow, syncAds } from "../../server/ads/sync.js";
+import { backfillAdGroupMetadata, refreshAdGroupMetadata } from "../../server/ads/ad-group-metadata.js";
+import { hiddenKeyword, keywordInsight, keywordSearchTerms } from "../../server/ads/keywords.js";
+import { normalizeRows, normalizeSearchDetails, normalizeTargets, reportSpec, storeWindow, syncAds } from "../../server/ads/sync.js";
 import { zeroSales } from "../../server/ads/zero-sales.js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
 import { getDb, migrate } from "../../server/db.js";
@@ -85,10 +86,11 @@ describe("targeting reports", () => {
     expect(summary.errors).toEqual([]);
     expect(listed).toContain("/sd/targets");
     expect(listed).toContain("/sd/adGroups");
+    await db.execute({ sql: "INSERT INTO ads_campaigns (profile_id, ad_product, campaign_id, name, state, targeting, synced_at) VALUES (?, 'SD', '11', 'SD-BROAD-VIDEO', 'paused', 'manual', 'now')", args: [profileId] });
     const groups = await keywordInsight(db, { profileId, from: "2026-11-21", to: "2026-11-21", settings: { ...defaults(), filters: {} }, groupByAdGroup: true });
-    expect(groups.rows[0]).toMatchObject({ state: "paused", defaultBid: 0.85 });
+    expect(groups.rows[0]).toMatchObject({ campaignState: "paused", state: "paused", adGroupState: "paused", defaultBid: 0.85 });
     const { rows, coverage } = await keywordInsight(db, { profileId, from: "2026-11-21", to: "2026-11-21", settings: { ...defaults(), filters: {} } });
-    expect(rows).toEqual([expect.objectContaining({ sponsored: "Display", campaign: "SD-BROAD-VIDEO", keyword: "audiences-likely-interested-in-ad", kind: "target", clicks: 3, spend: 1.1, currentBid: 0.2, state: "enabled", pl: -1.1,
+    expect(rows).toEqual([expect.objectContaining({ sponsored: "Display", campaign: "SD-BROAD-VIDEO", keyword: "audiences-likely-interested-in-ad", kind: "target", clicks: 3, spend: 1.1, currentBid: 0.2, state: "enabled", campaignState: "paused", adGroupState: "paused", pl: -1.1,
       asin: "B0PRODUCTA", title: "Pink Jump Rope", image: "/api/ads/product-image?asin=B0PRODUCTA" })]);
     expect(listed.filter(p => p === "/sd/productAds")).toHaveLength(2);
     expect((await db.execute("SELECT COUNT(*) AS n FROM ads_sd_product_ads")).rows[0].n).toBe(101);
@@ -438,6 +440,26 @@ describe("Ad Groups with High ACOS", () => {
     expect((await report()).rows[0]).toMatchObject({ state: "unknown", defaultBid: null });
   });
 
+  it("reports cancellation between backfill chunks while keeping completed chunk writes", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const controller = new AbortController();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
+    try {
+      const groups = Array.from({ length: 101 }, (_, i) => ({ adProduct: "SP_TARGETING", campaignId: "c1", adGroupId: `g${i + 1}` }));
+      const request = vi.fn(async () => {
+        controller.abort(new Error("Timed out"));
+        return { status: 200, data: { adGroups: [{ campaignId: "c1", adGroupId: "g1", state: "ENABLED", defaultBid: 0.75 }] } };
+      });
+      const errors = await backfillAdGroupMetadata(db, { request }, profileId, groups);
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(errors).toEqual(["SP_TARGETING ad groups: Timed out"]);
+      const saved = await db.execute({ sql: "SELECT ad_group_id, state, default_bid FROM ads_ad_group_metadata WHERE profile_id = ?", args: [profileId] });
+      expect(saved.rows).toEqual([expect.objectContaining({ ad_group_id: "g1", state: "enabled", default_bid: 0.75 })]);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
+
   it("fills missing group metadata on the first signed-in report and reuses it afterward", async () => {
     const profile = "ad-group-lookup-tests";
     vi.stubEnv("SESSION_SECRET", "secret");
@@ -461,18 +483,36 @@ describe("Ad Groups with High ACOS", () => {
     });
     vi.stubGlobal("fetch", fetch);
     const request = () => signedIn(`https://app.test/api/ads/keywords?view=ad-group-performance&from=${from}&to=${to}`);
-    const values = async () => {
+    const body = async () => {
       const result = await keywordsRoute(request());
       expect(result.status).toBe(200);
-      return (await result.json()).rows.map(row => [row.adGroupId, row.state, row.defaultBid, row.spend]);
+      return result.json();
     };
-    expect(await values()).toEqual([["g1", "unknown", null, 75], ["g2", "unknown", null, 62]]);
+    const values = async () => (await body()).rows.map(row => [row.adGroupId, row.state, row.defaultBid, row.spend]);
+    const failed = await body();
+    expect(failed.rows.map(row => [row.adGroupId, row.state, row.defaultBid, row.spend])).toEqual([["g1", "unknown", null, 75], ["g2", "unknown", null, 62]]);
+    expect(failed.metadataWarning).toBe("Ad group details could not be refreshed. Showing stored data.");
     fail = false;
     const expected = [["g1", "enabled", 0.65, 75], ["g2", "paused", null, 62]];
-    expect(await values()).toEqual(expected);
+    const recovered = await body();
+    expect(recovered.metadataWarning).toBeUndefined();
+    expect(recovered.rows.map(row => [row.adGroupId, row.state, row.defaultBid, row.spend])).toEqual(expected);
     fetch.mockClear();
     expect(await values()).toEqual(expected);
     expect(fetch).not.toHaveBeenCalled();
+
+    const db = getDb();
+    await storeWindow(db, { profileId: profile, product: "SP_TARGETING", start: to, end: to,
+      rows: [
+        target("first", 75, { sales: 50, bid: 2 }),
+        target("second", 62, { adGroupId: "g2", sales: 50, bid: 3 }),
+        target("third", 90, { adGroupId: "g3", sales: 50, bid: 1 }),
+      ], syncedAt: "now" });
+    const backfillMetadata = vi.fn(async () => { throw new Error("lookup boom"); });
+    const threw = await keywordInsight(db, { profileId: profile, from, to, groupByAdGroup: true, backfillMetadata });
+    expect(backfillMetadata).toHaveBeenCalledTimes(1);
+    expect(threw.rows.map(row => [row.adGroupId, row.state])).toEqual([["g3", "unknown"], ["g1", "enabled"], ["g2", "paused"]]);
+    expect(threw.metadataWarning).toBe("Ad group details could not be refreshed. Showing stored data.");
   });
 
   it("shares saved settings across the authenticated overview and performance routes", async () => {
@@ -566,5 +606,140 @@ describe("Ad Groups with High ACOS", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("includes campaign portfolio, strategy and last activity, and manages custom keyword report filters", async () => {
+    vi.stubEnv("SESSION_SECRET", "secret");
+    vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
+    const profile = "keyword-performance-filters";
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", profile);
+    try {
+      const db = await migrate(getDb());
+      await storeWindow(db, { profileId: profile, product: "SP_TARGETING", start: "2026-11-20", end: to, syncedAt: "now", rows: [
+        target("a", 30, { date: "2026-11-20", campaignId: "c1", text: "low spend", clicks: 15 }),
+        target("b", 45, { date: to, campaignId: "c1", text: "high spend", clicks: 25 }),
+      ] });
+      await db.execute({
+        sql: "INSERT INTO ads_campaigns VALUES (?, 'SP', 'c1', 'Campaign 1', 'enabled', 'manual', 20, 'now', ?)",
+        args: [profile, JSON.stringify({ portfolio: "Shai - Campaigns", biddingStrategy: "LEGACY_FOR_SALES" })],
+      });
+
+      const listRes = await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=performance&from=2026-11-20&to=${to}`));
+      expect(listRes.status).toBe(200);
+      const list = await listRes.json();
+      expect(list.rows).toMatchObject([
+        { keywordId: "b", portfolio: "Shai - Campaigns", biddingStrategy: "LEGACY_FOR_SALES", lastDate: to },
+        { keywordId: "a", portfolio: "Shai - Campaigns", biddingStrategy: "LEGACY_FOR_SALES", lastDate: "2026-11-20" },
+      ]);
+
+      const customId = "custom-11111111-1111-1111-1111-111111111111";
+      const filterUrl = `https://app.test/api/ads/search-terms?view=filters&kind=keywords&filterId=${customId}`;
+      const put = await putFilterRoute(new Request(filterUrl, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", cookie: `${SESSION_COOKIE}=${createSessionToken("secret")}` },
+        body: JSON.stringify({ ...KEYWORD_ZERO_DEFAULTS, name: "Spend >= 40", filters: { spend: { min: 40 } } }),
+      }));
+      expect(put.status).toBe(200);
+
+      const filtered = await (await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=performance&from=2026-11-20&to=${to}&filterId=${customId}`))).json();
+      expect(filtered.filterId).toBe(customId);
+      expect(filtered.rows.map(r => r.keywordId)).toEqual(["b"]);
+
+      const filters = await (await searchTermsRoute(signedIn("https://app.test/api/ads/search-terms?view=filters&kind=keywords"))).json();
+      expect(filters.filters[customId].name).toBe("Spend >= 40");
+
+      const delBuiltin = await deleteFilterRoute(new Request("https://app.test/api/ads/search-terms?view=filters&kind=keywords&filterId=zero-sales-keywords", {
+        method: "DELETE", headers: { cookie: `${SESSION_COOKIE}=${createSessionToken("secret")}` },
+      }));
+      expect(delBuiltin.status).toBe(200);
+      const cleared = await (await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=performance&from=2026-11-20&to=${to}&filterId=zero-sales-keywords`))).json();
+      expect(cleared.filterId).toBe("");
+      // Overview card still works after deleting the filter from the report.
+      const card = await (await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?filterId=zero-sales-keywords&from=2026-11-20&to=${to}`))).json();
+      expect(card.filterId).toBe("zero-sales-keywords");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("returns search terms triggered by one keyword from view=search-terms", async () => {
+    vi.stubEnv("SESSION_SECRET", "secret");
+    vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
+    const profile = "keyword-search-terms";
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", profile);
+    try {
+      const db = await migrate(getDb());
+      const raw = (overrides = {}) => ({
+        date: to, campaignId: "c1", campaignName: "C1", adGroupId: "g1", adGroupName: "G1",
+        keywordId: "k1", keyword: "close-match", matchType: "TARGETING_EXPRESSION_PREDEFINED",
+        searchTerm: "exercise equipment", impressions: 100, clicks: 9, cost: 10.31,
+        purchases7d: 1, unitsSoldClicks7d: 1, sales7d: 25.99, ...overrides,
+      });
+      const raws = [
+        raw({ date: "2026-11-21", searchTerm: "smart home gym", clicks: 1, cost: 1.1, sales7d: 24.99 }),
+        raw({ date: "2026-11-25", searchTerm: "battle rope", clicks: 1, cost: 1.21, purchases7d: 0, unitsSoldClicks7d: 0, sales7d: 0 }),
+        raw({ date: to, searchTerm: "exercise equipment" }),
+        raw({ date: to, keywordId: "k2", searchTerm: "other keyword term" }),
+      ];
+      await storeWindow(db, {
+        profileId: profile, product: "SP_SEARCH", start: "2026-11-21", end: to, syncedAt: "now",
+        rows: normalizeRows("SP_SEARCH", raws), detailRows: normalizeSearchDetails("SP_SEARCH", raws),
+      });
+
+      const direct = await keywordSearchTerms(db, { profileId: profile, adProduct: "SP_TARGETING", campaignId: "c1", adGroupId: "g1", keywordId: "k1", from: "2026-11-21", to });
+      expect(direct.detailComplete).toBe(true);
+      expect(direct.rows.map(r => [r.term, r.orders, r.clicks, r.lastSeen])).toEqual([
+        ["exercise equipment", 1, 9, to],
+        ["smart home gym", 1, 1, "2026-11-21"],
+        ["battle rope", 0, 1, "2026-11-25"],
+      ]);
+
+      const routeRes = await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=search-terms&adProduct=SP_TARGETING&campaignId=c1&adGroupId=g1&keywordId=k1&from=2026-11-21&to=${to}`));
+      expect(routeRes.status).toBe(200);
+      expect((await routeRes.json()).rows).toHaveLength(3);
+
+      const emptyCovered = await keywordSearchTerms(db, { profileId: profile, adProduct: "SP_TARGETING", campaignId: "c1", adGroupId: "g1", keywordId: "missing", from: "2026-11-21", to });
+      expect(emptyCovered).toMatchObject({ rows: [], detailComplete: true, coverage: { SP_SEARCH: { days: 6, expectedDays: 6 } } });
+
+      const unsynced = await keywordSearchTerms(db, { profileId: profile, adProduct: "SP_TARGETING", campaignId: "c1", adGroupId: "g1", keywordId: "k1", from: "2026-11-01", to: "2026-11-05" });
+      expect(unsynced).toMatchObject({ rows: [], detailComplete: false, coverage: { SP_SEARCH: { days: 0, expectedDays: 5 } } });
+
+      const notReportedYet = await keywordSearchTerms(db, { profileId: profile, adProduct: "SP_TARGETING", campaignId: "c1", adGroupId: "g1", keywordId: "k1", from: "2026-11-27", to: "2026-11-27", today: "2026-11-27" });
+      expect(notReportedYet).toMatchObject({ rows: [], detailComplete: false, coverage: { SP_SEARCH: { days: 0, expectedDays: 0, reportedThrough: "2026-11-26" } } });
+
+      await db.execute({ sql: "INSERT INTO ads_unsupported VALUES (?, 'SB_SEARCH', 'refused', 'now')", args: [profile] });
+      const refusedSearch = await keywordSearchTerms(db, { profileId: profile, adProduct: "SB_TARGETING", campaignId: "c1", adGroupId: "g1", keywordId: "k1", from: "2026-11-21", to });
+      expect(refusedSearch).toMatchObject({ rows: [], detailComplete: false, coverage: { SB_SEARCH: { days: 0, expectedDays: 6, unsupported: true } } });
+
+      const sdRes = await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=search-terms&adProduct=SD_TARGETING&campaignId=c1&adGroupId=g1&keywordId=k1&from=2026-11-21&to=${to}`));
+      expect(sdRes.status).toBe(200);
+      expect(await sdRes.json()).toMatchObject({ rows: [], unsupported: true });
+
+      expect((await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=search-terms&adProduct=SP_TARGETING&campaignId=c1&adGroupId=g1&from=2026-11-21&to=${to}`))).status).toBe(400);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("falls back to non-blank ad group lookup on blank reported name and returns eligible share sums", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await store(db, "SP_TARGETING", [
+      target("share", 20, { date: "2026-11-21", adGroupId: "g-name", adGroupName: "Named Group", topShare: 20, impressions: 100 }),
+      target("share", 30, { date: to, adGroupId: "g-name", adGroupName: "   ", topShare: null, impressions: 300 }),
+    ], "2026-11-21", to);
+    const res = await keywordInsight(db, {
+      profileId,
+      from: "2026-11-21",
+      to,
+      adGroupId: "g-name",
+      settings: { ...KEYWORD_ZERO_DEFAULTS, filters: {} },
+    });
+    expect(res.rows[0]).toMatchObject({
+      adGroup: "Named Group",
+      impressions: 400,
+      topShare: 20,
+      shareImpressions: 100,
+      shareSum: 2000,
+    });
   });
 });

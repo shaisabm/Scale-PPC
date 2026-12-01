@@ -87,18 +87,27 @@ it("renders live campaign details in the console's wording", async () => {
   const campaign = (overrides) => ({ state: "enabled", targeting: "manual", budget: 15, impressions: 1000, clicks: 20, orders: 2, units: 2,
     sales: 50, conversion: 2, spend: 25, cpc: 1.25, ctr: 2, acos: 50, roas: 2, ...overrides });
   stubFetch({ "GET /api/ads/search-terms": {
-    page: 0, pageSize: 50, total: 2, totals: {}, coverage: { SP: { days: 30, expectedDays: 30 }, SB: { days: 30, expectedDays: 30 } },
+    page: 0, pageSize: 50, total: 3, totals: {}, coverage: { SP: { days: 30, expectedDays: 30 }, SB: { days: 30, expectedDays: 30 } },
     settings: { name: "Campaigns", description: "", showTracked: true, hideAsins: true, hideKeywords: true, sort: "acos", dir: "desc", filters: {}, track: [], order: [] },
     rows: [
-      campaign({ adProduct: "SB", campaignId: "sb-1", campaign: "SB | Jump Rope | Video",
+      campaign({ adProduct: "SB", campaignId: "sb-1", campaign: "SB | Jump Rope | Video", state: "paused",
         details: { v: 2, startDate: "2026-10-08", biddingStrategy: "MAXIMIZE_IMMEDIATE_SALES", audienceSegment: null, audienceBidAdjustment: null, portfolio: "Nab - Campaigns" } }),
       campaign({ adProduct: "SP", campaignId: "sp-1", campaign: "SP | Training Rope | Exact", targeting: "manual",
         details: { v: 2, startDate: "2026-09-25", endDate: "2026-12-31", biddingStrategy: "MANUAL", audienceSegment: "REMARKETING", audienceBidAdjustment: 15, portfolio: "Shai - Campaigns" } }),
+      campaign({ adProduct: "SP", campaignId: "sp-2", campaign: "SP | Blank Fields", targeting: "", budget: null,
+        details: { v: 2, startDate: null, endDate: null, biddingStrategy: null, audienceSegment: null, audienceBidAdjustment: null, portfolio: null } }),
     ],
   } });
   openApp("/Ads/Performance/Campaigns", { env: "production", realData: true });
-  await vi.waitFor(() => expect(document.querySelectorAll("table.grid tbody tr[data-k]")).toHaveLength(2));
-  const [video, fixed] = [...document.querySelectorAll("table.grid tbody tr[data-k]")];
+  await vi.waitFor(() => expect(document.querySelectorAll("table.grid tbody tr[data-k]")).toHaveLength(3));
+  const [video, fixed, blank] = [...document.querySelectorAll("table.grid tbody tr[data-k]")];
+  expect(blank.textContent).not.toContain("—");
+  expect(blank.children[5].textContent).toBe("");
+  expect(blank.children[6].textContent).toBe("");
+  expect(blank.children[8].textContent).toBe("");
+  expect(blank.children[11].textContent).toBe("");
+  expect(video.querySelector(".entity-dot").className).toBe("entity-dot paused");
+  expect(fixed.querySelector(".entity-dot").className).toBe("entity-dot enabled");
   expect(video.textContent).toContain("08-Oct-26");
   expect(video.textContent).toContain("Add end date");
   expect(video.textContent).toContain("Dynamic Bids Up and Down");
@@ -144,7 +153,8 @@ it("opens PPC trends for the clicked live campaign and reapplies period controls
   expect(query()).toEqual({ view: "campaign", adProduct: "SP", campaignId: "142", from: "2026-09-14", to: "2026-11-08" });
   expect(modal.querySelector(".ad-group-trend-name").textContent).toBe("Selected campaign");
   await vi.waitFor(() => expect(modal.querySelector("[role=status]").textContent).toContain("No fully synced periods"));
-  expect(modal.querySelector('tr[data-metric=ppcSales] .sumcol').textContent).toBe("—");
+  expect(modal.querySelector('tr[data-metric=ppcSales] .sumcol').textContent).toBe("");
+  expect(modal.querySelector("table.trend").textContent).not.toContain("—");
   modal.querySelector("[data-k=cols]").value = "2";
   modal.querySelector("[data-k=days]").value = "2";
   modal.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));

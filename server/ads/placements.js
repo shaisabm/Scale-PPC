@@ -5,7 +5,6 @@ import { metrics, normalizeProductSet, productList, within } from "./zero-sales.
 
 const DEFAULT_SETTINGS = { filters: {}, sort: "orders", dir: "desc", hideManual: false, hideAuto: false, hidePaused: false, hideEnabled: false };
 const SUMS = ["impressions", "clicks", "cost", "orders", "units", "sales"];
-const CAMPAIGN_PRODUCT = { SP_PLACEMENT: "SP", SB_PLACEMENT: "SB" };
 const TARGET_LABELS = { auto: "Auto", manual: "Manual" };
 const PLACEMENTS = [
   { label: "Top of Search", key: "top", aliases: ["Top of Search on-Amazon", "Top of Search", "PLACEMENT_TOP", "TOP_OF_SEARCH"] },
@@ -27,7 +26,7 @@ export const placementAliases = value => placementInfo(value).aliases;
 const normalizeState = value => ({ enabled: "enabled", paused: "paused", disabled: "paused", archived: "archived" }[String(value || "").toLowerCase()] || "unknown");
 
 /**
- * Aggregated performance by Campaign and Placement across SP and SB placement reports over [from, to].
+ * Aggregated performance by Campaign and Placement for Sponsored Products over [from, to].
  */
 export async function placementPerformance(db, { profileId, from, to, today, settings = DEFAULT_SETTINGS, productSets = [], asins = productSets }) {
   await migrate(db);
@@ -37,41 +36,37 @@ export async function placementPerformance(db, { profileId, from, to, today, set
       sql: `SELECT ad_product, campaign_id, placement, MAX(date) AS last_date, campaign_name, campaign_status,
                    ${SUMS.map(k => `SUM(${k}) AS ${k}`).join(", ")}
             FROM ads_placements_daily
-            WHERE profile_id = ? AND date BETWEEN ? AND ?
+            WHERE profile_id = ? AND ad_product = 'SP_PLACEMENT' AND date BETWEEN ? AND ?
             GROUP BY ad_product, campaign_id, placement`,
       args,
     },
-    { sql: "SELECT ad_product, campaign_id, name, state, targeting, details FROM ads_campaigns WHERE profile_id = ?", args: [profileId] },
+    { sql: "SELECT campaign_id, name, state, targeting, details FROM ads_campaigns WHERE profile_id = ? AND ad_product = 'SP'", args: [profileId] },
     { sql: "SELECT DISTINCT campaign_id, asin FROM ads_daily WHERE profile_id = ? AND date BETWEEN ? AND ? AND ad_product = 'SP' AND asin <> ''", args },
-    { sql: "SELECT DISTINCT campaign_id, asins AS asin FROM ads_search_product_history WHERE profile_id = ? AND valid_to >= ? AND valid_from <= ? AND ad_product = 'SB_SEARCH'", args },
     { sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] },
     ...targetingCoverageQueries(profileId, from, to, PLACEMENT_PRODUCTS),
   ], "read");
-  const [raw, campaignMeta, spProducts, sbProducts, catalog, synced, pending, refused, retention] = batch;
+  const [raw, campaignMeta, spProducts, catalog, synced, pending, refused, retention] = batch;
 
-  const campaigns = new Map(campaignMeta.rows.map(c => [`${c.ad_product}|${c.campaign_id}`, c]));
+  const campaigns = new Map(campaignMeta.rows.map(c => [String(c.campaign_id), c]));
   const productsByCampaign = new Map();
-  for (const [product, data] of [["SP", spProducts], ["SB", sbProducts]]) {
-    for (const row of data.rows) {
-      const key = JSON.stringify([product, String(row.campaign_id)]);
-      productsByCampaign.set(key, [...(productsByCampaign.get(key) || []), row.asin]);
-    }
+  for (const row of spProducts.rows) {
+    const key = String(row.campaign_id);
+    productsByCampaign.set(key, [...(productsByCampaign.get(key) || []), row.asin]);
   }
-  const campaignProducts = (product, id) => normalizeProductSet(productsByCampaign.get(JSON.stringify([product, String(id)]))?.join(","));
-  const matchesProducts = (product, id) => {
+  const campaignProducts = id => normalizeProductSet(productsByCampaign.get(String(id))?.join(","));
+  const matchesProducts = id => {
     if (!asins?.length) return true;
-    const advertised = new Set(campaignProducts(product, id).split(","));
+    const advertised = new Set(campaignProducts(id).split(","));
     return asins.some(set => set.split(",").every(asin => advertised.has(asin)));
   };
   const byAsin = new Map(catalog.rows.map(row => [row.asin, row]));
 
   const grouped = new Map();
   for (const r of raw.rows) {
-    const adProduct = CAMPAIGN_PRODUCT[r.ad_product] || r.ad_product;
-    if (!matchesProducts(adProduct, r.campaign_id)) continue;
-    const camp = campaigns.get(`${adProduct}|${r.campaign_id}`);
+    if (!matchesProducts(r.campaign_id)) continue;
+    const camp = campaigns.get(String(r.campaign_id));
     const state = camp?.state ? normalizeState(camp.state) : normalizeState(r.campaign_status);
-    const targeting = camp?.targeting || (adProduct === "SB" ? "manual" : "");
+    const targeting = camp?.targeting || "";
     if ((settings.hidePaused && state === "paused")
       || (settings.hideEnabled && state === "enabled")
       || (settings.hideAuto && targeting === "auto")
@@ -82,23 +77,23 @@ export async function placementPerformance(db, { profileId, from, to, today, set
       try { details = JSON.parse(camp.details); } catch { details = {}; }
     }
     const info = placementInfo(r.placement);
-    const key = JSON.stringify([adProduct, String(r.campaign_id), info.label]);
+    const key = JSON.stringify([String(r.campaign_id), info.label]);
     let acc = grouped.get(key);
     if (!acc) {
       const rawPlacement = String(r.placement || "").trim();
       const reportedName = String(r.campaign_name || "").trim();
       const placementValue = info.key && details.placementBidding && Object.hasOwn(details.placementBidding, info.key)
         ? Number(details.placementBidding[info.key]) : null;
-      const asin = campaignProducts(adProduct, r.campaign_id);
+      const asin = campaignProducts(r.campaign_id);
       const products = asin ? productList(byAsin, asin) : [];
       acc = {
-        adProduct,
+        adProduct: "SP",
         campaignId: String(r.campaign_id),
         campaign: reportedName || camp?.name || String(r.campaign_id),
         state,
         campaignState: state,
         targeting,
-        campaignType: [adProduct, TARGET_LABELS[targeting]].filter(Boolean).join(" "),
+        campaignType: TARGET_LABELS[targeting] || "",
         portfolio: details.portfolio ?? null,
         placement: info.label,
         rawPlacement: rawPlacement || info.label,
@@ -120,6 +115,7 @@ export async function placementPerformance(db, { profileId, from, to, today, set
 
   const filters = settings.filters || {};
   const visible = [...grouped.values()]
+    .filter(acc => SUMS.some(k => acc[k] > 0))
     .map(({ cost, ...rest }) => ({ ...rest, cost, ...metrics({ ...rest, cost }) }))
     .filter(row => Object.entries(filters).every(([k, f]) => within(row[k], f)));
 

@@ -80,7 +80,7 @@ export async function GET(request) {
     let metadataWarning;
     if (hasAdsCreds()) {
       await migrate(db);
-      const errors = await refreshCampaignMetadata(db, createAdsClient(adsConfig()), profileId, ["SP", "SB"], new Date().toISOString(),
+      const errors = await refreshCampaignMetadata(db, createAdsClient(adsConfig()), profileId, ["SP"], new Date().toISOString(),
         { missingOnly: true, range: query });
       if (errors.length) metadataWarning = "Campaign details could not be refreshed. Showing stored data.";
     }

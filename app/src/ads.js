@@ -1126,7 +1126,7 @@
     [2, "Product Pages", 10, "Nab - Campaigns", 6057, 26, 1, 25.99, 23.57],
     [2, "Rest of Search", null, "Shai - Campaigns", 5389, 16, 1, 25.99, 17.27],
     [1, "Product Pages", 10, "Nab - Campaigns", 7101, 49, 1, 25.99, 53.17],
-    [3, "Top of Search", null, "Shai - Campaigns", 2539, 32, 0, 0, 19.36],
+    [2, "Off Amazon", null, "Shai - Campaigns", 2539, 32, 0, 0, 19.36],
     [0, "Off Amazon", null, "Shai - Campaigns", 1427, 11, 0, 0, 14.45],
     [1, "Top of Search", 10, "Nab - Campaigns", 88, 2, 0, 0, 1.54],
   ];
@@ -1146,7 +1146,7 @@
         targeting,
         state,
         campaignState: state,
-        campaignType: [adProduct, target].filter(Boolean).join(" "),
+        campaignType: target || "",
         portfolio,
         placement,
         placementValue,
@@ -1309,14 +1309,13 @@
   const placementPerformanceView = (data, range) => ({
     cols: [...placementPerformanceCols, ...performanceMetrics()],
     rows: zeroRows(data).map((row, trendIndex) => {
-      const adProduct = row.adProduct;
       const target = { auto: "Auto", manual: "Manual" }[row.targeting];
       return {
         ...row,
         trendIndex,
         rangeFrom: data.from || range?.from || "",
         rangeTo: data.to || range?.to || "",
-        campaignType: row.campaignType || [adProduct, target].filter(Boolean).join(" "),
+        campaignType: row.campaignType || target || "",
         state: row.state || row.campaignState || "unknown",
         portfolio: row.portfolio ?? null,
         placementValue: row.placementValue ?? null,

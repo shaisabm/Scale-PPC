@@ -84,20 +84,12 @@ export const REPORTS = {
     columns: ["date", "campaignId", "campaignName", "campaignStatus", "placementClassification", "impressions", "clicks", "cost", "purchases7d", "unitsSoldClicks7d", "sales7d"],
     row: r => ({ campaignId: r.campaignId, placement: r.placementClassification, campaignName: r.campaignName, campaignStatus: r.campaignStatus, orders: r.purchases7d, units: r.unitsSoldClicks7d, sales: r.sales7d }),
   },
-  SB_PLACEMENT: {
-    historyDays: 60,
-    adProduct: "SPONSORED_BRANDS",
-    reportTypeId: "sbCampaignPlacement",
-    groupBy: ["campaignPlacement"],
-    columns: ["date", "campaignId", "campaignName", "campaignStatus", "placementClassification", "impressions", "clicks", "cost", "purchases", "unitsSold", "sales"],
-    row: r => ({ campaignId: r.campaignId, placement: r.placementClassification, campaignName: r.campaignName, campaignStatus: r.campaignStatus, orders: r.purchases, units: r.unitsSold, sales: r.sales }),
-  },
 };
 
 export const CAMPAIGN_PRODUCTS = ["SP", "SB", "SD"];
 export const SEARCH_PRODUCTS = ["SP_SEARCH", "SB_SEARCH"];
 export const TARGETING_PRODUCTS = ["SP_TARGETING", "SB_TARGETING", "SD_TARGETING"];
-export const PLACEMENT_PRODUCTS = ["SP_PLACEMENT", "SB_PLACEMENT"];
+export const PLACEMENT_PRODUCTS = ["SP_PLACEMENT"];
 
 const SB_ADS = "application/vnd.sbadresource.v4+json";
 const LEASE_MS = 2 * 60_000; // How long a sync may go without saving a page before another may take over.

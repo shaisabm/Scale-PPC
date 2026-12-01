@@ -300,12 +300,12 @@ describe("Performance report's Keywords tab", () => {
       { adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c1", campaign: "SL | Rope | Exact", campaignState: "enabled", adGroupId: "g1", adGroup: "Exact", adGroupState: "paused",
         keywordId: "k1", keyword: "jump rope for women", kind: "keyword", matchType: "exact", state: "enabled", currentBid: 1.14,
         portfolio: "Shai - Campaigns", biddingStrategy: "LEGACY_FOR_SALES", lastDate: "2026-11-28",
-        impressions: 1000, clicks: 40, orders: 0, units: 0, spend: 45, sales: 0, cpc: 1.125, ctr: 4, conversion: 0, acos: null, roas: 0, topShare: 12.5, pl: -45,
+        impressions: 1000, clicks: 40, orders: 0, units: 0, spend: 45, sales: 0, cpc: 1.125, ctr: 4, conversion: 0, acos: null, roas: 0, topShare: 12.5, shareExact: true, pl: -45,
         asin: one.asin, title: one.title, image: one.image, products: [one] },
       { adProduct: "SB_TARGETING", sponsored: "Brands", campaignId: "c2", campaign: "SB | Rope | Bundle", campaignState: "paused", adGroupId: "g2", adGroup: "Bundle Video", adGroupState: "enabled",
         keywordId: "k2", keyword: "battle rope", kind: "keyword", matchType: "broad", state: "paused", currentBid: null,
         portfolio: "Nab - Campaigns", biddingStrategy: null, lastDate: "2026-11-27",
-        impressions: 500, clicks: 20, orders: 1, units: 1, spend: 30, sales: 25, cpc: 1.5, ctr: 4, conversion: 5, acos: 120, roas: 0.83, topShare: 20, pl: null,
+        impressions: 500, clicks: 20, orders: 1, units: 1, spend: 30, sales: 25, cpc: 1.5, ctr: 4, conversion: 5, acos: 120, roas: 0.83, topShare: 20, shareExact: false, pl: null,
         asin: `${one.asin},${two.asin}`, title: one.title, image: one.image, products: [one, two] },
       ...Array.from({ length: 6 }, (_, i) => ({
         adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c1", campaign: "SL | Rope | Exact", adGroupId: "g1", adGroup: "Exact",
@@ -341,11 +341,14 @@ describe("Performance report's Keywords tab", () => {
     expect([...gridRows()[0].querySelectorAll(".entity-dot")].map(dot => dot.className)).toEqual(["entity-dot enabled", "entity-dot paused"]);
     expect([...gridRows()[1].querySelectorAll(".entity-dot")].map(dot => dot.className)).toEqual(["entity-dot paused", "entity-dot enabled"]);
     expect(gridRows()[0].textContent).toContain("12.50%");
+    expect(gridRows()[0].querySelector('span[title*="Weighted from daily reports"]')).toBeNull();
     expect(gridRows()[0].textContent).toContain("($45.00)");
     expect(gridRows()[0].textContent).toContain("28-Nov-26");
     expect(gridRows()[1].querySelector(".zero-count").textContent).toBe("+1");
     expect(gridRows()[1].querySelector(".ad-group-state").textContent).toBe("Paused");
     expect(gridRows()[1].textContent).toContain("Nab - Campaigns");
+    expect(gridRows()[1].textContent).toContain("20.00%");
+    expect(gridRows()[1].querySelector('span[title*="Weighted from daily reports"]')).not.toBeNull();
     expect(gridRows()[1].textContent).toContain("27-Nov-26");
     expect(document.querySelector("[data-grid=perf] tbody").textContent).not.toContain("—");
     expect(document.querySelector("[data-gfoot=perf] .zero-pager").textContent).toContain("1–7 of 8");

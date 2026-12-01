@@ -17,7 +17,7 @@ export function targetingCoverageQueries(profileId, from, to, products = TARGETI
   const placeholders = products.map(() => "?").join(", ");
   return [
     { sql: `SELECT ad_product, date FROM ads_synced_days WHERE profile_id = ? AND ad_product IN (${placeholders}) AND date BETWEEN ? AND ?`, args: [profileId, ...products, from, to] },
-    { sql: `SELECT ad_product FROM ads_report_requests WHERE profile_id = ? AND ad_product IN (${placeholders}) AND status IN ('PENDING', 'PROCESSING') GROUP BY ad_product`, args: [profileId, ...products] },
+    { sql: `SELECT ad_product FROM ads_report_requests WHERE profile_id = ? AND ad_product IN (${placeholders}) AND time_unit <> 'SUMMARY' AND status IN ('PENDING', 'PROCESSING') GROUP BY ad_product`, args: [profileId, ...products] },
     { sql: `SELECT ad_product FROM ads_unsupported WHERE profile_id = ? AND ad_product IN (${placeholders})`, args: [profileId, ...products] },
     retentionQuery(profileId),
   ];
@@ -150,6 +150,8 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
     { sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT ad_product, campaign_id, name, state, details FROM ads_campaigns WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT ad_product, campaign_id, ad_group_id, state, default_bid FROM ads_ad_group_metadata WHERE profile_id = ?", args: [profileId] },
+    { sql: "SELECT ad_product FROM ads_target_share_windows WHERE profile_id = ? AND start_date = ? AND end_date = ?", args: [profileId, from, to] },
+    { sql: "SELECT ad_product, campaign_id, ad_group_id, target_id, top_share FROM ads_target_share_summary WHERE profile_id = ? AND start_date = ? AND end_date = ?", args: [profileId, from, to] },
     ...(campaignId ? [{ sql: "SELECT name FROM ads_campaigns WHERE profile_id = ? AND campaign_id = ? AND name <> '' LIMIT 1", args: [profileId, campaignId] }] : []),
     ...(adGroupId ? [{
       sql: `SELECT ad_group_name AS name FROM ads_targets_daily WHERE profile_id = ? AND ad_group_id = ?
@@ -157,9 +159,11 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
       args: [profileId, adGroupId, ...(adProduct ? [adProduct] : [])],
     }] : []),
   ], "read");
-  const [raw, entities, synced, pending, refused, retention, spProducts, sbProducts, sdProducts, productRows, campaignMeta, groupMeta] = batch;
-  const campaignRow = campaignId ? batch[12] : null;
-  const adGroupRow = adGroupId ? batch[campaignId ? 13 : 12] : null;
+  const [raw, entities, synced, pending, refused, retention, spProducts, sbProducts, sdProducts, productRows, campaignMeta, groupMeta, shareWindows, shareSummary] = batch;
+  const campaignRow = campaignId ? batch[14] : null;
+  const adGroupRow = adGroupId ? batch[campaignId ? 15 : 14] : null;
+  const shareWindowProducts = new Set(shareWindows.rows.map(r => String(r.ad_product)));
+  const summaryShares = new Map(shareSummary.rows.map(r => [JSON.stringify([r.ad_product, String(r.campaign_id), String(r.ad_group_id), String(r.target_id)]), r]));
   const campaigns = new Map(campaignMeta.rows.map(c => [`${c.ad_product}|${c.campaign_id}`, c]));
   const loadMetadata = async () => {
     const { rows } = await db.execute({ sql: "SELECT ad_product, campaign_id, ad_group_id, state, default_bid FROM ads_ad_group_metadata WHERE profile_id = ?", args: [profileId] });
@@ -183,6 +187,16 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
     const asin = advertised.get(JSON.stringify([r.ad_product, String(r.campaign_id), String(r.ad_group_id)])) || "";
     const reportedCampaign = String(r.campaign_name || "").trim();
     const reportedAdGroup = String(r.ad_group_name || "").trim();
+    const hasSummaryWindow = !groupByAdGroup && shareWindowProducts.has(r.ad_product);
+    const summaryRow = hasSummaryWindow ? summaryShares.get(JSON.stringify([r.ad_product, String(r.campaign_id), String(r.ad_group_id), String(r.target_id)])) : null;
+    const rowMetrics = keywordMetrics(counts);
+    if (hasSummaryWindow) {
+      const exactShare = summaryRow && summaryRow.top_share != null ? Number(summaryRow.top_share) : null;
+      rowMetrics.topShare = exactShare;
+      counts.shareImpressions = exactShare == null ? 0 : counts.impressions;
+      counts.shareSum = exactShare == null ? 0 : exactShare * counts.shareImpressions;
+    }
+    const shareExact = hasSummaryWindow || from === to;
     return {
       adProduct: r.ad_product, sponsored: SPONSORED[r.ad_product], campaignId: String(r.campaign_id), adGroupId: String(r.ad_group_id), keywordId: String(r.target_id),
       campaign: reportedCampaign ? r.campaign_name : camp?.name || campaignRow?.rows[0]?.name || String(r.campaign_id),
@@ -190,7 +204,8 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
       keyword: r.target, matchType: r.match_type, kind: r.kind, lastDate: r.last_date, state: entity?.state || "unknown",
       campaignState: camp?.state || "unknown", adGroupState: agMeta?.state || "unknown",
       portfolio: details.portfolio ?? null, biddingStrategy: details.biddingStrategy ?? null, counts, asin,
-      ...keywordMetrics(counts),
+      ...rowMetrics,
+      shareExact,
       // The bid the ads list gives now, else (for a target using its ad group's default bid, or one
       // not listed yet) the bid last reported in the range.
       currentBid: entity?.bid ?? (r.bid == null ? null : Number(r.bid)),
@@ -245,7 +260,7 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
     const list = r.asin ? productList(products, r.asin) : [];
     return {
       ...r, counts: undefined, title: list[0]?.title || "", image: list[0]?.image || null, products: list,
-      ...(groupByAdGroup ? {} : { shareImpressions: r.counts.shareImpressions, shareSum: r.counts.shareSum }),
+      ...(groupByAdGroup ? {} : { shareImpressions: r.counts.shareImpressions, shareSum: r.counts.shareSum, shareExact: r.shareExact }),
     };
   });
   const campaign = campaignId ? String(rows[0]?.campaign || all[0]?.campaign || raw.rows[0]?.campaign_name || campaignRow?.rows[0]?.name || "") : undefined;

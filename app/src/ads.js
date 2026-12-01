@@ -1868,7 +1868,7 @@
       searchTermGrid(terms, "search-flat", true, data.settings, { detailStates, ownState: false }),
     ], tab)}`;
   };
-  const paintSearchResults = (data, tab, root, detailStates) => {
+  const paintSearchResults = (data, tab, root, detailStates, filterState) => {
     const presentKeys = new Set();
     for (const p of data.products || []) {
       presentKeys.add(searchProductStateKey(p));
@@ -1888,6 +1888,9 @@
         state.open.clear();
       }
     }
+    const nextFilterId = data.filterId || "";
+    const filterChanged = nextFilterId !== filterState.id;
+    filterState.id = nextFilterId;
     const productsGrid = SP._grids["search-products"], flatGrid = SP._grids["search-flat"];
     const productsEl = $('[data-grid="search-products"]', root), flatEl = $('[data-grid="search-flat"]', root);
     if (!productsGrid || !flatGrid || !productsEl || !flatEl) {
@@ -1905,8 +1908,10 @@
     Object.assign(flatGrid, {
       rows: searchTermRows(data.rows),
       details: r => detailGrid(r, `search-flat-detail-${r._k}`, detailStates, searchDetailStateKey("flat", r)),
-      sortKey: data.settings?.sort || "clicks",
-      dir: data.settings?.dir === "asc" ? 1 : -1,
+      ...(filterChanged ? {
+        sortKey: data.settings?.sort || "clicks",
+        dir: data.settings?.dir === "asc" ? 1 : -1,
+      } : {}),
       page: 0,
     });
     SP.refreshGrid("search-flat");
@@ -1957,8 +1962,9 @@
     },
     wire(root, initial) {
       const detailStates = initial._detailStates || new Map();
+      const filterState = { id: initial.filterId || "" };
       wireDetailsReport(root, initial, { kind: "search", path: "/Ads/SearchTerms", defaults: searchFilters, spec: SEARCH_SPEC,
-        load: loadSearch, results: searchPanels, paint: (next, tab, el) => paintSearchResults(next, tab, el, detailStates), status: searchStatus });
+        load: loadSearch, results: searchPanels, paint: (next, tab, el) => paintSearchResults(next, tab, el, detailStates, filterState), status: searchStatus });
     },
   };
 

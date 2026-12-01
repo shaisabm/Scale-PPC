@@ -454,4 +454,52 @@ describe("Search terms report", () => {
     document.querySelector('[data-grid="search-products"] > tbody > tr > td > [data-gdet="1"]').click();
     expect(document.querySelector('[data-gsearch="search-product-1"]').value).toBe("");
   });
+
+  it("retains the flat grid sort when the report filter is unchanged and applies the filter default sort when it changes", async () => {
+    const rows = [
+      { ...counts, products: [productA], asin: productA.asin, title: productA.title, sponsored: "Products", term: "zeta term", clicks: 50, acos: 10,
+        details: [{ ...counts, campaignName: "Camp Z", adGroupName: "Broad", keyword: "zeta", state: "enabled", matchType: "BROAD", lastSeen: to, detailed: true }] },
+      { ...counts, products: [productB], asin: productB.asin, title: productB.title, sponsored: "Products", term: "alpha term", clicks: 20, acos: 80,
+        details: [{ ...counts, campaignName: "Camp A", adGroupName: "Broad", keyword: "alpha", state: "enabled", matchType: "BROAD", lastSeen: to, detailed: true }] },
+    ];
+    const fetch = vi.fn(async input => {
+      const params = new URL(input, location.origin).searchParams;
+      if (params.get("view") === "catalog") return Response.json({ products: [] });
+      if (params.get("view") === "filters") return Response.json({ filters: {} });
+      const filterId = params.get("filterId") || "";
+      const settings = filterId === "high-acos"
+        ? { name: "Search Terms with High ACOS", filters: { acos: { min: 50 } }, sort: "acos", dir: "asc" }
+        : { name: "All search terms", filters: {}, sort: "clicks", dir: "desc" };
+      return Response.json({
+        from, to, filterId, settings, rows,
+        products: rows.map(r => ({ ...r, terms: [r] })),
+        totals: counts, coverage: { SP_SEARCH: { days: 30, expectedDays: 30 } }, detailComplete: true,
+      });
+    });
+    vi.stubGlobal("fetch", fetch);
+
+    openApp(`/Ads/SearchTerms?tab=search-terms&from=${from}&to=${to}`);
+    await loaded();
+
+    const flatTerms = () => [...document.querySelectorAll('[data-grid="search-flat"] > tbody > tr[data-k]')].map(tr => tr.children[3].textContent);
+    expect(flatTerms()).toEqual(["zeta term", "alpha term"]);
+
+    // Sort by Search term ascending (click twice: first desc, then asc).
+    document.querySelector('[data-grid="search-flat"] [data-gsort="term"]').click();
+    document.querySelector('[data-grid="search-flat"] [data-gsort="term"]').click();
+    expect(flatTerms()).toEqual(["alpha term", "zeta term"]);
+
+    // Clicking Update with the same filter retains the user-selected sort.
+    document.querySelector("[data-apply]").click();
+    await vi.waitFor(() => expect(document.querySelector(".page-ads").hasAttribute("aria-busy")).toBe(false));
+    expect(flatTerms()).toEqual(["alpha term", "zeta term"]);
+
+    // Switching to another report filter applies that filter's default sort (acos asc).
+    document.querySelector("[data-filter-open]").click();
+    document.querySelector('[data-filter-id="high-acos"]').click();
+    await vi.waitFor(() => expect(new URLSearchParams(location.search).get("filterId")).toBe("high-acos"));
+    expect(flatTerms()).toEqual(["zeta term", "alpha term"]);
+    expect(document.querySelector('[data-grid="search-flat"] th.sorted').dataset.gsort).toBe("acos");
+    expect(document.querySelector('[data-grid="search-flat"] th.sorted .arr').textContent).toBe("↑");
+  });
 });

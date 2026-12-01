@@ -6,12 +6,33 @@ const sources = {
 const PAGE = 100;
 const PORTFOLIO_MEDIA = "application/vnd.spPortfolio.v3+json";
 // Bumping this re-reads stored campaign details once, so earlier rows pick up new fields.
-const DETAILS_VERSION = 2;
+const DETAILS_VERSION = 3;
 // The v4 Sponsored Brands payload marks every audience cohort AUDIENCE_SEGMENT and names no
 // audience, so the console shows "Choose an audience" until one is picked.
 const GENERIC_COHORTS = new Set(["AUDIENCE_SEGMENT"]);
+const PLACEMENT_ADJUSTMENT_KEYS = {
+  PLACEMENT_TOP: "top",
+  TOP_OF_SEARCH: "top",
+  PLACEMENT_PRODUCT_PAGE: "productPage",
+  DETAIL_PAGE: "productPage",
+  PLACEMENT_REST_OF_SEARCH: "restOfSearch",
+  OTHER: "restOfSearch",
+  HOME: "home",
+};
 
 const isoDate = value => typeof value === "string" ? value.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3") : value;
+
+function placementBiddingMap(row, bidding) {
+  const list = row.dynamicBidding?.placementBidding ?? bidding.bidAdjustmentsByPlacement;
+  if (!Array.isArray(list)) return null;
+  const out = {};
+  for (const entry of list) {
+    const key = PLACEMENT_ADJUSTMENT_KEYS[String(entry?.placement || "").toUpperCase()];
+    const pct = Number(entry?.percentage);
+    if (key && Number.isFinite(pct) && pct !== 0) out[key] = pct;
+  }
+  return Object.keys(out).length ? out : null;
+}
 
 function campaignDetails(row, portfolios) {
   const bidding = row.bidding || {};
@@ -22,6 +43,7 @@ function campaignDetails(row, portfolios) {
   // A zero percentage is Amazon's "no adjustment", which the console shows as "Set".
   const adjustments = list.map(cohort => cohort.percentage).filter(percent => Number.isFinite(percent) && percent !== 0);
   const portfolioName = portfolios.get(String(row.portfolioId ?? ""));
+  const placementBidding = placementBiddingMap(row, bidding);
   return {
     v: DETAILS_VERSION,
     budgetType: row.budget?.budgetType ?? row.budgetType,
@@ -31,6 +53,7 @@ function campaignDetails(row, portfolios) {
     audienceSegment: named || (segments.join(", ") || null),
     audienceBidAdjustment: typeof row.audienceBidAdjustment === "number" ? row.audienceBidAdjustment
       : adjustments.length > 1 ? adjustments : adjustments[0] ?? null,
+    ...(placementBidding ? { placementBidding } : {}),
     portfolio: portfolioName || row.portfolioName || (row.portfolioId ? String(row.portfolioId) : null),
   };
 }
@@ -139,16 +162,22 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
   // Only campaigns with stored performance can appear in the report. Fetch missing or oldest
   // metadata first so repeated short syncs can make progress through a large account.
   const version = `"v":${DETAILS_VERSION}`;
+  const rangeArgs = range ? [range.from, range.to] : [];
   const { rows } = await db.execute({
-    sql: `SELECT d.campaign_id FROM ads_daily d
+    sql: `WITH reported AS (
+            SELECT profile_id, ad_product, date, campaign_id, cost FROM ads_daily
+            WHERE profile_id = ? AND ad_product = ? AND campaign_id <> '' ${range ? "AND date BETWEEN ? AND ?" : ""}
+            UNION ALL
+            SELECT profile_id, REPLACE(ad_product, '_PLACEMENT', '') AS ad_product, date, campaign_id, cost FROM ads_placements_daily
+            WHERE profile_id = ? AND ad_product = ? AND campaign_id <> '' ${range ? "AND date BETWEEN ? AND ?" : ""}
+          )
+          SELECT d.campaign_id FROM reported d
           LEFT JOIN ads_campaigns c ON c.profile_id = d.profile_id AND c.ad_product = d.ad_product AND c.campaign_id = d.campaign_id
-          WHERE d.profile_id = ? AND d.ad_product = ? AND d.campaign_id <> ''
-            ${range ? "AND d.date BETWEEN ? AND ?" : ""}
-            AND (? = 0 OR c.campaign_id IS NULL OR c.details IS NULL OR c.state = '' OR instr(c.details, ?) = 0)
+          WHERE (? = 0 OR c.campaign_id IS NULL OR c.details IS NULL OR c.state = '' OR instr(c.details, ?) = 0)
           GROUP BY d.campaign_id
           ORDER BY (c.campaign_id IS NULL OR c.details IS NULL OR c.state = '' OR instr(c.details, ?) = 0) DESC,
             c.synced_at ASC, SUM(d.cost) DESC, d.campaign_id`,
-    args: [profileId, product, ...(range ? [range.from, range.to] : []), missingOnly ? 1 : 0, version, version],
+    args: [profileId, product, ...rangeArgs, profileId, `${product}_PLACEMENT`, ...rangeArgs, missingOnly ? 1 : 0, version, version],
   });
   const ids = rows.map(row => row.campaign_id);
   // SB v4 allows 100 results per page but only 10 IDs per campaignIdFilter. The Display list
@@ -162,7 +191,7 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
 
 export async function refreshCampaignMetadata(db, ads, profileId, products, stamp, { missingOnly = false, range } = {}) {
   const signal = AbortSignal.timeout(8000);
-  const selected = Object.keys(sources).filter(product => products.includes(product));
+  const selected = Object.keys(sources).filter(product => products.includes(product) || products.includes(`${product}_PLACEMENT`));
   const portfolios = portfolioNames(ads, profileId, signal);
   const results = await Promise.allSettled(selected.map(product => product !== "SD" || missingOnly
     ? refreshReportedCampaigns(db, ads, profileId, product, signal, stamp, { missingOnly, range, portfolios })

@@ -11,24 +11,24 @@ const CAMPAIGN_PRODUCT = { SP_TARGETING: "SP", SB_TARGETING: "SB", SD_TARGETING:
 const SEARCH_PRODUCT = { SP_TARGETING: "SP_SEARCH", SB_TARGETING: "SB_SEARCH" };
 // ads_keyword_states keeps Sponsored Products and Brands entities under their search report's name.
 const STATE_PRODUCT = { SP_TARGETING: "SP_SEARCH", SB_TARGETING: "SB_SEARCH", SD_TARGETING: "SD" };
-const inList = TARGETING_PRODUCTS.map(() => "?").join(", ");
 
-/** SQL batch statements for targeting report coverage over [from, to]. */
-export function targetingCoverageQueries(profileId, from, to) {
+/** SQL batch statements for report sync coverage over [from, to]. */
+export function targetingCoverageQueries(profileId, from, to, products = TARGETING_PRODUCTS) {
+  const placeholders = products.map(() => "?").join(", ");
   return [
-    { sql: `SELECT ad_product, date FROM ads_synced_days WHERE profile_id = ? AND ad_product IN (${inList}) AND date BETWEEN ? AND ?`, args: [profileId, ...TARGETING_PRODUCTS, from, to] },
-    { sql: `SELECT ad_product FROM ads_report_requests WHERE profile_id = ? AND ad_product IN (${inList}) AND time_unit <> 'SUMMARY' AND status IN ('PENDING', 'PROCESSING') GROUP BY ad_product`, args: [profileId, ...TARGETING_PRODUCTS] },
-    { sql: `SELECT ad_product FROM ads_unsupported WHERE profile_id = ? AND ad_product IN (${inList})`, args: [profileId, ...TARGETING_PRODUCTS] },
+    { sql: `SELECT ad_product, date FROM ads_synced_days WHERE profile_id = ? AND ad_product IN (${placeholders}) AND date BETWEEN ? AND ?`, args: [profileId, ...products, from, to] },
+    { sql: `SELECT ad_product FROM ads_report_requests WHERE profile_id = ? AND ad_product IN (${placeholders}) AND time_unit <> 'SUMMARY' AND status IN ('PENDING', 'PROCESSING') GROUP BY ad_product`, args: [profileId, ...products] },
+    { sql: `SELECT ad_product FROM ads_unsupported WHERE profile_id = ? AND ad_product IN (${placeholders})`, args: [profileId, ...products] },
     retentionQuery(profileId),
   ];
 }
 
-/** Per-targeting-report sync coverage over [from, to]. */
-export function buildTargetingCoverage({ from, to, today, synced, pending, refused, retention }) {
+/** Per-report-product sync coverage over [from, to]. */
+export function buildTargetingCoverage({ from, to, today, synced, pending, refused, retention }, products = TARGETING_PRODUCTS) {
   const waiting = new Set(pending.rows.map(r => r.ad_product)), unsupported = new Set(refused.rows.map(r => r.ad_product));
   const retained = new Map(retention.rows.map(r => [String(r.ad_product), String(r.start_date)]));
   const coverage = {};
-  for (const k of TARGETING_PRODUCTS) {
+  for (const k of products) {
     if (unsupported.has(k)) continue;
     const availableFrom = today ? firstAvailable(today, k, retained) : from;
     const reportedThrough = today ? addDays(today, -1) : to;

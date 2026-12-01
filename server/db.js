@@ -89,6 +89,16 @@ const SCHEMA = [
     units INTEGER NOT NULL DEFAULT 0, sales REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (profile_id, ad_product, date, campaign_id, ad_group_id, target_id)
   )`,
+  // Daily numbers per campaign and placement, from the SP and SB placement reports.
+  `CREATE TABLE IF NOT EXISTS ads_placements_daily (
+    profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, date TEXT NOT NULL,
+    campaign_id TEXT NOT NULL, placement TEXT NOT NULL,
+    campaign_name TEXT NOT NULL DEFAULT '', campaign_status TEXT NOT NULL DEFAULT '',
+    impressions INTEGER NOT NULL DEFAULT 0, clicks INTEGER NOT NULL DEFAULT 0,
+    cost REAL NOT NULL DEFAULT 0, orders INTEGER NOT NULL DEFAULT 0,
+    units INTEGER NOT NULL DEFAULT 0, sales REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (profile_id, ad_product, date, campaign_id, placement)
+  )`,
   // Top-of-search impression share from Amazon SUMMARY targeting reports for synced preset windows
   // (Last 7, 14, 30 Days). Used when viewing those exact windows instead of a daily weighted average.
   `CREATE TABLE IF NOT EXISTS ads_target_share_summary (

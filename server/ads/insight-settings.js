@@ -187,7 +187,19 @@ export const MATCH_TYPE_INSIGHT_DEFAULTS = {
   "acos-100-match-types": Object.freeze({ ...MATCH_TYPE_BASE, name: "ACOS ≥ 100%", filters: { acos: { min: 100 } } }),
   "zero-orders-match-types": Object.freeze({ ...MATCH_TYPE_BASE, name: "Zero orders", filters: { orders: { max: 0 } } }),
 };
-export const INSIGHT_DEFAULTS = { ...SEARCH_INSIGHT_DEFAULTS, ...KEYWORD_INSIGHT_DEFAULTS, ...WORD_INSIGHT_DEFAULTS, ...CAMPAIGN_INSIGHT_DEFAULTS, ...AD_GROUP_INSIGHT_DEFAULTS, ...MATCH_TYPE_INSIGHT_DEFAULTS };
+export const PLACEMENT_METRICS = [...WORD_METRICS, "placementValue"];
+export const PLACEMENT_HIDES = ["hideManual", "hideAuto", "hidePaused", "hideEnabled"];
+const PLACEMENT_BASE = {
+  description: "", showTracked: true,
+  hideManual: false, hideAuto: false, hidePaused: false, hideEnabled: false,
+  sort: "orders", dir: "desc", filters: {}, track: [], order: [], pageSize: 7,
+};
+export const PLACEMENT_INSIGHT_DEFAULTS = {
+  "spend-10-placements": Object.freeze({ ...PLACEMENT_BASE, name: "Spend ≥ $10", filters: { spend: { min: 10 } } }),
+  "acos-100-placements": Object.freeze({ ...PLACEMENT_BASE, name: "ACOS ≥ 100%", filters: { acos: { min: 100 } } }),
+  "zero-orders-placements": Object.freeze({ ...PLACEMENT_BASE, name: "Zero orders", filters: { orders: { max: 0 } } }),
+};
+export const INSIGHT_DEFAULTS = { ...SEARCH_INSIGHT_DEFAULTS, ...KEYWORD_INSIGHT_DEFAULTS, ...WORD_INSIGHT_DEFAULTS, ...CAMPAIGN_INSIGHT_DEFAULTS, ...AD_GROUP_INSIGHT_DEFAULTS, ...MATCH_TYPE_INSIGHT_DEFAULTS, ...PLACEMENT_INSIGHT_DEFAULTS };
 
 // What a card's settings may name: search term, keyword and word cards differ in metrics, columns
 // and what they can hide.
@@ -197,11 +209,13 @@ const WORD_SPEC = { metrics: WORD_METRICS, columns: WORD_COLUMNS, hides: ["hideA
 const CAMPAIGN_SPEC = { metrics: CAMPAIGN_METRICS, columns: ["p", "campaign", ...CAMPAIGN_METRICS], hides: CAMPAIGN_HIDES };
 const AD_GROUP_SPEC = { metrics: WORD_METRICS, columns: ["p", "campaign", "adGroup", ...WORD_METRICS], hides: ["hideProductTargets", "hideKeywordTargets", "hideAutoTargets"] };
 const MATCH_TYPE_SPEC = { metrics: WORD_METRICS, columns: ["matchType", ...WORD_METRICS], hides: [] };
+const PLACEMENT_SPEC = { metrics: PLACEMENT_METRICS, columns: ["p", "campaignType", "state", "portfolio", "campaign", "placement", ...PLACEMENT_METRICS], hides: PLACEMENT_HIDES };
 const specOf = defaults => (defaults === CAMPAIGN_ACOS_DEFAULTS ? CAMPAIGN_SPEC
   : Object.values(KEYWORD_INSIGHT_DEFAULTS).includes(defaults) ? KEYWORD_SPEC
   : Object.values(WORD_INSIGHT_DEFAULTS).includes(defaults) ? WORD_SPEC
   : Object.values(AD_GROUP_INSIGHT_DEFAULTS).includes(defaults) ? AD_GROUP_SPEC
-  : Object.values(MATCH_TYPE_INSIGHT_DEFAULTS).includes(defaults) ? MATCH_TYPE_SPEC : SEARCH_SPEC);
+  : Object.values(MATCH_TYPE_INSIGHT_DEFAULTS).includes(defaults) ? MATCH_TYPE_SPEC
+  : Object.values(PLACEMENT_INSIGHT_DEFAULTS).includes(defaults) ? PLACEMENT_SPEC : SEARCH_SPEC);
 
 /**
  * { settings } with everything checked and normalized, or { error } for the first problem.

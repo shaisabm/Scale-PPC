@@ -115,23 +115,23 @@ describe("Insights overview product filter", () => {
     vi.stubGlobal("fetch", vi.fn(async url => {
       const q = new URL(url, location.origin).searchParams;
       if (q.get("view") !== "catalog") return json(response(0));
-      const from = q.get("from");
-      if (!["2026-11-01", "2026-11-02"].includes(from)) return json({ products: [] });
+      const from = q.get("from"), to = q.get("to");
+      if (to !== "2025-11-06" || !["2025-11-01", "2025-11-02"].includes(from)) return json({ products: [] });
       return new Promise(resolve => pending.set(from, asin => resolve(json({ products: [{ asin, title: asin }] }))));
     }));
     openApp("/Ads");
     await vi.waitFor(() => expect(document.querySelector("[data-products]")).toBeTruthy());
     const pickRange = from => {
-      document.querySelector(".page-ads").dispatchEvent(new CustomEvent("rangechange", { detail: { from, to: "2026-11-06" } }));
+      document.querySelector(".page-ads").dispatchEvent(new CustomEvent("rangechange", { detail: { from, to: "2025-11-06" } }));
       document.querySelector("[data-products]").click();
     };
-    pickRange("2026-11-01");
-    pickRange("2026-11-02");
-    pending.get("2026-11-02")("B0NEW00001");
+    pickRange("2025-11-01");
+    pickRange("2025-11-02");
+    pending.get("2025-11-02")("B0NEW00001");
     await vi.waitFor(() => expect(document.querySelector(".products-pop [data-asin]").dataset.asin).toBe("B0NEW00001"));
-    pending.get("2026-11-01")("B0OLD00001");
+    pending.get("2025-11-01")("B0OLD00001");
     await new Promise(resolve => setTimeout(resolve, 0));
-    pickRange("2026-11-02");
+    pickRange("2025-11-02");
     await vi.waitFor(() => expect(document.querySelector(".products-pop [data-asin]")?.dataset.asin).toBe("B0NEW00001"));
   });
 
@@ -140,22 +140,23 @@ describe("Insights overview product filter", () => {
     const fetch = vi.fn(async url => {
       const q = new URL(url, location.origin).searchParams;
       if (q.get("view") !== "catalog") return json(response(0));
-      if (q.get("from") === "2026-11-01") return json({ products: [] });
-      if (q.get("from") === "2026-11-02") return json({ error: "Catalog unavailable" }, 500);
+      if (q.get("from") === "2025-11-01") return json({ products: [] });
+      if (q.get("from") === "2025-11-02") return json({ error: "Catalog unavailable" }, 500);
       return json({ products: [] });
     });
     vi.stubGlobal("fetch", fetch);
     openApp("/Ads");
     await vi.waitFor(() => expect(document.querySelector("[data-products]")).toBeTruthy());
+    fetch.mockClear();
     const pickRange = async from => {
-      document.querySelector(".page-ads").dispatchEvent(new CustomEvent("rangechange", { detail: { from, to: "2026-11-06" } }));
+      document.querySelector(".page-ads").dispatchEvent(new CustomEvent("rangechange", { detail: { from, to: "2025-11-06" } }));
       document.querySelector("[data-products]").click();
       await vi.waitFor(() => expect(document.querySelector(".product-pick-list").textContent).toContain("No advertised products"));
     };
-    await pickRange("2026-11-01");
-    await pickRange("2026-11-02");
-    await pickRange("2026-11-01");
-    const requested = fetch.mock.calls.filter(([url]) => String(url).includes("view=catalog&from=2026-11-01"));
+    await pickRange("2025-11-01");
+    await pickRange("2025-11-02");
+    await pickRange("2025-11-01");
+    const requested = fetch.mock.calls.filter(([url]) => String(url).includes("view=catalog&from=2025-11-01"));
     expect(requested).toHaveLength(1);
   });
 

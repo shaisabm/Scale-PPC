@@ -206,4 +206,137 @@ describe("Search terms report", () => {
       expect(link.searchParams.get("to")).toBe(to);
     }
   });
+
+  it("uses Ad Groups style table controls (column filters, instant search, rows pager, column toggle) on /Ads/SearchTerms while keeping current columns", async () => {
+    const productC = { asin: "B0PRODUCTC", title: "Jump Mat", image: null };
+    const extraProducts = Array.from({ length: 8 }, (_, i) => ({
+      asin: `B0PROD000${i}`,
+      title: `Extra Product ${i + 1}`,
+      image: null,
+      products: [{ asin: `B0PROD000${i}`, title: `Extra Product ${i + 1}`, image: null }],
+      ...counts,
+      impressions: 100 + i,
+      clicks: 10 + i,
+      spend: 10 + i,
+      sales: 25 + i,
+      terms: Array.from({ length: 9 }, (__, j) => ({
+        ...counts,
+        asin: `B0PROD000${i}`,
+        title: `Extra Product ${i + 1}`,
+        products: [{ asin: `B0PROD000${i}`, title: `Extra Product ${i + 1}`, image: null }],
+        sponsored: j % 2 ? "Brands" : "Products",
+        term: `nested term ${i}-${j}`,
+        clicks: 30 - j,
+        spend: 5 + j,
+        details: [{ ...counts, campaignName: `Camp ${i}-${j}`, adGroupName: "Broad", keyword: "rope", state: j % 2 ? "paused" : "enabled", matchType: "BROAD", lastSeen: to, detailed: true }],
+      })),
+    }));
+    const rows = [
+      { ...counts, products: [productA], asin: productA.asin, title: productA.title, sponsored: "Products", term: "alpha rope", clicks: 50, spend: 10, sales: 40, acos: 25,
+        details: [
+          { ...counts, campaignName: "Campaign Alpha", adGroupName: "Broad group", keyword: "jump rope", state: "enabled", matchType: "BROAD", lastSeen: to, detailed: true },
+          { ...counts, campaignName: "Campaign Beta", adGroupName: "Exact group", keyword: "rope", state: "paused", matchType: "EXACT", lastSeen: to, detailed: true },
+        ] },
+      { ...counts, products: [productA, productC], asin: `${productA.asin},${productC.asin}`, title: productA.title, sponsored: "Brands", term: "beta handle", clicks: 40, spend: 20, sales: 50, acos: 40,
+        details: [{ ...counts, campaignName: "Campaign Gamma", adGroupName: "Phrase group", keyword: "handle", state: "enabled", matchType: "PHRASE", lastSeen: to, detailed: true }] },
+      ...Array.from({ length: 7 }, (_, i) => ({
+        ...counts, products: [productB], asin: productB.asin, title: productB.title, sponsored: "Products", term: `gamma term ${i + 1}`, clicks: 20 - i, spend: 5 + i, sales: 0, orders: 0, acos: null,
+        details: [{ ...counts, campaignName: `Campaign ${i}`, adGroupName: "Auto", keyword: "close-match", state: "enabled", matchType: "AUTO", lastSeen: to, detailed: true }],
+      })),
+    ];
+    const data = { from, to, filterId: "", settings: { name: "All search terms", filters: {}, sort: "clicks", dir: "desc" }, rows, products: [
+      { asin: `${productA.asin},${productC.asin}`, title: productA.title, image: null, products: [productA, productC], ...counts, spend: 30, terms: rows.slice(0, 2) },
+      ...extraProducts,
+    ], totals: counts, coverage: { SP_SEARCH: { days: 30, expectedDays: 30 }, SB_SEARCH: { days: 30, expectedDays: 30, mapReady: true } }, detailComplete: true };
+    stubFetch({ "GET /api/ads/search-terms": data });
+    openApp(`/Ads/SearchTerms?from=${from}&to=${to}`);
+    await loaded();
+
+    const productHeaders = [...document.querySelectorAll('[data-grid="search-products"] thead th')].map(th => th.firstChild.textContent.trim());
+    expect(productHeaders).toEqual(["Details", "Product", "ASIN", "Impressions", "Clicks", "Orders", "Sales", "Conversion", "Spend", "CPC", "CTR", "ACOS", "ROAS"]);
+    expect(document.querySelectorAll('[data-grid="search-products"] thead th [data-gfilter]')).toHaveLength(productHeaders.length - 1);
+    expect(document.querySelector('[data-gfoot="search-products"] .zero-pager').textContent).toContain("1–7 of 9");
+    expect(document.querySelectorAll('[data-grid="search-products"] > tbody > tr[data-k]')).toHaveLength(7);
+
+    // Instant search on Products finds a combined row by its second product's title and recalculates totals.
+    const productSearch = document.querySelector('[data-gsearch="search-products"]');
+    productSearch.value = "Jump Mat";
+    productSearch.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(document.querySelectorAll('[data-grid="search-products"] > tbody > tr[data-k]')).toHaveLength(1);
+    expect(document.querySelector('[data-grid="search-products"] .sumrow').textContent).toContain("$30.00");
+
+    // Expanding into nested search terms uses rowsPager + column filters + instant search and preserves nested state across parent refreshes.
+    document.querySelector('[data-grid="search-products"] [data-gdet="0"]').click();
+    const nestedGrid = document.querySelector('[data-grid="search-product-0"]');
+    expect(nestedGrid).not.toBeNull();
+    const nestedHeaders = [...nestedGrid.querySelectorAll("thead th")].map(th => th.firstChild.textContent.trim());
+    expect(nestedHeaders).toEqual(["Details", "Sponsored", "Search term", "Impressions", "Clicks", "Orders", "Units", "Spend", "Sales", "CTR", "CPC", "Cost / order", "Conversion", "ACOS", "ROAS", "P&L", "Break even bid"]);
+    expect(nestedGrid.querySelectorAll("thead th [data-gfilter]")).toHaveLength(nestedHeaders.length - 1);
+    const nestedSearch = document.querySelector('[data-gsearch="search-product-0"]');
+    nestedSearch.value = "beta";
+    nestedSearch.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(nestedGrid.querySelectorAll("tbody tr[data-k]")).toHaveLength(1);
+    expect(nestedGrid.querySelector(".sumrow").textContent).toContain("$20.00");
+
+    productSearch.value = "";
+    productSearch.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(document.querySelector('[data-gsearch="search-product-0"]').value).toBe("beta");
+    expect(document.querySelectorAll('[data-grid="search-product-0"] > tbody > tr[data-k]')).toHaveLength(1);
+
+    // Column filter on Products ASIN column works with searchable product titles/ASINs.
+    document.querySelector('[data-grid="search-products"] [data-gfilter="p"]').click();
+    const popSearch = document.querySelector(".grid-filter-pop input[type=search]");
+    popSearch.value = "Jump Mat";
+    popSearch.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(document.querySelectorAll("[data-gfilter-item]")).toHaveLength(1);
+    document.querySelector("[data-gfilter-all]").click();
+    document.querySelector("[data-gfilter-apply]").click();
+    expect(document.querySelectorAll('[data-grid="search-products"] > tbody > tr[data-k]')).toHaveLength(1);
+    document.querySelector('[data-grid="search-products"] [data-gfilter="p"]').click();
+    document.querySelector("[data-gfilter-remove]").click();
+    expect(document.querySelectorAll('[data-grid="search-products"] > tbody > tr[data-k]')).toHaveLength(7);
+
+    // Search terms tab keeps its current columns, uses rowsPager, supports column filters + instant search + nested details filters, and preserves them on Update.
+    document.querySelector('[data-tabs="search-report"] [data-i="1"]').click();
+    const flatHeaders = [...document.querySelectorAll('[data-grid="search-flat"] thead th')].map(th => th.firstChild.textContent.trim());
+    expect(flatHeaders).toEqual(["Details", "Products", "Sponsored", "Search term", "Impressions", "Clicks", "Orders", "Units", "Spend", "Sales", "CTR", "CPC", "Cost / order", "Conversion", "ACOS", "ROAS", "P&L", "Break even bid"]);
+    expect(document.querySelector('[data-gfoot="search-flat"] .zero-pager').textContent).toContain("1–7 of 9");
+    expect(document.querySelectorAll('[data-grid="search-flat"] thead th [data-gfilter]')).toHaveLength(flatHeaders.length - 1);
+
+    // Numeric column filter on Spend >= 15 narrows rows and recalculates totals.
+    document.querySelector('[data-grid="search-flat"] [data-gfilter="spend"]').click();
+    const val0 = document.querySelector('.grid-num-filter-pop [data-gfilter-val="0"]');
+    val0.value = "15";
+    val0.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector("[data-gfilter-apply]").click();
+    expect(document.querySelectorAll('[data-grid="search-flat"] > tbody > tr[data-k]')).toHaveLength(1);
+    expect(document.querySelector('[data-grid="search-flat"] .sumrow').textContent).toContain("$20.00");
+    document.querySelector('[data-grid="search-flat"] [data-gfilter="spend"]').click();
+    document.querySelector("[data-gfilter-remove]").click();
+    expect(document.querySelectorAll('[data-grid="search-flat"] > tbody > tr[data-k]')).toHaveLength(7);
+
+    // Instant search on Search terms tab matches second product title, and persists across Update.
+    const flatSearch = document.querySelector('[data-gsearch="search-flat"]');
+    flatSearch.value = "Jump Mat";
+    flatSearch.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(document.querySelectorAll('[data-grid="search-flat"] > tbody > tr[data-k]')).toHaveLength(1);
+    expect(document.querySelector('[data-grid="search-flat"] tbody').textContent).toContain("beta handle");
+    document.querySelector("[data-apply]").click();
+    await vi.waitFor(() => expect(document.querySelector(".page-ads").hasAttribute("aria-busy")).toBe(false));
+    expect(document.querySelector('[data-gsearch="search-flat"]').value).toBe("Jump Mat");
+    expect(document.querySelectorAll('[data-grid="search-flat"] > tbody > tr[data-k]')).toHaveLength(1);
+    flatSearch.value = "";
+    flatSearch.dispatchEvent(new Event("input", { bubbles: true }));
+
+    // Detail grid inside Search terms has column filters (including State) and instant search.
+    document.querySelector('[data-grid="search-flat"] [data-gdet="0"]').click();
+    const detailTable = document.querySelector('[data-grid="search-flat-detail-0"]');
+    expect(detailTable.querySelectorAll("thead th [data-gfilter]")).toHaveLength(16);
+    detailTable.querySelector('[data-gfilter="state"]').click();
+    const paused = [...document.querySelectorAll(".grid-filter-list label")].find(l => l.textContent.trim() === "Paused");
+    paused.querySelector("input").click();
+    document.querySelector("[data-gfilter-apply]").click();
+    expect(detailTable.querySelectorAll("tbody tr[data-k]")).toHaveLength(1);
+    expect(detailTable.textContent).toContain("Campaign Beta");
+  });
 });

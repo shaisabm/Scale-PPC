@@ -6,7 +6,7 @@ import { PUT as saveRoute } from "../../api/ads/[settings].js";
 import { AD_GROUP_INSIGHT_DEFAULTS, KEYWORD_HIGH_ACOS_DEFAULTS, KEYWORD_ZERO_DEFAULTS, cleanInsightSettings } from "../../server/ads/insight-settings.js";
 import { backfillAdGroupMetadata, refreshAdGroupMetadata } from "../../server/ads/ad-group-metadata.js";
 import { hiddenKeyword, keywordInsight, keywordSearchTerms } from "../../server/ads/keywords.js";
-import { normalizeRows, normalizeSearchDetails, normalizeTargets, reportSpec, storeWindow, syncAds } from "../../server/ads/sync.js";
+import { normalizeRows, normalizeSearchDetails, normalizeShareSummary, normalizeTargets, planShareWindows, reportSpec, storeShareSummary, storeWindow, syncAds } from "../../server/ads/sync.js";
 import { zeroSales } from "../../server/ads/zero-sales.js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
 import { getDb, migrate } from "../../server/db.js";
@@ -249,6 +249,10 @@ describe("Keywords with 0 Sales", () => {
   it("stops expecting days Amazon no longer keeps once it refuses them, though historyDays still reaches them", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     await store(db, "SB_TARGETING", [], "2026-09-29", "2026-11-26");
+    await db.batch(["2026-11-20", "2026-11-13", "2026-10-28"].map(start => ({
+      sql: "INSERT INTO ads_target_share_windows VALUES (?, 'SB_TARGETING', ?, '2026-11-26', '2026-11-28T00:00:00Z')",
+      args: [profileId, start],
+    })), "write");
     const asked = [];
     const ads = {
       async request(method, path) {
@@ -741,5 +745,115 @@ describe("Ad Groups with High ACOS", () => {
       shareImpressions: 100,
       shareSum: 2000,
     });
+  });
+
+  it("syncs SUMMARY preset top-of-search impression shares and uses them instead of daily weighting", async () => {
+    const summarySpec = reportSpec("SP_TARGETING", { start: "2026-11-21", end: "2026-11-27" }, "SUMMARY");
+    expect(summarySpec.configuration.timeUnit).toBe("SUMMARY");
+    expect(summarySpec.configuration.columns).not.toContain("date");
+
+    const nowMs = Date.UTC(2026, 10, 28, 15);
+    const recent = new Date(nowMs - 2 * 3600_000).toISOString();
+    expect(planShareWindows({
+      lastDate: "2026-11-27",
+      synced: new Map([["2026-11-21|2026-11-27", recent]]),
+      now: nowMs,
+      retentionStart: "2026-11-10",
+    })).toEqual([{ start: "2026-11-14", end: "2026-11-27" }]);
+
+    expect(normalizeShareSummary("SP_TARGETING", [
+      { campaignId: 944, adGroupId: 121, keywordId: 785, topOfSearchImpressionShare: 1.24, impressions: 31 },
+      { campaignId: 944, adGroupId: 121, keywordId: 999, topOfSearchImpressionShare: null, impressions: 5 },
+    ])).toEqual([
+      { campaignId: "944", adGroupId: "121", targetId: "785", topShare: 1.24 },
+      { campaignId: "944", adGroupId: "121", targetId: "999", topShare: null },
+    ]);
+
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const created = [];
+    const dailyRows = [
+      { date: "2026-11-22", campaignId: 944, adGroupId: 121, campaignName: "SP | Ropes", adGroupName: "Phrase", keywordId: 785, keyword: "weighted ropeless battle ropes", matchType: "PHRASE", keywordType: "PHRASE", keywordBid: 0.9, topOfSearchImpressionShare: 0, impressions: 3, clicks: 0, cost: 0 },
+      { date: "2026-11-23", campaignId: 944, adGroupId: 121, campaignName: "SP | Ropes", adGroupName: "Phrase", keywordId: 785, keyword: "weighted ropeless battle ropes", matchType: "PHRASE", keywordType: "PHRASE", keywordBid: 0.9, topOfSearchImpressionShare: 0, impressions: 1, clicks: 0, cost: 0 },
+      { date: "2026-11-24", campaignId: 944, adGroupId: 121, campaignName: "SP | Ropes", adGroupName: "Phrase", keywordId: 785, keyword: "weighted ropeless battle ropes", matchType: "PHRASE", keywordType: "PHRASE", keywordBid: 0.9, topOfSearchImpressionShare: 0, impressions: 3, clicks: 0, cost: 0 },
+      { date: "2026-11-25", campaignId: 944, adGroupId: 121, campaignName: "SP | Ropes", adGroupName: "Phrase", keywordId: 785, keyword: "weighted ropeless battle ropes", matchType: "PHRASE", keywordType: "PHRASE", keywordBid: 0.9, topOfSearchImpressionShare: 0, impressions: 2, clicks: 0, cost: 0 },
+      { date: "2026-11-26", campaignId: 944, adGroupId: 121, campaignName: "SP | Ropes", adGroupName: "Phrase", keywordId: 785, keyword: "weighted ropeless battle ropes", matchType: "PHRASE", keywordType: "PHRASE", keywordBid: 0.9, topOfSearchImpressionShare: 0, impressions: 4, clicks: 0, cost: 0 },
+      { date: "2026-11-27", campaignId: 944, adGroupId: 121, campaignName: "SP | Ropes", adGroupName: "Phrase", keywordId: 785, keyword: "weighted ropeless battle ropes", matchType: "PHRASE", keywordType: "PHRASE", keywordBid: 0.9, topOfSearchImpressionShare: 4.12, impressions: 18, clicks: 0, cost: 0 },
+    ];
+    let pendingSummary = true;
+    const ads = {
+      async createReport(_profileId, spec) {
+        created.push(spec);
+        return `rep-${spec.configuration.timeUnit}-${spec.startDate}-${spec.endDate}`;
+      },
+      async getReport(_profileId, id) {
+        if (pendingSummary && id.startsWith("rep-SUMMARY-")) return { status: "PENDING" };
+        return { status: "COMPLETED", url: `https://s3.test/${id}` };
+      },
+      async downloadReport(url) {
+        if (url.includes("rep-SUMMARY-2026-11-21-2026-11-27")) {
+          return [{ campaignId: 944, adGroupId: 121, keywordId: 785, keyword: "weighted ropeless battle ropes", topOfSearchImpressionShare: 1.24, impressions: 31 }];
+        }
+        if (url.includes("rep-SUMMARY-")) return [];
+        return dailyRows.filter(r => url.endsWith(r.date) || r.date >= url.split("-").slice(-6, -3).join("-"));
+      },
+    };
+
+    // First sync stores DAILY reports while SUMMARY reports stay pending; daily coverage is still complete.
+    const firstSync = await syncAds({ db, ads, profileId, products: ["SP_TARGETING"], now: () => nowMs, budgetMs: 0, sleep: async () => {} });
+    expect(firstSync.errors).toEqual([]);
+    expect(created.filter(s => s.configuration.timeUnit === "SUMMARY").map(s => [s.startDate, s.endDate])).toEqual([
+      ["2026-11-21", "2026-11-27"],
+      ["2026-11-14", "2026-11-27"],
+      ["2026-10-29", "2026-11-27"],
+    ]);
+    await syncAds({ db, ads, profileId, products: ["SP_TARGETING"], now: () => nowMs, budgetMs: 0, sleep: async () => {} });
+
+    const beforeSummary = await keywordInsight(db, {
+      profileId, from: "2026-11-21", to: "2026-11-27", today: "2026-11-28",
+      settings: { ...KEYWORD_ZERO_DEFAULTS, filters: {} },
+    });
+    expect(beforeSummary.coverage.SP_TARGETING.pending).toBe(false);
+    expect(beforeSummary.rows[0].topShare).toBeCloseTo((18 * 4.12) / 31, 4);
+    expect(beforeSummary.rows[0].shareExact).toBe(false);
+
+    // Second sync collects the completed SUMMARY reports; exact Last 7 Days now reports Amazon's 1.24%.
+    pendingSummary = false;
+    const secondSync = await syncAds({ db, ads, profileId, products: ["SP_TARGETING"], now: () => nowMs, budgetMs: 0, sleep: async () => {} });
+    expect(secondSync.errors).toEqual([]);
+
+    const exactPreset = await keywordInsight(db, {
+      profileId, from: "2026-11-21", to: "2026-11-27", today: "2026-11-28",
+      settings: { ...KEYWORD_ZERO_DEFAULTS, filters: {} },
+    });
+    expect(exactPreset.rows[0]).toMatchObject({
+      topShare: 1.24,
+      shareImpressions: 31,
+      shareSum: 31 * 1.24,
+      shareExact: true,
+    });
+    expect(exactPreset.totals.topShare).toBeCloseTo(1.24, 4);
+
+    // Custom multi-day range without a SUMMARY snapshot still falls back to daily weighting, while 1-day is exact.
+    const customRange = await keywordInsight(db, {
+      profileId, from: "2026-11-22", to: "2026-11-27", today: "2026-11-28",
+      settings: { ...KEYWORD_ZERO_DEFAULTS, filters: {} },
+    });
+    expect(customRange.rows[0].topShare).toBeCloseTo((18 * 4.12) / 31, 4);
+    expect(customRange.rows[0].shareExact).toBe(false);
+
+    const singleDay = await keywordInsight(db, {
+      profileId, from: "2026-11-27", to: "2026-11-27", today: "2026-11-28",
+      settings: { ...KEYWORD_ZERO_DEFAULTS, filters: {} },
+    });
+    expect(singleDay.rows[0]).toMatchObject({ topShare: 4.12, shareExact: true });
+
+    // Storing a newer preset prunes expired snapshots before pruneBefore.
+    await storeShareSummary(db, {
+      profileId, product: "SP_TARGETING", start: "2026-12-01", end: "2026-12-07",
+      rows: [{ campaignId: "944", adGroupId: "121", targetId: "785", topShare: 3.5 }],
+      syncedAt: "2026-12-08T12:00:00Z", pruneBefore: "2026-11-28",
+    });
+    expect((await db.execute({ sql: "SELECT end_date FROM ads_target_share_windows WHERE profile_id = ?", args: [profileId] })).rows)
+      .toEqual([expect.objectContaining({ end_date: "2026-12-07" })]);
   });
 });

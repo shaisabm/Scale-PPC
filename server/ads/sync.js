@@ -81,6 +81,9 @@ export const REPORTS = {
 export const CAMPAIGN_PRODUCTS = ["SP", "SB", "SD"];
 export const SEARCH_PRODUCTS = ["SP_SEARCH", "SB_SEARCH"];
 export const TARGETING_PRODUCTS = ["SP_TARGETING", "SB_TARGETING", "SD_TARGETING"];
+export const SHARE_PRODUCTS = ["SP_TARGETING", "SB_TARGETING"];
+export const SHARE_PRESETS = [7, 14, 30];
+const SHARE_HISTORY_DAYS = 14;
 
 const SB_ADS = "application/vnd.sbadresource.v4+json";
 const LEASE_MS = 2 * 60_000; // How long a sync may go without saving a page before another may take over.
@@ -307,14 +310,35 @@ const MAX_WINDOW = 31; // Longest date range a daily report may cover.
 const GIVE_UP_MS = 24 * 3600 * 1000;
 const POLL_MS = 10_000;
 
-export function reportSpec(product, { start, end }) {
+export function reportSpec(product, { start, end }, timeUnit = "DAILY") {
   const r = REPORTS[product];
   return {
-    name: `scale-ppc ${product} ${start}..${end}`,
+    name: `scale-ppc ${product}${timeUnit === "SUMMARY" ? " SUMMARY" : ""} ${start}..${end}`,
     startDate: start,
     endDate: end,
-    configuration: { adProduct: r.adProduct, groupBy: r.groupBy, columns: r.columns, reportTypeId: r.reportTypeId, timeUnit: "DAILY", format: "GZIP_JSON" },
+    configuration: {
+      adProduct: r.adProduct,
+      groupBy: r.groupBy,
+      columns: timeUnit === "SUMMARY" ? r.columns.filter(c => c !== "date") : r.columns,
+      reportTypeId: r.reportTypeId,
+      timeUnit,
+      format: "GZIP_JSON",
+    },
   };
+}
+
+/**
+ * Preset windows (Last 7, 14, 30 Days ending on `lastDate`) that need a fresh SUMMARY share
+ * report: never synced for that exact window, or last synced more than STALE_MS ago.
+ */
+export function planShareWindows({ lastDate, synced, now, presets = SHARE_PRESETS, retentionStart = "" }) {
+  return presets
+    .map(days => ({ start: addDays(lastDate, 1 - days), end: lastDate }))
+    .filter(({ start }) => !retentionStart || start >= retentionStart)
+    .filter(({ start, end }) => {
+      const at = synced.get(`${start}|${end}`);
+      return !at || now - Date.parse(at) > STALE_MS;
+    });
 }
 
 /**
@@ -362,6 +386,56 @@ export function normalizeSearchDetails(product, rows) {
 // audiences) are targets.
 const KEYWORD_TYPES = ["EXACT", "PHRASE", "BROAD"], AUTO_TYPES = ["TARGETING_EXPRESSION_PREDEFINED", "THEME"];
 const optional = v => (v == null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
+
+/** SUMMARY targeting report rows -> exact multi-day top-of-search impression share per target. */
+export function normalizeShareSummary(product, rows) {
+  const pick = REPORTS[product].row;
+  const out = new Map();
+  for (const raw of rows || []) {
+    const r = pick(raw);
+    const campaignId = String(r.campaignId ?? ""), adGroupId = String(r.adGroupId ?? "");
+    const target = String(r.target ?? "");
+    const targetId = String(r.targetId ?? target);
+    const topShare = optional(r.topShare);
+    const impressions = num(raw.impressions);
+    const key = JSON.stringify([campaignId, adGroupId, targetId]);
+    const prev = out.get(key);
+    if (!prev) {
+      out.set(key, {
+        campaignId, adGroupId, targetId, topShare,
+        shareImpressions: topShare == null ? 0 : impressions,
+        shareSum: topShare == null ? 0 : topShare * impressions,
+      });
+    } else if (topShare != null) {
+      prev.shareImpressions += impressions;
+      prev.shareSum += topShare * impressions;
+      prev.topShare = prev.shareImpressions ? prev.shareSum / prev.shareImpressions : topShare;
+    }
+  }
+  return [...out.values()].map(({ campaignId, adGroupId, targetId, topShare }) => ({ campaignId, adGroupId, targetId, topShare }));
+}
+
+/** Replaces one preset window's exact top-of-search impression share snapshot in one transaction. */
+export async function storeShareSummary(db, { profileId, product, start, end, rows, syncedAt, pruneBefore = "" }) {
+  const stmts = [
+    { sql: "DELETE FROM ads_target_share_summary WHERE profile_id = ? AND ad_product = ? AND start_date = ? AND end_date = ?", args: [profileId, product, start, end] },
+    ...(pruneBefore ? [
+      { sql: "DELETE FROM ads_target_share_summary WHERE profile_id = ? AND ad_product = ? AND end_date < ?", args: [profileId, product, pruneBefore] },
+      { sql: "DELETE FROM ads_target_share_windows WHERE profile_id = ? AND ad_product = ? AND end_date < ?", args: [profileId, product, pruneBefore] },
+    ] : []),
+  ];
+  for (const r of rows || []) {
+    stmts.push({
+      sql: "INSERT INTO ads_target_share_summary (profile_id, ad_product, start_date, end_date, campaign_id, ad_group_id, target_id, top_share, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      args: [profileId, product, start, end, r.campaignId, r.adGroupId, r.targetId, r.topShare, syncedAt],
+    });
+  }
+  stmts.push({
+    sql: "INSERT OR REPLACE INTO ads_target_share_windows (profile_id, ad_product, start_date, end_date, synced_at) VALUES (?, ?, ?, ?, ?)",
+    args: [profileId, product, start, end, syncedAt],
+  });
+  await db.batch(stmts, "write");
+}
 
 /** Targeting report rows -> one row per date/campaign/ad group/keyword or target. */
 export function normalizeTargets(product, rows) {
@@ -485,12 +559,23 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
         const report = await ads.getReport(profileId, req.report_id);
         if (report.status === "COMPLETED" && report.url) {
           const rawRows = await ads.downloadReport(report.url);
-          const rows = TARGETING_PRODUCTS.includes(req.ad_product) ? normalizeTargets(req.ad_product, rawRows) : normalizeRows(req.ad_product, rawRows);
-          const detailRows = req.search_details ? normalizeSearchDetails(req.ad_product, rawRows) : undefined;
-          await storeWindow(db, { profileId, product: req.ad_product, start: req.start_date, end: req.end_date, rows, syncedAt: iso(), detailRows });
-          await setStatus(req.report_id, "STORED");
-          summary.stored++;
-          summary.rows += rows.length;
+          if (req.time_unit === "SUMMARY") {
+            const rows = normalizeShareSummary(req.ad_product, rawRows);
+            await storeShareSummary(db, {
+              profileId, product: req.ad_product, start: req.start_date, end: req.end_date,
+              rows, syncedAt: iso(), pruneBefore: addDays(req.end_date, -SHARE_HISTORY_DAYS),
+            });
+            await setStatus(req.report_id, "STORED");
+            summary.stored++;
+            summary.rows += rows.length;
+          } else {
+            const rows = TARGETING_PRODUCTS.includes(req.ad_product) ? normalizeTargets(req.ad_product, rawRows) : normalizeRows(req.ad_product, rawRows);
+            const detailRows = req.search_details ? normalizeSearchDetails(req.ad_product, rawRows) : undefined;
+            await storeWindow(db, { profileId, product: req.ad_product, start: req.start_date, end: req.end_date, rows, syncedAt: iso(), detailRows });
+            await setStatus(req.report_id, "STORED");
+            summary.stored++;
+            summary.rows += rows.length;
+          }
         } else if (report.status === "FAILED" || expired) {
           await setStatus(req.report_id, "FAILED", report.failureReason || "Not ready after 24 hours");
           summary.failed++;
@@ -533,7 +618,7 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
     try {
       let accepted = false;
       for (const w of planWindows({ lastDate, synced, now: now(), historyDays: REPORTS[product].historyDays })) {
-        if (pending.some(p => p.ad_product === product && p.start_date <= w.end && p.end_date >= w.start)) continue;
+        if (pending.some(p => p.time_unit !== "SUMMARY" && p.ad_product === product && p.start_date <= w.end && p.end_date >= w.start)) continue;
         const req = await requestReport(ads, profileId, product, w, start => db.execute({
           sql: `INSERT INTO ads_report_retention (profile_id, ad_product, start_date, checked_at) VALUES (?, ?, ?, ?)
                 ON CONFLICT (profile_id, ad_product) DO UPDATE SET start_date = MAX(start_date, excluded.start_date), checked_at = excluded.checked_at`,
@@ -545,10 +630,43 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
           await db.execute({ sql: "DELETE FROM ads_unsupported WHERE profile_id = ? AND ad_product = ?", args: [profileId, product] });
         }
         await db.execute({
-          sql: "INSERT OR REPLACE INTO ads_report_requests (report_id, profile_id, ad_product, start_date, end_date, status, requested_at, updated_at, search_details) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)",
+          sql: "INSERT OR REPLACE INTO ads_report_requests (report_id, profile_id, ad_product, start_date, end_date, status, requested_at, updated_at, search_details, time_unit) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, 'DAILY')",
           args: [req.reportId, profileId, product, req.start, req.end, iso(), iso(), SEARCH_PRODUCTS.includes(product) ? 1 : 0],
         });
         summary.requested++;
+      }
+      if (SHARE_PRODUCTS.includes(product)) {
+        const [shareStored, retentionRow, unsupportedRow] = await db.batch([
+          { sql: "SELECT start_date, end_date, synced_at FROM ads_target_share_windows WHERE profile_id = ? AND ad_product = ?", args: [profileId, product] },
+          { sql: "SELECT start_date FROM ads_report_retention WHERE profile_id = ? AND ad_product = ?", args: [profileId, product] },
+          { sql: "SELECT 1 FROM ads_unsupported WHERE profile_id = ? AND ad_product = ?", args: [profileId, product] },
+        ], "read");
+        if (!unsupportedRow.rows.length) {
+          const shareSynced = new Map(shareStored.rows.map(r => [`${r.start_date}|${r.end_date}`, r.synced_at]));
+          const retentionStart = retentionRow.rows[0]?.start_date || "";
+          for (const w of planShareWindows({ lastDate, synced: shareSynced, now: now(), retentionStart })) {
+            if (pending.some(p => p.time_unit === "SUMMARY" && p.ad_product === product && p.start_date === w.start && p.end_date === w.end)) continue;
+            try {
+              const reportId = await ads.createReport(profileId, reportSpec(product, w, "SUMMARY"));
+              await db.execute({
+                sql: "INSERT OR REPLACE INTO ads_report_requests (report_id, profile_id, ad_product, start_date, end_date, status, requested_at, updated_at, search_details, time_unit) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, 0, 'SUMMARY')",
+                args: [reportId, profileId, product, w.start, w.end, iso(), iso()],
+              });
+              summary.requested++;
+            } catch (shareErr) {
+              const retention = /retention start date \((\d{4}-\d{2}-\d{2})\)/.exec(shareErr.message);
+              if (retention) {
+                await db.execute({
+                  sql: `INSERT INTO ads_report_retention (profile_id, ad_product, start_date, checked_at) VALUES (?, ?, ?, ?)
+                        ON CONFLICT (profile_id, ad_product) DO UPDATE SET start_date = MAX(start_date, excluded.start_date), checked_at = excluded.checked_at`,
+                  args: [profileId, product, retention[1], iso()],
+                });
+                continue;
+              }
+              throw shareErr;
+            }
+          }
+        }
       }
     } catch (err) {
       // One ad product failing (say, an account with no Sponsored Brands) shouldn't stop the others.

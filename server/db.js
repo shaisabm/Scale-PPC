@@ -89,6 +89,19 @@ const SCHEMA = [
     units INTEGER NOT NULL DEFAULT 0, sales REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (profile_id, ad_product, date, campaign_id, ad_group_id, target_id)
   )`,
+  // Top-of-search impression share from Amazon SUMMARY targeting reports for synced preset windows
+  // (Last 7, 14, 30 Days). Used when viewing those exact windows instead of a daily weighted average.
+  `CREATE TABLE IF NOT EXISTS ads_target_share_summary (
+    profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL,
+    campaign_id TEXT NOT NULL, ad_group_id TEXT NOT NULL, target_id TEXT NOT NULL,
+    top_share REAL, synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_product, start_date, end_date, campaign_id, ad_group_id, target_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS ads_target_share_windows (
+    profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_product, start_date, end_date)
+  )`,
   // Current bids of the keywords and targets in ads_keyword_states, from the same lists. A null bid
   // means the entity uses its ad group's default bid.
   `CREATE TABLE IF NOT EXISTS ads_keyword_bids (
@@ -257,6 +270,9 @@ export async function migrate(db) {
       }
       if (!(await columns("ads_report_requests")).includes("search_details")) {
         await tx.execute("ALTER TABLE ads_report_requests ADD COLUMN search_details INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!(await columns("ads_report_requests")).includes("time_unit")) {
+        await tx.execute("ALTER TABLE ads_report_requests ADD COLUMN time_unit TEXT NOT NULL DEFAULT 'DAILY'");
       }
       // Product maps built before they had dates are dropped, and marked not ready, so the next sync
       // builds the dated history instead.

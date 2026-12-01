@@ -1039,6 +1039,7 @@
   const campaignTab = PERF_DIMS.indexOf("Campaigns");
   const adGroupTab = PERF_DIMS.indexOf("Ad groups"), keywordTab = PERF_DIMS.indexOf("Keywords");
   const matchTypeTab = PERF_DIMS.indexOf("Match types");
+  const placementTab = PERF_DIMS.indexOf("Placements");
   const ALL_MATCH_TYPES = {
     name: "All match types", description: "", showTracked: true,
     sort: "spend", dir: "desc", filters: {}, track: [], order: [], pageSize: 7,
@@ -1104,6 +1105,71 @@
     sortKey: data.settings?.sort || "spend",
     dir: data.settings?.dir === "asc" ? 1 : -1,
   });
+  const ALL_PLACEMENTS = {
+    name: "All placements", description: "", showTracked: true,
+    hideManual: false, hideAuto: false, hidePaused: false, hideEnabled: false,
+    sort: "orders", dir: "desc", filters: {}, track: [], order: [], pageSize: 7,
+  };
+  const placementFilters = {
+    "spend-10-placements": { ...ALL_PLACEMENTS, name: "Spend ≥ $10", filters: { spend: { min: 10 } } },
+    "acos-100-placements": { ...ALL_PLACEMENTS, name: "ACOS ≥ 100%", filters: { acos: { min: 100 } } },
+    "zero-orders-placements": { ...ALL_PLACEMENTS, name: "Zero orders", filters: { orders: { max: 0 } } },
+  };
+  const PLACEMENT_METRICS = [...WORD_METRICS, ["placementValue", "Placement value (%)", "Placement value (%)", v => `${v}%`]];
+  const PLACEMENT_SPEC = { metrics: PLACEMENT_METRICS, hides: CAMPAIGN_SPEC.hides };
+  /** @type {[number, string, number | null, string, number, number, number, number, number][]} */
+  const PLACEMENT_SAMPLES = [
+    [1, "Rest of Search", 10, "Nab - Campaigns", 9592, 67, 3, 76.97, 74.80],
+    [0, "Rest of Search", 15, "Shai - Campaigns", 18879, 127, 3, 77.97, 113.56],
+    [0, "Product Pages", 15, "Shai - Campaigns", 8124, 35, 2, 51.98, 34.36],
+    [2, "Top of Search", 15, "Nab - Campaigns", 34, 1, 1, 25.99, 0.97],
+    [2, "Product Pages", 10, "Nab - Campaigns", 6057, 26, 1, 25.99, 23.57],
+    [2, "Rest of Search", null, "Shai - Campaigns", 5389, 16, 1, 25.99, 17.27],
+    [1, "Product Pages", 10, "Nab - Campaigns", 7101, 49, 1, 25.99, 53.17],
+    [3, "Top of Search", null, "Shai - Campaigns", 2539, 32, 0, 0, 19.36],
+    [0, "Off Amazon", null, "Shai - Campaigns", 1427, 11, 0, 0, 14.45],
+    [1, "Top of Search", 10, "Nab - Campaigns", 88, 2, 0, 0, 1.54],
+  ];
+  const samplePlacements = (settings = ALL_PLACEMENTS, asins = []) => {
+    const [first, second] = sampleProductCatalog();
+    const rows = PLACEMENT_SAMPLES.map(([campaignIndex, placement, placementValue, portfolio, impressions, clicks, orders, sales, spend], i) => {
+      const [campaign, , , , , targeting, state] = CAMPAIGNS[campaignIndex];
+      const adProduct = sampleCampaignAdProduct(campaignIndex);
+      const products = campaignIndex === 0 ? [first, second] : [campaignIndex % 2 ? second : first];
+      const target = { auto: "Auto", manual: "Manual" }[targeting];
+      return {
+        ...searchSum([{ impressions, clicks, orders, units: orders, sales, spend }]),
+        adProduct,
+        campaignId: String(campaignIndex + 1),
+        sampleSeed: i + 1,
+        campaign,
+        targeting,
+        state,
+        campaignState: state,
+        campaignType: [adProduct, target].filter(Boolean).join(" "),
+        portfolio,
+        placement,
+        placementValue,
+        asin: products.map(p => p.asin).sort().join(","),
+        products,
+        image: null,
+        title: products[0]?.title || "",
+      };
+    });
+    const hidden = campaignHidden(settings);
+    const data = sampleInsight(rows, { ...settings, pageSize: Math.max(1, rows.length) }, 0, r => hidden(r)
+      || (asins.length > 0 && !asins.some(set => set.split(",").every(asin => r.products.some(product => product.asin === asin)))));
+    return { ...data, totals: { ...searchSum(data.rows), placementValue: null } };
+  };
+  const loadPlacementPerformance = (filterId, asins, range) => {
+    if (!SP.usesRealData()) {
+      const settings = sampleFilter("placements", filterId, placementFilters, ALL_PLACEMENTS);
+      return Promise.resolve({ ...samplePlacements(settings, asins),
+        filterId: settings === ALL_PLACEMENTS ? "" : filterId });
+    }
+    const query = new URLSearchParams({ view: "placements", filterId, ...range, ...(asins.length ? { asin: asins.join("|") } : {}) });
+    return SP.api.get(`/api/ads/keywords?${query}`);
+  };
   const adGroupPerformance = (filterId, asins, range, campaignId = "") => {
     if (!SP.usesRealData()) {
       const settings = sampleFilter("ad-groups", filterId, adGroupFilters, { ...AD_GROUP_DEFAULTS, filters: {} });
@@ -1224,6 +1290,41 @@
     sum: rows => ({ ...searchSum(rows), budget: rows.every(row => row.budget != null)
       ? rows.reduce((amount, row) => amount + row.budget, 0) : null }),
     sortKey: data.settings.sort, dir: data.settings.dir === "asc" ? 1 : -1,
+  });
+  const placementPerformanceCols = [
+    { key: "actions", label: "Actions", muted: true, filterable: false, fmt: (_, row) =>
+      `<button class="ad-group-trend-action" type="button" data-placement-trend="${row.trendIndex}" aria-label="PPC trends for ${SP.esc(`${row.campaign} - ${row.placement}`)}" title="PPC trends">${svg(I.table)}</button>` },
+    performanceProductCol,
+    { key: "campaignType", label: "Type", fmt: reportValue },
+    { key: "state", label: "Campaign status", fmt: adGroupState, filterText: adGroupStateName },
+    { key: "portfolio", label: "Portfolio", fmt: reportValue },
+    { key: "campaign", label: "Campaign", w: 240, fmt: (v, row) => withStateDot(row.campaignState ?? row.state, "Campaign", row.campaignId
+      ? `<a class="campaign-link clamp2" href="${SP.esc(campaignAdGroupsLink(row))}">${SP.esc(v ?? "")}</a>`
+      : textCell(v)) },
+    { key: "placement", label: "Placement", w: 150, fmt: textCell },
+    { key: "placementValue", label: "Placement value (%)", align: "r",
+      filterText: v => v == null ? "Unavailable" : String(v),
+      fmt: v => v == null ? "" : `<span class="dotu">${SP.esc(v)}</span>` },
+  ];
+  const placementPerformanceView = (data, range) => ({
+    cols: [...placementPerformanceCols, ...performanceMetrics()],
+    rows: zeroRows(data).map((row, trendIndex) => {
+      const adProduct = row.adProduct;
+      const target = { auto: "Auto", manual: "Manual" }[row.targeting];
+      return {
+        ...row,
+        trendIndex,
+        rangeFrom: data.from || range?.from || "",
+        rangeTo: data.to || range?.to || "",
+        campaignType: row.campaignType || [adProduct, target].filter(Boolean).join(" "),
+        state: row.state || row.campaignState || "unknown",
+        portfolio: row.portfolio ?? null,
+        placementValue: row.placementValue ?? null,
+      };
+    }),
+    sum: rows => rows.length === (data.rows || []).length ? data.totals : searchSum(rows),
+    sortKey: data.settings?.sort || "orders",
+    dir: data.settings?.dir === "asc" ? 1 : -1,
   });
   const KEYWORD_CATEGORIES = [
     { id: "1", label: "Sponsored Products", sponsored: "Products" },
@@ -1416,6 +1517,9 @@
     [matchTypeTab]: { kind: "match-types", spec: MATCH_TYPE_SPEC, defaults: matchTypeFilters, path: "/Ads/Performance/MatchTypes",
       gridCols: () => [...matchTypePerformanceCols, ...performanceMetrics()],
       load: loadMatchTypePerformance, view: matchTypePerformanceView, loading: "Loading match types…" },
+    [placementTab]: { kind: "placements", spec: PLACEMENT_SPEC, defaults: placementFilters, path: "/Ads/Performance/Placements",
+      gridCols: () => [...placementPerformanceCols, ...performanceMetrics()],
+      load: loadPlacementPerformance, view: placementPerformanceView, loading: "Loading placements…" },
   };
 
   const performanceQuery = tab => {
@@ -1612,7 +1716,9 @@
             ? location.pathname
             : activeTab === matchTypeTab && location.pathname.toLowerCase() === "/ads/performance/matchtypes/index"
               ? location.pathname
-              : detailedPerformance[activeTab]?.path || (activeTab === keywordTab ? "/Ads/Performance/Keywords" : "/Ads/Performance");
+              : activeTab === placementTab && location.pathname.toLowerCase() === "/ads/performance/placements/index"
+                ? location.pathname
+                : detailedPerformance[activeTab]?.path || (activeTab === keywordTab ? "/Ads/Performance/Keywords" : "/Ads/Performance");
         history.replaceState(null, "", url);
       };
       const saveQuery = () => { writeQuery(); update(); };
@@ -1689,6 +1795,12 @@
           if (row) openPpcTrend(row, row.rangeTo || reportRange.to, keywordAction, "keyword");
           return;
         }
+        const placementAction = e.target.closest("[data-placement-trend]");
+        if (placementAction) {
+          const row = grid.rows[Number(placementAction.dataset.placementTrend)];
+          if (row) openPpcTrend(row, row.rangeTo || reportRange.to, placementAction, "placement");
+          return;
+        }
         const st = e.target.closest("[data-st]"); if (st) $(".ptabs", st.parentElement).scrollBy({ left: +st.dataset.st * 200, behavior: "smooth" });
         if (e.target.closest("[data-act=learn]")) SP.modal("Learn", `<div class="video-ph">${svg(I.play)}</div><p>A short walkthrough of this report would play here.</p>`);
         if (e.target.closest("[data-act=filters]")) $("[data-filter-open]", root).click();
@@ -1708,6 +1820,8 @@
   SP.pages["/Ads/Performance/AdGroups/Index"] = SP.pages["/Ads/Performance/AdGroups"];
   SP.pages["/Ads/Performance/MatchTypes"] = { ...performancePage(matchTypeTab), icon: "table", iconColor: "#9b84d6" };
   SP.pages["/Ads/Performance/MatchTypes/Index"] = SP.pages["/Ads/Performance/MatchTypes"];
+  SP.pages["/Ads/Performance/Placements"] = { ...performancePage(placementTab), icon: "table", iconColor: "#9b84d6" };
+  SP.pages["/Ads/Performance/Placements/Index"] = SP.pages["/Ads/Performance/Placements"];
 
   function wireDetailsReport(root, initial, config) {
     const { kind, path, defaults, spec, load, results, status } = config;
@@ -2103,13 +2217,19 @@
     return { from, to, days, synced: { [adProduct]: { ranges: [[from, to]] } } };
   }
   function openPpcTrend(row, reportEnd, trigger, scope = "ad-group") {
-    const real = SP.usesRealData(), adProduct = real ? row.adProduct : "sample";
+    const real = SP.usesRealData();
+    const adProduct = !real ? "sample"
+      : scope === "placement"
+        ? (String(row.adProduct || "").endsWith("_PLACEMENT") ? row.adProduct : `${row.adProduct}_PLACEMENT`)
+        : row.adProduct;
     const last = reportEnd ? new Date(`${reportEnd}T12:00:00`) : SP.lastDate;
     const nameLine = scope === "campaign"
       ? `<strong>${SP.esc(row.campaign)}</strong>`
-      : scope === "keyword"
-        ? `${SP.esc(row.campaign)} <span aria-hidden="true">›</span> ${SP.esc(row.adGroup)} <span aria-hidden="true">›</span> <strong>${SP.esc(row.keyword)}</strong>`
-        : `${SP.esc(row.campaign)} <span aria-hidden="true">›</span> <strong>${SP.esc(row.adGroup)}</strong>`;
+      : scope === "placement"
+        ? `${SP.esc(row.campaign)} <span aria-hidden="true">›</span> <strong>${SP.esc(row.placement)}</strong>`
+        : scope === "keyword"
+          ? `${SP.esc(row.campaign)} <span aria-hidden="true">›</span> ${SP.esc(row.adGroup)} <span aria-hidden="true">›</span> <strong>${SP.esc(row.keyword)}</strong>`
+          : `${SP.esc(row.campaign)} <span aria-hidden="true">›</span> <strong>${SP.esc(row.adGroup)}</strong>`;
     const m = SP.modal("PPC trends", `<form data-ad-group-trend-form>
       ${SP.panel(`<div class="frow">${ctl.num("Columns:", 8, "cols")}${ctl.num("Days per column:", 7, "days")}${ctl.date("Last date:", last)}
         <button class="btn-dark" type="submit">Apply filter</button></div>`)}
@@ -2132,8 +2252,10 @@
       content.innerHTML = "";
       try {
         const params = new URLSearchParams({ view: scope, adProduct, campaignId: row.campaignId,
-          ...(scope !== "campaign" ? { adGroupId: row.adGroupId } : {}),
-          ...(scope === "keyword" ? { targetId: row.keywordId } : {}), from, to });
+          ...(scope === "ad-group" || scope === "keyword" ? { adGroupId: row.adGroupId } : {}),
+          ...(scope === "keyword" ? { targetId: row.keywordId } : {}),
+          ...(scope === "placement" ? { placement: row.rawPlacement || row.placement } : {}),
+          from, to });
         const data = real ? await SP.api.get(`/api/ads/trend?${params}`) : sampleAdGroupTrend(row, st, from, to, adProduct);
         if (!m.isConnected || request !== latest) return;
         const trend = trendColumns(st, data, adProduct, adGroupTrendTotals);

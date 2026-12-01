@@ -149,3 +149,35 @@ it("keeps URL and routes in sync for /Ads/Performance/Placements/Index and tab s
   selectTab("Placements");
   expect(location.pathname).toBe("/Ads/Performance/Placements");
 });
+
+it("shows a sync notice with Sync now when placement reports are not synced yet", async () => {
+  let synced = false;
+  const fetch = stubFetch({});
+  const baseFetch = fetch.getMockImplementation();
+  fetch.mockImplementation((url, init) => {
+    const parsed = new URL(url, location.origin);
+    if (parsed.pathname === "/api/sync/ads" && init?.method === "POST") {
+      synced = true;
+      return Promise.resolve(Response.json({ requested: 0, stored: 2, failed: 0, pending: 0, rows: 1, errors: [] }));
+    }
+    if (parsed.pathname === "/api/ads/keywords" && parsed.searchParams.get("view") === "placements") {
+      return Promise.resolve(Response.json({
+        from: "2026-11-01", to: "2026-11-08",
+        rows: synced ? [{ adProduct: "SP", campaignId: "c1", campaign: "Camp 1", state: "enabled", targeting: "auto", campaignType: "SP Auto", portfolio: "Nab", placement: "Top of Search", placementValue: 10, impressions: 100, clicks: 5, orders: 1, units: 1, sales: 25, spend: 5, cpc: 1, ctr: 5, conversion: 20, acos: 20, roas: 5, products: [] }] : [],
+        totals: {},
+        coverage: synced
+          ? { SP_PLACEMENT: { days: 8, expectedDays: 8, pending: false }, SB_PLACEMENT: { days: 8, expectedDays: 8, pending: false } }
+          : { SP_PLACEMENT: { days: 0, expectedDays: 8, pending: false }, SB_PLACEMENT: { days: 0, expectedDays: 8, pending: false } },
+        filterId: "",
+        settings: { sort: "orders", dir: "desc", filters: {} },
+      }));
+    }
+    return baseFetch(url, init);
+  });
+
+  openApp("/Ads/Performance/Placements?from=2026-11-01&to=2026-11-08", { env: "production", realData: true });
+  await vi.waitFor(() => expect(document.querySelector("[data-zero-status]")?.textContent).toContain("Placement reports are not fully synced."));
+  document.querySelector("[data-zero-sync]").click();
+  await vi.waitFor(() => expect(gridRows()).toHaveLength(1));
+  expect(document.querySelector("[data-zero-status]")).toBeNull();
+});

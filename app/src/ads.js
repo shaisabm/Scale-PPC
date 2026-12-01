@@ -403,7 +403,7 @@
     return r.image ? `<img class="zero-thumb" src="${SP.esc(r.image)}" alt="${SP.esc(r.title || r.asin)}" title="${SP.esc(r.title || r.asin)}" loading="lazy">`
       : p ? SP.thumb(p, "sm") : `<span class="zero-product" title="${SP.esc(r.asin)}" aria-label="Product image unavailable">▣</span>`;
   };
-  const SEARCH_TYPES = { SP_SEARCH: "Sponsored Products", SB_SEARCH: "Sponsored Brands", SP_TARGETING: "Sponsored Products", SB_TARGETING: "Sponsored Brands", SD_TARGETING: "Sponsored Display" };
+  const SEARCH_TYPES = { SP_SEARCH: "Sponsored Products", SB_SEARCH: "Sponsored Brands", SP_TARGETING: "Sponsored Products", SB_TARGETING: "Sponsored Brands", SD_TARGETING: "Sponsored Display", SP_PLACEMENT: "Sponsored Products", SB_PLACEMENT: "Sponsored Brands" };
   const day = iso => SP.shortDate(new Date(`${iso}T12:00:00`));
   // A date button showing `from` to `to` as the preset they are ("Last 30 Days: …"), if any.
   const showRange = (button, from, to) => {
@@ -1553,6 +1553,7 @@
         <div class="scrolltabs"><button class="st-arrow" data-st="-1" aria-label="Scroll tabs left">◂</button>${SP.tabs("perf", PERF_DIMS, tab)}<button class="st-arrow" data-st="1" aria-label="Scroll tabs right">▸</button></div>
         <div data-kw-subtabs ${tab === keywordTab ? "" : "hidden"}>${SP.tabs("kw-types", KEYWORD_CATEGORIES.map(c => c.label), kwType, "sub")}</div>
         <p data-perf-status role="status" hidden></p>
+        <div data-perf-coverage></div>
         <div data-perf-results>${SP.grid({ id: "perf", ...view, pageSize: detail ? 7 : 50, rowsPager: !!detail, sum: sumPerf, toolsBefore: "", tools: `<div class="anchor"><button class="plain-btn" data-view>${svg(I.columns)}Default view ${SP.caret}</button></div>` })}</div>
         ${SP.meta("Updated just now")}`;
     },
@@ -1568,7 +1569,7 @@
         if (SP.usesRealData()) delete product._catalog;
         if (activeTab === campaignTab) saveQuery();
       });
-      const status = $("[data-perf-status]", root), campaignFilter = $("[data-campaign-filter]", root), adGroupFilter = $("[data-ad-group-filter]", root), kwSubtabs = $("[data-kw-subtabs]", root);
+      const status = $("[data-perf-status]", root), coverageEl = $("[data-perf-coverage]", root), campaignFilter = $("[data-campaign-filter]", root), adGroupFilter = $("[data-ad-group-filter]", root), kwSubtabs = $("[data-kw-subtabs]", root);
       const paintKwSubtabs = () => {
         kwSubtabs.hidden = activeTab !== keywordTab;
         $$("[data-tabs=kw-types] button", kwSubtabs).forEach((b, i) => b.classList.toggle("on", i === kwType));
@@ -1659,6 +1660,7 @@
         keywordSearchCache.clear();
         keywordDetailStates.clear();
         status.hidden = true;
+        coverageEl.innerHTML = "";
         const detail = detailedPerformance[activeTab];
         if (!detail) {
           reportRange = range;
@@ -1687,6 +1689,9 @@
           paint(detail.view(data, range, keywordDetailStates));
           status.hidden = !data.metadataWarning;
           if (data.metadataWarning) status.textContent = data.metadataWarning;
+          coverageEl.innerHTML = activeTab === placementTab && data.coverage
+            ? zeroStatus(data, { what: "placements", reports: "Placement reports" })
+            : "";
         } catch (err) {
           if (request === latest) status.textContent = err.message;
         }
@@ -1806,6 +1811,16 @@
         if (e.target.closest("[data-act=filters]")) $("[data-filter-open]", root).click();
         const v = e.target.closest("[data-view]"); if (v && !detailedPerformance[activeTab]) { e.stopPropagation(); SP.popover(v, [{ label: "Default view" }, { label: "Compact view" }, { label: "Profit view" }], it => (v.firstChild.nextSibling.textContent = it.label)); }
         if (e.target.closest("[data-apply]")) { applyReportProducts(product); saveQuery(); }
+        const syncBtn = e.target.closest("[data-zero-sync]");
+        if (syncBtn) {
+          syncBtn.disabled = true;
+          syncBtn.textContent = "Syncing with Amazon Ads…";
+          SP.api.post("/api/sync/ads").then(summary => {
+            if (root.isConnected) { SP.toast(syncMessage(summary)); update(); }
+          }).catch(err => {
+            if (root.isConnected) { SP.toast(err.message); syncBtn.disabled = false; syncBtn.textContent = "Sync now"; }
+          });
+        }
       });
       if (detailedPerformance[activeTab]) update();
     },

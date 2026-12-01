@@ -200,3 +200,41 @@ it("lets table columns be resized by dragging their right edge and keeps widths 
   expect(table().querySelector('col[data-gcol-w="name"]').style.width).toBe("220px");
   host.remove();
 });
+
+it("matches multi-product rows, trimmed queries and non-null filterText in instant search, and restores initial grid state", () => {
+  stubFetch({});
+  const SP = openApp("/");
+  const host = document.createElement("div");
+  document.body.append(host);
+  SP.wireCommon(host);
+  const rows = [
+    { _k: "1", title: "Blue Rope", state: "enabled", acos: null, products: [{ asin: "B0BLUE", title: "Blue Rope" }] },
+    { _k: "2", title: "Blue Rope", state: "paused", acos: 45, products: [{ asin: "B0BLUE", title: "Blue Rope" }, { asin: "B0GREY", title: "Grey Rope" }] },
+  ];
+  host.innerHTML = SP.grid({
+    id: "instant-multi",
+    q: "  grey rope ",
+    hidden: new Set(["acos"]),
+    rows,
+    cols: [
+      { key: "title", label: "Product" },
+      { key: "state", label: "State", filterText: v => (v === "paused" ? "Paused" : "Enabled") },
+      { key: "acos", label: "ACOS", align: "r", filterText: v => (v == null ? "Unavailable" : `${v.toFixed(2)}%`) },
+    ],
+    noFoot: true,
+  });
+  const input = host.querySelector('[data-gsearch="instant-multi"]');
+  const shown = () => [...host.querySelectorAll("tbody tr[data-k]")].map(tr => tr.dataset.k);
+  expect(input.value).toBe("  grey rope ");
+  expect(shown()).toEqual(["2"]);
+  expect([...host.querySelectorAll("thead th")].map(th => th.firstChild.textContent.trim())).toEqual(["Product", "State"]);
+
+  input.value = "45.00%";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  expect(shown()).toEqual(["2"]);
+
+  input.value = "Unavailable";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  expect(shown()).toEqual([]);
+  host.remove();
+});

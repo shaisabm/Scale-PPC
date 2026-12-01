@@ -1185,10 +1185,11 @@
     return state !== "Unknown" ? `<span class="ad-group-state ${value}"><span class="track" aria-hidden="true"></span>${state}</span>`
       : '<span class="muted">Unknown</span>';
   };
-  const performanceProductCol = { ...reportProductCol, filterText: (product, row) => {
-    const products = row.products.length ? row.products : product ? [product] : [];
-    return products.map(p => p.title ? `[${p.asin}] ${p.title}` : p.asin).join(" + ") || row.asin || "Unavailable";
-  } };
+  const productFilterText = (product, row) => {
+    const products = row.products?.length ? row.products : product ? [product] : [];
+    return products.map(p => (p.title ? `[${p.asin}] ${p.title}` : p.asin)).join(" + ") || row.asin || "Unavailable";
+  };
+  const performanceProductCol = { ...reportProductCol, filterText: productFilterText };
   const performanceMetrics = () => searchMetricCols(["impressions", "clicks", "orders", "units", "sales", "conversion", "spend", "cpc", "ctr", "acos", "roas"]);
   const adGroupKeywordsLink = row => {
     const sponsoredType = SPONSORED_TYPE[row.adProduct] || SPONSORED_TYPE[row.sponsored];
@@ -1842,7 +1843,7 @@
   SP.pages["/Ads/Performance/Placements/Index"] = SP.pages["/Ads/Performance/Placements"];
 
   function wireDetailsReport(root, initial, config) {
-    const { kind, path, defaults, spec, load, results, status } = config;
+    const { kind, path, defaults, spec, load, results, paint, status } = config;
     let query = { from: initial.from, to: initial.to, filterId: initial.filterId };
     if (initial.asin) query.asin = initial.asin;
     let latest = 0, tab = kind === "search" ? searchReportTab() : 0;
@@ -1869,7 +1870,8 @@
         if (request !== latest || !root.isConnected) return;
         if (asked.filterId !== next.filterId) query = { ...query, filterId: next.filterId };
         accept(asked.filterId, next.filterId, next.settings);
-        $(`[data-${kind}-results]`, root).innerHTML = results(next, tab);
+        if (paint) paint(next, tab, root);
+        else $(`[data-${kind}-results]`, root).innerHTML = results(next, tab);
         $(`[data-${kind}-status]`, root).innerHTML = status(next);
         writeUrl(query);
       } catch (err) { if (request === latest) showError(err); }
@@ -1916,40 +1918,132 @@
       fmt: v => v == null || (v === 0 && BLANK_ZERO.has(key)) ? "" : format(v) };
   });
   const searchText = v => SP.esc(v || "");
+  const keywordStateCode = value => (["enabled", "paused", "archived"].includes(value) ? value : "unknown");
+  const keywordStateName = value => ({ enabled: "Enabled", paused: "Paused", archived: "Archived", unknown: "State unavailable" }[keywordStateCode(value)]);
   const keywordState = (value, row) => {
-    const state = ["enabled", "paused", "archived"].includes(value) ? value : "unknown";
-    const label = { enabled: "Enabled", paused: "Paused", archived: "Archived", unknown: "State unavailable" }[state];
+    const state = keywordStateCode(value);
+    const label = keywordStateName(value);
     const title = `${label} (current keyword state)${row.stateUpdatedAt ? ` · Updated ${row.stateUpdatedAt}` : ""}`;
     return `<span class="keyword-state ${state}" role="img" aria-label="${label}" title="${SP.esc(title)}"></span>`;
   };
   const searchProductLabel = (v, r) => (r.products || []).map(p => `<span class="clamp2">${SP.esc(p.title || p.asin)}</span><small class="sub">${SP.esc(p.asin)}</small>`).join('<span class="sub">+</span>');
-  const detailGrid = (r, id) => `<div class="detpanel search-detail">${r.details.some(d => !d.detailed) ? '<p class="muted">Keyword and match details for some dates are awaiting a report refresh. Their ad-group totals are included below.</p>' : ""}${SP.grid({ id, columns: true, pageSize: 20, cols: [
-    { key: "campaignName", label: "Campaign", w: 190, fmt: (v, d) => withStateDot(d.campaignState, "Campaign", searchText(v || d.campaignId)) },
-    { key: "adGroupName", label: "Ad group", w: 140, fmt: (v, d) => withStateDot(d.adGroupState, "Ad group", searchText(v || d.adGroupId)) },
-    { key: "keyword", label: "Keyword / target", w: 160, fmt: searchText },
-    { key: "state", label: "State", fmt: keywordState },
-    { key: "matchType", label: "Match", fmt: v => searchText(v?.toLowerCase()) },
-    ...searchMetricCols(["impressions", "clicks", "orders", "units", "sales", "conversion", "spend", "cpc", "acos", "roas"]),
-    { key: "lastSeen", label: "Last activity", fmt: searchText },
-  ], rows: r.details, sum: searchSum })}</div>`;
-  const searchTermGrid = (rows, id, withProduct = false, settings = {}) => SP.grid({ id, columns: true, pageSize: 20,
-    sortKey: settings.sort || "clicks", dir: settings.dir === "asc" ? 1 : -1,
-    details: r => detailGrid(r, `${id}-detail-${r._k}`),
-    cols: [...(withProduct ? [{ key: "asin", label: "Products", w: 200, fmt: searchProductLabel }] : []),
-      { key: "sponsored", label: "Sponsored" }, { key: "term", label: "Search term", w: 180, fmt: searchText },
-      ...searchMetricCols(["impressions", "clicks", "orders", "units", "spend", "sales", "ctr", "cpc", "costPerOrder", "conversion", "acos", "roas", "pl", "breakEvenBid"])],
-    rows: rows.map((r, i) => ({ ...r, _k: String(i) })), sum: searchSum });
+  const searchProductStateKey = p => JSON.stringify([
+    "product-terms",
+    p.asin || (p.products || []).map(item => item.asin).filter(Boolean).sort().join(",") || p._k || "",
+  ]);
+  const searchDetailStateKey = (scope, r, parentAsin = "") => JSON.stringify([
+    "term-details", scope, r.asin || parentAsin || "", r.adProduct || r.sponsored || "", r.term || "",
+  ]);
+  const nestedGridState = (detailStates, gridId, stateKey, sortKey, dir) => {
+    if (!detailStates) return { q: "", sortKey, dir, page: 0, pageSize: 7, columnFilters: new Map(), colWidths: new Map(), hidden: new Set(), open: new Set() };
+    const prev = detailStates.get(stateKey);
+    const existing = SP._grids?.[gridId];
+    if (prev) {
+      if (existing?._detailState === prev) {
+        Object.assign(prev, { q: existing.q || "", sortKey: existing.sortKey, dir: existing.dir, page: existing.page, pageSize: existing.pageSize });
+      }
+      return prev;
+    }
+    const state = { key: stateKey, q: "", sortKey, dir, page: 0, pageSize: 7, columnFilters: new Map(), colWidths: new Map(), hidden: new Set(), open: new Set() };
+    detailStates.set(stateKey, state);
+    return state;
+  };
+  const searchProductRows = products => products.map((p, i) => ({ ...p, _k: String(i) }));
+  const searchTermRows = rows => rows.map((r, i) => ({ ...r, _k: String(i) }));
+  const detailGrid = (r, id, detailStates = null, stateKey = id) => {
+    const state = nestedGridState(detailStates, id, stateKey, null, -1);
+    return `<div class="detpanel search-detail">${r.details.some(d => !d.detailed) ? '<p class="muted">Keyword and match details for some dates are awaiting a report refresh. Their ad-group totals are included below.</p>' : ""}${SP.grid({
+      id, columns: true, rowsPager: true,
+      pageSize: state.pageSize, page: state.page, q: state.q, sortKey: state.sortKey, dir: state.dir,
+      columnFilters: state.columnFilters, colWidths: state.colWidths, hidden: state.hidden, open: state.open,
+      ...(detailStates ? { _detailState: state } : {}),
+      cols: [
+        { key: "campaignName", label: "Campaign", w: 190, fmt: (v, d) => withStateDot(d.campaignState, "Campaign", searchText(v || d.campaignId)), filterText: (v, d) => v || d.campaignId || "Unavailable" },
+        { key: "adGroupName", label: "Ad group", w: 140, fmt: (v, d) => withStateDot(d.adGroupState, "Ad group", searchText(v || d.adGroupId)), filterText: (v, d) => v || d.adGroupId || "Unavailable" },
+        { key: "keyword", label: "Keyword / target", w: 160, fmt: searchText, filterText: v => v || "Unavailable" },
+        { key: "state", label: "State", fmt: keywordState, filterText: keywordStateName },
+        { key: "matchType", label: "Match", fmt: v => searchText(v?.toLowerCase()), filterText: v => v ? v.toLowerCase() : "Unavailable" },
+        ...searchMetricCols(["impressions", "clicks", "orders", "units", "sales", "conversion", "spend", "cpc", "acos", "roas"]),
+        { key: "lastSeen", label: "Last activity", fmt: searchText, filterText: v => v || "Unavailable" },
+      ],
+      rows: r.details, sum: searchSum,
+    })}</div>`;
+  };
+  const searchTermGrid = (rows, id, withProduct = false, settings = {}, { detailStates = null, ownState = false, stateKey = id, parentAsin = "" } = {}) => {
+    const state = nestedGridState(ownState ? detailStates : null, id, stateKey, settings.sort || "clicks", settings.dir === "asc" ? 1 : -1);
+    const detailScope = ownState ? "product" : "flat";
+    return SP.grid({
+      id, columns: true, rowsPager: true,
+      pageSize: state.pageSize, page: state.page, q: state.q, sortKey: state.sortKey, dir: state.dir,
+      columnFilters: state.columnFilters, colWidths: state.colWidths, hidden: state.hidden, open: state.open,
+      ...(ownState && detailStates ? { _detailState: state } : {}),
+      details: r => detailGrid(r, `${id}-detail-${r._k}`, detailStates, searchDetailStateKey(detailScope, r, parentAsin)),
+      cols: [...(withProduct ? [{ key: "asin", label: "Products", w: 200, fmt: searchProductLabel, filterText: productFilterText }] : []),
+        { key: "sponsored", label: "Sponsored" }, { key: "term", label: "Search term", w: 180, fmt: searchText },
+        ...searchMetricCols(["impressions", "clicks", "orders", "units", "spend", "sales", "ctr", "cpc", "costPerOrder", "conversion", "acos", "roas", "pl", "breakEvenBid"])],
+      rows: searchTermRows(rows), sum: searchSum,
+    });
+  };
   const searchReportTab = () => new URLSearchParams(location.search).get("tab") === "search-terms" ? 1 : 0;
-  const searchPanels = (data, tab = 0) => {
+  const searchPanels = (data, tab = 0, detailStates = null) => {
     const { products, rows: terms } = data;
     return `${SP.tabs("search-report", ["Products", "Search terms"], tab)}${SP.panels("search-report", [
-      SP.grid({ id: "search-products", columns: true, cols: [
-        { key: "p", label: "Product", muted: true, fmt: (v, r) => `<span class="search-photos">${r.products.map(p => zeroPhoto(p, "zero-thumb")).join("")}</span>` }, { key: "asin", label: "ASIN", w: 240, fmt: searchProductLabel },
+      SP.grid({ id: "search-products", columns: true, rowsPager: true, pageSize: 7, columnFilters: new Map(), colWidths: new Map(), cols: [
+        { key: "p", label: "Product", muted: true, filterText: productFilterText, fmt: (v, r) => `<span class="search-photos">${r.products.map(p => zeroPhoto(p, "zero-thumb")).join("")}</span>` },
+        { key: "asin", label: "ASIN", w: 240, fmt: searchProductLabel, filterText: productFilterText },
         ...searchMetricCols(["impressions", "clicks", "orders", "sales", "conversion", "spend", "cpc", "ctr", "acos", "roas"])],
-      rows: products.map((p, i) => ({ ...p, _k: String(i) })), sum: searchSum,
-      details: p => `<div class="detpanel">${searchTermGrid(p.terms, `search-product-${p._k}`, false, data.settings)}</div>` }),
-      searchTermGrid(terms, "search-flat", true, data.settings),
+      rows: searchProductRows(products), sum: searchSum,
+      details: p => `<div class="detpanel">${searchTermGrid(p.terms, `search-product-${p._k}`, false, data.settings, { detailStates, ownState: true, stateKey: searchProductStateKey(p), parentAsin: p.asin })}</div>` }),
+      searchTermGrid(terms, "search-flat", true, data.settings, { detailStates, ownState: false }),
     ], tab)}`;
+  };
+  const paintSearchResults = (data, tab, root, detailStates, filterState) => {
+    const presentKeys = new Set();
+    for (const p of data.products || []) {
+      presentKeys.add(searchProductStateKey(p));
+      for (const term of p.terms || []) presentKeys.add(searchDetailStateKey("product", term, p.asin));
+    }
+    for (const r of data.rows || []) presentKeys.add(searchDetailStateKey("flat", r));
+    for (const [id, grid] of Object.entries(SP._grids || {})) {
+      const state = grid?._detailState;
+      if (!state || detailStates.get(state.key) !== state) continue;
+      Object.assign(state, { q: grid.q || "", sortKey: grid.sortKey, dir: grid.dir, page: grid.page, pageSize: grid.pageSize });
+      delete SP._grids[id];
+    }
+    for (const [key, state] of detailStates) {
+      if (!presentKeys.has(key)) detailStates.delete(key);
+      else {
+        state.page = 0;
+        state.open.clear();
+      }
+    }
+    const nextFilterId = data.filterId || "";
+    const filterChanged = nextFilterId !== filterState.id;
+    filterState.id = nextFilterId;
+    const productsGrid = SP._grids["search-products"], flatGrid = SP._grids["search-flat"];
+    const productsEl = $('[data-grid="search-products"]', root), flatEl = $('[data-grid="search-flat"]', root);
+    if (!productsGrid || !flatGrid || !productsEl || !flatEl) {
+      $("[data-search-results]", root).innerHTML = searchPanels(data, tab, detailStates);
+      return;
+    }
+    productsGrid.open.clear();
+    Object.assign(productsGrid, {
+      rows: searchProductRows(data.products),
+      details: p => `<div class="detpanel">${searchTermGrid(p.terms, `search-product-${p._k}`, false, data.settings, { detailStates, ownState: true, stateKey: searchProductStateKey(p), parentAsin: p.asin })}</div>`,
+      page: 0,
+    });
+    SP.refreshGrid("search-products");
+    flatGrid.open.clear();
+    Object.assign(flatGrid, {
+      rows: searchTermRows(data.rows),
+      details: r => detailGrid(r, `search-flat-detail-${r._k}`, detailStates, searchDetailStateKey("flat", r)),
+      ...(filterChanged ? {
+        sortKey: data.settings?.sort || "clicks",
+        dir: data.settings?.dir === "asc" ? 1 : -1,
+      } : {}),
+      page: 0,
+    });
+    SP.refreshGrid("search-flat");
   };
   const detailsQuery = (kind, defaults) => {
     const params = new URLSearchParams(location.search), range = SP.rangeFor("Last 30 Days");
@@ -1989,14 +2083,17 @@
     title: "Search terms",
     load: () => loadSearch(detailsQuery("search", searchFilters)),
     render(data) {
+      data._detailStates = new Map();
       return `${detailsReportControls()}
         <p class="muted">Search terms combine campaigns and ad groups with the same advertised products and sponsored ad type. Expand a search term to see its campaign, ad group, keyword and match type.</p>
         <div data-search-status>${searchStatus(data)}</div>
-        <p data-search-error role="alert" hidden></p><div data-search-results>${searchPanels(data, searchReportTab())}</div>`;
+        <p data-search-error role="alert" hidden></p><div data-search-results>${searchPanels(data, searchReportTab(), data._detailStates)}</div>`;
     },
     wire(root, initial) {
+      const detailStates = initial._detailStates || new Map();
+      const filterState = { id: initial.filterId || "" };
       wireDetailsReport(root, initial, { kind: "search", path: "/Ads/SearchTerms", defaults: searchFilters, spec: SEARCH_SPEC,
-        load: loadSearch, results: searchPanels, status: searchStatus });
+        load: loadSearch, results: searchPanels, paint: (next, tab, el) => paintSearchResults(next, tab, el, detailStates, filterState), status: searchStatus });
     },
   };
 

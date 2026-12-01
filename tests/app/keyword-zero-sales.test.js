@@ -309,8 +309,8 @@ describe("Performance report's Keywords tab", () => {
         asin: `${one.asin},${two.asin}`, title: one.title, image: one.image, products: [one, two] },
       ...Array.from({ length: 6 }, (_, i) => ({
         adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c1", campaign: "SL | Rope | Exact", adGroupId: "g1", adGroup: "Exact",
-        keywordId: `extra-${i}`, keyword: `extra keyword ${i}`, kind: "keyword", matchType: "phrase", state: "enabled", currentBid: 0.8,
-        portfolio: "Shai - Campaigns", biddingStrategy: "MANUAL", lastDate: "2026-11-26",
+        keywordId: `extra-${i}`, keyword: `extra keyword ${i}`, kind: "keyword", matchType: i === 0 ? "" : "phrase", state: "enabled", currentBid: 0.8,
+        portfolio: i === 0 ? null : "Shai - Campaigns", biddingStrategy: "MANUAL", lastDate: i === 0 ? "" : "2026-11-26",
         impressions: 200, clicks: 10 - i, orders: 0, units: 0, spend: 10, sales: 0, cpc: 1, ctr: 5, conversion: 0, acos: null, roas: 0, topShare: null, pl: -10,
         asin: one.asin, title: one.title, image: one.image, products: [one],
       })),
@@ -347,6 +347,7 @@ describe("Performance report's Keywords tab", () => {
     expect(gridRows()[1].querySelector(".ad-group-state").textContent).toBe("Paused");
     expect(gridRows()[1].textContent).toContain("Nab - Campaigns");
     expect(gridRows()[1].textContent).toContain("27-Nov-26");
+    expect(document.querySelector("[data-grid=perf] tbody").textContent).not.toContain("—");
     expect(document.querySelector("[data-gfoot=perf] .zero-pager").textContent).toContain("1–7 of 8");
 
     // Column filter on Keyword status (checkbox) and Current bid (numeric) recalculates totals.

@@ -91,6 +91,8 @@ it("shows product images, status and bid, and uses the overview-style pager and 
   expect(gridRows()[0].textContent).toContain("$0.65");
   expect([...gridRows()[1].querySelectorAll(".entity-dot")].map(dot => dot.className)).toEqual(["entity-dot enabled", "entity-dot enabled"]);
   expect(gridRows()[1].querySelector(".ad-group-state").textContent).toBe("Enabled");
+  expect(gridRows()[1].textContent).not.toContain("—");
+  expect(gridRows()[1].children[6].textContent).toBe("");
   expect(gridRows()[2].textContent).toContain("Unknown");
   expect(document.querySelector("[data-gfoot=perf] .zero-pager").textContent).toContain("1–7 of 8");
   click("[data-gpage=next]");

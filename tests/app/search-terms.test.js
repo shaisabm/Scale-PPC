@@ -43,6 +43,7 @@ describe("Search terms report", () => {
     expect(details.textContent).toContain("exact");
     expect(details.querySelector("script")).toBeNull();
     expect(details.querySelectorAll("tbody tr[data-k]")).toHaveLength(2);
+    expect(details.querySelector("tbody").textContent).not.toContain("—");
     document.querySelector('[data-tabs="search-report"] [data-i="1"]').click();
     expect(document.querySelector('[data-panels="search-report"] [data-panel="1"]').hidden).toBe(false);
     document.querySelector('[data-grid="search-flat"] [data-gdet="0"]').click();

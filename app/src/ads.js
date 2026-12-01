@@ -494,8 +494,7 @@
     : `${zeroStatus(data)}${SP.grid({ id, search: false, noFoot: true, cls: "fit", reorder: true, cols: wordCols(s), rows: zeroRows(data), sum: data.totals, below: zeroPager(data) })}`);
   const campaignBase = [{ key: "p", label: "Product", muted: true, fmt: zeroProduct }, { key: "campaign", label: "Campaign", w: 240, fmt: (v, r) => withStateDot(r.campaignState ?? r.state, "Campaign", textCell(v)) }];
   const campaignCols = settings => insightCols({ ...settings, order: settings.order?.length && !settings.order.includes("p")
-    ? ["p", ...settings.order] : settings.order }, campaignBase, CAMPAIGN_METRICS).map(col =>
-    col.key === "budget" ? { ...col, fmt: value => value == null ? "—" : money(value) } : col);
+    ? ["p", ...settings.order] : settings.order }, campaignBase, CAMPAIGN_METRICS);
   const campaignBody = (data, settings, id) => data.error
     ? `<div class="zero-status" role="alert">${SP.esc(data.error)}</div>`
     : `${settings.showTracked && settings.track.includes("budget") && data.rows.some(row => row.budget == null)
@@ -1146,7 +1145,7 @@
       : `<span class="ad-group-name">${SP.esc(v ?? "")}</span>`) },
     { key: "sponsored", label: "Sponsored", fmt: textCell },
     { key: "state", label: "Ad group status", fmt: adGroupState, filterText: adGroupStateName },
-    { key: "defaultBid", label: "Default bid", align: "r", filterText: bid => bid == null ? "Unavailable" : money(bid), fmt: bid => bid == null ? '<span class="muted" title="Default bid unavailable">—</span>' : money(bid) },
+    { key: "defaultBid", label: "Default bid", align: "r", filterText: bid => bid == null ? "Unavailable" : money(bid), fmt: bid => bid == null ? "" : money(bid) },
   ];
   const adGroupPerformanceView = (data, range) => ({
     cols: [...adGroupPerformanceCols, ...performanceMetrics()],
@@ -1171,11 +1170,12 @@
   };
   // Amazon's console shows campaign dates as 19-Oct-26.
   const campaignDate = value => {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(value || "")) return "—";
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value || "")) return "";
     return SP.dash(new Date(`${value}T12:00:00`));
   };
+  const campaignDateFilter = value => campaignDate(value) || "Unavailable";
   const endDate = value => value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? campaignDate(value) : "Add end date";
-  const reportValue = value => SP.esc(value ?? "—");
+  const reportValue = value => SP.esc(value ?? "");
   const audienceName = value => Array.isArray(value) ? value.join(", ") : value;
   const campaignAdGroupsLink = row => {
     const query = new URLSearchParams({
@@ -1194,8 +1194,8 @@
     { key: "campaign", label: "Campaign", w: 240, fmt: (v, row) => withStateDot(row.campaignState ?? row.state, "Campaign", row.campaignId
       ? `<a class="campaign-link clamp2" href="${SP.esc(campaignAdGroupsLink(row))}">${SP.esc(v ?? "")}</a>`
       : textCell(v)) },
-    { key: "budget", label: "Daily budget", align: "r", fmt: v => v == null ? "—" : money(v), filterText: v => v == null ? "Unavailable" : money(v) },
-    { key: "startDate", label: "Start Date", fmt: campaignDate, filterText: campaignDate },
+    { key: "budget", label: "Daily budget", align: "r", fmt: v => v == null ? "" : money(v), filterText: v => v == null ? "Unavailable" : money(v) },
+    { key: "startDate", label: "Start Date", fmt: campaignDate, filterText: campaignDateFilter },
     { key: "endDate", label: "End Date", fmt: endDate, filterText: endDate },
     { key: "biddingStrategy", label: "Campaign bidding strategy", fmt: reportValue },
     { key: "audienceSegment", label: "Audience segment", fmt: v => audienceName(v) ? SP.esc(audienceName(v)) : "Choose an audience" },
@@ -1265,19 +1265,19 @@
     performanceProductCol,
     { key: "keyword", label: "Keyword", w: 180, fmt: textCell },
     { key: "state", label: "Keyword status", fmt: adGroupState, filterText: adGroupStateName },
-    { key: "currentBid", label: "Current bid", align: "r", filterText: bid => bid == null ? "Unavailable" : money(bid), fmt: bid => bid == null ? '<span class="muted" title="Current bid unavailable">—</span>' : money(bid) },
+    { key: "currentBid", label: "Current bid", align: "r", filterText: bid => bid == null ? "Unavailable" : money(bid), fmt: bid => bid == null ? "" : money(bid) },
     { key: "portfolio", label: "Portfolio", fmt: reportValue },
     { key: "biddingStrategy", label: "Strategy", fmt: reportValue },
     { key: "campaign", label: "Campaign", w: 210, fmt: (v, row) => withStateDot(row.campaignState, "Campaign", row.campaignId
       ? `<a class="campaign-link clamp2" href="${SP.esc(campaignAdGroupsLink(row))}">${SP.esc(v ?? "")}</a>`
       : textCell(v)) },
     { key: "adGroup", label: "Ad group", w: 180, fmt: (v, row) => withStateDot(row.adGroupState, "Ad group", `<span class="ad-group-name">${SP.esc(v ?? "")}</span>`) },
-    { key: "matchType", label: "Match", fmt: v => v ? SP.esc(v) : '<span class="muted">—</span>', filterText: v => v || "—" },
+    { key: "matchType", label: "Match", fmt: v => v ? SP.esc(v) : "", filterText: v => v || "Unavailable" },
   ];
   const keywordTrailingCols = [
     { key: "topShare", label: "TOS impression share", align: "r", filterText: v => v == null ? "Unavailable" : pct(v), fmt: v => v == null ? "" : pct(v) },
     { key: "pl", label: "P&amp;L", align: "r", filterText: v => v == null ? "Unavailable" : money(v), fmt: v => v == null ? "" : pl(v) },
-    { key: "lastDate", label: "Last activity", fmt: campaignDate, filterText: campaignDate },
+    { key: "lastDate", label: "Last activity", fmt: campaignDate, filterText: campaignDateFilter },
   ];
   const sampleKeywordSearchTerms = (row, range) => {
     if (row.adProduct === "SD_TARGETING" || row.sponsored === "Display") {
@@ -1783,7 +1783,7 @@
     return { key, label, align: "r", blankZero: BLANK_ZERO.has(key), filterText: v => v == null ? "Unavailable" : format(v),
       fmt: v => v == null || (v === 0 && BLANK_ZERO.has(key)) ? "" : format(v) };
   });
-  const searchText = v => SP.esc(v || "—");
+  const searchText = v => SP.esc(v || "");
   const keywordState = (value, row) => {
     const state = ["enabled", "paused", "archived"].includes(value) ? value : "unknown";
     const label = { enabled: "Enabled", paused: "Paused", archived: "Archived", unknown: "State unavailable" }[state];

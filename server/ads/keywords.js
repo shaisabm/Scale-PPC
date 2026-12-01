@@ -193,7 +193,7 @@ export async function keywordInsight(db, { profileId, from, to, today, page = 0,
     if (hasSummaryWindow) {
       const exactShare = summaryRow && summaryRow.top_share != null ? Number(summaryRow.top_share) : null;
       rowMetrics.topShare = exactShare;
-      counts.shareImpressions = exactShare == null ? 0 : counts.shareImpressions || counts.impressions;
+      counts.shareImpressions = exactShare == null ? 0 : counts.impressions;
       counts.shareSum = exactShare == null ? 0 : exactShare * counts.shareImpressions;
     }
     const shareExact = hasSummaryWindow || from === to;

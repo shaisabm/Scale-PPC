@@ -1277,7 +1277,7 @@
   const keywordTrailingCols = [
     { key: "topShare", label: "TOS impression share", align: "r", filterText: v => v == null ? "Unavailable" : pct(v),
       fmt: (v, row) => v == null ? "" : row.shareExact === false
-        ? `<span title="Weighted from daily reports for this custom range; preset ranges use Amazon's exact summary report.">${pct(v)}</span>`
+        ? `<span title="Weighted from daily reports (no matching Amazon summary report is stored for this range).">${pct(v)}</span>`
         : pct(v) },
     { key: "pl", label: "P&amp;L", align: "r", filterText: v => v == null ? "Unavailable" : money(v), fmt: v => v == null ? "" : pl(v) },
     { key: "lastDate", label: "Last activity", fmt: campaignDate, filterText: campaignDateFilter },

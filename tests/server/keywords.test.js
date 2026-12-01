@@ -856,4 +856,43 @@ describe("Ad Groups with High ACOS", () => {
     expect((await db.execute({ sql: "SELECT end_date FROM ads_target_share_windows WHERE profile_id = ?", args: [profileId] })).rows)
       .toEqual([expect.objectContaining({ end_date: "2026-12-07" })]);
   });
+
+  it("weights SUMMARY footer totals by whole-window impressions even when DAILY shares contain nulls", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await storeWindow(db, {
+      profileId,
+      product: "SP_TARGETING",
+      start: "2026-11-21",
+      end: "2026-11-27",
+      syncedAt: "now",
+      rows: [
+        target("mix1", 30, { date: "2026-11-21", campaignId: "c1", adGroupId: "g1", impressions: 100, topShare: 10 }),
+        target("mix1", 40, { date: "2026-11-22", campaignId: "c1", adGroupId: "g1", impressions: 300, topShare: null }),
+        target("mix2", 25, { date: "2026-11-22", campaignId: "c1", adGroupId: "g1", impressions: 100, topShare: 20 }),
+      ],
+    });
+    await storeShareSummary(db, {
+      profileId,
+      product: "SP_TARGETING",
+      start: "2026-11-21",
+      end: "2026-11-27",
+      rows: [
+        { campaignId: "c1", adGroupId: "g1", targetId: "mix1", topShare: 5 },
+        { campaignId: "c1", adGroupId: "g1", targetId: "mix2", topShare: 20 },
+      ],
+      syncedAt: "now",
+    });
+    const res = await keywordInsight(db, {
+      profileId,
+      from: "2026-11-21",
+      to: "2026-11-27",
+      today: "2026-11-28",
+      settings: { ...KEYWORD_ZERO_DEFAULTS, filters: {} },
+    });
+    expect(res.rows.map(r => [r.keywordId, r.topShare, r.shareImpressions, r.shareSum])).toEqual([
+      ["mix1", 5, 400, 2000],
+      ["mix2", 20, 100, 2000],
+    ]);
+    expect(res.totals.topShare).toBeCloseTo(8, 6);
+  });
 });

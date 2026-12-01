@@ -133,11 +133,18 @@ it("uses numeric comparison filters (And/Or, >=, <=, Has value, Has no value) fo
   click("[data-gfilter-remove]");
   expect(shown()).toEqual(["alpha", "beta", "gamma", "delta"]);
 
-  // blankZero column treats 0 and null as "Has no value"; non-blankZero keeps 0 as "Has value".
+  // blankZero column treats 0 and null as absent for both "Has value" and numeric comparisons.
   click('[data-gfilter="orders"]');
   pop().querySelector('[data-gfilter-op="0"]').value = "has";
   pop().querySelector('[data-gfilter-op="0"]').dispatchEvent(new Event("change", { bubbles: true }));
   expect(pop().querySelector('[data-gfilter-val="0"]').disabled).toBe(true);
+  click("[data-gfilter-apply]");
+  expect(shown()).toEqual(["beta", "gamma"]);
+  click('[data-gfilter="orders"]');
+  pop().querySelector('[data-gfilter-op="0"]').value = "gte";
+  pop().querySelector('[data-gfilter-op="0"]').dispatchEvent(new Event("change", { bubbles: true }));
+  pop().querySelector('[data-gfilter-val="0"]').value = "0";
+  pop().querySelector('[data-gfilter-val="0"]').dispatchEvent(new Event("input", { bubbles: true }));
   click("[data-gfilter-apply]");
   expect(shown()).toEqual(["beta", "gamma"]);
   click('[data-gfilter="orders"]');
@@ -146,6 +153,13 @@ it("uses numeric comparison filters (And/Or, >=, <=, Has value, Has no value) fo
   click('[data-gfilter="clicks"]');
   pop().querySelector('[data-gfilter-op="0"]').value = "has";
   pop().querySelector('[data-gfilter-op="0"]').dispatchEvent(new Event("change", { bubbles: true }));
+  click("[data-gfilter-apply]");
+  expect(shown()).toEqual(["alpha", "beta", "gamma", "delta"]);
+  click('[data-gfilter="clicks"]');
+  pop().querySelector('[data-gfilter-op="0"]').value = "gte";
+  pop().querySelector('[data-gfilter-op="0"]').dispatchEvent(new Event("change", { bubbles: true }));
+  pop().querySelector('[data-gfilter-val="0"]').value = "0";
+  pop().querySelector('[data-gfilter-val="0"]').dispatchEvent(new Event("input", { bubbles: true }));
   click("[data-gfilter-apply]");
   expect(shown()).toEqual(["alpha", "beta", "gamma", "delta"]);
   host.remove();

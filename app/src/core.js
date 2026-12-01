@@ -465,9 +465,9 @@
     const present = raw != null && raw !== "" && Number.isFinite(Number(raw)) && !(column.blankZero && Number(raw) === 0);
     if (rule.op === "has") return present;
     if (rule.op === "none") return !present;
-    if (raw == null || raw === "") return false;
+    if (!present) return false;
     const num = Number(raw), target = Number(rule.val);
-    if (!Number.isFinite(num) || !Number.isFinite(target)) return false;
+    if (!Number.isFinite(target)) return false;
     return rule.op === "gte" ? num + 1e-9 >= target : num - 1e-9 <= target;
   };
   const matchesColumnFilter = (column, row, filter) => {

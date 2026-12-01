@@ -339,4 +339,119 @@ describe("Search terms report", () => {
     expect(detailTable.querySelectorAll("tbody tr[data-k]")).toHaveLength(1);
     expect(detailTable.textContent).toContain("Campaign Beta");
   });
+
+  it("retains nested query, filters, widths, hidden columns and page size by entity identity on Update while resetting page/open and pruning removed entities", async () => {
+    const makeTerm = (asin, title, term, clicks) => ({
+      ...counts,
+      asin,
+      title,
+      products: [{ asin, title, image: null }],
+      sponsored: "Products",
+      term,
+      clicks,
+      details: [{ ...counts, campaignName: `Camp ${term}`, adGroupName: "Broad", keyword: "rope", state: "enabled", matchType: "BROAD", lastSeen: to, detailed: true }],
+    });
+    const makeResponse = (includeA, reverseOrder) => {
+      const termsB = Array.from({ length: 12 }, (_, i) => makeTerm(productB.asin, productB.title, i < 10 ? `rope-${i}` : `handle-${i}`, 30 - i));
+      const termsA = [makeTerm(productA.asin, productA.title, "alpha-only", 25)];
+      const prodA = { asin: productA.asin, title: productA.title, image: null, products: [productA], ...counts, terms: termsA };
+      const prodB = { asin: productB.asin, title: productB.title, image: null, products: [productB], ...counts, terms: termsB };
+      const products = includeA ? (reverseOrder ? [prodB, prodA] : [prodA, prodB]) : [prodB];
+      const rows = products.flatMap(p => p.terms);
+      return {
+        from, to, filterId: "", settings: { name: "All search terms", filters: {}, sort: "clicks", dir: "desc" },
+        products, rows, totals: counts, coverage: { SP_SEARCH: { days: 30, expectedDays: 30 } }, detailComplete: true,
+      };
+    };
+
+    let call = 0;
+    const fetch = vi.fn(async input => {
+      const url = new URL(input, location.origin);
+      if (url.searchParams.get("view") === "catalog") return Response.json({ products: [] });
+      if (url.searchParams.get("view") === "filters") return Response.json({ filters: {} });
+      call++;
+      const payload = call === 1 ? makeResponse(true, false) : call === 2 ? makeResponse(false, false) : makeResponse(true, true);
+      return Response.json(payload);
+    });
+    vi.stubGlobal("fetch", fetch);
+
+    openApp(`/Ads/SearchTerms?from=${from}&to=${to}`);
+    await loaded();
+
+    // Expand product A (index 0) and customize its nested query so we can verify it is pruned when A disappears.
+    document.querySelector('[data-grid="search-products"] [data-gdet="0"]').click();
+    const searchA = document.querySelector('[data-gsearch="search-product-0"]');
+    searchA.value = "alpha";
+    searchA.dispatchEvent(new Event("input", { bubbles: true }));
+
+    // Expand product B (index 1) and customize query, column filter, width, hidden column, page size, page, and open detail row.
+    document.querySelector('[data-grid="search-products"] [data-gdet="1"]').click();
+    const nestedB = () => document.querySelector('[data-grid="search-product-1"]');
+    const searchB = document.querySelector('[data-gsearch="search-product-1"]');
+    searchB.value = "rope";
+    searchB.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(nestedB().querySelectorAll(":scope > tbody > tr[data-k]")).toHaveLength(7);
+
+    // Resize Search term column.
+    const handleB = nestedB().querySelector('[data-gresize="term"]');
+    handleB.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, clientX: 100 }));
+    document.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 160 }));
+    document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: 160 }));
+    expect(nestedB().querySelector('col[data-gcol-w="term"]').style.width).toBe("240px");
+
+    // Hide "CTR" column.
+    document.querySelector('[data-gcols="search-product-1"]').click();
+    const ctrOpt = [...document.querySelectorAll(".popover label")].find(l => l.textContent.trim() === "CTR").querySelector("input");
+    ctrOpt.click();
+    expect([...nestedB().querySelectorAll("thead th")].map(th => th.firstChild.textContent.trim())).not.toContain("CTR");
+
+    // Apply numeric column filter (Clicks >= 21 -> keeps 10 rows: rope-0..rope-9) and go to page 2.
+    nestedB().querySelector('[data-gfilter="clicks"]').click();
+    const minClicks = document.querySelector('.grid-num-filter-pop [data-gfilter-val="0"]');
+    minClicks.value = "21";
+    minClicks.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector("[data-gfilter-apply]").click();
+    expect(nestedB().querySelectorAll(":scope > tbody > tr[data-k]")).toHaveLength(7);
+    document.querySelector('[data-gfoot="search-product-1"] [data-gpage="next"]').click();
+    expect(document.querySelector('[data-gfoot="search-product-1"] .zero-showing').textContent).toBe("8–10 of 10");
+
+    // Open a detail row inside product B's nested grid.
+    nestedB().querySelector("[data-gdet]").click();
+    expect(nestedB().querySelector("tr.detrow")).not.toBeNull();
+
+    // Update #1: product A disappears, product B moves to index 0 with fresh array references.
+    document.querySelector("[data-apply]").click();
+    await vi.waitFor(() => expect(call).toBe(2));
+    await vi.waitFor(() => expect(document.querySelector(".page-ads").hasAttribute("aria-busy")).toBe(false));
+    expect(document.querySelector('[data-grid="search-products"] tr.detrow')).toBeNull();
+
+    // Re-expand product B (now at index 0 -> search-product-0): retains query, filter, width, hidden CTR, resets page to 0 and open rows to empty.
+    document.querySelector('[data-grid="search-products"] [data-gdet="0"]').click();
+    const restoredB = document.querySelector('[data-grid="search-product-0"]');
+    expect(document.querySelector('[data-gsearch="search-product-0"]').value).toBe("rope");
+    expect(restoredB.querySelector('[data-gfilter="clicks"]').classList.contains("active")).toBe(true);
+    expect(restoredB.querySelector('col[data-gcol-w="term"]').style.width).toBe("240px");
+    expect([...restoredB.querySelectorAll("thead th")].map(th => th.firstChild.textContent.trim())).not.toContain("CTR");
+    expect(document.querySelector('[data-gfoot="search-product-0"] .zero-showing').textContent).toBe("1–7 of 10");
+    expect(restoredB.querySelector("tr.detrow")).toBeNull();
+
+    // Change pageSize on product B to 10, then trigger Update #2 where product A returns (at index 1).
+    const sizeSelect = document.querySelector('[data-gfoot="search-product-0"] [data-gpsize]');
+    sizeSelect.value = "10";
+    sizeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(restoredB.querySelectorAll(":scope > tbody > tr[data-k]")).toHaveLength(10);
+
+    document.querySelector("[data-apply]").click();
+    await vi.waitFor(() => expect(call).toBe(3));
+    await vi.waitFor(() => expect(document.querySelector(".page-ads").hasAttribute("aria-busy")).toBe(false));
+
+    // Product B still retains pageSize=10, query, filter, width, hidden column.
+    document.querySelector('[data-grid="search-products"] [data-gdet="0"]').click();
+    expect(document.querySelector('[data-gfoot="search-product-0"] [data-gpsize]').value).toBe("10");
+    expect(document.querySelector('[data-gsearch="search-product-0"]').value).toBe("rope");
+
+    // Product A's old query was pruned while it was absent, so returning in Update #2 starts with an empty search box.
+    document.querySelector('[data-grid="search-products"] > tbody > tr > td > [data-gdet="1"]').click();
+    expect(document.querySelector('[data-gsearch="search-product-1"]').value).toBe("");
+  });
 });

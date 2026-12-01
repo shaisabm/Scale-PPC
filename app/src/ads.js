@@ -1798,24 +1798,31 @@
     return `<span class="keyword-state ${state}" role="img" aria-label="${label}" title="${SP.esc(title)}"></span>`;
   };
   const searchProductLabel = (v, r) => (r.products || []).map(p => `<span class="clamp2">${SP.esc(p.title || p.asin)}</span><small class="sub">${SP.esc(p.asin)}</small>`).join('<span class="sub">+</span>');
-  const nestedGridState = (detailStates, gridId, rows, sortKey, dir) => {
+  const searchProductStateKey = p => JSON.stringify([
+    "product-terms",
+    p.asin || (p.products || []).map(item => item.asin).filter(Boolean).sort().join(",") || p._k || "",
+  ]);
+  const searchDetailStateKey = (scope, r, parentAsin = "") => JSON.stringify([
+    "term-details", scope, r.asin || parentAsin || "", r.adProduct || r.sponsored || "", r.term || "",
+  ]);
+  const nestedGridState = (detailStates, gridId, stateKey, sortKey, dir) => {
     if (!detailStates) return { q: "", sortKey, dir, page: 0, pageSize: 7, columnFilters: new Map(), colWidths: new Map(), hidden: new Set(), open: new Set() };
-    const prev = detailStates.get(gridId);
+    const prev = detailStates.get(stateKey);
     const existing = SP._grids?.[gridId];
-    if (prev && prev.rows === rows) {
+    if (prev) {
       if (existing?._detailState === prev) {
         Object.assign(prev, { q: existing.q || "", sortKey: existing.sortKey, dir: existing.dir, page: existing.page, pageSize: existing.pageSize });
       }
       return prev;
     }
-    const state = { rows, q: "", sortKey, dir, page: 0, pageSize: 7, columnFilters: new Map(), colWidths: new Map(), hidden: new Set(), open: new Set() };
-    detailStates.set(gridId, state);
+    const state = { key: stateKey, q: "", sortKey, dir, page: 0, pageSize: 7, columnFilters: new Map(), colWidths: new Map(), hidden: new Set(), open: new Set() };
+    detailStates.set(stateKey, state);
     return state;
   };
   const searchProductRows = products => products.map((p, i) => ({ ...p, _k: String(i) }));
   const searchTermRows = rows => rows.map((r, i) => ({ ...r, _k: String(i) }));
-  const detailGrid = (r, id, detailStates = null) => {
-    const state = nestedGridState(detailStates, id, r.details, null, -1);
+  const detailGrid = (r, id, detailStates = null, stateKey = id) => {
+    const state = nestedGridState(detailStates, id, stateKey, null, -1);
     return `<div class="detpanel search-detail">${r.details.some(d => !d.detailed) ? '<p class="muted">Keyword and match details for some dates are awaiting a report refresh. Their ad-group totals are included below.</p>' : ""}${SP.grid({
       id, columns: true, rowsPager: true,
       pageSize: state.pageSize, page: state.page, q: state.q, sortKey: state.sortKey, dir: state.dir,
@@ -1833,14 +1840,15 @@
       rows: r.details, sum: searchSum,
     })}</div>`;
   };
-  const searchTermGrid = (rows, id, withProduct = false, settings = {}, { detailStates = null, ownState = false } = {}) => {
-    const state = nestedGridState(ownState ? detailStates : null, id, rows, settings.sort || "clicks", settings.dir === "asc" ? 1 : -1);
+  const searchTermGrid = (rows, id, withProduct = false, settings = {}, { detailStates = null, ownState = false, stateKey = id, parentAsin = "" } = {}) => {
+    const state = nestedGridState(ownState ? detailStates : null, id, stateKey, settings.sort || "clicks", settings.dir === "asc" ? 1 : -1);
+    const detailScope = ownState ? "product" : "flat";
     return SP.grid({
       id, columns: true, rowsPager: true,
       pageSize: state.pageSize, page: state.page, q: state.q, sortKey: state.sortKey, dir: state.dir,
       columnFilters: state.columnFilters, colWidths: state.colWidths, hidden: state.hidden, open: state.open,
       ...(ownState && detailStates ? { _detailState: state } : {}),
-      details: r => detailGrid(r, `${id}-detail-${r._k}`, detailStates),
+      details: r => detailGrid(r, `${id}-detail-${r._k}`, detailStates, searchDetailStateKey(detailScope, r, parentAsin)),
       cols: [...(withProduct ? [{ key: "asin", label: "Products", w: 200, fmt: searchProductLabel, filterText: productFilterText }] : []),
         { key: "sponsored", label: "Sponsored" }, { key: "term", label: "Search term", w: 180, fmt: searchText },
         ...searchMetricCols(["impressions", "clicks", "orders", "units", "spend", "sales", "ctr", "cpc", "costPerOrder", "conversion", "acos", "roas", "pl", "breakEvenBid"])],
@@ -1856,12 +1864,30 @@
         { key: "asin", label: "ASIN", w: 240, fmt: searchProductLabel, filterText: productFilterText },
         ...searchMetricCols(["impressions", "clicks", "orders", "sales", "conversion", "spend", "cpc", "ctr", "acos", "roas"])],
       rows: searchProductRows(products), sum: searchSum,
-      details: p => `<div class="detpanel">${searchTermGrid(p.terms, `search-product-${p._k}`, false, data.settings, { detailStates, ownState: true })}</div>` }),
+      details: p => `<div class="detpanel">${searchTermGrid(p.terms, `search-product-${p._k}`, false, data.settings, { detailStates, ownState: true, stateKey: searchProductStateKey(p), parentAsin: p.asin })}</div>` }),
       searchTermGrid(terms, "search-flat", true, data.settings, { detailStates, ownState: false }),
     ], tab)}`;
   };
   const paintSearchResults = (data, tab, root, detailStates) => {
-    detailStates.clear();
+    const presentKeys = new Set();
+    for (const p of data.products || []) {
+      presentKeys.add(searchProductStateKey(p));
+      for (const term of p.terms || []) presentKeys.add(searchDetailStateKey("product", term, p.asin));
+    }
+    for (const r of data.rows || []) presentKeys.add(searchDetailStateKey("flat", r));
+    for (const [id, grid] of Object.entries(SP._grids || {})) {
+      const state = grid?._detailState;
+      if (!state || detailStates.get(state.key) !== state) continue;
+      Object.assign(state, { q: grid.q || "", sortKey: grid.sortKey, dir: grid.dir, page: grid.page, pageSize: grid.pageSize });
+      delete SP._grids[id];
+    }
+    for (const [key, state] of detailStates) {
+      if (!presentKeys.has(key)) detailStates.delete(key);
+      else {
+        state.page = 0;
+        state.open.clear();
+      }
+    }
     const productsGrid = SP._grids["search-products"], flatGrid = SP._grids["search-flat"];
     const productsEl = $('[data-grid="search-products"]', root), flatEl = $('[data-grid="search-flat"]', root);
     if (!productsGrid || !flatGrid || !productsEl || !flatEl) {
@@ -1871,14 +1897,14 @@
     productsGrid.open.clear();
     Object.assign(productsGrid, {
       rows: searchProductRows(data.products),
-      details: p => `<div class="detpanel">${searchTermGrid(p.terms, `search-product-${p._k}`, false, data.settings, { detailStates, ownState: true })}</div>`,
+      details: p => `<div class="detpanel">${searchTermGrid(p.terms, `search-product-${p._k}`, false, data.settings, { detailStates, ownState: true, stateKey: searchProductStateKey(p), parentAsin: p.asin })}</div>`,
       page: 0,
     });
     SP.refreshGrid("search-products");
     flatGrid.open.clear();
     Object.assign(flatGrid, {
       rows: searchTermRows(data.rows),
-      details: r => detailGrid(r, `search-flat-detail-${r._k}`, detailStates),
+      details: r => detailGrid(r, `search-flat-detail-${r._k}`, detailStates, searchDetailStateKey("flat", r)),
       sortKey: data.settings?.sort || "clicks",
       dir: data.settings?.dir === "asc" ? 1 : -1,
       page: 0,

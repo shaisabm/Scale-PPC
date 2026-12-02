@@ -81,8 +81,9 @@ export async function GET(request) {
       ? async ({ missingEntities, missingCampaigns, missingGroups }) => {
         const ads = createAdsClient(adsConfig());
         const errors = [];
-        if (missingEntities) {
-          errors.push(...await refreshProductAds(db, ads, profileId));
+        if (missingEntities?.length || missingEntities === true) {
+          const products = Array.isArray(missingEntities) ? missingEntities : ["SP", "SD"];
+          errors.push(...await refreshProductAds(db, ads, profileId, { products }));
           try { await refreshProducts(db, ads, profileId); } catch (err) { errors.push(err.message); }
         }
         if (missingCampaigns) errors.push(...await refreshCampaignMetadata(db, ads, profileId, ["SP", "SD"], new Date().toISOString(), { missingOnly: true }));

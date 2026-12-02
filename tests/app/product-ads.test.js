@@ -2,7 +2,11 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { openApp, stubFetch } from "./load-app.js";
 
-afterEach(() => localStorage.clear());
+afterEach(() => {
+  localStorage.clear();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 const gridRows = () => [...document.querySelectorAll('[data-grid="perf"] tbody tr[data-k]')];
 const headers = () => [...document.querySelectorAll('[data-grid="perf"] thead th')]
@@ -127,11 +131,25 @@ it("keeps routes in sync, filters columns with recalculated totals, and updates 
   toggleBtn.click();
   expect(gridRows().find(tr => tr.dataset.k.includes("pa-3")).querySelector("[data-product-ad-toggle]").textContent).toBe("Paused");
 
-  // Bulk edit two selected rows across pages/campaigns
+  // Bulk edit two enabled rows across two pages while an unselected enabled ad stays enabled
   const bulkBtn = document.querySelector("[data-product-ads-bulk]");
   expect(bulkBtn.disabled).toBe(true);
-  gridRows()[0].querySelector("[data-gchk]").click();
-  gridRows()[1].querySelector("[data-gchk]").click();
+  const pagerSize = document.querySelector("[data-gpsize]");
+  pagerSize.value = "7";
+  pagerSize.dispatchEvent(new Event("change", { bubbles: true }));
+  expect(gridRows()).toHaveLength(7);
+  gridRows()[0].querySelector("[data-gchk]").click(); // Page 1: pa-1 (enabled)
+  const selectedKey1 = gridRows()[0].dataset.k;
+  const untouchedKey = gridRows()[1].dataset.k; // Page 1: pa-2 (enabled, stays enabled)
+  expect(document.querySelector('[data-grid="perf"] [data-gall]').indeterminate).toBe(true);
+
+  document.querySelector('[data-gpage="next"]').click();
+  expect(gridRows()).toHaveLength(2);
+  // Select All mixed state is restored after redrawing page 2
+  expect(document.querySelector('[data-grid="perf"] [data-gall]').indeterminate).toBe(true);
+  const page2Enabled = gridRows().find(tr => tr.querySelector("[data-product-ad-toggle]")?.textContent === "Enabled");
+  page2Enabled.querySelector("[data-gchk]").click();
+  const selectedKey2 = page2Enabled.dataset.k;
   expect(bulkBtn.disabled).toBe(false);
   expect(bulkBtn.textContent).toContain("Bulk edit 2 product ads");
   bulkBtn.click();
@@ -139,11 +157,114 @@ it("keeps routes in sync, filters columns with recalculated totals, and updates 
   pauseBulk.click();
   expect(bulkBtn.disabled).toBe(true);
 
+  const pagerSize20 = document.querySelector("[data-gpsize]");
+  pagerSize20.value = "20";
+  pagerSize20.dispatchEvent(new Event("change", { bubbles: true }));
+  expect(gridRows().find(tr => tr.dataset.k === selectedKey1).querySelector("[data-product-ad-toggle]").textContent).toBe("Paused");
+  expect(gridRows().find(tr => tr.dataset.k === selectedKey2).querySelector("[data-product-ad-toggle]").textContent).toBe("Paused");
+  expect(gridRows().find(tr => tr.dataset.k === untouchedKey).querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled");
+
   // Switching tabs updates URL cleanly
   [...document.querySelectorAll("[data-tabs=perf] button")].find(b => b.textContent === "Ad groups").click();
   expect(location.pathname).toBe("/Ads/Performance/AdGroups");
   [...document.querySelectorAll("[data-tabs=perf] button")].find(b => b.textContent === "Product ads").click();
   expect(location.pathname).toBe("/Ads/Performance/ProductAds");
+});
+
+it("preserves combined ASIN selections across tabs, batches >200 bulk edits, protects in-flight selection state, and skips noneditable rows", async () => {
+  const mkRow = (id, state = "enabled") => ({
+    adProduct: "SP", adId: id, campaignId: "c1", adGroupId: "g1",
+    asin: "B0GV9B5Z8H", sku: "SLX-HGS-02", title: "Cordless Battle Ropes",
+    image: null, products: [{ asin: "B0GV9B5Z8H", title: "Cordless Battle Ropes", image: null }],
+    state, type: "SP Manual", portfolio: "Nab - Campaigns",
+    campaign: "Camp 1", campaignState: "enabled", adGroup: "Group 1", adGroupState: "enabled",
+    impressions: 100, clicks: 5, orders: 0, units: 0, sales: 0,
+    conversion: 0, spend: 5, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -5, breakEvenBid: null, lastDate: "2026-11-29",
+  });
+  const manyRows = Array.from({ length: 205 }, (_, i) => mkRow(`ad-${i + 1}`, i === 204 ? "archived" : "enabled"));
+  manyRows[203] = mkRow("ad-later", "enabled");
+
+  let resolveBatch1;
+  const postBodies = [];
+  vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+    const u = String(url);
+    if (init.method === "POST" && u.includes("/api/ads/keywords?view=product-ads")) {
+      const body = JSON.parse(init.body);
+      postBodies.push(body);
+      if (postBodies.length === 1) {
+        return await new Promise(resolve => {
+          resolveBatch1 = () => resolve(new Response(JSON.stringify({
+            state: body.state,
+            updated: body.items.map(it => ({ ...it, state: body.state })),
+            failed: [],
+          }), { status: 200 }));
+        });
+      }
+      return new Response(JSON.stringify({
+        state: body.state,
+        updated: body.items.map(it => ({ ...it, state: body.state })),
+        failed: [],
+      }), { status: 200 });
+    }
+    if (u.includes("view=product-ads")) {
+      return new Response(JSON.stringify({
+        from: "2026-11-01", to: "2026-11-29", rows: manyRows,
+        totals: { impressions: 20500, clicks: 1025, orders: 0, units: 0, sales: 0, conversion: 0, spend: 1025, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -1025, breakEvenBid: null },
+        coverage: {}, hasSbCampaigns: false, filterId: "", settings: { sort: "spend", dir: "desc", filters: {}, pageSize: 50 },
+      }), { status: 200 });
+    }
+    if (u.includes("view=ad-group-performance")) {
+      return new Response(JSON.stringify({ from: "2026-11-01", to: "2026-11-29", rows: [], filterId: "", settings: { sort: "spend", dir: "desc", filters: {} } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ products: [] }), { status: 200 });
+  }));
+
+  // Combined A,B selection on Ad groups is preserved when returning from Product ads
+  openApp("/Ads/Performance/AdGroups?from=2026-11-01&to=2026-11-29&asin=DEMO1001AA,DEMO1002BB", { env: "production", realData: true });
+  await vi.waitFor(() => expect(new URL(location.href).searchParams.get("asin")).toBe("DEMO1001AA,DEMO1002BB"));
+  [...document.querySelectorAll("[data-tabs=perf] button")].find(b => b.textContent === "Product ads").click();
+  await vi.waitFor(() => expect(gridRows().length).toBeGreaterThan(0));
+  expect(new URL(location.href).searchParams.get("asin")).toBe("DEMO1001AA|DEMO1002BB");
+  [...document.querySelectorAll("[data-tabs=perf] button")].find(b => b.textContent === "Ad groups").click();
+  await vi.waitFor(() => expect(new URL(location.href).searchParams.get("asin")).toBe("DEMO1001AA,DEMO1002BB"));
+
+  // Switch back to Product ads and test Select All excluding noneditable + >200 batching + preserving subsequent checks
+  [...document.querySelectorAll("[data-tabs=perf] button")].find(b => b.textContent === "Product ads").click();
+  await vi.waitFor(() => expect(gridRows().length).toBeGreaterThan(0));
+  // Ensure decoded P&L filter/resizer/search aria-labels (including HTML entities)
+  const plFilterBtn = document.querySelector('[data-gfilter="pl"]');
+  expect(plFilterBtn.getAttribute("aria-label")).toBe("Filter P&L");
+  expect(document.querySelector('[data-gresize="pl"]').getAttribute("aria-label")).toBe("Resize P&L column");
+  const entityCol = window.SP._grids.perf.cols.find(c => c.key === "state");
+  const prevStateLabel = entityCol.label;
+  entityCol.label = "<b>Ad</b> &amp; Status";
+  window.SP.refreshGrid("perf");
+  expect(document.querySelector('[data-gfilter="state"]').getAttribute("aria-label")).toBe("Filter Ad & Status");
+  expect(document.querySelector('[data-gresize="state"]').getAttribute("aria-label")).toBe("Resize Ad & Status column");
+  document.querySelector('[data-gfilter="state"]').click();
+  expect(document.querySelector(".grid-filter-search input").getAttribute("aria-label")).toBe("Search Ad & Status values");
+  entityCol.label = prevStateLabel;
+  window.SP.closePops();
+
+  // Select all: should select the 204 editable ads and leave the 1 archived row disabled/unchecked
+  document.querySelector('[data-grid="perf"] [data-gall]').click();
+  const bulkBtn2 = document.querySelector("[data-product-ads-bulk]");
+  expect(bulkBtn2.textContent).toContain("Bulk edit 204 product ads");
+  // Uncheck ad-later (on last page 5) before submitting 203 ads
+  while (!document.querySelector('[data-gpage="next"]').disabled) document.querySelector('[data-gpage="next"]').click();
+  gridRows().find(tr => tr.dataset.k.includes("ad-later")).querySelector("[data-gchk]").click();
+  expect(bulkBtn2.textContent).toContain("Bulk edit 203 product ads");
+  bulkBtn2.click();
+  [...document.querySelectorAll(".popover.bulkmenu button")].find(b => b.textContent.includes("Pause product ads")).click();
+
+  // While batch 1 is in flight, check ad-later again on the refreshed DOM row
+  gridRows().find(tr => tr.dataset.k.includes("ad-later")).querySelector("[data-gchk]").click();
+  resolveBatch1();
+  await vi.waitFor(() => expect(postBodies).toHaveLength(2));
+  expect(postBodies[0].items).toHaveLength(200);
+  expect(postBodies[1].items).toHaveLength(3);
+  await vi.waitFor(() => expect(bulkBtn2.textContent).toContain("Bulk edit 1 product ad"));
+  expect(gridRows().find(tr => tr.dataset.k.includes("ad-later")).querySelector("[data-gchk]").checked).toBe(true);
 });
 
 it("loads live product ads, requests individual catalog, posts status actions, and displays sync/SB notices", async () => {

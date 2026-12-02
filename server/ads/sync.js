@@ -626,7 +626,9 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
               : PRODUCT_AD_PRODUCTS.includes(req.ad_product) ? normalizeProductAds(req.ad_product, rawRows)
               : normalizeRows(req.ad_product, rawRows);
             const detailRows = req.search_details ? normalizeSearchDetails(req.ad_product, rawRows) : undefined;
-            const productAdRows = req.ad_product === "SP" ? normalizeProductAds("SP", rawRows) : undefined;
+            const productAdRows = req.ad_product === "SP" && Number(req.product_ad_details) === 1
+              ? normalizeProductAds("SP", rawRows)
+              : undefined;
             await storeWindow(db, { profileId, product: req.ad_product, start: req.start_date, end: req.end_date, rows, syncedAt: iso(), detailRows, productAdRows });
             await setStatus(req.report_id, "STORED");
             summary.stored++;
@@ -690,9 +692,10 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
           accepted = true;
           await db.execute({ sql: "DELETE FROM ads_unsupported WHERE profile_id = ? AND ad_product = ?", args: [profileId, product] });
         }
+        const hasProductAdDetails = product === "SP" && REPORTS.SP.columns.includes("adId") && REPORTS.SP.columns.includes("advertisedSku") ? 1 : 0;
         await db.execute({
-          sql: "INSERT OR REPLACE INTO ads_report_requests (report_id, profile_id, ad_product, start_date, end_date, status, requested_at, updated_at, search_details, time_unit) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, 'DAILY')",
-          args: [req.reportId, profileId, product, req.start, req.end, iso(), iso(), SEARCH_PRODUCTS.includes(product) ? 1 : 0],
+          sql: "INSERT OR REPLACE INTO ads_report_requests (report_id, profile_id, ad_product, start_date, end_date, status, requested_at, updated_at, search_details, product_ad_details, time_unit) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, 'DAILY')",
+          args: [req.reportId, profileId, product, req.start, req.end, iso(), iso(), SEARCH_PRODUCTS.includes(product) ? 1 : 0, hasProductAdDetails],
         });
         summary.requested++;
       }

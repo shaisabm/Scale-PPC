@@ -482,6 +482,32 @@
     const a = matchesNumericRule(column, raw, active[0]), b = matchesNumericRule(column, raw, active[1]);
     return filter.join === "or" ? (a || b) : (a && b);
   };
+  const plainColumnLabel = c => {
+    const txt = String(c.label ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    if (!txt.includes("&")) return txt || c.key;
+    const el = document.createElement("textarea");
+    el.innerHTML = txt;
+    return el.value.trim() || c.key;
+  };
+  const isRowCheckable = (g, r) => !g.rowCheckable || g.rowCheckable(r);
+  const gridSelectionState = g => {
+    const filtered = g.check ? gridRows(g) : [];
+    const selectable = filtered.filter(r => isRowCheckable(g, r));
+    const selectedCount = filtered.filter((r, i) => isRowCheckable(g, r) && g.checked.has(r._k ?? `${i}`)).length;
+    return {
+      filtered,
+      selectable,
+      allChecked: selectable.length > 0 && selectedCount === selectable.length,
+      indeterminate: selectedCount > 0 && selectedCount < selectable.length,
+    };
+  };
+  const syncGridSelectAll = (g, table) => {
+    const allBox = table && SP.$("[data-gall]", table);
+    if (!allBox) return;
+    const state = gridSelectionState(g);
+    allBox.checked = state.allChecked;
+    allBox.indeterminate = state.indeterminate;
+  };
   function gridHead(g) {
     const cols = visCols(g);
     let top = "";
@@ -496,15 +522,14 @@
     }
     const th = c => {
       const sorted = g.sortKey === c.key;
-      const plainLabel = c.label.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() || c.key;
+      const plainLabel = plainColumnLabel(c);
       const filter = g.columnFilters && c.filterable !== false ? `<button type="button" class="grid-column-filter${g.columnFilters.has(c.key) ? " active" : ""}" data-gfilter="${SP.esc(c.key)}" aria-expanded="false" aria-label="Filter ${SP.esc(plainLabel)}${g.columnFilters.has(c.key) ? " (active)" : ""}">${SP.svg(I.funnel, "fun")}</button>`
         : c.filter && !c.muted ? SP.svg(I.funnel, "fun") : "";
       const tools = c.muted && !filter ? "" : `<span class="th-tools">${c.sort === false || c.muted ? "" : `<span class="arr ${sorted ? "on" : ""}">${sorted && g.dir > 0 ? "↑" : "↓"}</span>`}${filter}</span>`;
       const resizer = g.resize === false ? "" : `<span class="col-resizer" data-gresize="${SP.esc(c.key)}" role="separator" aria-orientation="vertical" aria-label="Resize ${SP.esc(plainLabel)} column"></span>`;
       return `<th class="${c.align || "l"} ${c.muted ? "muted" : ""} ${sorted ? "sorted" : ""}" ${c.sort === false || c.muted ? "" : `data-gsort="${c.key}"`}${g.reorder ? ` draggable="true" data-gcol="${c.key}"` : ""} style="${!g.colWidths?.size && c.w ? `min-width:${c.w}px` : ""}">${c.label}${tools}${resizer}</th>`;
     };
-    const filtered = g.check ? gridRows(g) : [];
-    const allChecked = g.check && filtered.length > 0 && filtered.every((r, i) => g.checked.has(r._k ?? `${i}`));
+    const { allChecked } = gridSelectionState(g);
     return `<thead>${top}<tr>${g.check ? `<th class="c"><input type="checkbox" data-gall ${allChecked ? "checked" : ""} aria-label="Select all"></th>` : ""}${g.details ? `<th class="l muted">Details</th>` : ""}${cols.map(th).join("")}</tr></thead>`;
   }
   function gridRows(g) {
@@ -542,7 +567,11 @@
     h += shown.map((r, i) => {
       const key = r._k ?? `${start + i}`;
       const open = g.open.has(key);
-      return `<tr data-k="${key}">${g.check ? `<td class="c"><input type="checkbox" data-gchk="${key}" ${g.checked.has(key) ? "checked" : ""} aria-label="Select row"></td>` : ""}${g.details ? `<td class="l"><button class="details-btn" data-gdet="${key}" aria-expanded="${open}">${open ? "Hide details" : "Details"} ${SP.svg(I.chevron, open ? "up" : "")}</button></td>` : ""}${cols.map(c => cell(c, r)).join("")}</tr>${open && g.details ? `<tr class="detrow"><td colspan="${span}">${g.details(r)}</td></tr>` : ""}`;
+      const rowCheck = isRowCheckable(g, r);
+      const checkCell = g.check
+        ? `<td class="c">${rowCheck ? `<input type="checkbox" data-gchk="${key}" ${g.checked.has(key) ? "checked" : ""} aria-label="Select row">` : '<input type="checkbox" disabled aria-label="Row cannot be edited">'}</td>`
+        : "";
+      return `<tr data-k="${key}">${checkCell}${g.details ? `<td class="l"><button class="details-btn" data-gdet="${key}" aria-expanded="${open}">${open ? "Hide details" : "Details"} ${SP.svg(I.chevron, open ? "up" : "")}</button></td>` : ""}${cols.map(c => cell(c, r)).join("")}</tr>${open && g.details ? `<tr class="detrow"><td colspan="${span}">${g.details(r)}</td></tr>` : ""}`;
     }).join("");
     if (!g.sumTop) h += sumRow;
     // `below`: HTML for a full-width last row, such as a card's own pager under the totals.
@@ -645,7 +674,7 @@
       // Keep applied choices available to remove even if a newly loaded range has no matching rows.
       const values = [...new Set([...g.rows.map(row => columnFilterValue(column, row)), ...selected])]
         .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-      pop.innerHTML = `<label class="instant grid-filter-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" aria-label="Search ${SP.esc(column.label)} values"></label>
+      pop.innerHTML = `<label class="instant grid-filter-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" aria-label="Search ${SP.esc(plainColumnLabel(column))} values"></label>
         <label class="grid-filter-all"><input type="checkbox" data-gfilter-all> Select All</label>
         <div class="grid-filter-list"></div>
         <div class="grid-filter-count" role="status"></div>
@@ -711,6 +740,7 @@
     t.classList.toggle("is-resized", Boolean(g.colWidths?.size));
     t.style.width = gridTableWidth(g);
     t.innerHTML = gridTableMarkup(g);
+    syncGridSelectAll(g, t);
     SP.$(`[data-gfoot="${id}"]`).innerHTML = gridFoot(g);
     t.dispatchEvent(new CustomEvent("gridrefresh", { bubbles: true, detail: { id } }));
   };
@@ -968,18 +998,18 @@
     });
     root.addEventListener("change", e => {
       const all = e.target.closest("[data-gall]");
-      if (all) { const g = grids[all.closest("[data-grid]").dataset.grid]; g.checked = all.checked ? new Set(gridRows(g).map((r, i) => r._k ?? `${i}`)) : new Set(); SP.refreshGrid(g.id); SP.$(`[data-grid="${g.id}"] [data-gall]`).checked = all.checked; return; }
+      if (all) {
+        const table = all.closest("[data-grid]"), g = grids[table.dataset.grid];
+        const keys = gridRows(g).flatMap((r, i) => (isRowCheckable(g, r) ? [r._k ?? `${i}`] : []));
+        g.checked = all.checked ? new Set(keys) : new Set();
+        SP.refreshGrid(g.id);
+        return;
+      }
       const ck = e.target.closest("[data-gchk]");
       if (ck) {
-        const g = grids[ck.closest("[data-grid]").dataset.grid];
+        const table = ck.closest("[data-grid]"), g = grids[table.dataset.grid];
         ck.checked ? g.checked.add(ck.dataset.gchk) : g.checked.delete(ck.dataset.gchk);
-        const allBox = SP.$(`[data-grid="${g.id}"] [data-gall]`);
-        if (allBox) {
-          const filtered = gridRows(g);
-          const count = filtered.filter((r, i) => g.checked.has(r._k ?? `${i}`)).length;
-          allBox.checked = filtered.length > 0 && count === filtered.length;
-          allBox.indeterminate = count > 0 && count < filtered.length;
-        }
+        syncGridSelectAll(g, table);
         return;
       }
       const ps = e.target.closest("[data-gpsize]");

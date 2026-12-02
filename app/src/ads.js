@@ -702,12 +702,17 @@
     };
   }
 
+  const splitIndividualSets = sets => [...new Set([...sets].flatMap(s => String(s).split(",")).map(s => s.trim()).filter(Boolean))];
   const wireReportProducts = (root, query, { individual = false } = {}) => {
     const button = $("[data-products]", root);
     const initialSets = SP.productSetSelection(query.asin);
     button._individual = individual;
-    button._applied = new Set(individual ? initialSets.flatMap(s => s.split(",")).filter(Boolean) : initialSets);
+    button._applied = new Set(individual ? splitIndividualSets(initialSets) : initialSets);
     button._sel = new Set(button._applied);
+    button._modeSelections = {
+      combined: { applied: new Set(initialSets), sel: new Set(initialSets) },
+      individual: individual ? { applied: new Set(button._applied), sel: new Set(button._sel) } : null,
+    };
     button._catalogRange = { from: query.from, to: query.to };
     if (!SP.usesRealData()) button._catalog = individual ? sampleIndividualCatalog() : sampleProductCatalog();
     SP.syncProductLabel(button);
@@ -716,6 +721,10 @@
 
   const applyReportProducts = button => {
     button._applied = new Set(button._sel);
+    const mode = button._individual ? "individual" : "combined";
+    button._modeSelections = button._modeSelections || {};
+    button._modeSelections[mode] = { applied: new Set(button._applied), sel: new Set(button._sel) };
+    if (mode === "combined") button._modeSelections.individual = null;
     SP.syncProductLabel(button);
     return [...button._applied].join("|");
   };
@@ -1534,10 +1543,11 @@
     const id = [row.asin, row.sku].filter(Boolean).join(", ");
     return row.title ? (id ? `${row.title} (${id})` : row.title) : id || "Unavailable";
   };
+  const isEditableProductAd = row => Boolean(row && row.adId && ["enabled", "paused"].includes(row.state));
   const productAdStateCell = (value, row) => {
     const state = normalizeEntityState(value);
     const label = adGroupStateName(state);
-    if (state === "enabled" || state === "paused") {
+    if (isEditableProductAd({ ...row, state })) {
       const action = state === "enabled" ? "Pause" : "Enable";
       return `<button type="button" class="ad-group-state product-ad-toggle ${state}" data-product-ad-toggle="${SP.esc(row._k)}" role="switch" aria-checked="${state === "enabled"}" aria-label="${SP.esc(`${action} product ad ${row.asin || row.adId}`)}" ${row._updating ? "disabled" : ""}><span class="track" aria-hidden="true"></span>${label}</button>`;
     }
@@ -1632,7 +1642,7 @@
         <div data-kw-subtabs ${tab === keywordTab ? "" : "hidden"}>${SP.tabs("kw-types", KEYWORD_CATEGORIES.map(c => c.label), kwType, "sub")}</div>
         <div data-perf-notices></div>
         <p data-perf-status role="status" hidden></p>
-        <div data-perf-results>${SP.grid({ id: "perf", ...view, check: tab === productAdTab, pageSize: detail ? 7 : 50, rowsPager: !!detail, sum: sumPerf, toolsBefore: "", tools: `<div class="anchor" data-bulk-wrap ${tab === productAdTab ? "" : "hidden"}><button type="button" class="plain-btn bulk" data-product-ads-bulk disabled><span data-bulk-label>Bulk edit</span> ${SP.caret}</button></div><div class="anchor"><button class="plain-btn" data-view>${svg(I.columns)}Default view ${SP.caret}</button></div>` })}</div>
+        <div data-perf-results>${SP.grid({ id: "perf", ...view, check: tab === productAdTab, rowCheckable: tab === productAdTab ? isEditableProductAd : null, pageSize: detail ? 7 : 50, rowsPager: !!detail, sum: sumPerf, toolsBefore: "", tools: `<div class="anchor" data-bulk-wrap ${tab === productAdTab ? "" : "hidden"}><button type="button" class="plain-btn bulk" data-product-ads-bulk disabled><span data-bulk-label>Bulk edit</span> ${SP.caret}</button></div><div class="anchor"><button class="plain-btn" data-view>${svg(I.columns)}Default view ${SP.caret}</button></div>` })}</div>
         ${SP.meta("Updated just now")}`;
     },
     wire(root) {
@@ -1677,16 +1687,16 @@
       const keywordSearchCache = new Map(), keywordDetailStates = new Map();
       let reportRange = { ...product._catalogRange }, searchGen = 0;
       const detailPrefs = Object.fromEntries(Object.keys(detailedPerformance).map(key =>
-        [key, { check: Number(key) === productAdTab, hidden: new Set(), pageSize: 7, columnFilters: new Map(), colWidths: new Map(), open: new Set(), details: detailedPerformance[key].details || null }]));
+        [key, { check: Number(key) === productAdTab, rowCheckable: Number(key) === productAdTab ? isEditableProductAd : null, hidden: new Set(), pageSize: 7, columnFilters: new Map(), colWidths: new Map(), open: new Set(), details: detailedPerformance[key].details || null }]));
       detailPrefs[keywordTab].details = row => keywordSearchTermGrid(row, `kw-terms-${row._k}`, keywordDetailStates);
-      const otherGridPrefs = { check: false, hidden: new Set(), pageSize: 50, columnFilters: null, colWidths: new Map(), open: new Set(), details: null };
+      const otherGridPrefs = { check: false, rowCheckable: null, hidden: new Set(), pageSize: 50, columnFilters: null, colWidths: new Map(), open: new Set(), details: null };
       const gridPrefs = index => detailPrefs[index] || otherGridPrefs;
       const syncBulk = () => {
         const onProductAds = activeTab === productAdTab;
         if (bulkWrap) bulkWrap.hidden = !onProductAds;
         if (!bulkBtn || !bulkLabel) return;
         if (!onProductAds) { bulkBtn.disabled = true; bulkLabel.textContent = "Bulk edit"; return; }
-        const checked = SP.gridFilteredRows("perf").filter((r, i) => grid.checked.has(r._k ?? `${i}`));
+        const checked = SP.gridFilteredRows("perf").filter((r, i) => isEditableProductAd(r) && grid.checked.has(r._k ?? `${i}`));
         bulkBtn.disabled = checked.length === 0;
         bulkLabel.textContent = checked.length ? `Bulk edit ${checked.length} product ad${checked.length > 1 ? "s" : ""}` : "Bulk edit";
       };
@@ -1740,7 +1750,7 @@
       let acceptFilter;
       const paint = view => {
         grid.open.clear();
-        grid.checked?.clear();
+        grid.checked = new Set();
         Object.assign(SP._grids.perf, { sum: sumPerf }, view, { page: 0 });
         SP.refreshGrid("perf");
       };
@@ -1854,12 +1864,27 @@
         if (activeTab !== keywordTab) { adGroupId = ""; sponsoredType = ""; adGroupName = ""; kwType = 0; }
         const nowIndividual = activeTab === productAdTab;
         if (product._individual !== nowIndividual) {
+          const prevMode = product._individual ? "individual" : "combined";
+          const nextMode = nowIndividual ? "individual" : "combined";
+          product._modeSelections = product._modeSelections || {};
+          product._modeSelections[prevMode] = { applied: new Set(product._applied), sel: new Set(product._sel) };
           product._individual = nowIndividual;
           if (nowIndividual) {
-            product._applied = new Set([...product._applied].flatMap(s => s.split(",")).filter(Boolean));
-            product._sel = new Set([...product._sel].flatMap(s => s.split(",")).filter(Boolean));
-            SP.syncProductLabel(product);
+            const existing = product._modeSelections.individual;
+            if (existing) {
+              product._applied = new Set(existing.applied);
+              product._sel = new Set(existing.sel);
+            } else {
+              const combined = product._modeSelections.combined || { applied: product._applied, sel: product._sel };
+              product._applied = new Set(splitIndividualSets(combined.applied));
+              product._sel = new Set(splitIndividualSets(combined.sel));
+            }
+          } else {
+            const combined = product._modeSelections[nextMode] || { applied: new Set(), sel: new Set() };
+            product._applied = new Set(combined.applied);
+            product._sel = new Set(combined.sel);
           }
+          SP.syncProductLabel(product);
           if (!SP.usesRealData()) product._catalog = nowIndividual ? sampleIndividualCatalog() : sampleProductCatalog();
           else delete product._catalog;
         }
@@ -1876,48 +1901,66 @@
         }
         saveQuery();
       });
+      const BULK_AD_LIMIT = 200;
       const applyProductAdState = async (targetRows, targetState, clearChecked = false) => {
-        const actionable = targetRows.filter(r => r && r.adId && ["enabled", "paused"].includes(r.state));
+        const actionable = targetRows.filter(isEditableProductAd);
+        const skipped = targetRows.length - actionable.length;
         if (!actionable.length) {
-          SP.toast("Selected product ads cannot be updated.");
+          SP.toast(skipped ? `Skipped ${skipped} non-editable product ad${skipped > 1 ? "s" : ""}; none can be updated.` : "Selected product ads cannot be updated.");
           return;
         }
+        const originatingChecked = clearChecked ? grid.checked : null;
+        const submittedKeys = new Set(actionable.map(r => r._k));
+        const clearSubmittedSelection = () => {
+          if (!originatingChecked) return;
+          for (const key of submittedKeys) originatingChecked.delete(key);
+        };
         if (!SP.usesRealData()) {
           for (const r of actionable) {
             r.state = targetState;
             sampleProductAdStates.set(`${r.adProduct}|${r.adId}`, targetState);
           }
-          if (clearChecked) grid.checked.clear();
-          SP.refreshGrid("perf");
-          SP.toast(`${targetState === "enabled" ? "Enabled" : "Paused"} ${actionable.length} product ad${actionable.length > 1 ? "s" : ""}.`);
+          clearSubmittedSelection();
+          if (root.isConnected && activeTab === productAdTab) SP.refreshGrid("perf");
+          const skippedNote = skipped ? ` (${skipped} non-editable skipped)` : "";
+          SP.toast(`${targetState === "enabled" ? "Enabled" : "Paused"} ${actionable.length} product ad${actionable.length > 1 ? "s" : ""}.${skippedNote}`);
           return;
         }
         for (const r of actionable) r._updating = true;
         SP.refreshGrid("perf");
-        try {
-          const res = await SP.api.post("/api/ads/keywords?view=product-ads", {
-            items: actionable.map(r => ({ adProduct: r.adProduct, adId: r.adId })),
-            state: targetState,
-          });
-          const updatedMap = new Map((res.updated || []).map(u => [`${u.adProduct}|${u.adId}`, u.state]));
-          for (const r of actionable) {
-            delete r._updating;
-            const nextState = updatedMap.get(`${r.adProduct}|${r.adId}`);
-            if (nextState) r.state = nextState;
+        const updated = [];
+        const failed = [];
+        const batchErrors = [];
+        for (let i = 0; i < actionable.length; i += BULK_AD_LIMIT) {
+          const chunk = actionable.slice(i, i + BULK_AD_LIMIT);
+          try {
+            const res = await SP.api.post("/api/ads/keywords?view=product-ads", {
+              items: chunk.map(r => ({ adProduct: r.adProduct, adId: r.adId })),
+              state: targetState,
+            });
+            const updatedMap = new Map((res.updated || []).map(u => [`${u.adProduct}|${u.adId}`, u.state]));
+            for (const r of chunk) {
+              delete r._updating;
+              const nextState = updatedMap.get(`${r.adProduct}|${r.adId}`);
+              if (nextState) r.state = nextState;
+            }
+            updated.push(...(res.updated || []));
+            failed.push(...(res.failed || []));
+          } catch (err) {
+            for (const r of chunk) delete r._updating;
+            batchErrors.push(err.message);
           }
-          if (clearChecked) grid.checked.clear();
-          SP.refreshGrid("perf");
-          if (res.failed?.length) {
-            SP.toast(`Updated ${res.updated?.length || 0}; ${res.failed.length} failed: ${res.failed[0].error || "error"}`);
-          } else {
-            const count = res.updated?.length || actionable.length;
-            SP.toast(`${targetState === "enabled" ? "Enabled" : "Paused"} ${count} product ad${count > 1 ? "s" : ""}.`);
-          }
-        } catch (err) {
-          for (const r of actionable) delete r._updating;
-          SP.refreshGrid("perf");
-          SP.toast(err.message);
         }
+        clearSubmittedSelection();
+        if (root.isConnected && activeTab === productAdTab) SP.refreshGrid("perf");
+        const parts = [];
+        if (updated.length || (!failed.length && !batchErrors.length)) {
+          parts.push(`${targetState === "enabled" ? "Enabled" : "Paused"} ${updated.length} product ad${updated.length === 1 ? "" : "s"}`);
+        }
+        if (failed.length) parts.push(`${failed.length} failed: ${failed[0].error || "error"}`);
+        if (batchErrors.length) parts.push(`${batchErrors.length} batch error${batchErrors.length > 1 ? "s" : ""}: ${batchErrors[0]}`);
+        if (skipped) parts.push(`${skipped} non-editable skipped`);
+        SP.toast(`${parts.join("; ")}.`);
       };
       root.addEventListener("change", syncBulk);
       root.addEventListener("input", syncBulk);
@@ -1939,7 +1982,7 @@
         const toggleBtn = e.target.closest("[data-product-ad-toggle]");
         if (toggleBtn && activeTab === productAdTab) {
           const row = grid.rows.find(r => r._k === toggleBtn.dataset.productAdToggle);
-          if (row && !row._updating) {
+          if (row && !row._updating && isEditableProductAd(row)) {
             const nextState = row.state === "enabled" ? "paused" : "enabled";
             applyProductAdState([row], nextState, false);
           }
@@ -1948,7 +1991,7 @@
         const bulk = e.target.closest("[data-product-ads-bulk]");
         if (bulk && !bulk.disabled && activeTab === productAdTab) {
           e.stopPropagation();
-          const selectedRows = SP.gridFilteredRows("perf").filter((r, i) => grid.checked.has(r._k ?? `${i}`));
+          const selectedRows = SP.gridFilteredRows("perf").filter((r, i) => isEditableProductAd(r) && grid.checked.has(r._k ?? `${i}`));
           const pop = SP.popover(bulk, [
             { label: '<span class="bdot on"></span>Enable product ads', state: "enabled" },
             { label: '<span class="bdot off"></span>Pause product ads', state: "paused" },

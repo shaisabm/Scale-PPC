@@ -48,16 +48,37 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
 const SD_PAGE = 100;
 const SP_PAGE = 100;
 
-const productAdInsert = (profileId, adProduct, ad, at) => ({
-  sql: "INSERT OR REPLACE INTO ads_product_ads (profile_id, ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+const isOlderSnapshot = (col, bound) => `(${col} NOT GLOB '[0-9][0-9][0-9][0-9]-*' OR ${col} <= ${bound})`;
+
+const productAdUpsert = (profileId, adProduct, ad, at) => ({
+  sql: `INSERT INTO ads_product_ads (profile_id, ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (profile_id, ad_product, ad_id) DO UPDATE SET
+          campaign_id = excluded.campaign_id, ad_group_id = excluded.ad_group_id,
+          asin = excluded.asin, sku = excluded.sku, state = excluded.state, synced_at = excluded.synced_at
+        WHERE ${isOlderSnapshot("ads_product_ads.synced_at", "excluded.synced_at")}`,
   args: [profileId, adProduct, String(ad.adId), String(ad.campaignId), String(ad.adGroupId), String(ad.asin), String(ad.sku || ""), normalizeAdState(ad.state), at],
 });
+
+const productAdSyncStamp = (profileId, adProduct, at) => ({
+  sql: `INSERT INTO ads_product_ad_sync (profile_id, ad_product, synced_at) VALUES (?, ?, ?)
+        ON CONFLICT (profile_id, ad_product) DO UPDATE SET synced_at = excluded.synced_at
+        WHERE ${isOlderSnapshot("ads_product_ad_sync.synced_at", "excluded.synced_at")}`,
+  args: [profileId, adProduct, at],
+});
+
+const replaceProductAdsStatements = (profileId, adProduct, valid, startedAt) => [
+  { sql: `DELETE FROM ads_product_ads WHERE profile_id = ? AND ad_product = ? AND ${isOlderSnapshot("synced_at", "?")}`, args: [profileId, adProduct, startedAt] },
+  ...valid.map(ad => productAdUpsert(profileId, adProduct, { ...ad, asin: ad.asin || "" }, startedAt)),
+  productAdSyncStamp(profileId, adProduct, startedAt),
+];
 
 /**
  * The product each Sponsored Display ad advertises, in every state, from the read-only product ads
  * list. A list that fails partway keeps the one stored before.
  */
 export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000 } = {}) {
+  const startedAt = new Date(now()).toISOString();
   const signal = AbortSignal.timeout(timeoutMs);
   const listed = [];
   for (let startIndex = 0; ; startIndex += SD_PAGE) {
@@ -67,21 +88,24 @@ export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, 
     listed.push(...data);
     if (data.length < SD_PAGE) break;
   }
-  const at = new Date(now()).toISOString();
-  const stmts = [
-    { sql: "DELETE FROM ads_sd_product_ads WHERE profile_id = ?", args: [profileId] },
-    { sql: "DELETE FROM ads_product_ads WHERE profile_id = ? AND ad_product = 'SD'", args: [profileId] },
-  ];
   // An ad for a landing page rather than a product has no ASIN.
   const valid = listed.filter(a => a.asin);
   for (const ad of valid) {
     if (ad.adId == null || ad.campaignId == null || ad.adGroupId == null) throw new Error("Missing ad identity");
-    stmts.push({
-      sql: "INSERT OR REPLACE INTO ads_sd_product_ads (profile_id, ad_id, campaign_id, ad_group_id, asin, state, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      args: [profileId, String(ad.adId), String(ad.campaignId), String(ad.adGroupId), String(ad.asin), normalizeAdState(ad.state), at],
-    });
-    stmts.push(productAdInsert(profileId, "SD", ad, at));
   }
+  const stmts = [
+    { sql: `DELETE FROM ads_sd_product_ads WHERE profile_id = ? AND ${isOlderSnapshot("synced_at", "?")}`, args: [profileId, startedAt] },
+    ...valid.map(ad => ({
+      sql: `INSERT INTO ads_sd_product_ads (profile_id, ad_id, campaign_id, ad_group_id, asin, state, synced_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (profile_id, ad_id) DO UPDATE SET
+              campaign_id = excluded.campaign_id, ad_group_id = excluded.ad_group_id,
+              asin = excluded.asin, state = excluded.state, synced_at = excluded.synced_at
+            WHERE ${isOlderSnapshot("ads_sd_product_ads.synced_at", "excluded.synced_at")}`,
+      args: [profileId, String(ad.adId), String(ad.campaignId), String(ad.adGroupId), String(ad.asin), normalizeAdState(ad.state), startedAt],
+    })),
+    ...replaceProductAdsStatements(profileId, "SD", valid, startedAt),
+  ];
   await db.batch(stmts, "write");
   return valid.length;
 }
@@ -91,6 +115,7 @@ export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, 
  * Keeps the previous snapshot if any page fails.
  */
 export async function refreshSpProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000 } = {}) {
+  const startedAt = new Date(now()).toISOString();
   const signal = AbortSignal.timeout(timeoutMs);
   const listed = [], seen = new Set();
   let nextToken;
@@ -110,14 +135,11 @@ export async function refreshSpProductAds(db, ads, profileId, { now = Date.now, 
     if (nextToken && seen.has(nextToken)) throw new Error("Repeated pagination token");
     seen.add(nextToken);
   } while (nextToken);
-  const at = new Date(now()).toISOString();
-  const stmts = [{ sql: "DELETE FROM ads_product_ads WHERE profile_id = ? AND ad_product = 'SP'", args: [profileId] }];
   const valid = listed.filter(a => a.asin || a.sku);
   for (const ad of valid) {
     if (ad.adId == null || ad.campaignId == null || ad.adGroupId == null) throw new Error("Missing ad identity");
-    stmts.push(productAdInsert(profileId, "SP", { ...ad, asin: ad.asin || "" }, at));
   }
-  await db.batch(stmts, "write");
+  await db.batch(replaceProductAdsStatements(profileId, "SP", valid, startedAt), "write");
   return valid.length;
 }
 

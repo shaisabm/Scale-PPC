@@ -205,6 +205,12 @@ const SCHEMA = [
     synced_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, ad_product, date)
   )`,
+  `CREATE TABLE IF NOT EXISTS ads_product_ad_sync (
+    profile_id TEXT NOT NULL,
+    ad_product TEXT NOT NULL,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_product)
+  )`,
   // Titles and image URLs of advertised products, from the Ads API product metadata lookup.
   `CREATE TABLE IF NOT EXISTS ads_products (
     profile_id TEXT NOT NULL,
@@ -311,6 +317,9 @@ export async function migrate(db) {
       }
       if (!(await columns("ads_report_requests")).includes("time_unit")) {
         await tx.execute("ALTER TABLE ads_report_requests ADD COLUMN time_unit TEXT NOT NULL DEFAULT 'DAILY'");
+      }
+      if (!(await columns("ads_report_requests")).includes("product_ad_details")) {
+        await tx.execute("ALTER TABLE ads_report_requests ADD COLUMN product_ad_details INTEGER NOT NULL DEFAULT 0");
       }
       // Product maps built before they had dates are dropped, and marked not ready, so the next sync
       // builds the dated history instead.

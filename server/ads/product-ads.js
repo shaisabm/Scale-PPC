@@ -95,9 +95,10 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
     },
     {
       sql: `SELECT ad_product FROM ads_report_requests
-            WHERE profile_id = ? AND ad_product IN (${inReportList}) AND time_unit <> 'SUMMARY' AND status IN ('PENDING', 'PROCESSING')
+            WHERE profile_id = ? AND ad_product IN (${inReportList}) AND time_unit <> 'SUMMARY'
+              AND status IN ('PENDING', 'PROCESSING') AND start_date <= ? AND end_date >= ?
             GROUP BY ad_product`,
-      args: [profileId, ...RETENTION_PRODUCTS],
+      args: [profileId, ...RETENTION_PRODUCTS, to, from],
     },
     {
       sql: `SELECT ad_product FROM ads_unsupported WHERE profile_id = ? AND ad_product IN (${inReportList})`,
@@ -112,9 +113,13 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
       sql: "SELECT 1 FROM ads_daily WHERE profile_id = ? AND ad_product = 'SB' AND date BETWEEN ? AND ? LIMIT 1",
       args: [profileId, from, to],
     },
+    {
+      sql: "SELECT ad_product FROM ads_product_ad_sync WHERE profile_id = ?",
+      args: [profileId],
+    },
   ], "read");
 
-  const [dailyRows, entityRows, campaignRows, groupRows, productRows, targetNameRows, synced, pending, refused, retention, sbCamp, sbDaily] = batch;
+  const [dailyRows, entityRows, campaignRows, groupRows, productRows, targetNameRows, synced, pending, refused, retention, sbCamp, sbDaily, entitySyncRows] = batch;
 
   let metadataWarning;
   let entities = entityRows.rows;
@@ -125,7 +130,9 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
   if (backfillMetadata) {
     const campaignSet = new Set(campaignsList.map(c => `${c.ad_product}|${c.campaign_id}`));
     const groupSet = new Map(groupsList.map(g => [adGroupKey(g.ad_product, g.campaign_id, g.ad_group_id), g]));
-    const missingEntities = entities.length === 0;
+    const readyEntityProducts = new Set(entitySyncRows.rows.map(r => String(r.ad_product)));
+    for (const e of entities) readyEntityProducts.add(String(e.ad_product));
+    const missingEntities = ["SP", "SD"].filter(p => !readyEntityProducts.has(p));
     const missingGroups = [];
     const seenGroupKeys = new Set();
     const considerGroup = (adProduct, campaignId, adGroupId) => {
@@ -147,7 +154,7 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
       if (!campaignSet.has(`${e.ad_product}|${e.campaign_id}`)) missingCampaigns = true;
       considerGroup(e.ad_product, e.campaign_id, e.ad_group_id);
     }
-    if (missingEntities || missingCampaigns || missingGroups.length) {
+    if (missingEntities.length || missingCampaigns || missingGroups.length) {
       try {
         const errors = await backfillMetadata({ missingEntities, missingCampaigns, missingGroups });
         if (errors?.length) metadataWarning = "Product ad details could not be refreshed. Showing stored data.";
@@ -172,16 +179,18 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
   const products = new Map(catalogRows.map(p => [String(p.asin), p]));
   const targetNames = new Map(targetNameRows.rows.map(r => [`${r.ad_product}|${r.campaign_id}|${r.ad_group_id}`, r]));
 
+  const AMBIGUOUS = Symbol("ambiguous");
   const entityById = new Map();
   const entityByFallback = new Map();
   for (const e of entities) {
     const adProduct = String(e.ad_product);
     const adId = String(e.ad_id);
     entityById.set(`${adProduct}|${adId}`, e);
-    entityByFallback.set(fallbackKey(adProduct, e.campaign_id, e.ad_group_id, e.asin, e.sku), e);
+    const fk = fallbackKey(adProduct, e.campaign_id, e.ad_group_id, e.asin, e.sku);
+    entityByFallback.set(fk, entityByFallback.has(fk) ? AMBIGUOUS : e);
   }
 
-  // Group daily records by actual product ad identity (`ad_id` when available, else ASIN + SKU within campaign/ad group).
+  // Group daily records by actual product ad identity (`ad_id` when available, else unique ASIN + SKU fallback).
   const grouped = new Map();
   const seenEntities = new Set();
   for (const r of dailyRows.rows) {
@@ -191,9 +200,13 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
     const adId = String(r.ad_id || "");
     const asin = String(r.asin || "");
     const sku = String(r.sku || "");
-    const entity = (adId && entityById.get(`${adProduct}|${adId}`))
-      || entityByFallback.get(fallbackKey(adProduct, campaignId, adGroupId, asin, sku))
-      || null;
+    let entity = null;
+    if (adId) {
+      entity = entityById.get(`${adProduct}|${adId}`) || null;
+    } else {
+      const candidate = entityByFallback.get(fallbackKey(adProduct, campaignId, adGroupId, asin, sku));
+      if (candidate && candidate !== AMBIGUOUS) entity = candidate;
+    }
     if (entity) seenEntities.add(`${adProduct}|${entity.ad_id}`);
     const rowId = entity ? String(entity.ad_id) : adId;
     const key = rowId
@@ -384,73 +397,11 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
 
   const updated = [];
   const failed = [];
-
-  for (let i = 0; i < spItems.length; i += 100) {
-    const chunk = spItems.slice(i, i + 100);
-    const { status, data } = await ads.request("PUT", "/sp/productAds", {
-      profileId,
-      humanApproved,
-      contentType: SP_PRODUCT_AD_MEDIA,
-      accept: SP_PRODUCT_AD_MEDIA,
-      body: { productAds: chunk.map(item => ({ adId: item.adId, state: targetState.toUpperCase() })) },
-    });
-    if (status !== 200 && status !== 207) {
-      throw new Error(`SP product ad update failed: HTTP ${status}`);
-    }
-    const wrapper = data?.productAds;
-    if (wrapper && (Array.isArray(wrapper.success) || Array.isArray(wrapper.error))) {
-      const okIndices = new Set();
-      for (const s of wrapper.success || []) {
-        const idx = Number.isInteger(s.index) ? s.index : chunk.findIndex(item => item.adId === String(s.adId));
-        if (idx >= 0 && chunk[idx]) {
-          okIndices.add(idx);
-          updated.push({ ...chunk[idx], state: targetState });
-        }
-      }
-      for (const err of wrapper.error || []) {
-        const idx = Number.isInteger(err.index) ? err.index : -1;
-        const item = idx >= 0 ? chunk[idx] : null;
-        failed.push({ adProduct: "SP", adId: item?.adId || String(err.adId || ""), error: String(err.details || err.message || err.code || "Update rejected") });
-      }
-      if (!wrapper.success?.length && !wrapper.error?.length) {
-        chunk.forEach(item => updated.push({ ...item, state: targetState }));
-      }
-    } else {
-      chunk.forEach(item => updated.push({ ...item, state: targetState }));
-    }
-  }
-
-  for (let i = 0; i < sdItems.length; i += 100) {
-    const chunk = sdItems.slice(i, i + 100);
-    const { status, data } = await ads.request("PUT", "/sd/productAds", {
-      profileId,
-      humanApproved,
-      contentType: "application/json",
-      accept: "application/json",
-      body: chunk.map(item => ({ adId: /^\d+$/.test(item.adId) && Number.isSafeInteger(Number(item.adId)) ? Number(item.adId) : item.adId, state: targetState })),
-    });
-    if (status !== 200 && status !== 207) {
-      throw new Error(`SD product ad update failed: HTTP ${status}`);
-    }
-    if (Array.isArray(data)) {
-      data.forEach((res, idx) => {
-        const item = chunk.find(c => c.adId === String(res?.adId)) || chunk[idx];
-        if (!item) return;
-        if (!res?.code || String(res.code).toUpperCase() === "SUCCESS") {
-          updated.push({ ...item, state: targetState });
-        } else {
-          failed.push({ adProduct: "SD", adId: item.adId, error: String(res.description || res.details || res.code) });
-        }
-      });
-    } else {
-      chunk.forEach(item => updated.push({ ...item, state: targetState }));
-    }
-  }
-
-  if (updated.length) {
+  const persistUpdated = async items => {
+    if (!items.length) return;
     const stamp = new Date(now()).toISOString();
     const stmts = [];
-    for (const item of updated) {
+    for (const item of items) {
       stmts.push({
         sql: "UPDATE ads_product_ads SET state = ?, synced_at = ? WHERE profile_id = ? AND ad_product = ? AND ad_id = ?",
         args: [item.state, stamp, profileId, item.adProduct, item.adId],
@@ -463,6 +414,119 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
       }
     }
     await db.batch(stmts, "write");
+  };
+
+  const failUnconfirmed = (chunk, adProduct, reason) => {
+    for (const item of chunk) failed.push({ adProduct, adId: item.adId, error: reason });
+  };
+
+  const sendChunk = async (adProduct, path, reqOpts, chunk, correlate) => {
+    let status, data;
+    try {
+      ({ status, data } = await ads.request("PUT", path, reqOpts));
+    } catch (err) {
+      if (/^Blocked\b/.test(err.message) && !updated.length && !failed.length) throw err;
+      failUnconfirmed(chunk, adProduct, err.message);
+      return;
+    }
+    if (status !== 200 && status !== 207) {
+      failUnconfirmed(chunk, adProduct, `${adProduct} product ad update failed: HTTP ${status}`);
+      return;
+    }
+    const { chunkUpdated, chunkFailed } = correlate(chunk, data);
+    if (chunkUpdated.length) {
+      await persistUpdated(chunkUpdated);
+      updated.push(...chunkUpdated);
+    }
+    failed.push(...chunkFailed);
+  };
+
+  const correlateSp = (chunk, data) => {
+    const wrapper = data?.productAds;
+    const handled = new Set();
+    const chunkUpdated = [];
+    const chunkFailed = [];
+    const matchIndex = entry => {
+      if (Number.isInteger(entry?.index) && entry.index >= 0 && entry.index < chunk.length) return entry.index;
+      if (entry?.adId != null) return chunk.findIndex((item, i) => !handled.has(i) && item.adId === String(entry.adId));
+      return -1;
+    };
+    if (wrapper && (Array.isArray(wrapper.success) || Array.isArray(wrapper.error))) {
+      for (const s of wrapper.success || []) {
+        const idx = matchIndex(s);
+        if (idx >= 0 && !handled.has(idx)) {
+          handled.add(idx);
+          chunkUpdated.push({ ...chunk[idx], state: targetState });
+        }
+      }
+      for (const err of wrapper.error || []) {
+        const idx = matchIndex(err);
+        if (idx >= 0 && !handled.has(idx)) {
+          handled.add(idx);
+          chunkFailed.push({ adProduct: "SP", adId: chunk[idx].adId, error: String(err.details || err.message || err.code || "Update rejected") });
+        } else if (err?.adId != null) {
+          chunkFailed.push({ adProduct: "SP", adId: String(err.adId), error: String(err.details || err.message || err.code || "Update rejected") });
+        }
+      }
+    }
+    for (let idx = 0; idx < chunk.length; idx++) {
+      if (!handled.has(idx)) {
+        chunkFailed.push({ adProduct: "SP", adId: chunk[idx].adId, error: "Update confirmation missing from SP response" });
+      }
+    }
+    return { chunkUpdated, chunkFailed };
+  };
+
+  const correlateSd = (chunk, data) => {
+    const handled = new Set();
+    const chunkUpdated = [];
+    const chunkFailed = [];
+    if (Array.isArray(data)) {
+      data.forEach((res, idx) => {
+        const matchedIdx = res?.adId != null
+          ? chunk.findIndex((c, i) => !handled.has(i) && c.adId === String(res.adId))
+          : (idx < chunk.length && !handled.has(idx) ? idx : -1);
+        if (matchedIdx < 0) return;
+        handled.add(matchedIdx);
+        const item = chunk[matchedIdx];
+        if (res && typeof res === "object" && String(res.code || "").toUpperCase() === "SUCCESS") {
+          chunkUpdated.push({ ...item, state: targetState });
+        } else {
+          const reason = res && typeof res === "object"
+            ? String(res.description || res.details || res.code || "Update rejected")
+            : "Update confirmation malformed in SD response";
+          chunkFailed.push({ adProduct: "SD", adId: item.adId, error: reason });
+        }
+      });
+    }
+    for (let idx = 0; idx < chunk.length; idx++) {
+      if (!handled.has(idx)) {
+        chunkFailed.push({ adProduct: "SD", adId: chunk[idx].adId, error: "Update confirmation missing from SD response" });
+      }
+    }
+    return { chunkUpdated, chunkFailed };
+  };
+
+  for (let i = 0; i < spItems.length; i += 100) {
+    const chunk = spItems.slice(i, i + 100);
+    await sendChunk("SP", "/sp/productAds", {
+      profileId,
+      humanApproved,
+      contentType: SP_PRODUCT_AD_MEDIA,
+      accept: SP_PRODUCT_AD_MEDIA,
+      body: { productAds: chunk.map(item => ({ adId: item.adId, state: targetState.toUpperCase() })) },
+    }, chunk, correlateSp);
+  }
+
+  for (let i = 0; i < sdItems.length; i += 100) {
+    const chunk = sdItems.slice(i, i + 100);
+    await sendChunk("SD", "/sd/productAds", {
+      profileId,
+      humanApproved,
+      contentType: "application/json",
+      accept: "application/json",
+      body: chunk.map(item => ({ adId: /^\d+$/.test(item.adId) && Number.isSafeInteger(Number(item.adId)) ? Number(item.adId) : item.adId, state: targetState })),
+    }, chunk, correlateSd);
   }
 
   return { state: targetState, updated, failed };

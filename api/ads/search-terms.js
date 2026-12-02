@@ -27,7 +27,9 @@ export async function GET(request) {
     const query = insightQuery(params);
     const range = query ? { from: query.from, to: query.to } : {};
     const individual = params.get("individual") === "1";
-    return json({ products: await listAdsProductCatalog(getDb(), process.env.AMAZON_ADS_PROFILE_ID, { ...range, individual }) });
+    const db = getDb();
+    await migrate(db);
+    return json({ products: await listAdsProductCatalog(db, process.env.AMAZON_ADS_PROFILE_ID, { ...range, individual }) });
   }
   if (view === "filters") {
     const kind = params.get("kind");

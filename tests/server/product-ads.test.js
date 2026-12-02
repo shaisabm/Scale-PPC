@@ -18,6 +18,7 @@ const signedIn = (url, init = {}) => new Request(url, {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -249,10 +250,14 @@ describe("productAdsPerformance", () => {
 
     // Outside production, real-profile writes through POST /api/ads/keywords?view=product-ads are blocked by assertAllowed
     vi.stubEnv("SESSION_SECRET", "secret");
+    vi.stubEnv("VERCEL_ENV", "preview");
     vi.stubEnv("AMAZON_ADS_PROFILE_ID", profileId);
+    vi.stubEnv("AMAZON_ADS_TEST_PROFILE_ID", "test-other-profile");
     vi.stubEnv("AMAZON_ADS_CLIENT_ID", "cid");
     vi.stubEnv("AMAZON_ADS_CLIENT_SECRET", "csec");
     vi.stubEnv("AMAZON_ADS_REFRESH_TOKEN", "rtok");
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
     vi.spyOn(await import("../../server/db.js"), "getDb").mockReturnValue(db);
 
     const blocked = await keywordsPost(signedIn("https://app.test/api/ads/keywords?view=product-ads", {
@@ -261,6 +266,7 @@ describe("productAdsPerformance", () => {
     }));
     expect(blocked.status).toBe(403);
     expect((await blocked.json()).error).toContain("Blocked PUT /sp/productAds");
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it("serves product ads, individual catalog, and saved filters through the API routes", async () => {
@@ -275,6 +281,11 @@ describe("productAdsPerformance", () => {
 
     vi.stubEnv("SESSION_SECRET", "secret");
     vi.stubEnv("AMAZON_ADS_PROFILE_ID", profileId);
+    vi.stubEnv("AMAZON_ADS_CLIENT_ID", "");
+    vi.stubEnv("AMAZON_ADS_CLIENT_SECRET", "");
+    vi.stubEnv("AMAZON_ADS_REFRESH_TOKEN", "");
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
     vi.spyOn(await import("../../server/db.js"), "getDb").mockReturnValue(db);
 
     const res = await keywordsGet(signedIn(`https://app.test/api/ads/keywords?view=product-ads&from=${from}&to=${to}`));
@@ -283,6 +294,7 @@ describe("productAdsPerformance", () => {
     expect(body.hasSbCampaigns).toBe(true);
     expect(body.rows).toHaveLength(1);
     expect(body.rows[0]).toMatchObject({ adId: "ad-1", asin: "B0PINK0000", sku: "SLX-1", spend: 15, pl: -15, breakEvenBid: null });
+    expect(fetchSpy).not.toHaveBeenCalled();
 
     const cat = await (await searchTermsGet(signedIn(`https://app.test/api/ads/search-terms?view=catalog&individual=1&from=${from}&to=${to}`))).json();
     expect(cat.products.map(p => p.asin)).toEqual(["B0PINK0000"]);
@@ -296,5 +308,186 @@ describe("productAdsPerformance", () => {
     const filters = await (await searchTermsGet(signedIn("https://app.test/api/ads/search-terms?view=filters&kind=product-ads"))).json();
     expect(Object.keys(filters.filters)).toContain("custom-11111111-1111-1111-1111-111111111111");
     expect((await deleteFilter(signedIn("https://app.test/api/ads/search-terms?view=filters&kind=product-ads&filterId=custom-11111111-1111-1111-1111-111111111111", { method: "DELETE" }))).status).toBe(200);
+  });
+
+  it("migrates unmigrated databases for view=catalog", async () => {
+    const unmigratedDb = createClient({ url: ":memory:" });
+    vi.stubEnv("SESSION_SECRET", "secret");
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", profileId);
+    vi.spyOn(await import("../../server/db.js"), "getDb").mockReturnValue(unmigratedDb);
+
+    const res = await searchTermsGet(signedIn(`https://app.test/api/ads/search-terms?view=catalog&individual=1&from=${from}&to=${to}`));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ products: [] });
+  });
+
+  it("handles ambiguous fallback keys, unmatched nonempty adIds, range-scoped pending reports, and split SP/SD readiness", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SP', 'c1', 'C1', 'enabled', 'manual', 10, 'now', '{}')", args: [profileId] },
+      { sql: "INSERT INTO ads_ad_group_metadata (profile_id, ad_product, campaign_id, ad_group_id, name, state, default_bid, synced_at) VALUES (?, 'SP_TARGETING', 'c1', 'g1', 'G1', 'enabled', 0.5, 'now')", args: [profileId] },
+      // Two SP candidates sharing the exact fallback key (c1, g1, B0PINK0000, SKU-1)
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-1', 'c1', 'g1', 'B0PINK0000', 'SKU-1', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-2', 'c1', 'g1', 'B0PINK0000', 'SKU-1', 'paused', '2026-11-26T00:00:00Z')", args: [profileId] },
+      // Mark SP ready (SD missing); pending report outside selected window [from, to]
+      { sql: "INSERT INTO ads_product_ad_sync VALUES (?, 'SP', '2026-11-26T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_report_requests (report_id, profile_id, ad_product, start_date, end_date, status, requested_at, updated_at) VALUES ('old-sp', ?, 'SP', '2026-09-01', '2026-09-10', 'PENDING', 't', 't')", args: [profileId] },
+    ], "write");
+
+    await storeWindow(db, {
+      profileId, product: "SP", start: to, end: to, syncedAt: "now", rows: [],
+      productAdRows: [
+        // Ambiguous ID-less row must stay unresolved (adId: "", state: "unknown")
+        { date: to, campaignId: "c1", adGroupId: "g1", adId: "", asin: "B0PINK0000", sku: "SKU-1", impressions: 100, clicks: 5, cost: 4, orders: 0, units: 0, sales: 0 },
+        // Unmatched nonempty adId must stay on its own row without borrowing sp-1/sp-2
+        { date: to, campaignId: "c1", adGroupId: "g1", adId: "sp-deleted", asin: "B0PINK0000", sku: "SKU-1", impressions: 50, clicks: 2, cost: 1.5, orders: 0, units: 0, sales: 0 },
+      ],
+    });
+
+    let capturedMissing = null;
+    const result = await productAdsPerformance(db, {
+      profileId,
+      from,
+      to,
+      backfillMetadata: async arg => { capturedMissing = arg; return []; },
+    });
+
+    expect(capturedMissing.missingEntities).toEqual(["SD"]);
+    expect(result.coverage.SP.pending).toBe(false);
+    expect(result.coverage.SD_PRODUCT_ADS.pending).toBe(false);
+
+    const unresolved = result.rows.find(r => r.adId === "");
+    expect(unresolved).toMatchObject({ state: "unknown", spend: 4, clicks: 5 });
+    const unmatched = result.rows.find(r => r.adId === "sp-deleted");
+    expect(unmatched).toMatchObject({ state: "unknown", spend: 1.5, clicks: 2 });
+    expect(result.rows.find(r => r.adId === "sp-1")).toMatchObject({ state: "enabled", spend: 0 });
+    expect(result.rows.find(r => r.adId === "sp-2")).toMatchObject({ state: "paused", spend: 0 });
+
+    // Empty successful SP snapshot marks SP ready so later reads do not re-trigger SP backfill
+    const { refreshProductAds } = await import("../../server/ads/products.js");
+    const emptyDb = await migrate(createClient({ url: ":memory:" }));
+    const emptyAds = {
+      async request(method, path) {
+        if (path === "/sp/productAds/list") return { status: 200, data: { productAds: [] } };
+        if (path.startsWith("/sd/productAds")) return { status: 200, data: [] };
+        throw new Error(`Unexpected ${method} ${path}`);
+      },
+    };
+    expect(await refreshProductAds(emptyDb, emptyAds, profileId)).toEqual([]);
+    let retryMissing = null;
+    await productAdsPerformance(emptyDb, {
+      profileId, from, to,
+      backfillMetadata: async arg => { retryMissing = arg; return []; },
+    });
+    expect(retryMissing).toBeNull();
+  });
+
+  it("requires per-ad confirmation, preserves confirmed updates on later failures, and guards snapshot overwrites", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-1', 'c1', 'g1', 'B0PINK0000', 'SKU-P', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-2', 'c1', 'g1', 'B0PINK0000', 'SKU-P', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SD', 'sd-1', 'c2', 'g2', 'B0BLACK000', 'SKU-B', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_sd_product_ads VALUES (?, 'sd-1', 'c2', 'g2', 'B0BLACK000', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+    ], "write");
+
+    // 1. Empty wrapper does not assume success; SD failure preserves confirmed SP update in DB
+    const partialAds = {
+      async request(method, path) {
+        if (path === "/sp/productAds") {
+          return { status: 207, data: { productAds: { success: [{ index: 0, adId: "sp-1" }], error: [] } } };
+        }
+        if (path === "/sd/productAds") return { status: 500, data: {} };
+        throw new Error(`Unexpected ${method} ${path}`);
+      },
+    };
+    const partialRes = await updateProductAdStates(db, partialAds, profileId, {
+      items: [{ adProduct: "SP", adId: "sp-1" }, { adProduct: "SP", adId: "sp-2" }, { adProduct: "SD", adId: "sd-1" }],
+      state: "paused",
+      now: () => Date.parse("2026-11-26T00:05:00Z"),
+    });
+    expect(partialRes.updated).toEqual([{ adProduct: "SP", adId: "sp-1", state: "paused" }]);
+    expect(partialRes.failed).toEqual([
+      { adProduct: "SP", adId: "sp-2", error: expect.stringContaining("missing") },
+      { adProduct: "SD", adId: "sd-1", error: "SD product ad update failed: HTTP 500" },
+    ]);
+    const afterPartial = await db.execute("SELECT ad_id, state FROM ads_product_ads ORDER BY ad_id");
+    expect(afterPartial.rows.map(r => [r.ad_id, r.state])).toEqual([
+      ["sd-1", "enabled"], ["sp-1", "paused"], ["sp-2", "enabled"],
+    ]);
+
+    // Empty SP/SD responses must fail every unconfirmed item instead of marking whole chunk updated
+    const emptyConfirmAds = {
+      async request(method, path) {
+        if (path === "/sp/productAds") return { status: 200, data: { productAds: { success: [], error: [] } } };
+        if (path === "/sd/productAds") return { status: 200, data: [] };
+        throw new Error(`Unexpected ${method} ${path}`);
+      },
+    };
+    const emptyRes = await updateProductAdStates(db, emptyConfirmAds, profileId, {
+      items: [{ adProduct: "SP", adId: "sp-2" }, { adProduct: "SD", adId: "sd-1" }],
+      state: "paused",
+    });
+    expect(emptyRes.updated).toEqual([]);
+    expect(emptyRes.failed).toHaveLength(2);
+
+    // 2. Refresh started before updateProductAdStates does not overwrite the newer local state
+    const { refreshSpProductAds, refreshSdProductAds } = await import("../../server/ads/products.js");
+    const staleListAds = {
+      async request(method, path) {
+        if (path === "/sp/productAds/list") {
+          return {
+            status: 200,
+            data: { productAds: [{ adId: "sp-1", campaignId: "c1", adGroupId: "g1", asin: "B0PINK0000", sku: "SKU-P", state: "ENABLED" }] },
+          };
+        }
+        if (path.startsWith("/sd/productAds")) {
+          // Suppose sd-1 was concurrently updated to paused right after listing began
+          await db.execute({ sql: "UPDATE ads_product_ads SET state = 'paused', synced_at = '2026-11-26T00:05:00Z' WHERE profile_id = ? AND ad_id = 'sd-1'", args: [profileId] });
+          await db.execute({ sql: "UPDATE ads_sd_product_ads SET state = 'paused', synced_at = '2026-11-26T00:05:00Z' WHERE profile_id = ? AND ad_id = 'sd-1'", args: [profileId] });
+          return {
+            status: 200,
+            data: [{ adId: "sd-1", campaignId: "c2", adGroupId: "g2", asin: "B0BLACK000", state: "enabled" }],
+          };
+        }
+        throw new Error(`Unexpected ${method} ${path}`);
+      },
+    };
+    await refreshSpProductAds(db, staleListAds, profileId, { now: () => Date.parse("2026-11-26T00:01:00Z") });
+    await refreshSdProductAds(db, staleListAds, profileId, { now: () => Date.parse("2026-11-26T00:01:00Z") });
+    const preserved = await db.execute("SELECT ad_id, state FROM ads_product_ads ORDER BY ad_id");
+    expect(preserved.rows.map(r => [r.ad_id, r.state])).toEqual([
+      ["sd-1", "paused"], ["sp-1", "paused"],
+    ]);
+  });
+
+  it("collects legacy SP summary reports without marking ads_product_ad_days complete", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const yday = "2026-11-26";
+    // Pre-existing SP pending report created before adId/advertisedSku (product_ad_details = 0)
+    await db.execute({
+      sql: "INSERT INTO ads_report_requests (report_id, profile_id, ad_product, start_date, end_date, status, requested_at, updated_at, product_ad_details) VALUES ('legacy-sp', ?, 'SP', ?, ?, 'PENDING', '2026-11-26T00:00:00.000Z', '2026-11-26T00:00:00.000Z', 0)",
+      args: [profileId, yday, yday],
+    });
+    const ads = {
+      async getReport(_p, id) {
+        if (id === "legacy-sp") return { status: "COMPLETED", url: "https://reports.test/legacy-sp" };
+        return { status: "PROCESSING" };
+      },
+      async downloadReport() {
+        return [{ date: yday, campaignId: "c1", adGroupId: "g1", advertisedAsin: "B0PINK0000", impressions: 100, clicks: 4, cost: 5, purchases7d: 0, unitsSoldClicks7d: 0, sales7d: 0 }];
+      },
+      async createReport() { return "new-sp"; },
+    };
+    await syncAds({
+      db, ads, profileId, products: ["SP"], budgetMs: 0,
+      now: () => Date.parse("2026-11-27T12:00:00Z"),
+      sleep: async () => {},
+    });
+    expect((await db.execute("SELECT impressions FROM ads_daily")).rows).toHaveLength(1);
+    expect((await db.execute("SELECT * FROM ads_product_ads_daily")).rows).toHaveLength(0);
+    expect((await db.execute("SELECT * FROM ads_product_ad_days")).rows).toHaveLength(0);
+    const reqs = await db.execute("SELECT report_id, product_ad_details FROM ads_report_requests ORDER BY report_id");
+    expect(reqs.rows.find(r => r.report_id === "new-sp")?.product_ad_details).toBe(1);
   });
 });

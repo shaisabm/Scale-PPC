@@ -1,6 +1,7 @@
 import { migrate } from "../db.js";
 import { addDays } from "../http.js";
 import { adGroupKey } from "./ad-group-metadata.js";
+import { SB_AD_MEDIA } from "./products.js";
 import { cents, dayCount, firstAvailable, metrics, normalizeProductSet, productList, retentionQuery, within } from "./zero-sales.js";
 
 export const ALL_PRODUCT_ADS = {
@@ -14,9 +15,10 @@ export const ALL_PRODUCT_ADS = {
 const SP_PRODUCT_AD_MEDIA = "application/vnd.spProductAd.v3+json";
 const REPORT_KEYS = [
   { key: "SP", dailyProduct: "SP", retentionKey: "SP" },
+  { key: "SB_PRODUCT_ADS", dailyProduct: "SB", retentionKey: "SB_PRODUCT_ADS" },
   { key: "SD_PRODUCT_ADS", dailyProduct: "SD", retentionKey: "SD_PRODUCT_ADS" },
 ];
-const RETENTION_PRODUCTS = ["SP", "SD_PRODUCT_ADS"];
+const RETENTION_PRODUCTS = ["SP", "SB_PRODUCT_ADS", "SD_PRODUCT_ADS"];
 
 function buildCoverage({ from, to, today, synced, pending, refused, retention }) {
   const waiting = new Set(pending.rows.map(r => r.ad_product));
@@ -35,7 +37,9 @@ function buildCoverage({ from, to, today, synced, pending, refused, retention })
   return coverage;
 }
 
+const SPONSORED_LABEL = { SP: "Products", SB: "Brands", SD: "Display" };
 const campaignTypeLabel = (adProduct, targeting) => {
+  if (adProduct === "SB") return "SB Video";
   if (adProduct !== "SP") return adProduct;
   if (!targeting) return "SP";
   return `SP ${targeting[0].toUpperCase()}${targeting.slice(1)}`;
@@ -106,11 +110,11 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
     },
     retentionQuery(profileId),
     {
-      sql: "SELECT 1 FROM ads_campaigns WHERE profile_id = ? AND ad_product = 'SB' LIMIT 1",
+      sql: "SELECT campaign_id FROM ads_campaigns WHERE profile_id = ? AND ad_product = 'SB'",
       args: [profileId],
     },
     {
-      sql: "SELECT 1 FROM ads_daily WHERE profile_id = ? AND ad_product = 'SB' AND date BETWEEN ? AND ? LIMIT 1",
+      sql: "SELECT DISTINCT campaign_id FROM ads_daily WHERE profile_id = ? AND ad_product = 'SB' AND date BETWEEN ? AND ? AND campaign_id <> ''",
       args: [profileId, from, to],
     },
     {
@@ -132,7 +136,7 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
     const groupSet = new Map(groupsList.map(g => [adGroupKey(g.ad_product, g.campaign_id, g.ad_group_id), g]));
     const readyEntityProducts = new Set(entitySyncRows.rows.map(r => String(r.ad_product)));
     for (const e of entities) readyEntityProducts.add(String(e.ad_product));
-    const missingEntities = ["SP", "SD"].filter(p => !readyEntityProducts.has(p));
+    const missingEntities = ["SP", "SB", "SD"].filter(p => !readyEntityProducts.has(p));
     const missingGroups = [];
     const seenGroupKeys = new Set();
     const considerGroup = (adProduct, campaignId, adGroupId) => {
@@ -182,17 +186,28 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
   const AMBIGUOUS = Symbol("ambiguous");
   const entityById = new Map();
   const entityByFallback = new Map();
+  const skusByAsin = new Map();
+  const sbCampaignIds = new Set();
   for (const e of entities) {
     const adProduct = String(e.ad_product);
     const adId = String(e.ad_id);
+    const asin = String(e.asin || "").trim();
+    const sku = String(e.sku || "").trim();
+    if (adProduct === "SB") sbCampaignIds.add(String(e.campaign_id));
+    if (asin && sku) {
+      if (!skusByAsin.has(asin)) skusByAsin.set(asin, new Set());
+      skusByAsin.get(asin).add(sku);
+    }
     entityById.set(`${adProduct}|${adId}`, e);
     const fk = fallbackKey(adProduct, e.campaign_id, e.ad_group_id, e.asin, e.sku);
     entityByFallback.set(fk, entityByFallback.has(fk) ? AMBIGUOUS : e);
   }
 
   // Group daily records by actual product ad identity (`ad_id` when available, else unique ASIN + SKU fallback).
+  // Non-video or multi-ASIN SB ads do not exist in single-ASIN SB entities, so omit them rather than inventing ASIN attribution.
   const grouped = new Map();
   const seenEntities = new Set();
+  let hasExcludedSbDaily = false;
   for (const r of dailyRows.rows) {
     const adProduct = String(r.ad_product);
     const campaignId = String(r.campaign_id);
@@ -203,9 +218,13 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
     let entity = null;
     if (adId) {
       entity = entityById.get(`${adProduct}|${adId}`) || null;
-    } else {
+    } else if (adProduct !== "SB") {
       const candidate = entityByFallback.get(fallbackKey(adProduct, campaignId, adGroupId, asin, sku));
       if (candidate && candidate !== AMBIGUOUS) entity = candidate;
+    }
+    if (adProduct === "SB" && !entity) {
+      hasExcludedSbDaily = true;
+      continue;
     }
     if (entity) seenEntities.add(`${adProduct}|${entity.ad_id}`);
     const rowId = entity ? String(entity.ad_id) : adId;
@@ -276,6 +295,13 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
   );
   const filterByAsin = (productSets || []).length > 0;
 
+  const resolveSku = (adProduct, asin, sku) => {
+    if (sku) return sku;
+    if (adProduct !== "SB" || !asin) return "";
+    const candidates = skusByAsin.get(asin);
+    return candidates?.size === 1 ? [...candidates][0] : "";
+  };
+
   const all = [...grouped.values()].map(raw => {
     const camp = campaigns.get(`${raw.adProduct}|${raw.campaignId}`);
     const agMeta = groupMeta.get(adGroupKey(`${raw.adProduct}_TARGETING`, raw.campaignId, raw.adGroupId));
@@ -287,13 +313,13 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
     const m = metrics(raw);
     return {
       adProduct: raw.adProduct,
-      sponsored: raw.adProduct === "SD" ? "Display" : "Products",
+      sponsored: SPONSORED_LABEL[raw.adProduct] || raw.adProduct,
       type: campaignTypeLabel(raw.adProduct, targeting),
       adId: raw.adId,
       campaignId: raw.campaignId,
       adGroupId: raw.adGroupId,
       asin: raw.asin,
-      sku: raw.sku,
+      sku: resolveSku(raw.adProduct, raw.asin, raw.sku),
       title: prod?.title || "",
       image: list[0]?.image || null,
       products: list,
@@ -352,6 +378,8 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
     return copy;
   });
   const coverage = buildCoverage({ from, to, today, synced, pending, refused, retention });
+  const hasExcludedSbCampaign = sbCamp.rows.some(r => !sbCampaignIds.has(String(r.campaign_id)))
+    || sbDaily.rows.some(r => !sbCampaignIds.has(String(r.campaign_id)));
   return {
     from,
     to,
@@ -362,13 +390,13 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
     rows,
     coverage,
     settings,
-    hasSbCampaigns: Boolean(sbCamp.rows.length || sbDaily.rows.length),
+    hasSbCampaigns: Boolean(hasExcludedSbDaily || hasExcludedSbCampaign),
     ...(metadataWarning ? { metadataWarning } : {}),
   };
 }
 
 /**
- * Updates the status (`enabled` or `paused`) of individual product ads (`SP` and/or `SD`)
+ * Updates the status (`enabled` or `paused`) of individual product ads (`SP`, `SB`, and/or `SD`)
  * independently of campaign and ad-group status.
  */
 export async function updateProductAdStates(db, ads, profileId, { items, state, humanApproved = true, now = Date.now } = {}) {
@@ -384,15 +412,28 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
     throw new Error("Update at most 200 product ads at once.");
   }
 
-  const spItems = [], sdItems = [];
+  const spItems = [], sbItems = [], sdItems = [];
   for (const item of items) {
     const adProduct = String(item?.adProduct || "").toUpperCase();
     const adId = String(item?.adId ?? "").trim();
-    if (!adId || !["SP", "SD"].includes(adProduct)) {
-      throw new Error("Each product ad requires an adProduct (SP or SD) and adId.");
+    const adGroupId = String(item?.adGroupId ?? "").trim();
+    if (!adId || !["SP", "SB", "SD"].includes(adProduct)) {
+      throw new Error("Each product ad requires an adProduct (SP, SB, or SD) and adId.");
     }
     if (adProduct === "SP") spItems.push({ adProduct, adId });
+    else if (adProduct === "SB") sbItems.push({ adProduct, adId, adGroupId });
     else sdItems.push({ adProduct, adId });
+  }
+
+  if (sbItems.some(item => !item.adGroupId)) {
+    const sbRows = await db.execute({
+      sql: "SELECT ad_id, ad_group_id FROM ads_product_ads WHERE profile_id = ? AND ad_product = 'SB'",
+      args: [profileId],
+    });
+    const sbGroups = new Map(sbRows.rows.map(r => [String(r.ad_id), String(r.ad_group_id)]));
+    for (const item of sbItems) {
+      if (!item.adGroupId) item.adGroupId = sbGroups.get(item.adId) || "";
+    }
   }
 
   const updated = [];
@@ -441,8 +482,8 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
     failed.push(...chunkFailed);
   };
 
-  const correlateSp = (chunk, data) => {
-    const wrapper = data?.productAds;
+  const correlateBatchWrapper = (adProduct, wrapperKey) => (chunk, data) => {
+    const wrapper = data?.[wrapperKey];
     const handled = new Set();
     const chunkUpdated = [];
     const chunkFailed = [];
@@ -456,26 +497,28 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
         const idx = matchIndex(s);
         if (idx >= 0 && !handled.has(idx)) {
           handled.add(idx);
-          chunkUpdated.push({ ...chunk[idx], state: targetState });
+          chunkUpdated.push({ adProduct: chunk[idx].adProduct, adId: chunk[idx].adId, state: targetState });
         }
       }
       for (const err of wrapper.error || []) {
         const idx = matchIndex(err);
         if (idx >= 0 && !handled.has(idx)) {
           handled.add(idx);
-          chunkFailed.push({ adProduct: "SP", adId: chunk[idx].adId, error: String(err.details || err.message || err.code || "Update rejected") });
+          chunkFailed.push({ adProduct, adId: chunk[idx].adId, error: String(err.details || err.description || err.message || err.code || "Update rejected") });
         } else if (err?.adId != null) {
-          chunkFailed.push({ adProduct: "SP", adId: String(err.adId), error: String(err.details || err.message || err.code || "Update rejected") });
+          chunkFailed.push({ adProduct, adId: String(err.adId), error: String(err.details || err.description || err.message || err.code || "Update rejected") });
         }
       }
     }
     for (let idx = 0; idx < chunk.length; idx++) {
       if (!handled.has(idx)) {
-        chunkFailed.push({ adProduct: "SP", adId: chunk[idx].adId, error: "Update confirmation missing from SP response" });
+        chunkFailed.push({ adProduct, adId: chunk[idx].adId, error: `Update confirmation missing from ${adProduct} response` });
       }
     }
     return { chunkUpdated, chunkFailed };
   };
+  const correlateSp = correlateBatchWrapper("SP", "productAds");
+  const correlateSb = correlateBatchWrapper("SB", "ads");
 
   const correlateSd = (chunk, data) => {
     const handled = new Set();
@@ -516,6 +559,17 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
       accept: SP_PRODUCT_AD_MEDIA,
       body: { productAds: chunk.map(item => ({ adId: item.adId, state: targetState.toUpperCase() })) },
     }, chunk, correlateSp);
+  }
+
+  for (let i = 0; i < sbItems.length; i += 10) {
+    const chunk = sbItems.slice(i, i + 10);
+    await sendChunk("SB", "/sb/v4/ads", {
+      profileId,
+      humanApproved,
+      contentType: SB_AD_MEDIA,
+      accept: SB_AD_MEDIA,
+      body: { ads: chunk.map(item => ({ adId: item.adId, ...(item.adGroupId ? { adGroupId: item.adGroupId } : {}), state: targetState.toUpperCase() })) },
+    }, chunk, correlateSb);
   }
 
   for (let i = 0; i < sdItems.length; i += 100) {

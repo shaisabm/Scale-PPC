@@ -86,7 +86,7 @@ export async function GET(request) {
           errors.push(...await refreshProductAds(db, ads, profileId, { products }));
           try { await refreshProducts(db, ads, profileId); } catch (err) { errors.push(err.message); }
         }
-        if (missingCampaigns) errors.push(...await refreshCampaignMetadata(db, ads, profileId, ["SP", "SD"], new Date().toISOString(), { missingOnly: true }));
+        if (missingCampaigns) errors.push(...await refreshCampaignMetadata(db, ads, profileId, ["SP", "SB", "SD"], new Date().toISOString(), { missingOnly: true }));
         if (missingGroups.length) errors.push(...await backfillAdGroupMetadata(db, ads, profileId, missingGroups));
         return errors;
       }

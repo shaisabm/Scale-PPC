@@ -1762,7 +1762,7 @@
           const syncNote = zeroStatus(data, { what: "product ads", reports: "Product ad reports" });
           if (syncNote) parts.push(syncNote);
           if (data.hasSbCampaigns) {
-            parts.push('<div class="zero-status">Sponsored Brands campaigns are excluded: Amazon Ads API does not provide per-product-ad performance reports for Sponsored Brands.</div>');
+            parts.push('<div class="zero-status">Non-video or multi-ASIN Sponsored Brands ads are excluded from Product Ads (single-ASIN SB Video ads are included).</div>');
           }
         }
         notices.innerHTML = parts.join("");
@@ -1935,7 +1935,7 @@
           const chunk = actionable.slice(i, i + BULK_AD_LIMIT);
           try {
             const res = await SP.api.post("/api/ads/keywords?view=product-ads", {
-              items: chunk.map(r => ({ adProduct: r.adProduct, adId: r.adId })),
+              items: chunk.map(r => ({ adProduct: r.adProduct, adId: r.adId, ...(r.adProduct === "SB" && r.adGroupId ? { adGroupId: r.adGroupId } : {}) })),
               state: targetState,
             });
             const updatedMap = new Map((res.updated || []).map(u => [`${u.adProduct}|${u.adId}`, u.state]));

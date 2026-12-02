@@ -3,8 +3,16 @@ import { normalizeProductSet, productList } from "./zero-sales.js";
 const METADATA_REQUEST = "application/vnd.productmetadatarequest.v1+json";
 const METADATA_RESPONSE = "application/vnd.productmetadataresponse.v1+json";
 const SP_PRODUCT_AD_MEDIA = "application/vnd.spProductAd.v3+json";
+export const SB_AD_MEDIA = "application/vnd.sbadresource.v4+json";
 const PAGE = 300;
 const PRODUCT_AD_STATES = new Set(["enabled", "paused", "archived"]);
+
+export function sbAdFormat(ad) {
+  if (ad?.ad_format === "video" || ad?.ad_format === "other") return ad.ad_format;
+  if (Array.isArray(ad?.creative?.videoAssetIds) && ad.creative.videoAssetIds.length > 0) return "video";
+  const kind = [ad?.adType, ad?.adFormat, ad?.creativeType, ad?.creative?.type].filter(Boolean).join(" ").toLowerCase();
+  return kind.includes("video") ? "video" : "other";
+}
 const normalizeAdState = value => {
   const s = String(value || "").toLowerCase();
   return PRODUCT_AD_STATES.has(s) ? s : "unknown";
@@ -47,6 +55,7 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
 
 const SD_PAGE = 100;
 const SP_PAGE = 100;
+const SB_PAGE = 100;
 
 const isOlderSnapshot = (col, bound) => `(${col} NOT GLOB '[0-9][0-9][0-9][0-9]-*' OR ${col} <= ${bound})`;
 
@@ -143,12 +152,53 @@ export async function refreshSpProductAds(db, ads, profileId, { now = Date.now, 
   return valid.length;
 }
 
-/** Refreshes product ad entity lists (SP and SD), returning any non-fatal errors. */
+/**
+ * Current single-ASIN Sponsored Brands Video ads in every state, from /sb/v4/ads/list.
+ * Non-video and multi-ASIN SB ads are omitted because they cannot be attributed to one product.
+ */
+export async function refreshSbProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000 } = {}) {
+  const startedAt = new Date(now()).toISOString();
+  const signal = AbortSignal.timeout(timeoutMs);
+  const listed = [], seen = new Set();
+  let nextToken;
+  do {
+    const { status, data } = await ads.request("POST", "/sb/v4/ads/list", {
+      profileId,
+      signal,
+      accept: SB_AD_MEDIA,
+      contentType: SB_AD_MEDIA,
+      body: { maxResults: SB_PAGE, stateFilter: { include: ["ENABLED", "PAUSED", "ARCHIVED"] }, ...(nextToken ? { nextToken } : {}) },
+    });
+    if (status !== 200) throw new Error(`HTTP ${status}`);
+    const page = data?.ads;
+    if (!Array.isArray(page)) throw new Error("Invalid list response");
+    listed.push(...page);
+    nextToken = data.nextToken || null;
+    if (nextToken && seen.has(nextToken)) throw new Error("Repeated pagination token");
+    seen.add(nextToken);
+  } while (nextToken);
+  const valid = [];
+  for (const ad of listed) {
+    if (ad.adId == null || ad.campaignId == null || ad.adGroupId == null) throw new Error("Missing ad identity");
+    if (sbAdFormat(ad) !== "video") continue;
+    const asins = [...new Set((Array.isArray(ad.creative?.asins) ? ad.creative.asins : []).map(a => String(a).trim()).filter(Boolean))];
+    if (asins.length !== 1) continue;
+    valid.push({ ...ad, asin: asins[0], sku: "" });
+  }
+  await db.batch(replaceProductAdsStatements(profileId, "SB", valid, startedAt), "write");
+  return valid.length;
+}
+
+/** Refreshes product ad entity lists (SP, SB, and SD), returning any non-fatal errors. */
 export async function refreshProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000, products } = {}) {
   const errors = [];
   if (!products || products.includes("SP")) {
     try { await refreshSpProductAds(db, ads, profileId, { now, timeoutMs }); }
     catch (err) { errors.push(`SP product ads: ${err.message}`); }
+  }
+  if (!products || products.some(p => ["SB", "SB_PRODUCT_ADS"].includes(p))) {
+    try { await refreshSbProductAds(db, ads, profileId, { now, timeoutMs }); }
+    catch (err) { errors.push(`SB product ads: ${err.message}`); }
   }
   if (!products || products.some(p => ["SD", "SD_TARGETING", "SD_PRODUCT_ADS"].includes(p))) {
     try { await refreshSdProductAds(db, ads, profileId, { now, timeoutMs }); }

@@ -2,7 +2,7 @@ import { refreshCampaignMetadata } from "./campaign-metadata.js";
 import { randomUUID } from "node:crypto";
 import { migrate } from "../db.js";
 import { addDays, todayIn } from "../http.js";
-import { refreshProducts, refreshProductAds } from "./products.js";
+import { refreshProducts, refreshProductAds, sbAdFormat } from "./products.js";
 import { refreshAdGroupMetadata } from "./ad-group-metadata.js";
 import { refreshKeywordStates } from "./keyword-states.js";
 
@@ -76,6 +76,14 @@ export const REPORTS = {
     columns: ["date", "campaignId", "campaignName", "adGroupId", "adGroupName", "targetingId", "targetingExpression", "targetingText", "impressions", "clicks", "cost", "purchases", "unitsSold", "sales"],
     row: r => ({ campaignId: r.campaignId, adGroupId: r.adGroupId, targetId: r.targetingId, target: r.targetingText ?? r.targetingExpression, type: "TARGETING_EXPRESSION", bid: null, topShare: null, orders: r.purchases, units: r.unitsSold, sales: r.sales }),
   },
+  SB_PRODUCT_ADS: {
+    historyDays: 60,
+    adProduct: "SPONSORED_BRANDS",
+    reportTypeId: "sbAds",
+    groupBy: ["ads"],
+    columns: ["date", "campaignId", "adGroupId", "adId", "impressions", "clicks", "cost", "purchases", "unitsSold", "sales"],
+    row: r => ({ campaignId: r.campaignId, adGroupId: r.adGroupId, adId: r.adId, asin: "", sku: "", orders: r.purchases, units: r.unitsSold, sales: r.sales }),
+  },
   SD_PRODUCT_ADS: {
     historyDays: 60,
     adProduct: "SPONSORED_DISPLAY",
@@ -89,7 +97,7 @@ export const REPORTS = {
 export const CAMPAIGN_PRODUCTS = ["SP", "SB", "SD"];
 export const SEARCH_PRODUCTS = ["SP_SEARCH", "SB_SEARCH"];
 export const TARGETING_PRODUCTS = ["SP_TARGETING", "SB_TARGETING", "SD_TARGETING"];
-export const PRODUCT_AD_PRODUCTS = ["SD_PRODUCT_ADS"];
+export const PRODUCT_AD_PRODUCTS = ["SB_PRODUCT_ADS", "SD_PRODUCT_ADS"];
 export const SHARE_PRODUCTS = ["SP_TARGETING", "SB_TARGETING"];
 export const SHARE_PRESETS = [7, 14, 30];
 const SHARE_HISTORY_DAYS = 14;
@@ -97,12 +105,7 @@ const SHARE_HISTORY_DAYS = 14;
 const SB_ADS = "application/vnd.sbadresource.v4+json";
 const LEASE_MS = 2 * 60_000; // How long a sync may go without saving a page before another may take over.
 
-export function sbAdFormat(ad) {
-  if (ad?.ad_format === "video" || ad?.ad_format === "other") return ad.ad_format;
-  if (Array.isArray(ad?.creative?.videoAssetIds) && ad.creative.videoAssetIds.length > 0) return "video";
-  const kind = [ad?.adType, ad?.adFormat, ad?.creativeType, ad?.creative?.type].filter(Boolean).join(" ").toLowerCase();
-  return kind.includes("video") ? "video" : "other";
-}
+export { sbAdFormat };
 
 function groupSbAdFormat(ads) {
   const enabled = ads.filter(ad => String(ad.state || "").toUpperCase() === "ENABLED");
@@ -540,7 +543,7 @@ async function requestReport(ads, profileId, product, w, remember) {
 export async function storeWindow(db, { profileId, product, start, end, rows, syncedAt, detailRows, productAdRows }) {
   const productAd = PRODUCT_AD_PRODUCTS.includes(product);
   const search = SEARCH_PRODUCTS.includes(product), targeting = TARGETING_PRODUCTS.includes(product);
-  const dailyAdProduct = product === "SD_PRODUCT_ADS" ? "SD" : product;
+  const dailyAdProduct = product === "SD_PRODUCT_ADS" ? "SD" : product === "SB_PRODUCT_ADS" ? "SB" : product;
   const table = productAd ? "ads_product_ads_daily" : search ? "ads_search_terms_daily" : targeting ? "ads_targets_daily" : "ads_daily";
   const stmts = [{ sql: `DELETE FROM ${table} WHERE profile_id = ? AND ad_product = ? AND date BETWEEN ? AND ?`, args: [profileId, dailyAdProduct, start, end] }];
   const pushProductAd = (adProduct, r) => stmts.push({
@@ -660,11 +663,12 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
   if (products.some(p => SEARCH_PRODUCTS.includes(p) || TARGETING_PRODUCTS.includes(p)) && typeof ads.request === "function") {
     summary.errors.push(...await refreshKeywordStates(db, ads, profileId, { now, products }));
   }
-  // Product ad states (SP + SD) for Product Ads and Sponsored Display targeting insights.
+  // Product ad states (SP, SB + SD) for Product Ads and Sponsored Display targeting insights.
   const listSpProductAds = products.some(p => PRODUCT_AD_PRODUCTS.includes(p));
-  const listSdProductAds = products.some(p => ["SD_TARGETING", ...PRODUCT_AD_PRODUCTS].includes(p));
-  if ((listSpProductAds || listSdProductAds) && typeof ads.request === "function") {
-    const adProductsToList = [...(listSpProductAds ? ["SP"] : []), ...(listSdProductAds ? ["SD_TARGETING"] : [])];
+  const listSbProductAds = products.includes("SB_PRODUCT_ADS");
+  const listSdProductAds = products.some(p => ["SD_TARGETING", "SD_PRODUCT_ADS"].includes(p));
+  if ((listSpProductAds || listSbProductAds || listSdProductAds) && typeof ads.request === "function") {
+    const adProductsToList = [...(listSpProductAds ? ["SP"] : []), ...(listSbProductAds ? ["SB"] : []), ...(listSdProductAds ? ["SD_TARGETING"] : [])];
     summary.errors.push(...await refreshProductAds(db, ads, profileId, { now, products: adProductsToList }));
   }
 
@@ -765,7 +769,11 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
   summary.pending = (await pendingRequests()).length;
 
   if ((products.some(p => TARGETING_PRODUCTS.includes(p)) || products.some(p => PRODUCT_AD_PRODUCTS.includes(p))) && typeof ads.request === "function") {
-    const groupProducts = [...new Set([...products.filter(p => TARGETING_PRODUCTS.includes(p)), ...(products.includes("SD_PRODUCT_ADS") ? ["SP_TARGETING", "SD_TARGETING"] : [])])];
+    const groupProducts = [...new Set([
+      ...products.filter(p => TARGETING_PRODUCTS.includes(p)),
+      ...(products.includes("SD_PRODUCT_ADS") ? ["SP_TARGETING", "SD_TARGETING"] : []),
+      ...(products.includes("SB_PRODUCT_ADS") ? ["SP_TARGETING", "SB_TARGETING"] : []),
+    ])];
     summary.errors.push(...await refreshAdGroupMetadata(db, ads, profileId, { now, products: groupProducts }));
   }
 

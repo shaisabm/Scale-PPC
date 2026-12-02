@@ -52,6 +52,12 @@ describe("product ads ingestion and sync", () => {
         if (path.startsWith("/sd/adGroups?")) {
           return { status: 200, data: [{ campaignId: "c2", adGroupId: "g2", name: "Views", state: "paused", defaultBid: 0.4 }] };
         }
+        if (path === "/sb/v4/adGroups/list") {
+          return { status: 200, data: { adGroups: [] } };
+        }
+        if (path === "/sb/v4/ads/list") {
+          return { status: 200, data: { ads: [] } };
+        }
         if (path === "/sp/productAds/list") {
           expect(method).toBe("POST");
           expect(body.stateFilter.include).toEqual(["ENABLED", "PAUSED", "ARCHIVED"]);
@@ -138,6 +144,115 @@ describe("product ads ingestion and sync", () => {
     expect(created.some(s => s.configuration.reportTypeId === "spAdvertisedProduct" && s.startDate <= "2026-11-21" && s.endDate >= "2026-11-21")).toBe(true);
     const { rows } = await db.execute("SELECT ad_id, sku FROM ads_product_ads_daily WHERE ad_product = 'SP'");
     expect(rows).toEqual([{ ad_id: "ad-1", sku: "SKU-1" }]);
+  });
+
+  it("ingests single-ASIN SB Video ads via sbAds + /sb/v4/ads/list, keeps 0-impression SBV ads, excludes multi-ASIN/non-video SB ads, and supports PUT /sb/v4/ads", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const specs = new Map();
+    const ads = {
+      async request(method, path, opts = {}) {
+        if (path === "/sp/campaigns/list") {
+          return { status: 200, data: { campaigns: [{ campaignId: "sp-c1", name: "SP | Ropes", state: "ENABLED", targetingType: "MANUAL", portfolioId: "10" }] } };
+        }
+        if (path === "/sb/v4/campaigns/list") {
+          return { status: 200, data: { campaigns: [
+            { campaignId: "sb-c1", name: "SBV | 15.mov | Pink", state: "ENABLED", portfolioId: "10" },
+            { campaignId: "sb-c2", name: "SBV | Paused Zero", state: "PAUSED", portfolioId: "10" },
+            { campaignId: "sb-c3", name: "SB | Multi Product Collection", state: "ENABLED", portfolioId: "10" },
+          ] } };
+        }
+        if (path === "/sd/campaigns" || path.startsWith("/sd/campaigns?")) {
+          return { status: 200, data: [] };
+        }
+        if (path === "/portfolios/list") {
+          return { status: 200, data: { portfolios: [{ portfolioId: "10", name: "Shai - Campaigns" }] } };
+        }
+        if (path === "/sp/adGroups/list") {
+          return { status: 200, data: { adGroups: [{ campaignId: "sp-c1", adGroupId: "sp-g1", name: "Exact", state: "ENABLED", defaultBid: 0.9 }] } };
+        }
+        if (path === "/sb/v4/adGroups/list") {
+          return { status: 200, data: { adGroups: [
+            { campaignId: "sb-c1", adGroupId: "sb-g1", name: "15.mov", state: "ENABLED" },
+            { campaignId: "sb-c2", adGroupId: "sb-g2", name: "Zero group", state: "ENABLED" },
+            { campaignId: "sb-c3", adGroupId: "sb-g3", name: "Collection", state: "ENABLED" },
+          ] } };
+        }
+        if (path.startsWith("/sd/adGroups?")) return { status: 200, data: [] };
+        if (path === "/sp/productAds/list") {
+          return { status: 200, data: { productAds: [
+            { adId: "sp-1", campaignId: "sp-c1", adGroupId: "sp-g1", asin: "B0PINK0000", sku: "SLX-PINK", state: "ENABLED" },
+          ] } };
+        }
+        if (path === "/sb/v4/ads/list") {
+          expect(method).toBe("POST");
+          expect(opts.body.stateFilter.include).toEqual(["ENABLED", "PAUSED", "ARCHIVED"]);
+          return { status: 200, data: { ads: [
+            { adId: "sbv-1", campaignId: "sb-c1", adGroupId: "sb-g1", state: "ENABLED", creative: { type: "VIDEO", asins: ["B0PINK0000"] } },
+            { adId: "sbv-zero", campaignId: "sb-c2", adGroupId: "sb-g2", state: "ENABLED", creative: { type: "VIDEO", asins: ["B0PINK0000"] } },
+            // Multi-ASIN video & non-video Product Collection must both be excluded
+            { adId: "sbv-multi", campaignId: "sb-c3", adGroupId: "sb-g3", state: "ENABLED", creative: { type: "VIDEO", asins: ["B0PINK0000", "B0BLACK000"] } },
+            { adId: "sb-pc", campaignId: "sb-c3", adGroupId: "sb-g3", state: "ENABLED", creative: { type: "PRODUCT_COLLECTION", asins: ["B0PINK0000"] } },
+          ] } };
+        }
+        if (path.startsWith("/sd/productAds?")) return { status: 200, data: [] };
+        if (path === "/product/metadata") {
+          return { status: 200, data: { ProductMetadataList: [
+            { asin: "B0PINK0000", title: "Pink Rope", imageUrl: "https://m.media-amazon.com/images/I/pink.jpg" },
+          ] } };
+        }
+        if (method === "PUT" && path === "/sb/v4/ads") {
+          expect(opts.body).toEqual({ ads: [{ adId: "sbv-1", adGroupId: "sb-g1", state: "PAUSED" }] });
+          return { status: 207, data: { ads: { success: [{ adId: "sbv-1", state: "PAUSED" }], error: [] } } };
+        }
+        return { status: 200, data: {} };
+      },
+      async createReport(_profileId, spec) {
+        const id = `rep-${specs.size + 1}`;
+        specs.set(id, spec);
+        return id;
+      },
+      async getReport(_profileId, id) {
+        return { status: "COMPLETED", url: `https://s3.test/${id}` };
+      },
+      async downloadReport(url) {
+        const spec = specs.get(url.split("/").pop());
+        if (spec.configuration.reportTypeId === "sbAds" && spec.startDate <= "2026-11-21" && spec.endDate >= "2026-11-21") {
+          return [
+            { date: "2026-11-21", campaignId: "sb-c1", adGroupId: "sb-g1", adId: "sbv-1", impressions: 863, clicks: 7, cost: 7.21, purchases: 1, unitsSold: 1, sales: 25.99 },
+            { date: "2026-11-21", campaignId: "sb-c3", adGroupId: "sb-g3", adId: "sbv-multi", impressions: 200, clicks: 2, cost: 1.5, purchases: 0, unitsSold: 0, sales: 0 },
+          ];
+        }
+        return [];
+      },
+    };
+
+    const summary = await syncAds({
+      db, ads, profileId,
+      products: ["SP", "SB", ...PRODUCT_AD_PRODUCTS],
+      now: () => Date.UTC(2026, 10, 22, 15),
+      budgetMs: 30_000,
+      sleep: async () => {},
+    });
+    expect(summary.errors).toEqual([]);
+
+    const result = await productAdsPerformance(db, { profileId, from: "2026-11-21", to: "2026-11-21" });
+    expect(result.hasSbCampaigns).toBe(true);
+    const sbRows = result.rows.filter(r => r.adProduct === "SB");
+    expect(sbRows).toHaveLength(2);
+    expect(sbRows.map(r => [r.adId, r.type, r.sponsored, r.asin, r.sku, r.campaign, r.impressions, r.clicks, r.spend, r.sales])).toEqual([
+      ["sbv-1", "SB Video", "Brands", "B0PINK0000", "SLX-PINK", "SBV | 15.mov | Pink", 863, 7, 7.21, 25.99],
+      ["sbv-zero", "SB Video", "Brands", "B0PINK0000", "SLX-PINK", "SBV | Paused Zero", 0, 0, 0, 0],
+    ]);
+
+    const upd = await updateProductAdStates(db, ads, profileId, {
+      items: [{ adProduct: "SB", adId: "sbv-1" }],
+      state: "paused",
+      humanApproved: true,
+    });
+    expect(upd.failed).toEqual([]);
+    expect(upd.updated).toEqual([{ adProduct: "SB", adId: "sbv-1", state: "paused" }]);
+    const dbRow = await db.execute("SELECT state FROM ads_product_ads WHERE ad_product = 'SB' AND ad_id = 'sbv-1'");
+    expect(dbRow.rows[0].state).toBe("paused");
   });
 });
 
@@ -352,8 +467,9 @@ describe("productAdsPerformance", () => {
       backfillMetadata: async arg => { capturedMissing = arg; return []; },
     });
 
-    expect(capturedMissing.missingEntities).toEqual(["SD"]);
+    expect(capturedMissing.missingEntities).toEqual(["SB", "SD"]);
     expect(result.coverage.SP.pending).toBe(false);
+    expect(result.coverage.SB_PRODUCT_ADS.pending).toBe(false);
     expect(result.coverage.SD_PRODUCT_ADS.pending).toBe(false);
 
     const unresolved = result.rows.find(r => r.adId === "");
@@ -369,6 +485,7 @@ describe("productAdsPerformance", () => {
     const emptyAds = {
       async request(method, path) {
         if (path === "/sp/productAds/list") return { status: 200, data: { productAds: [] } };
+        if (path === "/sb/v4/ads/list") return { status: 200, data: { ads: [] } };
         if (path.startsWith("/sd/productAds")) return { status: 200, data: [] };
         throw new Error(`Unexpected ${method} ${path}`);
       },

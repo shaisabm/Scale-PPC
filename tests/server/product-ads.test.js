@@ -647,9 +647,10 @@ describe("productAdsPerformance", () => {
       sleep: async () => {},
     });
 
-    // Omitted legacy campaign (isMultiAdGroupsEnabled=false) leaves coverage markers unwritten
+    // Omitted legacy campaign (isMultiAdGroupsEnabled=false) leaves ads_product_ad_days unwritten
+    // while retaining ads_synced_days collection status so the planner does not re-request the same day forever.
     expect((await db.execute("SELECT * FROM ads_product_ad_days WHERE ad_product = 'SB'")).rows).toEqual([]);
-    expect((await db.execute("SELECT * FROM ads_synced_days WHERE ad_product = 'SB_PRODUCT_ADS'")).rows).toEqual([]);
+    expect((await db.execute("SELECT date FROM ads_synced_days WHERE ad_product = 'SB_PRODUCT_ADS' ORDER BY date")).rows.map(r => r.date)).toEqual(["2026-11-24", "2026-11-25"]);
 
     const perf = await productAdsPerformance(db, { profileId, from: "2026-11-24", to: "2026-11-25" });
     expect(perf.coverage.SP.pending).toBe(false);
@@ -821,7 +822,52 @@ describe("productAdsPerformance", () => {
       { sql: "SELECT date FROM ads_synced_days WHERE profile_id = ? AND ad_product = 'SB_PRODUCT_ADS'", args: [profileId] },
     ], "read");
     expect(after[0].rows).toHaveLength(0);
-    expect(after[1].rows).toHaveLength(0);
+    expect(after[1].rows).toHaveLength(1);
+  });
+
+  it("marks zero-row legacy SB ads unavailable when any selected day lacks coverage while preserving reported metrics", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      {
+        sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'c-leg', 'SBV Legacy', 'enabled', 'manual', 10, '2026-11-26T00:00:00Z', ?)",
+        args: [profileId, JSON.stringify({ isMultiAdGroupsEnabled: false })],
+      },
+      {
+        sql: "INSERT INTO ads_product_ads VALUES (?, 'SB', 'sbv-rep', 'c-leg', 'g-leg', 'B0PINK0000', '', 'enabled', '2026-11-26T00:00:00Z')",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO ads_product_ads VALUES (?, 'SB', 'sbv-zero', 'c-leg', 'g-leg', 'B0BLACK000', '', 'enabled', '2026-11-26T00:00:00Z')",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO ads_sb_ad_product_history VALUES (?, 'sbv-rep', 'c-leg', 'g-leg', 'video', 'B0PINK0000', '2026-11-20', '2026-11-26', '2026-11-26T00:00:00Z')",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO ads_product_ad_days VALUES (?, 'SB', '2026-11-24', '2026-11-26T00:00:00Z')",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO ads_product_ads_daily VALUES (?, 'SB', '2026-11-24', 'c-leg', 'g-leg', 'sbv-rep', '', '', 120, 4, 3.2, 1, 1, 24.99)",
+        args: [profileId],
+      },
+    ], "write");
+
+    // Selected range 11-24..11-25: 11-24 is covered, 11-25 lacks coverage ->
+    // sbv-rep keeps its 11-24 metrics, sbv-zero becomes unavailable (null) instead of 0, and hasLegacySbCampaigns is true.
+    const partial = await productAdsPerformance(db, { profileId, from: "2026-11-24", to: "2026-11-25" });
+    expect(partial.hasLegacySbCampaigns).toBe(true);
+    const repRow = partial.rows.find(r => r.adId === "sbv-rep");
+    const zeroRow = partial.rows.find(r => r.adId === "sbv-zero");
+    expect(repRow).toMatchObject({ impressions: 120, clicks: 4, spend: 3.2, sales: 24.99 });
+    expect(zeroRow).toMatchObject({ impressions: null, clicks: null, spend: null, sales: null });
+
+    // Adding 11-25 SB coverage makes the full range covered -> sbv-zero reports measured 0s and legacy notice disappears.
+    await db.execute({ sql: "INSERT INTO ads_product_ad_days VALUES (?, 'SB', '2026-11-25', '2026-11-26T00:00:00Z')", args: [profileId] });
+    const full = await productAdsPerformance(db, { profileId, from: "2026-11-24", to: "2026-11-25" });
+    expect(full.hasLegacySbCampaigns).toBe(false);
+    expect(full.rows.find(r => r.adId === "sbv-zero")).toMatchObject({ impressions: 0, clicks: 0, spend: 0, sales: 0 });
   });
 
   it("preserves null totals for unavailable legacy SB metrics and separates legacy vs unsupported notices", async () => {
@@ -965,5 +1011,121 @@ describe("productAdsPerformance", () => {
       ["sp-ok", "paused"],
       ["sp-sup", "enabled"],
     ]);
+  });
+
+  it("inspects persist rowsAffected during initial write and passes configured timeZone on reconcile SB refresh", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      // sp-newer already has a newer snapshot blocking write at t=00:05; sp-missing is absent locally
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-newer', 'c1', 'g1', 'B01', 'S1', 'enabled', '2026-11-26T00:06:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SB', 'sbv-missing', 'c2', 'g2', 'B02', '', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+    ], "write");
+
+    vi.stubEnv("SESSION_SECRET", "secret");
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", profileId);
+    vi.stubEnv("AMAZON_ADS_CLIENT_ID", "cid");
+    vi.stubEnv("AMAZON_ADS_CLIENT_SECRET", "csec");
+    vi.stubEnv("AMAZON_ADS_REFRESH_TOKEN", "rtok");
+    vi.stubEnv("AMAZON_ADS_TIME_ZONE", "Asia/Tokyo");
+    vi.spyOn(await import("../../server/db.js"), "getDb").mockReturnValue(db);
+
+    const putAds = {
+      async request(method, path) {
+        if (method === "PUT" && path === "/sp/productAds") {
+          return {
+            status: 200,
+            data: {
+              productAds: {
+                success: [
+                  { index: 0, adId: "sp-newer" },
+                  { index: 1, adId: "sp-missing" },
+                ],
+                error: [],
+              },
+            },
+          };
+        }
+        if (method === "PUT" && path === "/sb/v4/ads") {
+          return { status: 200, data: { ads: { success: [{ index: 0, adId: "sbv-missing" }], error: [] } } };
+        }
+        throw new Error(`Unexpected ${method} ${path}`);
+      },
+    };
+    const origBatch = db.batch.bind(db);
+    let failSbWrite = true;
+    vi.spyOn(db, "batch").mockImplementation(async (stmts, mode) => {
+      if (mode === "write" && failSbWrite && stmts.some(s => s.args?.includes("sbv-missing"))) {
+        failSbWrite = false;
+        throw new Error("Transient SB DB failure");
+      }
+      return origBatch(stmts, mode);
+    });
+
+    const spRes = await updateProductAdStates(db, putAds, profileId, {
+      items: [{ adProduct: "SP", adId: "sp-newer" }, { adProduct: "SP", adId: "sp-missing" }],
+      state: "paused",
+      now: () => Date.parse("2026-11-26T00:05:00Z"),
+    });
+    expect(spRes.updated).toEqual([
+      { adProduct: "SP", adId: "sp-newer", state: "paused" },
+      { adProduct: "SP", adId: "sp-missing", state: "paused" },
+    ]);
+    expect(spRes.superseded).toEqual([
+      { adProduct: "SP", adId: "sp-newer", state: "enabled", syncedAt: "2026-11-26T00:06:00Z" },
+    ]);
+    expect(spRes.persistenceFailed).toEqual([
+      expect.objectContaining({
+        adProduct: "SP",
+        adId: "sp-missing",
+        state: "paused",
+        operationId: expect.any(String),
+        confirmedAt: "2026-11-26T00:05:00.000Z",
+        proof: expect.any(String),
+      }),
+    ]);
+
+    const sbRes = await updateProductAdStates(db, putAds, profileId, {
+      items: [{ adProduct: "SB", adId: "sbv-missing", adGroupId: "g2" }],
+      state: "paused",
+      now: () => Date.parse("2026-11-26T00:05:00Z"),
+    });
+    await db.execute({ sql: "DELETE FROM ads_product_ads WHERE profile_id = ? AND ad_product = 'SB' AND ad_id = 'sbv-missing'", args: [profileId] });
+
+    // Route reconcile runs SB refresh with configured Tokyo time zone (2026-11-30T15:30:00Z -> 2026-12-01 in Asia/Tokyo)
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.parse("2026-11-30T15:30:00Z"));
+    try {
+      vi.stubGlobal("fetch", vi.fn(async url => {
+        const u = String(url);
+        if (u.includes("/o2/token")) return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
+        if (u.includes("/sb/v4/ads/list")) {
+          return new Response(JSON.stringify({
+            ads: [{
+              adId: "sbv-missing",
+              campaignId: "c2",
+              adGroupId: "g2",
+              state: "PAUSED",
+              creative: { type: "VIDEO", videoAssetIds: ["v1"], asins: ["B02"] },
+              extendedData: {
+                creationDate: Date.parse("2026-11-20T00:00:00Z"),
+                lastUpdateDate: Date.parse("2026-11-20T00:00:00Z"),
+              },
+            }],
+          }), { status: 200 });
+        }
+        throw new Error(`Unexpected fetch ${u}`);
+      }));
+      const recResp = await keywordsPost(signedIn("https://app.test/api/ads/keywords?view=product-ads", {
+        method: "POST",
+        body: JSON.stringify({ action: "reconcile", items: sbRes.persistenceFailed }),
+      }));
+      expect(recResp.status).toBe(200);
+      const recBody = await recResp.json();
+      expect(recBody.refreshed).toEqual([expect.objectContaining({ adProduct: "SB", adId: "sbv-missing", state: "paused" })]);
+      const hist = await db.execute("SELECT valid_to FROM ads_sb_ad_product_history WHERE ad_id = 'sbv-missing'");
+      expect(hist.rows[0].valid_to).toBe("2026-11-30");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

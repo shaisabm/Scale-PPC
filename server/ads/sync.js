@@ -590,11 +590,10 @@ export async function storeWindow(db, { profileId, product, start, end, rows, sy
     if (product === "SP" && productAdRows) stmts.push({ sql: "INSERT OR REPLACE INTO ads_product_ad_days VALUES (?, 'SP', ?, ?)", args: [profileId, d, syncedAt] });
     if (skipMarkers) {
       if (productAd) stmts.push({ sql: "DELETE FROM ads_product_ad_days WHERE profile_id = ? AND ad_product = ? AND date = ?", args: [profileId, dailyAdProduct, d] });
-      stmts.push({ sql: "DELETE FROM ads_synced_days WHERE profile_id = ? AND ad_product = ? AND date = ?", args: [profileId, product, d] });
-    } else {
-      if (productAd) stmts.push({ sql: "INSERT OR REPLACE INTO ads_product_ad_days VALUES (?, ?, ?, ?)", args: [profileId, dailyAdProduct, d, syncedAt] });
-      stmts.push({ sql: "INSERT OR REPLACE INTO ads_synced_days (profile_id, ad_product, date, synced_at) VALUES (?, ?, ?, ?)", args: [profileId, product, d, syncedAt] });
+    } else if (productAd) {
+      stmts.push({ sql: "INSERT OR REPLACE INTO ads_product_ad_days VALUES (?, ?, ?, ?)", args: [profileId, dailyAdProduct, d, syncedAt] });
     }
+    stmts.push({ sql: "INSERT OR REPLACE INTO ads_synced_days (profile_id, ad_product, date, synced_at) VALUES (?, ?, ?, ?)", args: [profileId, product, d, syncedAt] });
   }
   await db.batch(stmts, "write");
 }

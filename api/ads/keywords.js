@@ -113,8 +113,13 @@ export async function POST(request) {
   if (!body || typeof body !== "object") return json({ error: "Invalid request body." }, 400);
   try {
     if (body.action === "reconcile") {
-      const ads = hasAdsCreds() ? createAdsClient(adsConfig()) : undefined;
-      return json(await reconcileProductAdStates(getDb(), process.env.AMAZON_ADS_PROFILE_ID, { items: body.items, ads }));
+      const cfg = hasAdsCreds() ? adsConfig() : null;
+      const ads = cfg ? createAdsClient(cfg) : undefined;
+      return json(await reconcileProductAdStates(getDb(), process.env.AMAZON_ADS_PROFILE_ID, {
+        items: body.items,
+        ads,
+        timeZone: cfg?.timeZone,
+      }));
     }
     if (!hasAdsCreds()) return json({ error: "Amazon Ads is not configured." }, 500);
     const result = await updateProductAdStates(getDb(), createAdsClient(adsConfig()), process.env.AMAZON_ADS_PROFILE_ID, {

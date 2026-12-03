@@ -573,7 +573,147 @@ it("dedupes duplicate SB rows in bulk edits, scopes chunk _updating release, sep
   findSp1Btn().click();
   await vi.waitFor(() => expect(postCalls.length).toBeGreaterThan(prevCallsLen));
   await vi.waitFor(() => expect(findSp1Btn().textContent).toBe("Paused"));
+  let refreshesAfterRetry = 0;
+  document.addEventListener("gridrefresh", () => { refreshesAfterRetry++; });
   resolveSlowRetry();
-  await vi.waitFor(() => expect(document.querySelector("[data-reconcile-retry]")).toBeNull());
+  await vi.waitFor(() => {
+    expect(refreshesAfterRetry).toBeGreaterThanOrEqual(1);
+    expect(document.querySelector("[data-reconcile-retry]")).toBeNull();
+  });
   expect(findSp1Btn().textContent).toBe("Paused");
+});
+
+it("keeps retry notice across report reloads/failures, preserves confirmed states over stale reports, ignores stale reconcile results, and clears missing warnings when refreshed", async () => {
+  const rowSp = {
+    adProduct: "SP", adId: "ad-sp", campaignId: "c1", adGroupId: "g1",
+    asin: "B0PINK0000", sku: "SKU-P", title: "Cordless Battle Ropes",
+    image: null, products: [{ asin: "B0PINK0000", title: "Cordless Battle Ropes", image: null }],
+    state: "enabled", stateSyncedAt: "2026-11-30T00:00:00Z", type: "SP Manual", portfolio: null,
+    campaign: "Camp 1", campaignState: "enabled", adGroup: "Group 1", adGroupState: "enabled",
+    impressions: 100, clicks: 5, orders: 0, units: 0, sales: 0,
+    conversion: 0, spend: 5, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -5, breakEvenBid: null, lastDate: "2026-11-29",
+  };
+  let getAttempt = 0;
+  let postAttempt = 0;
+  let resolveSlowReconcile;
+  let nextGetResponse = null;
+
+  vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+    const u = String(url);
+    if (init.method === "POST" && u.includes("/api/ads/keywords?view=product-ads")) {
+      const body = JSON.parse(init.body);
+      postAttempt++;
+      if (body.action === "reconcile") {
+        // Call #2 (auto-reconcile after #1 pause): fail 502 so retry button persists
+        if (postAttempt === 2) return new Response(JSON.stringify({ error: "DB offline" }), { status: 502 });
+        // Call #3 (manual Retry click while enabled later): hang until resolved later with STALE missing
+        if (postAttempt === 3) {
+          return await new Promise(resolve => {
+            resolveSlowReconcile = () => resolve(new Response(JSON.stringify({
+              reconciled: [],
+              missing: [{ adProduct: "SP", adId: "ad-sp", state: "paused" }],
+              superseded: [],
+              refreshed: [],
+            }), { status: 200 }));
+          });
+        }
+        // Call #5 (auto-reconcile after newer Enable #4): return missing + authoritative refreshed state!
+        return new Response(JSON.stringify({
+          reconciled: [],
+          missing: [{ adProduct: "SP", adId: "ad-sp", state: "enabled" }],
+          superseded: [],
+          refreshed: [{ adProduct: "SP", adId: "ad-sp", state: "paused", syncedAt: "2026-11-30T00:06:00Z" }],
+        }), { status: 200 });
+      }
+      // Pause (#1): confirmed at 00:02:00Z, persistence failed
+      if (body.state === "paused") {
+        return new Response(JSON.stringify({
+          state: "paused",
+          confirmedAt: "2026-11-30T00:02:00Z",
+          updated: [{ adProduct: "SP", adId: "ad-sp", state: "paused" }],
+          failed: [],
+          persistenceFailed: [
+            { adProduct: "SP", adId: "ad-sp", state: "paused", operationId: "op1", confirmedAt: "2026-11-30T00:02:00Z", proof: "p1", error: "DB err" },
+          ],
+          superseded: [],
+        }), { status: 200 });
+      }
+      // Newer Enable (#4): confirmed at 00:05:00Z, persistence failed
+      return new Response(JSON.stringify({
+        state: "enabled",
+        confirmedAt: "2026-11-30T00:05:00Z",
+        updated: [{ adProduct: "SP", adId: "ad-sp", state: "enabled" }],
+        failed: [],
+        persistenceFailed: [
+          { adProduct: "SP", adId: "ad-sp", state: "enabled", operationId: "op2", confirmedAt: "2026-11-30T00:05:00Z", proof: "p2", error: "DB err" },
+        ],
+        superseded: [],
+      }), { status: 200 });
+    }
+    if (u.includes("view=product-ads")) {
+      getAttempt++;
+      if (nextGetResponse) return nextGetResponse(getAttempt);
+      return new Response(JSON.stringify({
+        from: "2026-11-01", to: "2026-11-29", rows: [{ ...rowSp }],
+        totals: { impressions: 100, clicks: 5, orders: 0, units: 0, spend: 5, sales: 0, conversion: 0, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -5, breakEvenBid: null },
+        coverage: {}, hasSbCampaigns: true, hasLegacySbCampaigns: false, filterId: "", settings: { sort: "spend", dir: "desc", filters: {}, pageSize: 20 },
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ products: [] }), { status: 200 });
+  }));
+
+  openApp("/Ads/Performance/ProductAds?from=2026-11-01&to=2026-11-29", { env: "production", realData: true });
+  await vi.waitFor(() => expect(gridRows()).toHaveLength(1));
+
+  // 1. Pause ad-sp -> auto-reconcile #2 fails -> retry control rendered alongside SB coverage notice
+  gridRows()[0].querySelector("[data-product-ad-toggle]").click();
+  await vi.waitFor(() => expect(document.querySelector("[data-reconcile-retry]")).not.toBeNull());
+  expect(document.querySelector("[data-perf-notices]").textContent).toContain("Non-video or multi-ASIN");
+
+  // 2. Reload fails (HTTP 500): stale coverage notice is cleared while Retry control stays rendered
+  nextGetResponse = () => new Response(JSON.stringify({ error: "Report failed" }), { status: 500 });
+  document.querySelector("[data-apply]").click();
+  await vi.waitFor(() => expect(document.querySelector("[data-perf-notices]").textContent).not.toContain("Non-video or multi-ASIN"));
+  expect(document.querySelector("[data-reconcile-retry]")).not.toBeNull();
+
+  // 3. Stale report reload (state: "enabled", stateSyncedAt: 00:01 < confirmedAt 00:02) must preserve confirmed "Paused"
+  nextGetResponse = () => new Response(JSON.stringify({
+    from: "2026-11-01", to: "2026-11-29",
+    rows: [{ ...rowSp, state: "enabled", stateSyncedAt: "2026-11-30T00:01:00Z" }],
+    totals: { impressions: 100, clicks: 5, orders: 0, units: 0, spend: 5, sales: 0, conversion: 0, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -5, breakEvenBid: null },
+    coverage: {}, hasSbCampaigns: false, hasLegacySbCampaigns: false, filterId: "", settings: { sort: "spend", dir: "desc", filters: {}, pageSize: 20 },
+  }), { status: 200 });
+  document.querySelector("[data-apply]").click();
+  await vi.waitFor(() => expect(getAttempt).toBeGreaterThanOrEqual(3));
+  await vi.waitFor(() => expect(gridRows()).toHaveLength(1));
+  expect(gridRows()[0].querySelector("[data-product-ad-toggle]").textContent).toBe("Paused");
+  expect(document.querySelector("[data-reconcile-retry]")).not.toBeNull();
+
+  // 4. Launch slow Retry (#3), confirm newer Enable (#4) whose auto-reconcile (#5) refreshes authoritative Paused state
+  // (clearing missingReconcile cleanly because refreshed exists!), then resolve stale Retry (#3) -> must be ignored completely!
+  document.querySelector("[data-reconcile-retry]").click();
+  await vi.waitFor(() => expect(typeof resolveSlowReconcile).toBe("function"));
+  gridRows()[0].querySelector("[data-product-ad-toggle]").click(); // triggers Enable (#4) + auto-reconcile (#5 with refreshed "paused")
+  await vi.waitFor(() => expect(postAttempt).toBeGreaterThanOrEqual(5));
+  await vi.waitFor(() => expect(gridRows()[0].querySelector("[data-product-ad-toggle]").textContent).toBe("Paused"));
+  // Refreshed authoritative state cleared both pendingReconcile and missingReconcile warnings:
+  expect(document.querySelector("[data-reconcile-retry]")).toBeNull();
+  expect(document.querySelector("[data-perf-notices]").textContent).not.toContain("missing from local storage");
+
+  // Resolve stale #3 (which returned missing WITHOUT refreshed): ignored completely, no missing warning re-added!
+  let refreshedAfterStale = 0;
+  document.addEventListener("gridrefresh", () => { refreshedAfterStale++; });
+  resolveSlowReconcile();
+  await vi.waitFor(() => expect(refreshedAfterStale).toBeGreaterThanOrEqual(1));
+  expect(document.querySelector("[data-perf-notices]").textContent).not.toContain("missing from local storage");
+
+  // 5. Newer report reload (stateSyncedAt: 00:10 > 00:06) supplies authoritative state ("Enabled")
+  nextGetResponse = () => new Response(JSON.stringify({
+    from: "2026-11-01", to: "2026-11-29",
+    rows: [{ ...rowSp, state: "enabled", stateSyncedAt: "2026-11-30T00:10:00Z" }],
+    totals: { impressions: 100, clicks: 5, orders: 0, units: 0, spend: 5, sales: 0, conversion: 0, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -5, breakEvenBid: null },
+    coverage: {}, hasSbCampaigns: false, hasLegacySbCampaigns: false, filterId: "", settings: { sort: "spend", dir: "desc", filters: {}, pageSize: 20 },
+  }), { status: 200 });
+  document.querySelector("[data-apply]").click();
+  await vi.waitFor(() => expect(gridRows()[0].querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled"));
 });

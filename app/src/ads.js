@@ -1773,18 +1773,42 @@
       let lastProductAdData = null;
       let productAdChunkSeq = 0;
       let productAdConfirmSeq = 0;
+      let productAdOpOrder = 0;
       const activeAdOps = new Map();
       const latestConfirmedSeq = new Map();
+      const confirmedAdStates = new Map();
       const pendingReconcile = new Map();
       const missingReconcile = new Map();
       let reconcileBusy = false;
-      const paint = view => {
+      const recordConfirmedState = (key, state, seq, order, confirmedAt) => {
+        confirmedAdStates.set(key, { state, seq, order, confirmedAt: confirmedAt || null });
+      };
+      const mergeConfirmedRows = (rows, reportOrder) => {
+        for (const r of rows) {
+          const key = adEntityKey(r);
+          if (activeAdOps.get(key)?.size) r._updating = true;
+          const confirmed = confirmedAdStates.get(key);
+          if (!confirmed) continue;
+          const syncedAt = r.stateSyncedAt ? String(r.stateSyncedAt) : "";
+          const confirmedAt = confirmed.confirmedAt ? String(confirmed.confirmedAt) : "";
+          if (confirmedAt && syncedAt && syncedAt > confirmedAt) {
+            confirmedAdStates.delete(key);
+            if (pendingReconcile.get(key)?.seq === confirmed.seq) pendingReconcile.delete(key);
+            missingReconcile.delete(key);
+            continue;
+          }
+          const predatesConfirmation = reportOrder < confirmed.order
+            || pendingReconcile.has(key)
+            || missingReconcile.has(key)
+            || (confirmedAt && (!syncedAt || syncedAt <= confirmedAt));
+          if (predatesConfirmation) r.state = confirmed.state;
+        }
+      };
+      const paint = (view, reportOrder = productAdOpOrder) => {
         grid.open.clear();
         grid.checked = new Set();
         if (activeTab === productAdTab && Array.isArray(view?.rows)) {
-          for (const r of view.rows) {
-            if (activeAdOps.get(adEntityKey(r))?.size) r._updating = true;
-          }
+          mergeConfirmedRows(view.rows, reportOrder);
         }
         Object.assign(SP._grids.perf, { sum: sumPerf }, view, { page: 0 });
         SP.refreshGrid("perf");
@@ -1813,21 +1837,21 @@
         notices.innerHTML = parts.join("");
       };
       const update = async () => {
-        const request = ++latest, asins = [...product._applied], range = { ...product._catalogRange };
+        const request = ++latest, requestOrder = ++productAdOpOrder, asins = [...product._applied], range = { ...product._catalogRange };
         searchGen++;
         keywordSearchCache.clear();
         keywordDetailStates.clear();
         status.hidden = true;
-        if (notices) notices.innerHTML = "";
+        paintProductAdNotices(null);
         const detail = detailedPerformance[activeTab];
         if (!detail) {
           reportRange = range;
-          paint(perfView(activeTab, filterId, asins));
+          paint(perfView(activeTab, filterId, asins), requestOrder);
           return;
         }
         status.hidden = false;
         status.textContent = detail.loading;
-        paint({ cols: detail.gridCols(), rows: [], sortKey: null, ...(detail.details ? { details: detail.details } : {}) });
+        paint({ cols: detail.gridCols(), rows: [], sortKey: null, ...(detail.details ? { details: detail.details } : {}) }, requestOrder);
         try {
           const asked = filterId;
           const activeType = activeTab === keywordTab && kwType >= 0 ? KEYWORD_CATEGORIES[kwType].id : sponsoredType;
@@ -1844,12 +1868,15 @@
             paintAdGroupFilter();
           }
           reportRange = { from: data.from || range.from, to: data.to || range.to };
-          paint(detail.view(data, range, keywordDetailStates));
+          paint(detail.view(data, range, keywordDetailStates), requestOrder);
           paintProductAdNotices(data);
           status.hidden = !data.metadataWarning;
           if (data.metadataWarning) status.textContent = data.metadataWarning;
         } catch (err) {
-          if (request === latest) status.textContent = err.message;
+          if (request === latest) {
+            status.textContent = err.message;
+            if (root.isConnected) paintProductAdNotices(null);
+          }
         }
       };
       const writeQuery = () => {
@@ -1997,6 +2024,7 @@
         const updated = [];
         const failed = [];
         const persistenceFailed = [];
+        const superseded = [];
         const batchErrors = [];
         const releaseChunkOps = (chunkKeys, chunkOpId) => {
           for (const k of chunkKeys) {
@@ -2022,16 +2050,28 @@
               state: targetState,
             });
             const confirmSeq = ++productAdConfirmSeq;
+            const confirmOrder = ++productAdOpOrder;
+            const confirmedAt = res.confirmedAt || res.persistenceFailed?.[0]?.confirmedAt || null;
             const updatedMap = new Map();
             for (const u of res.updated || []) {
               const key = adEntityKey(u);
               updatedMap.set(key, u.state);
               latestConfirmedSeq.set(key, confirmSeq);
+              recordConfirmedState(key, u.state, confirmSeq, confirmOrder, confirmedAt);
               missingReconcile.delete(key);
             }
             const failedKeys = new Set((res.persistenceFailed || []).map(adEntityKey));
             for (const key of updatedMap.keys()) {
               if (!failedKeys.has(key)) pendingReconcile.delete(key);
+            }
+            for (const s of res.superseded || []) {
+              const key = adEntityKey(s);
+              updatedMap.set(key, s.state);
+              latestConfirmedSeq.set(key, confirmSeq);
+              recordConfirmedState(key, s.state, confirmSeq, confirmOrder, s.syncedAt || confirmedAt);
+              pendingReconcile.delete(key);
+              missingReconcile.delete(key);
+              superseded.push(s);
             }
             for (const item of res.persistenceFailed || []) {
               pendingReconcile.set(adEntityKey(item), { ...item, seq: confirmSeq });
@@ -2081,6 +2121,7 @@
           parts.push(`${targetState === "enabled" ? "Enabled" : "Paused"} ${updated.length} product ad${updated.length === 1 ? "" : "s"}`);
         }
         if (failed.length) parts.push(`${failed.length} failed: ${failed[0].error || "error"}`);
+        if (superseded.length) parts.push(`${superseded.length} kept newer local state`);
         if (batchErrors.length) parts.push(`${batchErrors.length} batch error${batchErrors.length > 1 ? "s" : ""}: ${batchErrors[0]}`);
         if (unpersistedCount) parts.push(`${unpersistedCount} confirmed on Amazon but failed to save locally`);
         if (skipped) parts.push(`${skipped} non-editable skipped`);
@@ -2092,34 +2133,43 @@
         const missingSet = new Set((recRes.missing || []).map(adEntityKey));
         const refreshedMap = new Map((recRes.refreshed || []).map(u => [adEntityKey(u), u]));
         let savedCount = 0;
+        let refreshedCount = 0;
         let missingCount = 0;
         for (const entry of sentItems) {
           const key = adEntityKey(entry);
-          const isCurrent = entry.seq === (latestConfirmedSeq.get(key) ?? entry.seq);
+          if (entry.seq !== (latestConfirmedSeq.get(key) ?? entry.seq)) continue;
           const setMatchingRows = nextState => {
-            if (!isCurrent) return;
             for (const r of grid.rows || []) {
               if (adEntityKey(r) === key) r.state = nextState;
             }
           };
           if (reconciledSet.has(key)) {
-            if (pendingReconcile.get(key)?.seq === entry.seq) pendingReconcile.delete(key);
+            pendingReconcile.delete(key);
             missingReconcile.delete(key);
+            recordConfirmedState(key, entry.state, entry.seq, ++productAdOpOrder, entry.confirmedAt || null);
             setMatchingRows(entry.state);
             savedCount++;
           } else if (supersededMap.has(key)) {
-            if (pendingReconcile.get(key)?.seq === entry.seq) pendingReconcile.delete(key);
+            const sup = supersededMap.get(key);
+            pendingReconcile.delete(key);
             missingReconcile.delete(key);
-            setMatchingRows(supersededMap.get(key).state);
+            recordConfirmedState(key, sup.state, entry.seq, ++productAdOpOrder, sup.syncedAt || entry.confirmedAt || null);
+            setMatchingRows(sup.state);
           } else if (missingSet.has(key)) {
-            if (pendingReconcile.get(key)?.seq === entry.seq) pendingReconcile.delete(key);
-            missingReconcile.set(key, entry);
+            pendingReconcile.delete(key);
             const fresh = refreshedMap.get(key);
-            if (fresh) setMatchingRows(fresh.state);
-            missingCount++;
+            if (fresh) {
+              missingReconcile.delete(key);
+              recordConfirmedState(key, fresh.state, entry.seq, ++productAdOpOrder, fresh.syncedAt || entry.confirmedAt || null);
+              setMatchingRows(fresh.state);
+              refreshedCount++;
+            } else {
+              missingReconcile.set(key, entry);
+              missingCount++;
+            }
           }
         }
-        return { savedCount, missingCount };
+        return { savedCount, refreshedCount, missingCount };
       };
       const retryProductAdReconcile = async () => {
         if (reconcileBusy || !pendingReconcile.size) return;
@@ -2141,9 +2191,11 @@
               adProduct, adId, state, operationId, confirmedAt, proof,
             })),
           });
-          const { savedCount, missingCount } = applyReconcileResult(recRes, sentItems);
+          const { savedCount, refreshedCount, missingCount } = applyReconcileResult(recRes, sentItems);
           if (missingCount) {
-            SP.toast(`${missingCount} product ad${missingCount === 1 ? " is" : "s are"} missing locally${recRes.refreshed?.length ? "; refreshed authoritative state" : ""}.`);
+            SP.toast(`${missingCount} product ad${missingCount === 1 ? " is" : "s are"} missing locally.`);
+          } else if (refreshedCount && !savedCount) {
+            SP.toast(`Refreshed authoritative state for ${refreshedCount} product ad${refreshedCount === 1 ? "" : "s"}.`);
           } else {
             SP.toast(`Saved ${savedCount} pending product ad state${savedCount === 1 ? "" : "s"} locally.`);
           }

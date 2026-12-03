@@ -350,7 +350,9 @@
   SP.productSetSelection = value => [...new Set(String(value || "").split("|").map(SP.productSetKey).filter(Boolean))];
   const catalogQuery = pb => {
     const r = pb._catalogRange;
-    return r?.from && r?.to ? `&from=${encodeURIComponent(r.from)}&to=${encodeURIComponent(r.to)}` : "";
+    const range = r?.from && r?.to ? `&from=${encodeURIComponent(r.from)}&to=${encodeURIComponent(r.to)}` : "";
+    const kind = pb.dataset.catalogKind ? `&kind=${encodeURIComponent(pb.dataset.catalogKind)}` : "";
+    return range + kind;
   };
   const loadProductCatalog = pb => {
     if (pb._catalog?.length) return Promise.resolve(pb._catalog);
@@ -380,8 +382,9 @@
     pb._sel ||= new Set(pb._applied || []);
     const pop = document.createElement("div");
     pop.className = "popover multi products-pop";
+    const help = pb.dataset.productHelp || "Each choice is an advertised product set (one ASIN or several together). Rows must match a selected set exactly.";
     pop.innerHTML = `<label class="instant product-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" data-product-search aria-label="Instant search"></label>`
-      + `<p class="product-pick-hd">Select products (up to ${PRODUCT_PICK_LIMIT}): <span class="info-ico" title="Each choice is an advertised product set (one ASIN or several together). Rows must match a selected set exactly.">${SP.svg(I.info)}</span></p>`
+      + `<p class="product-pick-hd">Select products (up to ${PRODUCT_PICK_LIMIT}): <span class="info-ico" title="${SP.esc(help)}">${SP.svg(I.info)}</span></p>`
       + `<button type="button" data-product-clear>Clear product selection</button><div class="product-pick-list"></div>`;
     const host = anchor.parentElement || anchor;
     host.appendChild(pop);

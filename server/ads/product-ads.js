@@ -62,12 +62,10 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
   const inReportList = RETENTION_PRODUCTS.map(() => "?").join(", ");
   const batch = await db.batch([
     {
-      sql: `SELECT ad_product, campaign_id, ad_group_id, ad_id, asin, sku, MAX(date) AS last_date,
-                   SUM(impressions) AS impressions, SUM(clicks) AS clicks, SUM(cost) AS cost,
-                   SUM(orders) AS orders, SUM(units) AS units, SUM(sales) AS sales
+      sql: `SELECT date, ad_product, campaign_id, ad_group_id, ad_id, asin, sku,
+                   impressions, clicks, cost, orders, units, sales
             FROM ads_product_ads_daily
-            WHERE profile_id = ? AND date BETWEEN ? AND ?
-            GROUP BY ad_product, campaign_id, ad_group_id, ad_id, asin, sku`,
+            WHERE profile_id = ? AND date BETWEEN ? AND ?`,
       args: [profileId, from, to],
     },
     {
@@ -101,6 +99,7 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
       sql: `SELECT ad_product FROM ads_report_requests
             WHERE profile_id = ? AND ad_product IN (${inReportList}) AND time_unit <> 'SUMMARY'
               AND status IN ('PENDING', 'PROCESSING') AND start_date <= ? AND end_date >= ?
+              AND (ad_product <> 'SP' OR product_ad_details = 1)
             GROUP BY ad_product`,
       args: [profileId, ...RETENTION_PRODUCTS, to, from],
     },
@@ -121,9 +120,15 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
       sql: "SELECT ad_product FROM ads_product_ad_sync WHERE profile_id = ?",
       args: [profileId],
     },
+    {
+      sql: `SELECT ad_id, ad_format, asins, valid_from, valid_to
+            FROM ads_sb_ad_product_history
+            WHERE profile_id = ? AND valid_to >= ? AND valid_from <= ?`,
+      args: [profileId, from, to],
+    },
   ], "read");
 
-  const [dailyRows, entityRows, campaignRows, groupRows, productRows, targetNameRows, synced, pending, refused, retention, sbCamp, sbDaily, entitySyncRows] = batch;
+  const [dailyRows, entityRows, campaignRows, groupRows, productRows, targetNameRows, synced, pending, refused, retention, sbCamp, sbDaily, entitySyncRows, sbHistoryRows] = batch;
 
   let metadataWarning;
   let entities = entityRows.rows;
@@ -203,18 +208,40 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
     entityByFallback.set(fk, entityByFallback.has(fk) ? AMBIGUOUS : e);
   }
 
+  const sbHistoryByAdId = new Map();
+  for (const h of sbHistoryRows.rows) {
+    const adId = String(h.ad_id);
+    if (!sbHistoryByAdId.has(adId)) sbHistoryByAdId.set(adId, []);
+    sbHistoryByAdId.get(adId).push({
+      adFormat: String(h.ad_format || ""),
+      asins: String(h.asins || ""),
+      validFrom: String(h.valid_from || ""),
+      validTo: String(h.valid_to || ""),
+    });
+  }
+  const verifiedSbCreative = (adId, date) => {
+    const entries = sbHistoryByAdId.get(adId);
+    if (!entries?.length || !date) return null;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (entries[i].validFrom <= date && date <= entries[i].validTo) return entries[i];
+    }
+    return null;
+  };
+
   // Group daily records by actual product ad identity (`ad_id` when available, else unique ASIN + SKU fallback).
-  // Non-video or multi-ASIN SB ads do not exist in single-ASIN SB entities, so omit them rather than inventing ASIN attribution.
+  // SB activity uses creative ASINs verified for each activity date; dates without verified history stay explicitly unattributed.
   const grouped = new Map();
   const seenEntities = new Set();
+  const reportedSbCampaigns = new Set();
   let hasExcludedSbDaily = false;
   for (const r of dailyRows.rows) {
     const adProduct = String(r.ad_product);
     const campaignId = String(r.campaign_id);
     const adGroupId = String(r.ad_group_id);
     const adId = String(r.ad_id || "");
-    const asin = String(r.asin || "");
-    const sku = String(r.sku || "");
+    const activityDate = r.date ? String(r.date) : null;
+    let asin = String(r.asin || "");
+    let sku = String(r.sku || "");
     let entity = null;
     if (adId) {
       entity = entityById.get(`${adProduct}|${adId}`) || null;
@@ -222,15 +249,28 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
       const candidate = entityByFallback.get(fallbackKey(adProduct, campaignId, adGroupId, asin, sku));
       if (candidate && candidate !== AMBIGUOUS) entity = candidate;
     }
-    if (adProduct === "SB" && !entity) {
-      hasExcludedSbDaily = true;
-      continue;
+    if (adProduct === "SB") {
+      reportedSbCampaigns.add(campaignId);
+      const hist = adId ? verifiedSbCreative(adId, activityDate) : null;
+      if (hist) {
+        if (hist.adFormat !== "video" || !hist.asins || hist.asins.includes(",")) {
+          hasExcludedSbDaily = true;
+          continue;
+        }
+        asin = hist.asins;
+        sku = "";
+      } else {
+        asin = "";
+        sku = "";
+      }
     }
     if (entity) seenEntities.add(`${adProduct}|${entity.ad_id}`);
     const rowId = entity ? String(entity.ad_id) : adId;
-    const key = rowId
-      ? JSON.stringify([adProduct, campaignId, adGroupId, rowId])
-      : fallbackKey(adProduct, campaignId, adGroupId, asin, sku);
+    const key = adProduct === "SB"
+      ? JSON.stringify([adProduct, campaignId, adGroupId, rowId, asin])
+      : rowId
+        ? JSON.stringify([adProduct, campaignId, adGroupId, rowId])
+        : fallbackKey(adProduct, campaignId, adGroupId, asin, sku);
     let acc = grouped.get(key);
     if (!acc) {
       acc = {
@@ -238,10 +278,10 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
         campaignId,
         adGroupId,
         adId: rowId,
-        asin: entity?.asin || asin,
-        sku: entity?.sku || sku,
+        asin: adProduct === "SB" ? asin : (entity?.asin || asin),
+        sku: adProduct === "SB" ? sku : (entity?.sku || sku),
         state: entity?.state || "unknown",
-        lastDate: r.last_date || null,
+        lastDate: activityDate,
         impressions: 0,
         clicks: 0,
         cost: 0,
@@ -251,9 +291,9 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
       };
       grouped.set(key, acc);
     } else {
-      if (!acc.asin && asin) acc.asin = asin;
-      if (!acc.sku && sku) acc.sku = sku;
-      if (r.last_date && (!acc.lastDate || r.last_date > acc.lastDate)) acc.lastDate = r.last_date;
+      if (adProduct !== "SB" && !acc.asin && asin) acc.asin = asin;
+      if (adProduct !== "SB" && !acc.sku && sku) acc.sku = sku;
+      if (activityDate && (!acc.lastDate || activityDate > acc.lastDate)) acc.lastDate = activityDate;
     }
     acc.impressions += Number(r.impressions) || 0;
     acc.clicks += Number(r.clicks) || 0;
@@ -270,6 +310,11 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
     if (seenEntities.has(`${adProduct}|${adId}`)) continue;
     const state = String(e.state || "unknown").toLowerCase();
     if (!["enabled", "paused"].includes(state)) continue;
+    const camp = campaigns.get(`${adProduct}|${e.campaign_id}`);
+    const unavailableSbLegacy = adProduct === "SB"
+      && parseDetails(camp?.details).isMultiAdGroupsEnabled === false
+      && !reportedSbCampaigns.has(String(e.campaign_id));
+    if (unavailableSbLegacy) hasExcludedSbDaily = true;
     const key = JSON.stringify([adProduct, String(e.campaign_id), String(e.ad_group_id), adId]);
     if (grouped.has(key)) continue;
     grouped.set(key, {
@@ -281,12 +326,13 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
       sku: String(e.sku || ""),
       state,
       lastDate: null,
-      impressions: 0,
-      clicks: 0,
-      cost: 0,
-      orders: 0,
-      units: 0,
-      sales: 0,
+      metricsUnavailable: unavailableSbLegacy,
+      impressions: unavailableSbLegacy ? null : 0,
+      clicks: unavailableSbLegacy ? null : 0,
+      cost: unavailableSbLegacy ? null : 0,
+      orders: unavailableSbLegacy ? null : 0,
+      units: unavailableSbLegacy ? null : 0,
+      sales: unavailableSbLegacy ? null : 0,
     });
   }
 
@@ -310,7 +356,9 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
     const targeting = camp?.targeting || "";
     const prod = products.get(raw.asin);
     const list = raw.asin ? productList(products, raw.asin) : [];
-    const m = metrics(raw);
+    const m = raw.metricsUnavailable
+      ? { impressions: null, clicks: null, orders: null, units: null, spend: null, sales: null, costPerOrder: null, cpc: null, ctr: null, conversion: null, acos: null, roas: null }
+      : metrics(raw);
     return {
       adProduct: raw.adProduct,
       sponsored: SPONSORED_LABEL[raw.adProduct] || raw.adProduct,
@@ -333,7 +381,7 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
       rawCost: raw.cost,
       rawSales: raw.sales,
       ...m,
-      pl: raw.orders === 0 && raw.cost > 0 ? cents(-raw.cost) : null,
+      pl: raw.metricsUnavailable ? null : raw.orders === 0 && raw.cost > 0 ? cents(-raw.cost) : null,
       breakEvenBid: null,
     };
   });
@@ -357,12 +405,12 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
 
   const sum = { impressions: 0, clicks: 0, cost: 0, orders: 0, units: 0, sales: 0 };
   for (const r of matched) {
-    sum.impressions += r.impressions;
-    sum.clicks += r.clicks;
-    sum.cost += r.rawCost;
-    sum.orders += r.orders;
-    sum.units += r.units;
-    sum.sales += r.rawSales;
+    sum.impressions += Number(r.impressions) || 0;
+    sum.clicks += Number(r.clicks) || 0;
+    sum.cost += Number(r.rawCost) || 0;
+    sum.orders += Number(r.orders) || 0;
+    sum.units += Number(r.units) || 0;
+    sum.sales += Number(r.rawSales) || 0;
   }
   const knownPl = matched.filter(r => r.pl != null);
   const totals = {
@@ -393,6 +441,45 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
     hasSbCampaigns: Boolean(hasExcludedSbDaily || hasExcludedSbCampaign),
     ...(metadataWarning ? { metadataWarning } : {}),
   };
+}
+
+const persistProductAdStateBatch = async (db, profileId, items, now = Date.now) => {
+  if (!items.length) return;
+  const stamp = new Date(now()).toISOString();
+  const stmts = [];
+  for (const item of items) {
+    stmts.push({
+      sql: "UPDATE ads_product_ads SET state = ?, synced_at = ? WHERE profile_id = ? AND ad_product = ? AND ad_id = ?",
+      args: [item.state, stamp, profileId, item.adProduct, item.adId],
+    });
+    if (item.adProduct === "SD") {
+      stmts.push({
+        sql: "UPDATE ads_sd_product_ads SET state = ?, synced_at = ? WHERE profile_id = ? AND ad_id = ?",
+        args: [item.state, stamp, profileId, item.adId],
+      });
+    }
+  }
+  await db.batch(stmts, "write");
+};
+
+/**
+ * Reconciles already-confirmed product ad state updates into the local database
+ * without resubmitting any write requests to Amazon Ads.
+ */
+export async function reconcileProductAdStates(db, profileId, { items, now = Date.now } = {}) {
+  await migrate(db);
+  if (!Array.isArray(items) || !items.length) throw new Error("Select at least one confirmed product ad.");
+  const normalized = items.map(item => {
+    const adProduct = String(item?.adProduct || "").toUpperCase();
+    const adId = String(item?.adId ?? "").trim();
+    const state = String(item?.state || "").toLowerCase();
+    if (!adId || !["SP", "SB", "SD"].includes(adProduct) || !["enabled", "paused"].includes(state)) {
+      throw new Error("Each confirmed product ad requires adProduct, adId, and state (enabled or paused).");
+    }
+    return { adProduct, adId, state };
+  });
+  await persistProductAdStateBatch(db, profileId, normalized, now);
+  return { reconciled: normalized, persistenceFailed: [] };
 }
 
 /**
@@ -438,24 +525,8 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
 
   const updated = [];
   const failed = [];
-  const persistUpdated = async items => {
-    if (!items.length) return;
-    const stamp = new Date(now()).toISOString();
-    const stmts = [];
-    for (const item of items) {
-      stmts.push({
-        sql: "UPDATE ads_product_ads SET state = ?, synced_at = ? WHERE profile_id = ? AND ad_product = ? AND ad_id = ?",
-        args: [item.state, stamp, profileId, item.adProduct, item.adId],
-      });
-      if (item.adProduct === "SD") {
-        stmts.push({
-          sql: "UPDATE ads_sd_product_ads SET state = ?, synced_at = ? WHERE profile_id = ? AND ad_id = ?",
-          args: [item.state, stamp, profileId, item.adId],
-        });
-      }
-    }
-    await db.batch(stmts, "write");
-  };
+  const persistenceFailed = [];
+  const notAttempted = [];
 
   const failUnconfirmed = (chunk, adProduct, reason) => {
     for (const item of chunk) failed.push({ adProduct, adId: item.adId, error: reason });
@@ -466,7 +537,7 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
     try {
       ({ status, data } = await ads.request("PUT", path, reqOpts));
     } catch (err) {
-      if (/^Blocked\b/.test(err.message) && !updated.length && !failed.length) throw err;
+      if (/^Blocked\b/.test(err.message) && !updated.length && !failed.length && !persistenceFailed.length) throw err;
       failUnconfirmed(chunk, adProduct, err.message);
       return;
     }
@@ -476,8 +547,14 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
     }
     const { chunkUpdated, chunkFailed } = correlate(chunk, data);
     if (chunkUpdated.length) {
-      await persistUpdated(chunkUpdated);
       updated.push(...chunkUpdated);
+      try {
+        await persistProductAdStateBatch(db, profileId, chunkUpdated, now);
+      } catch (err) {
+        for (const item of chunkUpdated) {
+          persistenceFailed.push({ ...item, error: err.message });
+        }
+      }
     }
     failed.push(...chunkFailed);
   };
@@ -488,25 +565,31 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
     const chunkUpdated = [];
     const chunkFailed = [];
     const matchIndex = entry => {
-      if (Number.isInteger(entry?.index) && entry.index >= 0 && entry.index < chunk.length) return entry.index;
-      if (entry?.adId != null) return chunk.findIndex((item, i) => !handled.has(i) && item.adId === String(entry.adId));
+      const hasIndex = entry?.index != null;
+      const hasAdId = entry?.adId != null && String(entry.adId) !== "";
+      const validIndex = Number.isInteger(entry?.index) && entry.index >= 0 && entry.index < chunk.length;
+      if (hasIndex && hasAdId) {
+        return validIndex && chunk[entry.index].adId === String(entry.adId) ? entry.index : -1;
+      }
+      if (validIndex) return entry.index;
+      if (!hasIndex && hasAdId) return chunk.findIndex((item, i) => !handled.has(i) && item.adId === String(entry.adId));
       return -1;
     };
-    if (wrapper && (Array.isArray(wrapper.success) || Array.isArray(wrapper.error))) {
-      for (const s of wrapper.success || []) {
+    if (wrapper && typeof wrapper === "object") {
+      const successList = Array.isArray(wrapper.success) ? wrapper.success : [];
+      const errorList = Array.isArray(wrapper.error) ? wrapper.error : [];
+      for (const s of successList) {
         const idx = matchIndex(s);
         if (idx >= 0 && !handled.has(idx)) {
           handled.add(idx);
           chunkUpdated.push({ adProduct: chunk[idx].adProduct, adId: chunk[idx].adId, state: targetState });
         }
       }
-      for (const err of wrapper.error || []) {
+      for (const err of errorList) {
         const idx = matchIndex(err);
         if (idx >= 0 && !handled.has(idx)) {
           handled.add(idx);
           chunkFailed.push({ adProduct, adId: chunk[idx].adId, error: String(err.details || err.description || err.message || err.code || "Update rejected") });
-        } else if (err?.adId != null) {
-          chunkFailed.push({ adProduct, adId: String(err.adId), error: String(err.details || err.description || err.message || err.code || "Update rejected") });
         }
       }
     }
@@ -583,5 +666,5 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
     }, chunk, correlateSd);
   }
 
-  return { state: targetState, updated, failed };
+  return { state: targetState, updated, failed, persistenceFailed, notAttempted };
 }

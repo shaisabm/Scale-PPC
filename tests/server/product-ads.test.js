@@ -156,9 +156,9 @@ describe("product ads ingestion and sync", () => {
         }
         if (path === "/sb/v4/campaigns/list") {
           return { status: 200, data: { campaigns: [
-            { campaignId: "sb-c1", name: "SBV | 15.mov | Pink", state: "ENABLED", portfolioId: "10" },
-            { campaignId: "sb-c2", name: "SBV | Paused Zero", state: "PAUSED", portfolioId: "10" },
-            { campaignId: "sb-c3", name: "SB | Multi Product Collection", state: "ENABLED", portfolioId: "10" },
+            { campaignId: "sb-c1", name: "SBV | 15.mov | Pink", state: "ENABLED", portfolioId: "10", isMultiAdGroupsEnabled: true },
+            { campaignId: "sb-c2", name: "SBV | Paused Zero", state: "PAUSED", portfolioId: "10", isMultiAdGroupsEnabled: true },
+            { campaignId: "sb-c3", name: "SB | Multi Product Collection", state: "ENABLED", portfolioId: "10", isMultiAdGroupsEnabled: true },
           ] } };
         }
         if (path === "/sd/campaigns" || path.startsWith("/sd/campaigns?")) {
@@ -186,12 +186,13 @@ describe("product ads ingestion and sync", () => {
         if (path === "/sb/v4/ads/list") {
           expect(method).toBe("POST");
           expect(opts.body.stateFilter.include).toEqual(["ENABLED", "PAUSED", "ARCHIVED"]);
+          const histDates = { creationDate: Date.UTC(2026, 10, 20), lastUpdateDate: Date.UTC(2026, 10, 20) };
           return { status: 200, data: { ads: [
-            { adId: "sbv-1", campaignId: "sb-c1", adGroupId: "sb-g1", state: "ENABLED", creative: { type: "VIDEO", asins: ["B0PINK0000"] } },
-            { adId: "sbv-zero", campaignId: "sb-c2", adGroupId: "sb-g2", state: "ENABLED", creative: { type: "VIDEO", asins: ["B0PINK0000"] } },
+            { adId: "sbv-1", campaignId: "sb-c1", adGroupId: "sb-g1", state: "ENABLED", creative: { type: "VIDEO", asins: ["B0PINK0000"] }, extendedData: histDates },
+            { adId: "sbv-zero", campaignId: "sb-c2", adGroupId: "sb-g2", state: "ENABLED", creative: { type: "VIDEO", asins: ["B0PINK0000"] }, extendedData: histDates },
             // Multi-ASIN video & non-video Product Collection must both be excluded
-            { adId: "sbv-multi", campaignId: "sb-c3", adGroupId: "sb-g3", state: "ENABLED", creative: { type: "VIDEO", asins: ["B0PINK0000", "B0BLACK000"] } },
-            { adId: "sb-pc", campaignId: "sb-c3", adGroupId: "sb-g3", state: "ENABLED", creative: { type: "PRODUCT_COLLECTION", asins: ["B0PINK0000"] } },
+            { adId: "sbv-multi", campaignId: "sb-c3", adGroupId: "sb-g3", state: "ENABLED", creative: { type: "VIDEO", asins: ["B0PINK0000", "B0BLACK000"] }, extendedData: histDates },
+            { adId: "sb-pc", campaignId: "sb-c3", adGroupId: "sb-g3", state: "ENABLED", creative: { type: "PRODUCT_COLLECTION", asins: ["B0PINK0000"] }, extendedData: histDates },
           ] } };
         }
         if (path.startsWith("/sd/productAds?")) return { status: 200, data: [] };
@@ -606,5 +607,170 @@ describe("productAdsPerformance", () => {
     expect((await db.execute("SELECT * FROM ads_product_ad_days")).rows).toHaveLength(0);
     const reqs = await db.execute("SELECT report_id, product_ad_details FROM ads_report_requests ORDER BY report_id");
     expect(reqs.rows.find(r => r.report_id === "new-sp")?.product_ad_details).toBe(1);
+  });
+
+  it("attributes SB activity by verified creative date, omits coverage for omitted isMultiAdGroupsEnabled=false campaigns, and guards stale snapshot merges", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-ok', 'SBV | Verified', 'enabled', 'manual', 10, '2026-11-26T00:00:00Z', '{\"v\":3,\"isMultiAdGroupsEnabled\":true}')", args: [profileId] },
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-legacy', 'SB | Legacy Single AdGroup', 'enabled', 'manual', 10, '2026-11-26T00:00:00Z', '{\"v\":3,\"isMultiAdGroupsEnabled\":false}')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SB', 'sbv-changed', 'sb-ok', 'g1', 'B0NEW00000', '', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SB', 'sbv-omitted', 'sb-legacy', 'g2', 'B0LEG00000', '', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      // Only 2026-11-25 is verified for B0NEW00000; 2026-11-24 has no verified creative history
+      { sql: "INSERT INTO ads_sb_ad_product_history VALUES (?, 'sbv-changed', 'sb-ok', 'g1', 'video', 'B0NEW00000', '2026-11-25', '2026-11-26', '2026-11-27T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ad_sync VALUES (?, 'SP', '2026-11-26T00:00:00Z'), (?, 'SB', '2026-11-26T00:00:00Z'), (?, 'SD', '2026-11-26T00:00:00Z')", args: [profileId, profileId, profileId] },
+      // Legacy SP pending report (product_ad_details=0) must NOT set pending; SD pending report DOES set pending
+      { sql: "INSERT INTO ads_report_requests (report_id, profile_id, ad_product, start_date, end_date, status, requested_at, updated_at, product_ad_details) VALUES ('leg-sp', ?, 'SP', '2026-11-24', '2026-11-25', 'PENDING', 't', 't', 0), ('pend-sd', ?, 'SD_PRODUCT_ADS', '2026-11-24', '2026-11-25', 'PENDING', 't', 't', 0)", args: [profileId, profileId] },
+    ], "write");
+
+    await db.execute({
+      sql: `INSERT INTO ads_report_requests (report_id, profile_id, ad_product, start_date, end_date, status, requested_at, updated_at, product_ad_details)
+            VALUES ('sb-rep', ?, 'SB_PRODUCT_ADS', '2026-11-24', '2026-11-25', 'PENDING', '2026-11-25T00:00:00Z', '2026-11-25T00:00:00Z', 0)`,
+      args: [profileId],
+    });
+    const ads = {
+      async getReport(_p, id) {
+        if (id === "sb-rep") return { status: "COMPLETED", url: "https://reports.test/sb-rep" };
+        return { status: "PROCESSING" };
+      },
+      async downloadReport() {
+        return [
+          { date: "2026-11-24", campaignId: "sb-ok", adGroupId: "g1", adId: "sbv-changed", impressions: 100, clicks: 3, cost: 2.5, purchases: 0, unitsSold: 0, sales: 0 },
+          { date: "2026-11-25", campaignId: "sb-ok", adGroupId: "g1", adId: "sbv-changed", impressions: 200, clicks: 8, cost: 6.0, purchases: 1, unitsSold: 1, sales: 25.99 },
+        ];
+      },
+      async createReport() { return "sb-new"; },
+    };
+    await syncAds({
+      db, ads, profileId, products: ["SB_PRODUCT_ADS"], budgetMs: 0,
+      now: () => Date.parse("2026-11-26T12:00:00Z"),
+      sleep: async () => {},
+    });
+
+    // Omitted legacy campaign (isMultiAdGroupsEnabled=false) leaves coverage markers unwritten
+    expect((await db.execute("SELECT * FROM ads_product_ad_days WHERE ad_product = 'SB'")).rows).toEqual([]);
+    expect((await db.execute("SELECT * FROM ads_synced_days WHERE ad_product = 'SB_PRODUCT_ADS'")).rows).toEqual([]);
+
+    const perf = await productAdsPerformance(db, { profileId, from: "2026-11-24", to: "2026-11-25" });
+    expect(perf.coverage.SP.pending).toBe(false);
+    expect(perf.coverage.SD_PRODUCT_ADS.pending).toBe(true);
+    expect(perf.coverage.SB_PRODUCT_ADS.days).toBe(0);
+    expect(perf.hasSbCampaigns).toBe(true);
+
+    // Unverified historical date (11-24) stays unattributed (""); verified date (11-25) attributes to B0NEW00000
+    const unattributed = perf.rows.find(r => r.adId === "sbv-changed" && r.asin === "");
+    const verified = perf.rows.find(r => r.adId === "sbv-changed" && r.asin === "B0NEW00000");
+    const unavailable = perf.rows.find(r => r.adId === "sbv-omitted");
+    expect(unattributed).toMatchObject({ clicks: 3, spend: 2.5, lastDate: "2026-11-24" });
+    expect(verified).toMatchObject({ clicks: 8, spend: 6, sales: 25.99, lastDate: "2026-11-25" });
+    expect(unavailable).toMatchObject({ impressions: null, clicks: null, spend: null, sales: null, acos: null, roas: null, pl: null });
+
+    // Overlapping SP + SD list where newer snapshot is empty ([]) prevents older snapshot from restoring deleted ads
+    const { refreshSpProductAds, refreshSdProductAds } = await import("../../server/ads/products.js");
+    const dbSnap = await migrate(createClient({ url: ":memory:" }));
+    await dbSnap.batch([
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'old-sp', 'c1', 'g1', 'B01', 'S1', 'enabled', '2026-11-26T00:00:00.000Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SD', 'old-sd', 'c2', 'g2', 'B02', 'S2', 'enabled', '2026-11-26T00:00:00.000Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_sd_product_ads VALUES (?, 'old-sd', 'c2', 'g2', 'B02', 'enabled', '2026-11-26T00:00:00.000Z')", args: [profileId] },
+    ], "write");
+    const staleThenEmpty = {
+      async request(_m, path) {
+        if (path === "/sp/productAds/list") {
+          // Newer empty snapshot commits before older snapshot returns
+          await refreshSpProductAds(dbSnap, {
+            async request() { return { status: 200, data: { productAds: [] } }; },
+          }, profileId, { now: () => Date.parse("2026-11-26T00:05:00Z") });
+          return { status: 200, data: { productAds: [{ adId: "old-sp", campaignId: "c1", adGroupId: "g1", asin: "B01", sku: "S1", state: "ENABLED" }] } };
+        }
+        if (path.startsWith("/sd/productAds")) {
+          await refreshSdProductAds(dbSnap, {
+            async request() { return { status: 200, data: [] }; },
+          }, profileId, { now: () => Date.parse("2026-11-26T00:05:00Z") });
+          return { status: 200, data: [{ adId: "old-sd", campaignId: "c2", adGroupId: "g2", asin: "B02", state: "enabled" }] };
+        }
+        return { status: 200, data: {} };
+      },
+    };
+    await refreshSpProductAds(dbSnap, staleThenEmpty, profileId, { now: () => Date.parse("2026-11-26T00:01:00Z") });
+    await refreshSdProductAds(dbSnap, staleThenEmpty, profileId, { now: () => Date.parse("2026-11-26T00:01:00Z") });
+    expect((await dbSnap.execute("SELECT * FROM ads_product_ads")).rows).toEqual([]);
+    expect((await dbSnap.execute("SELECT * FROM ads_sd_product_ads")).rows).toEqual([]);
+  });
+
+  it("rejects conflicting matchIndex identifiers, decouples success/error validation, and supports local reconciliation on persistence errors", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-1', 'c1', 'g1', 'B01', 'S1', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-2', 'c1', 'g1', 'B02', 'S2', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SD', 'sd-1', 'c2', 'g2', 'B03', 'S3', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_sd_product_ads VALUES (?, 'sd-1', 'c2', 'g2', 'B03', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+    ], "write");
+
+    // 1. Conflicting index & adId in success is rejected; invalid non-array error does not discard valid success
+    const mixedAds = {
+      async request(_m, path) {
+        if (path === "/sp/productAds") {
+          return {
+            status: 207,
+            data: {
+              productAds: {
+                success: [
+                  { index: 0, adId: "sp-1" },
+                  { index: 1, adId: "sp-1" }, // conflicts with chunk[1] ("sp-2")
+                ],
+                error: "invalid-non-array",
+              },
+            },
+          };
+        }
+        return { status: 200, data: [{ code: "SUCCESS", adId: "sd-1" }] };
+      },
+    };
+    // Simulate DB batch write failure on first persist call (sp-1) while allowing SD / reconciliation afterward
+    const origBatch = db.batch.bind(db);
+    let failNextWrite = true;
+    vi.spyOn(db, "batch").mockImplementation(async (stmts, mode) => {
+      if (mode === "write" && failNextWrite) {
+        failNextWrite = false;
+        throw new Error("DB transient write timeout");
+      }
+      return origBatch(stmts, mode);
+    });
+
+    const res = await updateProductAdStates(db, mixedAds, profileId, {
+      items: [{ adProduct: "SP", adId: "sp-1" }, { adProduct: "SP", adId: "sp-2" }, { adProduct: "SD", adId: "sd-1" }],
+      state: "paused",
+    });
+    expect(res.updated).toEqual([
+      { adProduct: "SP", adId: "sp-1", state: "paused" },
+      { adProduct: "SD", adId: "sd-1", state: "paused" },
+    ]);
+    expect(res.failed).toEqual([
+      { adProduct: "SP", adId: "sp-2", error: expect.stringContaining("missing") },
+    ]);
+    expect(res.persistenceFailed).toEqual([
+      { adProduct: "SP", adId: "sp-1", state: "paused", error: "DB transient write timeout" },
+    ]);
+
+    // Local reconciliation saves sp-1 without hitting Amazon Ads
+    vi.stubEnv("SESSION_SECRET", "secret");
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", profileId);
+    vi.stubEnv("AMAZON_ADS_CLIENT_ID", "");
+    vi.stubEnv("AMAZON_ADS_CLIENT_SECRET", "");
+    vi.stubEnv("AMAZON_ADS_REFRESH_TOKEN", "");
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    vi.spyOn(await import("../../server/db.js"), "getDb").mockReturnValue(db);
+
+    const recResp = await keywordsPost(signedIn("https://app.test/api/ads/keywords?view=product-ads", {
+      method: "POST",
+      body: JSON.stringify({ action: "reconcile", items: res.persistenceFailed }),
+    }));
+    expect(recResp.status).toBe(200);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    const afterRec = await db.execute("SELECT ad_id, state FROM ads_product_ads ORDER BY ad_id");
+    expect(afterRec.rows.map(r => [r.ad_id, r.state])).toEqual([
+      ["sd-1", "paused"], ["sp-1", "paused"], ["sp-2", "enabled"],
+    ]);
   });
 });

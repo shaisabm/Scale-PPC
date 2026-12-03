@@ -720,11 +720,14 @@
   };
 
   const applyReportProducts = button => {
+    const prevApplied = button._modeSelections?.combined?.applied;
     button._applied = new Set(button._sel);
     const mode = button._individual ? "individual" : "combined";
     button._modeSelections = button._modeSelections || {};
     button._modeSelections[mode] = { applied: new Set(button._applied), sel: new Set(button._sel) };
-    if (mode === "combined") button._modeSelections.individual = null;
+    const changed = mode === "combined" && (!prevApplied || prevApplied.size !== button._applied.size
+      || [...button._applied].some(v => !prevApplied.has(v)));
+    if (changed) button._modeSelections.individual = null;
     SP.syncProductLabel(button);
     return [...button._applied].join("|");
   };
@@ -1930,7 +1933,16 @@
         SP.refreshGrid("perf");
         const updated = [];
         const failed = [];
+        const persistenceFailed = [];
         const batchErrors = [];
+        const applyUpdatedToRows = (list, updatedMap) => {
+          for (const r of list || []) {
+            const key = `${r.adProduct}|${r.adId}`;
+            delete r._updating;
+            const nextState = updatedMap.get(key);
+            if (nextState) r.state = nextState;
+          }
+        };
         for (let i = 0; i < actionable.length; i += BULK_AD_LIMIT) {
           const chunk = actionable.slice(i, i + BULK_AD_LIMIT);
           try {
@@ -1939,26 +1951,43 @@
               state: targetState,
             });
             const updatedMap = new Map((res.updated || []).map(u => [`${u.adProduct}|${u.adId}`, u.state]));
-            for (const r of chunk) {
-              delete r._updating;
-              const nextState = updatedMap.get(`${r.adProduct}|${r.adId}`);
-              if (nextState) r.state = nextState;
-            }
+            applyUpdatedToRows(chunk, updatedMap);
+            if (activeTab === productAdTab) applyUpdatedToRows(grid.rows, updatedMap);
             updated.push(...(res.updated || []));
             failed.push(...(res.failed || []));
+            if (res.persistenceFailed?.length) persistenceFailed.push(...res.persistenceFailed);
           } catch (err) {
-            for (const r of chunk) delete r._updating;
+            const emptyMap = new Map();
+            applyUpdatedToRows(chunk, emptyMap);
+            if (activeTab === productAdTab) {
+              for (const r of grid.rows || []) {
+                if (chunk.some(c => c.adProduct === r.adProduct && c.adId === r.adId)) delete r._updating;
+              }
+            }
             batchErrors.push(err.message);
+          }
+        }
+        let unpersistedCount = persistenceFailed.length;
+        if (persistenceFailed.length) {
+          try {
+            await SP.api.post("/api/ads/keywords?view=product-ads", {
+              action: "reconcile",
+              items: persistenceFailed.map(({ adProduct, adId, state }) => ({ adProduct, adId, state })),
+            });
+            unpersistedCount = 0;
+          } catch {
+            // Confirmed states remain applied in the UI and can be reconciled locally on retry.
           }
         }
         clearSubmittedSelection();
         if (root.isConnected && activeTab === productAdTab) SP.refreshGrid("perf");
         const parts = [];
-        if (updated.length || (!failed.length && !batchErrors.length)) {
+        if (updated.length || (!failed.length && !batchErrors.length && !unpersistedCount)) {
           parts.push(`${targetState === "enabled" ? "Enabled" : "Paused"} ${updated.length} product ad${updated.length === 1 ? "" : "s"}`);
         }
         if (failed.length) parts.push(`${failed.length} failed: ${failed[0].error || "error"}`);
         if (batchErrors.length) parts.push(`${batchErrors.length} batch error${batchErrors.length > 1 ? "s" : ""}: ${batchErrors[0]}`);
+        if (unpersistedCount) parts.push(`${unpersistedCount} confirmed on Amazon but failed to save locally`);
         if (skipped) parts.push(`${skipped} non-editable skipped`);
         SP.toast(`${parts.join("; ")}.`);
       };

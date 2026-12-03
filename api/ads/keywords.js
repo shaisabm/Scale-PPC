@@ -5,7 +5,7 @@ import { refreshCampaignMetadata } from "../../server/ads/campaign-metadata.js";
 import { AD_GROUP_INSIGHT_DEFAULTS, KEYWORD_INSIGHT_DEFAULTS, MATCH_TYPE_INSIGHT_DEFAULTS, PRODUCT_AD_INSIGHT_DEFAULTS, customFilterId, listReportFilters, loadZeroSettings, reportFilterDeleted } from "../../server/ads/insight-settings.js";
 import { keywordInsight, keywordSearchTerms } from "../../server/ads/keywords.js";
 import { matchTypePerformance } from "../../server/ads/match-types.js";
-import { ALL_PRODUCT_ADS, productAdsPerformance, updateProductAdStates } from "../../server/ads/product-ads.js";
+import { ALL_PRODUCT_ADS, productAdsPerformance, reconcileProductAdStates, updateProductAdStates } from "../../server/ads/product-ads.js";
 import { refreshProductAds, refreshProducts } from "../../server/ads/products.js";
 import { TARGETING_PRODUCTS, backfillSbAdFormats } from "../../server/ads/sync.js";
 import { insightQuery } from "../../server/ads/zero-sales.js";
@@ -79,11 +79,12 @@ export async function GET(request) {
   if (productAds) {
     const backfillMetadata = hasAdsCreds()
       ? async ({ missingEntities, missingCampaigns, missingGroups }) => {
-        const ads = createAdsClient(adsConfig());
+        const cfg = adsConfig();
+        const ads = createAdsClient(cfg);
         const errors = [];
         if (missingEntities?.length || missingEntities === true) {
-          const products = Array.isArray(missingEntities) ? missingEntities : ["SP", "SD"];
-          errors.push(...await refreshProductAds(db, ads, profileId, { products }));
+          const products = Array.isArray(missingEntities) ? missingEntities : ["SP", "SB", "SD"];
+          errors.push(...await refreshProductAds(db, ads, profileId, { products, timeZone: cfg.timeZone }));
           try { await refreshProducts(db, ads, profileId); } catch (err) { errors.push(err.message); }
         }
         if (missingCampaigns) errors.push(...await refreshCampaignMetadata(db, ads, profileId, ["SP", "SB", "SD"], new Date().toISOString(), { missingOnly: true }));
@@ -107,18 +108,20 @@ export async function POST(request) {
   if (denied) return denied;
   const view = new URL(request.url).searchParams.get("view");
   if (view !== "product-ads") return json({ error: "Unsupported action." }, 404);
-  if (!process.env.AMAZON_ADS_PROFILE_ID || !hasAdsCreds()) {
-    return json({ error: "Amazon Ads is not configured." }, 500);
-  }
+  if (!process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Amazon Ads is not configured." }, 500);
   const body = await request.json().catch(() => null);
   if (!body || typeof body !== "object") return json({ error: "Invalid request body." }, 400);
   try {
+    if (body.action === "reconcile") {
+      return json(await reconcileProductAdStates(getDb(), process.env.AMAZON_ADS_PROFILE_ID, { items: body.items }));
+    }
+    if (!hasAdsCreds()) return json({ error: "Amazon Ads is not configured." }, 500);
     const result = await updateProductAdStates(getDb(), createAdsClient(adsConfig()), process.env.AMAZON_ADS_PROFILE_ID, {
       items: body.items,
       state: body.state,
       humanApproved: true,
     });
-    if (!result.updated.length && result.failed.length) {
+    if (!result.updated.length && !result.notAttempted?.length && result.failed.length) {
       return json({ error: result.failed[0].error || "Product ad update failed.", ...result }, 400);
     }
     return json(result);

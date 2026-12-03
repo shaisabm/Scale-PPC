@@ -6,7 +6,7 @@ const sources = {
 const PAGE = 100;
 const PORTFOLIO_MEDIA = "application/vnd.spPortfolio.v3+json";
 // Bumping this re-reads stored campaign details once, so earlier rows pick up new fields.
-const DETAILS_VERSION = 2;
+const DETAILS_VERSION = 3;
 // The v4 Sponsored Brands payload marks every audience cohort AUDIENCE_SEGMENT and names no
 // audience, so the console shows "Choose an audience" until one is picked.
 const GENERIC_COHORTS = new Set(["AUDIENCE_SEGMENT"]);
@@ -32,6 +32,7 @@ function campaignDetails(row, portfolios) {
     audienceBidAdjustment: typeof row.audienceBidAdjustment === "number" ? row.audienceBidAdjustment
       : adjustments.length > 1 ? adjustments : adjustments[0] ?? null,
     portfolio: portfolioName || row.portfolioName || (row.portfolioId ? String(row.portfolioId) : null),
+    ...(typeof row.isMultiAdGroupsEnabled === "boolean" ? { isMultiAdGroupsEnabled: row.isMultiAdGroupsEnabled } : {}),
   };
 }
 

@@ -342,4 +342,72 @@ it("loads live product ads, requests individual catalog, posts status actions, a
     items: [{ adProduct: "SP", adId: "ad-pink" }],
     state: "paused",
   });
+
+  // Preserves individual selection when Update is clicked after changing only the date range on Ad groups,
+  // and applies confirmed updates onto replaced grid rows if Update reloads mid-flight.
+  let resolveSlowPost;
+  let postCallNum = 0;
+  let loadCount = 0;
+  const liveFetch = vi.fn(async (url, init = {}) => {
+    const u = String(url);
+    if (init.method === "POST" && u.includes("/api/ads/keywords?view=product-ads")) {
+      postCallNum++;
+      if (postCallNum === 1) {
+        return await new Promise(resolve => {
+          resolveSlowPost = () => resolve(new Response(JSON.stringify({
+            state: "paused",
+            updated: [{ adProduct: "SP", adId: "ad-pink", state: "paused" }],
+            failed: [],
+            persistenceFailed: [],
+          }), { status: 200 }));
+        });
+      }
+      return new Response(JSON.stringify({ state: "paused", updated: [], failed: [] }), { status: 200 });
+    }
+    if (u.includes("view=product-ads")) {
+      loadCount++;
+      // Return fresh row object copies on each load
+      const freshRows = rows.map(r => ({ ...r, state: loadCount > 1 && r.adId === "ad-pink" ? "enabled" : r.state }));
+      return new Response(JSON.stringify({
+        from: "2026-11-01", to: "2026-11-29", rows: freshRows,
+        totals: { impressions: 10606, clicks: 152, orders: 3, units: 3, sales: 77.97, conversion: 0, spend: 133.02, cpc: 0, ctr: 0, acos: 0, roas: 0, pl: -9.04, breakEvenBid: null },
+        coverage: {}, hasSbCampaigns: false, filterId: "", settings: { sort: "spend", dir: "desc", filters: {} },
+      }), { status: 200 });
+    }
+    if (u.includes("view=ad-group-performance")) {
+      return new Response(JSON.stringify({ from: "2026-11-01", to: "2026-11-29", rows: [], filterId: "", settings: { sort: "spend", dir: "desc", filters: {} } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ products: [] }), { status: 200 });
+  });
+  vi.stubGlobal("fetch", liveFetch);
+
+  openApp("/Ads/Performance/AdGroups?from=2026-11-01&to=2026-11-29&asin=DEMO1001AA,DEMO1002BB", { env: "production", realData: true });
+  await vi.waitFor(() => expect(new URL(location.href).searchParams.get("asin")).toBe("DEMO1001AA,DEMO1002BB"));
+  [...document.querySelectorAll("[data-tabs=perf] button")].find(b => b.textContent === "Product ads").click();
+  await vi.waitFor(() => expect(gridRows()).toHaveLength(2));
+  // Customize Product Ads individual selection to just DEMO1001AA
+  const pb = document.querySelector("[data-products]");
+  pb._applied = new Set(["DEMO1001AA"]);
+  pb._sel = new Set(["DEMO1001AA"]);
+  pb._modeSelections.individual = { applied: new Set(["DEMO1001AA"]), sel: new Set(["DEMO1001AA"]) };
+  // Switch back to Ad groups, change date range only without changing product selection, and click Update
+  [...document.querySelectorAll("[data-tabs=perf] button")].find(b => b.textContent === "Ad groups").click();
+  await vi.waitFor(() => expect(new URL(location.href).searchParams.get("asin")).toBe("DEMO1001AA,DEMO1002BB"));
+  pb.dispatchEvent(new CustomEvent("rangechange", { bubbles: true, detail: { from: "2026-11-02", to: "2026-11-29" } }));
+  document.querySelector("[data-apply]").click();
+  await vi.waitFor(() => expect(new URL(location.href).searchParams.get("from")).toBe("2026-11-02"));
+  // Returning to Product ads preserves customized DEMO1001AA selection
+  [...document.querySelectorAll("[data-tabs=perf] button")].find(b => b.textContent === "Product ads").click();
+  await vi.waitFor(() => {
+    expect(new URL(location.href).searchParams.get("asin")).toBe("DEMO1001AA");
+    expect(gridRows()).toHaveLength(2);
+  });
+
+  // Toggle ad-pink while in flight, click Update to replace grid.rows, then resolve POST
+  gridRows()[0].querySelector("[data-product-ad-toggle]").click();
+  document.querySelector("[data-apply]").click();
+  await vi.waitFor(() => expect(loadCount).toBeGreaterThanOrEqual(3));
+  await vi.waitFor(() => expect(gridRows()).toHaveLength(2));
+  resolveSlowPost();
+  await vi.waitFor(() => expect(gridRows()[0].querySelector("[data-product-ad-toggle]").textContent).toBe("Paused"));
 });

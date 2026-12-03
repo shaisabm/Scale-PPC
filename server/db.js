@@ -211,6 +211,19 @@ const SCHEMA = [
     synced_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, ad_product)
   )`,
+  // Verified per-date creative ASINs for individual Sponsored Brands ads from /sb/v4/ads/list.
+  `CREATE TABLE IF NOT EXISTS ads_sb_ad_product_history (
+    profile_id TEXT NOT NULL,
+    ad_id TEXT NOT NULL,
+    campaign_id TEXT NOT NULL,
+    ad_group_id TEXT NOT NULL,
+    ad_format TEXT NOT NULL DEFAULT '',
+    asins TEXT NOT NULL,
+    valid_from TEXT NOT NULL,
+    valid_to TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_id, valid_from)
+  )`,
   // Titles and image URLs of advertised products, from the Ads API product metadata lookup.
   `CREATE TABLE IF NOT EXISTS ads_products (
     profile_id TEXT NOT NULL,

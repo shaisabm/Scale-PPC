@@ -447,10 +447,10 @@
   const gridTableMarkup = g => `${gridColGroup(g)}${gridHead(g)}<tbody>${gridBody(g)}</tbody>`;
   SP.grid = cfg => {
     const id = cfg.id || `g${++gid}`;
-    grids[id] = { ...cfg, id, q: "", sortKey: cfg.sortKey || null, dir: cfg.dir || -1, hidden: new Set(), colWidths: cfg.colWidths || new Map(), page: cfg.page || 0, checked: new Set(), open: new Set() };
+    grids[id] = { ...cfg, id, q: cfg.q || "", sortKey: cfg.sortKey || null, dir: cfg.dir || -1, hidden: cfg.hidden || new Set(), colWidths: cfg.colWidths || new Map(), page: cfg.page || 0, checked: cfg.checked || new Set(), open: cfg.open || new Set() };
     const g = grids[id];
     g.page = Math.max(0, Math.min(g.page, Math.ceil(gridRows(g).length / (g.pageSize || 1e9)) - 1));
-    const search = cfg.instantSearch === false ? "" : `<label class="instant">${SP.svg(I.search)}<input placeholder="Instant search" data-gsearch="${id}" aria-label="Instant search"></label>`;
+    const search = cfg.instantSearch === false ? "" : `<label class="instant">${SP.svg(I.search)}<input placeholder="Instant search" data-gsearch="${id}" aria-label="Instant search"${g.q ? ` value="${SP.esc(g.q)}"` : ""}></label>`;
     const tools = cfg.search === false ? "" : `<div class="grid-tools">${cfg.toolsBefore || ""}${search}${cfg.columns ? `<div class="anchor"><button class="plain-btn" data-gcols="${id}">${SP.svg(I.columns)}Columns</button></div>` : ""}${cfg.tools || ""}</div>`;
     const width = gridTableWidth(g);
     return `${tools}<div class="grid-wrap ${cfg.cls || ""}"><table class="grid${g.colWidths.size ? " is-resized" : ""}" data-grid="${id}"${width ? ` style="width:${width}"` : ""}>${gridTableMarkup(g)}</table></div><div class="grid-foot" data-gfoot="${id}">${gridFoot(g)}</div>`;
@@ -534,7 +534,19 @@
   }
   function gridRows(g) {
     let rows = g.rows.slice();
-    if (g.q) { const q = g.q.toLowerCase(); rows = rows.filter(r => Object.values(r).some(v => typeof v !== "object" && String(v).toLowerCase().includes(q)) || (r.p && `${r.p.title} ${r.p.asin} ${r.p.sku}`.toLowerCase().includes(q))); }
+    if (g.q) {
+      const q = g.q.trim().toLowerCase();
+      if (q) rows = rows.filter(r =>
+        Object.values(r).some(v => typeof v !== "object" && String(v).toLowerCase().includes(q))
+        || (r.p && `${r.p.title} ${r.p.asin} ${r.p.sku}`.toLowerCase().includes(q))
+        || (Array.isArray(r.products) && r.products.some(p => `${p.title || ""} ${p.asin || ""} ${p.sku || ""}`.toLowerCase().includes(q)))
+        || g.cols.some(c => {
+          if (!c.filterText || r[c.key] == null) return false;
+          const text = String(c.filterText(r[c.key], r));
+          return text !== "Unavailable" && text.toLowerCase().includes(q);
+        })
+      );
+    }
     if (g.columnFilters?.size) {
       const columns = g.cols.filter(column => g.columnFilters.has(column.key));
       rows = rows.filter(row => columns.every(column => matchesColumnFilter(column, row, g.columnFilters.get(column.key))));
@@ -994,7 +1006,7 @@
     root.addEventListener("focusin", placeMultiPop);
     root.addEventListener("input", e => {
       const s = e.target.closest("[data-gsearch]");
-      if (s) { const g = grids[s.dataset.gsearch]; g.q = s.value; g.page = 0; SP.refreshGrid(g.id); }
+      if (s) { const g = grids[s.dataset.gsearch]; if (!g) return; g.q = s.value; g.page = 0; SP.refreshGrid(g.id); }
     });
     root.addEventListener("change", e => {
       const all = e.target.closest("[data-gall]");

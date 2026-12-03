@@ -1,5 +1,5 @@
 import { adsTrend, targetingTrend } from "../../server/ads/trend.js";
-import { CAMPAIGN_PRODUCTS, TARGETING_PRODUCTS } from "../../server/ads/sync.js";
+import { CAMPAIGN_PRODUCTS, PLACEMENT_PRODUCTS, TARGETING_PRODUCTS } from "../../server/ads/sync.js";
 import { requireUser } from "../../server/auth.js";
 import { getDb } from "../../server/db.js";
 import { addDays, isoDate, json, todayIn } from "../../server/http.js";
@@ -10,25 +10,30 @@ export async function GET(request) {
   if (denied) return denied;
   const params = new URL(request.url).searchParams;
   const view = params.get("view");
-  if (view === "campaign" || view === "ad-group" || view === "keyword") {
+  if (view === "campaign" || view === "ad-group" || view === "keyword" || view === "placement") {
     const from = isoDate(params.get("from")), to = isoDate(params.get("to"));
     const adProduct = params.get("adProduct"), campaignId = params.get("campaignId");
-    const adGroupId = view !== "campaign" ? params.get("adGroupId") : null;
+    const adGroupId = view === "ad-group" || view === "keyword" ? params.get("adGroupId") : null;
     const targetId = view === "keyword" ? params.get("targetId") : null;
+    const placement = view === "placement" ? (params.get("placement") || "").trim() : null;
     const validProduct = view === "campaign"
       ? CAMPAIGN_PRODUCTS.includes(adProduct) || TARGETING_PRODUCTS.includes(adProduct)
-      : TARGETING_PRODUCTS.includes(adProduct);
-    if (!validProduct || !campaignId || (view !== "campaign" && !adGroupId) || (view === "keyword" && !targetId)
-      || !from || !to || from > to || to > addDays(from, 399)) {
+      : view === "placement"
+        ? PLACEMENT_PRODUCTS.includes(adProduct)
+        : TARGETING_PRODUCTS.includes(adProduct);
+    if (!validProduct || !campaignId || ((view === "ad-group" || view === "keyword") && !adGroupId) || (view === "keyword" && !targetId)
+      || (view === "placement" && !placement) || !from || !to || from > to || to > addDays(from, 399)) {
       return json({ error: view === "keyword"
         ? "Choose a keyword and a date range of at most 400 days."
         : view === "ad-group"
           ? "Choose an ad group and a date range of at most 400 days."
-          : "Choose a campaign and a date range of at most 400 days." }, 400);
+          : view === "placement"
+            ? "Choose a placement and a date range of at most 400 days."
+            : "Choose a campaign and a date range of at most 400 days." }, 400);
     }
     const profileId = process.env.AMAZON_ADS_PROFILE_ID;
     if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
-    return json(await targetingTrend(getDb(), { profileId, adProduct, campaignId, adGroupId, targetId, from, to }));
+    return json(await targetingTrend(getDb(), { profileId, adProduct, campaignId, adGroupId, targetId, placement, from, to }));
   }
   const to = isoDate(params.get("to")) || addDays(todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), -1);
   const from = isoDate(params.get("from")) || addDays(to, -119);

@@ -13,6 +13,6 @@ describe("npm run sync:ads", () => {
   it("syncs search terms and targeting along with the trend reports, like /api/sync/ads", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     await import("../../scripts/sync-ads.mjs");
-    expect(syncAds).toHaveBeenCalledWith(expect.objectContaining({ profileId: "test-profile", products: ["SP", "SB", "SD", "SP_SEARCH", "SB_SEARCH", "SP_TARGETING", "SB_TARGETING", "SD_TARGETING", "SB_PRODUCT_ADS", "SD_PRODUCT_ADS"] }));
+    expect(syncAds).toHaveBeenCalledWith(expect.objectContaining({ profileId: "test-profile", products: ["SP", "SB", "SD", "SP_SEARCH", "SB_SEARCH", "SP_TARGETING", "SB_TARGETING", "SD_TARGETING", "SP_PLACEMENT", "SB_PLACEMENT", "SB_PRODUCT_ADS", "SD_PRODUCT_ADS"] }));
   });
 });

@@ -836,15 +836,40 @@ it("advances sequence on superseded reconcile and respects per-item authoritativ
     conversion: 0, spend: 5, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -5, breakEvenBid: null, lastDate: "2026-11-29",
   });
   let reconcileAttempt = 0;
+  let resolveHeldAutoReconcile;
+  const reconcileBodies = [];
   vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
     const u = String(url);
     if (init.method === "POST" && u.includes("/api/ads/keywords?view=product-ads")) {
       const body = JSON.parse(init.body);
       if (body.action === "reconcile") {
         reconcileAttempt++;
-        // Auto-reconcile #1: sp-absent has authoritativeAbsent: true alongside batch refreshError (only sd-fail failed refresh);
-        // sp-sup receives superseded "enabled" (advancing its seq!).
+        reconcileBodies.push(body);
+        // Auto-reconcile #1 (initial toggle on sd-fail): keep retry button rendered in DOM before bulk batch
         if (reconcileAttempt === 1) {
+          return new Response(JSON.stringify({
+            reconciled: [],
+            missing: [{ adProduct: "SD", adId: "sd-fail", state: "paused", refreshFailed: true }],
+            superseded: [],
+            refreshed: [],
+            refreshError: "SD list failed",
+          }), { status: 200 });
+        }
+        // Auto-reconcile #2 (bulk pause of sp-absent, sd-fail, sp-sup): HOLD open in-flight!
+        // When released later with stale `reconciled: [{ sp-sup: paused }]`, superseded seq advancement must reject it.
+        if (reconcileAttempt === 2) {
+          return await new Promise(resolve => {
+            resolveHeldAutoReconcile = () => resolve(new Response(JSON.stringify({
+              reconciled: [{ adProduct: "SP", adId: "sp-sup", state: "paused" }],
+              missing: [],
+              superseded: [],
+              refreshed: [],
+            }), { status: 200 }));
+          });
+        }
+        // Manual retry #3 (run while #2 is still held): returns superseded "enabled" for sp-sup (advancing seq!)
+        // plus authoritativeAbsent: true for sp-absent and refreshFailed: true for sd-fail alongside batch refreshError.
+        if (reconcileAttempt === 3) {
           return new Response(JSON.stringify({
             reconciled: [],
             missing: [
@@ -856,12 +881,23 @@ it("advances sequence on superseded reconcile and respects per-item authoritativ
             refreshError: "SD list failed",
           }), { status: 200 });
         }
-        // Retry #2 should only send sd-fail (sp-absent was retired by authoritativeAbsent: true!)
+        // Manual retry #4 should only send sd-fail (sp-absent was retired by authoritativeAbsent: true!)
         return new Response(JSON.stringify({
           reconciled: body.items.map(({ adProduct, adId, state }) => ({ adProduct, adId, state })),
           missing: [],
           superseded: [],
           refreshed: [],
+        }), { status: 200 });
+      }
+      if (body.items.length === 1 && body.items[0].adId === "sd-fail") {
+        return new Response(JSON.stringify({
+          state: "paused",
+          updated: [{ adProduct: "SD", adId: "sd-fail", state: "paused", confirmedAt: "2026-11-30T00:01:00Z" }],
+          failed: [],
+          persistenceFailed: [
+            { adProduct: "SD", adId: "sd-fail", state: "paused", operationId: "o0", confirmedAt: "2026-11-30T00:01:00Z", proof: "p0", error: "missing" },
+          ],
+          superseded: [],
         }), { status: 200 });
       }
       return new Response(JSON.stringify({
@@ -894,25 +930,33 @@ it("advances sequence on superseded reconcile and respects per-item authoritativ
   openApp("/Ads/Performance/ProductAds?from=2026-11-01&to=2026-11-29", { env: "production", realData: true });
   await vi.waitFor(() => expect(gridRows()).toHaveLength(3));
 
+  // Initial toggle on sd-fail so Retry local save control is mounted on the page
+  gridRows()[1].querySelector("[data-product-ad-toggle]").click();
+  await vi.waitFor(() => expect(document.querySelector("[data-reconcile-retry]")).not.toBeNull());
+
+  // Bulk pause all 3 -> auto-reconcile #2 is HELD open in-flight
   document.querySelector('[data-grid="perf"] [data-gall]').click();
   document.querySelector("[data-product-ads-bulk]").click();
   [...document.querySelectorAll(".popover.bulkmenu button")].find(b => b.textContent.includes("Pause product ads")).click();
-  await vi.waitFor(() => expect(reconcileAttempt).toBe(1));
+  await vi.waitFor(() => expect(typeof resolveHeldAutoReconcile).toBe("function"));
 
-  // Superseded item sp-sup shows newer "Enabled" state; retry banner only retains the 1 SD ad whose refresh failed (not sp-absent)!
-  expect(gridRows()[2].querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled");
+  // Complete manual retry #3 BEFORE #2 releases: returns superseded "enabled" for sp-sup + absent SP + failed SD
+  document.querySelector("[data-reconcile-retry]").click();
+  await vi.waitFor(() => expect(reconcileAttempt).toBe(3));
+  await vi.waitFor(() => expect(gridRows()[2].querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled"));
   const notices = document.querySelector("[data-perf-notices]").textContent;
   expect(notices).toContain("1 product ad was updated on Amazon, but failed to save locally");
   expect(notices).toContain("1 confirmed product ad is missing from local storage");
 
-  // Manual retry #2 submits ONLY sd-fail (not sp-absent)
-  let retryBody;
-  const origFetch = globalThis.fetch;
-  globalThis.fetch = vi.fn(async (url, init = {}) => {
-    if (init.method === "POST") retryBody = JSON.parse(init.body);
-    return origFetch(url, init);
-  });
+  // Release older held auto-reconcile #2 (carrying stale reconciled "paused" for sp-sup) and wait for its handler + grid refresh
+  let refreshedAfterHeld = 0;
+  document.addEventListener("gridrefresh", () => { refreshedAfterHeld++; });
+  resolveHeldAutoReconcile();
+  await vi.waitFor(() => expect(refreshedAfterHeld).toBeGreaterThanOrEqual(1));
+  expect(gridRows()[2].querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled");
+
+  // Manual retry #4 submits ONLY sd-fail (sp-absent was retired by authoritativeAbsent: true!)
   document.querySelector("[data-reconcile-retry]").click();
-  await vi.waitFor(() => expect(reconcileAttempt).toBe(2));
-  expect(retryBody.items.map(i => i.adId)).toEqual(["sd-fail"]);
+  await vi.waitFor(() => expect(reconcileAttempt).toBe(4));
+  expect(reconcileBodies[3].items.map(i => i.adId)).toEqual(["sd-fail"]);
 });

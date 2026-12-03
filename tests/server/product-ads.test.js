@@ -1236,10 +1236,13 @@ describe("productAdsPerformance", () => {
       { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-sup', 'c1', 'g1', 'B03', 'S3', 'enabled', '2026-11-26T00:06:00Z')", args: [profileId] },
       // sp-stale-fail exists in DB during refresh failure: must NOT be emitted in refreshed!
       { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-stale-fail', 'c1', 'g1', 'B04', 'S4', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
-      // sd-missing-mirror has row in ads_product_ads but missing in ads_sd_product_ads; sd-newer-mirror has newer ads_sd_product_ads
+      // sd-missing-mirror has row in ads_product_ads but missing in ads_sd_product_ads; sd-newer-mirror has newer ads_sd_product_ads;
+      // sd-primary-newer has newer ads_product_ads (00:06) and older ads_sd_product_ads (00:00)
       { sql: "INSERT INTO ads_product_ads VALUES (?, 'SD', 'sd-repair', 'c2', 'g2', 'B05', '', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
       { sql: "INSERT INTO ads_product_ads VALUES (?, 'SD', 'sd-guard', 'c2', 'g2', 'B06', '', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
       { sql: "INSERT INTO ads_sd_product_ads VALUES (?, 'sd-guard', 'c2', 'g2', 'B06', 'enabled', '2026-11-26T00:06:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SD', 'sd-pri-newer', 'c2', 'g2', 'B07', '', 'enabled', '2026-11-26T00:06:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_sd_product_ads VALUES (?, 'sd-pri-newer', 'c2', 'g2', 'B07', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
     ], "write");
 
     vi.stubEnv("SESSION_SECRET", "secret");
@@ -1267,6 +1270,7 @@ describe("productAdsPerformance", () => {
             data: [
               { code: "SUCCESS", adId: "sd-repair" },
               { code: "SUCCESS", adId: "sd-guard" },
+              { code: "SUCCESS", adId: "sd-pri-newer" },
             ],
           };
         }
@@ -1299,14 +1303,20 @@ describe("productAdsPerformance", () => {
     });
     vi.restoreAllMocks();
 
-    // 1. Test classifyUnupdatedItems retry failure: first write hits 0 rows, retry updates sp-rec only, and recheck read throws
+    // 1. Test classifyUnupdatedItems retry failure: first write hits 0 rows, retry executes sp-rec UPDATE via origBatch
+    // while simulating 0 rows + recheck failure for sp-still
     let writeCall = 0;
     let readCall = 0;
     vi.spyOn(db, "batch").mockImplementation(async (stmts, mode) => {
       if (mode === "write" && stmts.some(s => String(s.sql).includes("UPDATE ads_product_ads"))) {
         writeCall++;
         if (writeCall === 1) return stmts.map(() => ({ rowsAffected: 0 })); // force all to classifyUnupdatedItems
-        if (writeCall === 2) return stmts.map((_, idx) => ({ rowsAffected: idx === 0 ? 1 : 0 })); // sp-rec succeeds, sp-still fails
+        if (writeCall === 2) {
+          const spRecStmts = stmts.filter(s => s.args?.includes("sp-rec"));
+          const realRes = spRecStmts.length ? await origBatch(spRecStmts, mode) : [];
+          let realIdx = 0;
+          return stmts.map(s => (s.args?.includes("sp-rec") ? realRes[realIdx++] : { rowsAffected: 0 }));
+        }
       }
       if (mode === "read" && stmts.some(s => String(s.sql).includes("SELECT ad_product, ad_id, state, synced_at"))) {
         readCall++;
@@ -1321,6 +1331,8 @@ describe("productAdsPerformance", () => {
     expect(partialRetryRes.reconciled).toEqual([{ adProduct: "SP", adId: "sp-rec", state: "paused" }]);
     expect(partialRetryRes.superseded).toEqual([{ adProduct: "SP", adId: "sp-sup", state: "enabled", syncedAt: "2026-11-26T00:06:00Z" }]);
     expect(partialRetryRes.persistenceFailed.map(i => i.adId)).toEqual(["sp-still"]);
+    const recDbRow = await db.execute("SELECT state FROM ads_product_ads WHERE ad_id = 'sp-rec'");
+    expect(recDbRow.rows[0].state).toBe("paused");
 
     // 2. Test failed SP refresh with an existing DB row for sp-stale-fail: must NOT add sp-stale-fail to refreshed!
     // Force write=0 & delete from first read? Simpler: simulate 0 rowsAffected then return row on second read (during failed refresh)
@@ -1350,16 +1362,20 @@ describe("productAdsPerformance", () => {
     expect(failedProdRec.refreshed).toEqual([]);
     expect(failedProdRec.missing).toEqual([expect.objectContaining({ adId: "sp-stale-fail", refreshFailed: true })]);
 
-    // 3. Test SD mirror: repairs missing ads_sd_product_ads (sd-repair) and blocks ads_product_ads when ads_sd_product_ads is newer (sd-guard)
+    // 3. Test SD mirror: repairs missing ads_sd_product_ads (sd-repair), blocks when ads_sd_product_ads is newer (sd-guard),
+    // and never mutates ads_sd_product_ads when primary ads_product_ads is newer (sd-pri-newer)
     const sdRes = await updateProductAdStates(db, adsClient, profileId, {
-      items: [{ adProduct: "SD", adId: "sd-repair" }, { adProduct: "SD", adId: "sd-guard" }],
+      items: [{ adProduct: "SD", adId: "sd-repair" }, { adProduct: "SD", adId: "sd-guard" }, { adProduct: "SD", adId: "sd-pri-newer" }],
       state: "paused",
       now: () => Date.parse("2026-11-26T00:05:00Z"),
     });
-    expect(sdRes.superseded).toEqual([{ adProduct: "SD", adId: "sd-guard", state: "enabled", syncedAt: "2026-11-26T00:06:00Z" }]);
+    expect(sdRes.superseded).toEqual([
+      { adProduct: "SD", adId: "sd-guard", state: "enabled", syncedAt: "2026-11-26T00:06:00Z" },
+      { adProduct: "SD", adId: "sd-pri-newer", state: "enabled", syncedAt: "2026-11-26T00:06:00Z" },
+    ]);
     const sdMirrors = await db.execute("SELECT ad_id, state FROM ads_sd_product_ads ORDER BY ad_id");
-    expect(sdMirrors.rows.map(r => [r.ad_id, r.state])).toEqual([["sd-guard", "enabled"], ["sd-repair", "paused"]]);
+    expect(sdMirrors.rows.map(r => [r.ad_id, r.state])).toEqual([["sd-guard", "enabled"], ["sd-pri-newer", "enabled"], ["sd-repair", "paused"]]);
     const sdPrimary = await db.execute("SELECT ad_id, state FROM ads_product_ads WHERE ad_product = 'SD' ORDER BY ad_id");
-    expect(sdPrimary.rows.map(r => [r.ad_id, r.state])).toEqual([["sd-guard", "enabled"], ["sd-repair", "paused"]]);
+    expect(sdPrimary.rows.map(r => [r.ad_id, r.state])).toEqual([["sd-guard", "enabled"], ["sd-pri-newer", "enabled"], ["sd-repair", "paused"]]);
   });
 });

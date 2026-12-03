@@ -523,7 +523,7 @@ const persistProductAdStateBatch = async (db, profileId, items) => {
         sql: `INSERT INTO ads_sd_product_ads (profile_id, ad_id, campaign_id, ad_group_id, asin, state, synced_at)
               SELECT profile_id, ad_id, campaign_id, ad_group_id, asin, ?, ?
               FROM ads_product_ads
-              WHERE profile_id = ? AND ad_product = 'SD' AND ad_id = ? AND asin <> ''
+              WHERE profile_id = ? AND ad_product = 'SD' AND ad_id = ? AND asin <> '' AND synced_at = ?
                 AND NOT EXISTS (
                   SELECT 1 FROM ads_sd_product_ads sd
                   WHERE sd.profile_id = ads_product_ads.profile_id AND sd.ad_id = ads_product_ads.ad_id
@@ -532,7 +532,7 @@ const persistProductAdStateBatch = async (db, profileId, items) => {
               ON CONFLICT (profile_id, ad_id) DO UPDATE SET
                 state = excluded.state, synced_at = excluded.synced_at
               WHERE ${isOlderOrEqualSnapshot("ads_sd_product_ads.synced_at")}`,
-        args: [item.state, item.confirmedAt, profileId, item.adId, item.confirmedAt, item.confirmedAt],
+        args: [item.state, item.confirmedAt, profileId, item.adId, item.confirmedAt, item.confirmedAt, item.confirmedAt],
       });
     } else {
       stmts.push({

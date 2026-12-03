@@ -960,3 +960,87 @@ it("advances sequence on superseded reconcile and respects per-item authoritativ
   await vi.waitFor(() => expect(reconcileAttempt).toBe(4));
   expect(reconcileBodies[3].items.map(i => i.adId)).toEqual(["sd-fail"]);
 });
+
+it("excludes in-flight product ads from syncBulk count and skips duplicate writes in applyProductAdState", async () => {
+  const mkRow = id => ({
+    adProduct: "SP", adId: id, campaignId: "c1", adGroupId: "g1",
+    asin: "B0PINK0000", sku: `SKU-${id}`, title: "Cordless Battle Ropes",
+    image: null, products: [{ asin: "B0PINK0000", title: "Cordless Battle Ropes", image: null }],
+    state: "enabled", type: "SP Manual", portfolio: null,
+    campaign: "Camp 1", campaignState: "enabled", adGroup: "Group 1", adGroupState: "enabled",
+    impressions: 100, clicks: 5, orders: 0, units: 0, sales: 0,
+    conversion: 0, spend: 5, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -5, breakEvenBid: null, lastDate: "2026-11-29",
+  });
+  let resolveSlowSp1;
+  const postCalls = [];
+
+  vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+    const u = String(url);
+    if (init.method === "POST" && u.includes("/api/ads/keywords?view=product-ads")) {
+      const body = JSON.parse(init.body);
+      postCalls.push(body);
+      if (body.items.length === 1 && body.items[0].adId === "sp-1") {
+        return await new Promise(resolve => {
+          resolveSlowSp1 = () => resolve(new Response(JSON.stringify({
+            state: "paused",
+            updated: [{ adProduct: "SP", adId: "sp-1", state: "paused", confirmedAt: "2026-11-30T00:01:00Z" }],
+            failed: [],
+            persistenceFailed: [],
+            superseded: [],
+          }), { status: 200 }));
+        });
+      }
+      return new Response(JSON.stringify({
+        state: body.state,
+        updated: body.items.map(it => ({ ...it, state: body.state, confirmedAt: "2026-11-30T00:02:00Z" })),
+        failed: [],
+        persistenceFailed: [],
+        superseded: [],
+      }), { status: 200 });
+    }
+    if (u.includes("view=product-ads")) {
+      return new Response(JSON.stringify({
+        from: "2026-11-01", to: "2026-11-29", rows: [mkRow("sp-1"), mkRow("sp-2")],
+        totals: { impressions: 200, clicks: 10, orders: 0, units: 0, spend: 10, sales: 0, conversion: 0, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -10, breakEvenBid: null },
+        coverage: {}, hasSbCampaigns: false, hasLegacySbCampaigns: false, filterId: "", settings: { sort: "spend", dir: "desc", filters: {}, pageSize: 20 },
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ products: [] }), { status: 200 });
+  }));
+
+  openApp("/Ads/Performance/ProductAds?from=2026-11-01&to=2026-11-29", { env: "production", realData: true });
+  await vi.waitFor(() => expect(gridRows()).toHaveLength(2));
+
+  // Check sp-1 only -> Bulk edit counts 1; once sp-1 toggle starts an in-flight request, Bulk edit is disabled and empty!
+  gridRows()[0].querySelector("[data-gchk]").click();
+  const bulkBtn = document.querySelector("[data-product-ads-bulk]");
+  expect(bulkBtn.textContent).toContain("Bulk edit 1 product ad");
+  expect(bulkBtn.disabled).toBe(false);
+
+  gridRows()[0].querySelector("[data-product-ad-toggle]").click();
+  await vi.waitFor(() => expect(typeof resolveSlowSp1).toBe("function"));
+  expect(bulkBtn.disabled).toBe(true);
+  expect(bulkBtn.textContent.trim()).toBe("Bulk edit");
+
+  // Also check sp-2 -> syncBulk counts ONLY the 1 non-busy ad (sp-2)
+  gridRows()[1].querySelector("[data-gchk]").click();
+  expect(bulkBtn.disabled).toBe(false);
+  expect(bulkBtn.textContent).toContain("Bulk edit 1 product ad");
+
+  // Finish sp-1, then verify capturing [sp-1, sp-2] in a bulk menu BEFORE sp-1 becomes busy still skips sp-1 cleanly!
+  resolveSlowSp1();
+  await vi.waitFor(() => expect(gridRows()[0].querySelector("[data-product-ad-toggle]").textContent).toBe("Paused"));
+  resolveSlowSp1 = undefined;
+  expect(bulkBtn.textContent).toContain("Bulk edit 2 product ads");
+  bulkBtn.click(); // opens popover capturing [sp-1, sp-2]
+  const pauseItem = [...document.querySelectorAll(".popover.bulkmenu button")].find(b => b.textContent.includes("Pause product ads"));
+  // Start an in-flight toggle on sp-1 BEFORE clicking the already-opened bulk menu item
+  gridRows()[0].querySelector("[data-product-ad-toggle]").click();
+  await vi.waitFor(() => expect(typeof resolveSlowSp1).toBe("function"));
+  pauseItem.click();
+  await vi.waitFor(() => expect(postCalls).toHaveLength(3));
+  // applyProductAdState skipped in-flight sp-1 and submitted ONLY sp-2!
+  expect(postCalls[2].items.map(i => i.adId)).toEqual(["sp-2"]);
+  resolveSlowSp1();
+  await vi.waitFor(() => expect(gridRows()[0].querySelector("[data-product-ad-toggle]").disabled).toBe(false));
+});

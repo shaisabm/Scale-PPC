@@ -1712,12 +1712,15 @@
       detailPrefs[keywordTab].details = row => keywordSearchTermGrid(row, `kw-terms-${row._k}`, keywordDetailStates);
       const otherGridPrefs = { check: false, rowCheckable: null, hidden: new Set(), pageSize: 50, columnFilters: null, colWidths: new Map(), open: new Set(), details: null };
       const gridPrefs = index => detailPrefs[index] || otherGridPrefs;
+      const activeAdOps = new Map();
+      const isAdUpdating = r => Boolean(r && activeAdOps.get(adEntityKey(r))?.size);
+      const canUpdateProductAd = r => isEditableProductAd(r) && !isAdUpdating(r);
       const syncBulk = () => {
         const onProductAds = activeTab === productAdTab;
         if (bulkWrap) bulkWrap.hidden = !onProductAds;
         if (!bulkBtn || !bulkLabel) return;
         if (!onProductAds) { bulkBtn.disabled = true; bulkLabel.textContent = "Bulk edit"; return; }
-        const checked = SP.gridFilteredRows("perf").filter((r, i) => isEditableProductAd(r) && grid.checked.has(r._k ?? `${i}`));
+        const checked = SP.gridFilteredRows("perf").filter((r, i) => canUpdateProductAd(r) && grid.checked.has(r._k ?? `${i}`));
         const checkedCount = dedupeProductAds(checked).length;
         bulkBtn.disabled = checkedCount === 0;
         bulkLabel.textContent = checkedCount ? `Bulk edit ${checkedCount} product ad${checkedCount > 1 ? "s" : ""}` : "Bulk edit";
@@ -1774,7 +1777,6 @@
       let productAdChunkSeq = 0;
       let productAdConfirmSeq = 0;
       let productAdOpOrder = 0;
-      const activeAdOps = new Map();
       const latestConfirmedSeq = new Map();
       const confirmedAdStates = new Map();
       const pendingReconcile = new Map();
@@ -1976,12 +1978,16 @@
       });
       const BULK_AD_LIMIT = 200;
       const applyProductAdState = async (targetRows, targetState, clearChecked = false) => {
-        const actionableAll = targetRows.filter(isEditableProductAd);
+        const editable = targetRows.filter(isEditableProductAd);
+        const actionableAll = editable.filter(r => !isAdUpdating(r));
         const actionable = dedupeProductAds(actionableAll);
-        const totalDistinct = dedupeProductAds(targetRows).length;
-        const skipped = totalDistinct - actionable.length;
+        const nonEditableSkipped = dedupeProductAds(targetRows).length - dedupeProductAds(editable).length;
+        const busySkipped = dedupeProductAds(editable).length - actionable.length;
+        const skipped = nonEditableSkipped;
         if (!actionable.length) {
-          SP.toast(skipped ? `Skipped ${skipped} non-editable product ad${skipped > 1 ? "s" : ""}; none can be updated.` : "Selected product ads cannot be updated.");
+          SP.toast(busySkipped && !nonEditableSkipped
+            ? `${busySkipped} selected product ad${busySkipped > 1 ? "s are" : " is"} already updating.`
+            : skipped ? `Skipped ${skipped} non-editable product ad${skipped > 1 ? "s" : ""}; none can be updated.` : "Selected product ads cannot be updated.");
           return;
         }
         const originatingChecked = clearChecked ? grid.checked : null;
@@ -2128,6 +2134,7 @@
         if (superseded.length) parts.push(`${superseded.length} kept newer local state`);
         if (batchErrors.length) parts.push(`${batchErrors.length} batch error${batchErrors.length > 1 ? "s" : ""}: ${batchErrors[0]}`);
         if (unpersistedCount) parts.push(`${unpersistedCount} confirmed on Amazon but failed to save locally`);
+        if (busySkipped) parts.push(`${busySkipped} already updating`);
         if (skipped) parts.push(`${skipped} non-editable skipped`);
         SP.toast(`${parts.join("; ")}.`);
       };
@@ -2270,7 +2277,7 @@
         const bulk = e.target.closest("[data-product-ads-bulk]");
         if (bulk && !bulk.disabled && activeTab === productAdTab) {
           e.stopPropagation();
-          const selectedRows = SP.gridFilteredRows("perf").filter((r, i) => isEditableProductAd(r) && grid.checked.has(r._k ?? `${i}`));
+          const selectedRows = SP.gridFilteredRows("perf").filter((r, i) => canUpdateProductAd(r) && grid.checked.has(r._k ?? `${i}`));
           const pop = SP.popover(bulk, [
             { label: '<span class="bdot on"></span>Enable product ads', state: "enabled" },
             { label: '<span class="bdot off"></span>Pause product ads', state: "paused" },

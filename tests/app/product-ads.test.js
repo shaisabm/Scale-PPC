@@ -499,7 +499,8 @@ it("dedupes duplicate SB rows in bulk edits, scopes chunk _updating release, sep
       }
       return new Response(JSON.stringify({
         state: body.state,
-        updated: body.items.map(it => ({ adProduct: it.adProduct, adId: it.adId, state: body.state })),
+        confirmedAt: "2026-11-30T00:03:00Z",
+        updated: body.items.map(it => ({ adProduct: it.adProduct, adId: it.adId, state: body.state, confirmedAt: "2026-11-30T00:03:00Z", opSeq: 10 })),
         failed: [],
         persistenceFailed: [],
       }), { status: 200 });
@@ -531,16 +532,23 @@ it("dedupes duplicate SB rows in bulk edits, scopes chunk _updating release, sep
 
   // Wait for chunk 1 to complete and chunk 2 (sp-200) to start:
   await vi.waitFor(() => expect(postCalls.some(b => b.items?.length === 1 && b.state === "paused")).toBe(true));
-  // Locate both duplicate sb-dup rows by adId across pages and verify each switch shows Paused and is enabled
+  // Locate both duplicate sb-dup rows by adId across bounded pages and verify page advances on each click
   const sbDupStates = [];
-  while (true) {
+  const totalPages = Math.ceil(allRows.length / 7);
+  const currentPage = () => Number(document.querySelector('[data-gfoot="perf"] .zero-pager')?.textContent.match(/Page\s+(\d+)/)?.[1] || 0);
+  for (let page = 1; page <= totalPages; page++) {
+    expect(currentPage()).toBe(page);
     for (const tr of gridRows().filter(r => r.dataset.k.includes("|sb-dup|"))) {
       const btn = tr.querySelector("[data-product-ad-toggle]");
       sbDupStates.push({ text: btn.textContent, disabled: btn.disabled });
     }
-    const next = document.querySelector('[data-gpage="next"]');
-    if (!next || next.disabled) break;
+    const next = document.querySelector('[data-gfoot="perf"] [data-gpage="next"]');
+    if (!next || next.disabled) {
+      expect(page).toBe(totalPages);
+      break;
+    }
     next.click();
+    expect(currentPage()).toBe(page + 1);
   }
   expect(sbDupStates).toEqual([
     { text: "Paused", disabled: false },
@@ -1224,34 +1232,30 @@ it("retains newer observed state over stale POST responses and accepts newer sup
     conversion: 0, spend: 5, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -5, breakEvenBid: null, lastDate: "2026-11-29",
   });
   let resolveSlowPost;
-  let resolveHeldRetry;
+  let resolveHeldAutoReconcile;
   let getCount = 0;
   let recCount = 0;
+  const reconcilePayloads = [];
+  let slowPostSettled = false;
   vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
     const u = String(url);
     if (init.method === "POST" && u.includes("/api/ads/keywords?view=product-ads")) {
       const body = JSON.parse(init.body);
       if (body.action === "reconcile") {
+        reconcilePayloads.push(body);
         recCount++;
+        // Call #1: automatic reconcile for sp-3 held open!
         if (recCount === 1) {
-          return new Response(JSON.stringify({
-            reconciled: [],
-            missing: [{ adProduct: "SP", adId: "sp-3", state: "paused", refreshFailed: true }],
-            superseded: [],
-            refreshed: [],
-            refreshError: "transient",
-          }), { status: 200 });
-        }
-        if (recCount === 2) {
           return await new Promise(resolve => {
-            resolveHeldRetry = () => resolve(new Response(JSON.stringify({
+            resolveHeldAutoReconcile = () => resolve(new Response(JSON.stringify({
               reconciled: [],
               missing: [],
-              superseded: [{ adProduct: "SP", adId: "sp-3", state: "enabled", syncedAt: "2026-11-30T00:06:00Z" }],
+              superseded: [{ adProduct: "SP", adId: "sp-3", state: "enabled", syncedAt: "2026-11-30T00:02:00Z", opSeq: 43 }],
               refreshed: [],
             }), { status: 200 }));
           });
         }
+        // Call #2: manual retry saves Paused (retiring client sequence for that confirmation)
         return new Response(JSON.stringify({
           reconciled: [{ adProduct: "SP", adId: "sp-3", state: "paused" }],
           missing: [],
@@ -1280,9 +1284,9 @@ it("retains newer observed state over stale POST responses and accepts newer sup
       return new Response(JSON.stringify({
         state: "paused",
         confirmedAt: "2026-11-30T00:02:00Z",
-        updated: [{ adProduct: "SP", adId: "sp-3", state: "paused", confirmedAt: "2026-11-30T00:02:00Z" }],
+        updated: [{ adProduct: "SP", adId: "sp-3", state: "paused", confirmedAt: "2026-11-30T00:02:00Z", opSeq: 42 }],
         failed: [],
-        persistenceFailed: [{ adProduct: "SP", adId: "sp-3", state: "paused", operationId: "op3", confirmedAt: "2026-11-30T00:02:00Z", proof: "p3", error: "err" }],
+        persistenceFailed: [{ adProduct: "SP", adId: "sp-3", state: "paused", operationId: "op3", confirmedAt: "2026-11-30T00:02:00Z", opSeq: 42, proof: "p3", error: "err" }],
         superseded: [],
       }), { status: 200 });
     }
@@ -1313,26 +1317,43 @@ it("retains newer observed state over stale POST responses and accepts newer sup
   gridRows()[0].querySelector("[data-product-ad-toggle]").click();
   await vi.waitFor(() => expect(typeof resolveSlowPost).toBe("function"));
   document.querySelector("[data-apply]").click();
-  await vi.waitFor(() => expect(getCount).toBe(2));
+  await vi.waitFor(() => {
+    expect(getCount).toBe(2);
+    expect(gridRows()[0].querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled");
+    expect(gridRows()[0].querySelector("[data-product-ad-toggle]").disabled).toBe(true);
+  });
 
-  let refreshes = 0;
-  document.addEventListener("gridrefresh", () => { refreshes++; });
+  // Resolve slow pause POST -> button re-enables (POST finished), toast counts as "kept newer local state" (NOT "Paused"), and row stays "Enabled"
   resolveSlowPost();
-  await vi.waitFor(() => expect(refreshes).toBeGreaterThanOrEqual(1));
+  await vi.waitFor(() => {
+    expect(gridRows()[0].querySelector("[data-product-ad-toggle]").disabled).toBe(false);
+    const toast = document.querySelector(".toast")?.textContent || "";
+    expect(toast).toContain("1 kept newer local state");
+    expect(toast).not.toContain("Paused");
+    slowPostSettled = true;
+  });
+  expect(slowPostSettled).toBe(true);
   expect(gridRows()[0].querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled");
 
-  // sp-2 has older report state (00:01:00Z) so 00:03:00Z pause applies normally
+  // sp-2 has older report state (00:01:00Z) so unopposed 00:03:00Z pause applies normally and counts as Paused
   gridRows()[1].querySelector("[data-product-ad-toggle]").click();
   await vi.waitFor(() => expect(gridRows()[1].querySelector("[data-product-ad-toggle]").textContent).toBe("Paused"));
+  expect(document.querySelector(".toast")?.textContent).toContain("Paused 1 product ad");
 
-  // sp-3 fails initial save, slow manual retry (#2) is held while another reconcile (#3) advances latestConfirmedSeq
+  // sp-3 fails initial save, holding auto-reconcile #1 open while report reload exposes Retry control for same opSeq=42 confirmation
   gridRows()[2].querySelector("[data-product-ad-toggle]").click();
+  await vi.waitFor(() => expect(typeof resolveHeldAutoReconcile).toBe("function"));
+  expect(reconcilePayloads[0].items).toEqual([expect.objectContaining({ adId: "sp-3", opSeq: 42 })]);
+  document.querySelector("[data-apply]").click();
   await vi.waitFor(() => expect(document.querySelector("[data-reconcile-retry]")).not.toBeNull());
+
+  // Submit manual retry for same confirmation -> completes saving Paused & forwards exact opSeq=42
   document.querySelector("[data-reconcile-retry]").click();
-  await vi.waitFor(() => expect(typeof resolveHeldRetry).toBe("function"));
-  // Toggle sp-3 again (or retire sequence) then release held retry #2 carrying strictly newer superseded syncedAt (00:06:00Z > 00:02:00Z)
-  gridRows()[2].querySelector("[data-product-ad-toggle]").click();
-  await vi.waitFor(() => expect(recCount).toBe(3));
-  resolveHeldRetry();
+  await vi.waitFor(() => expect(document.querySelector("[data-reconcile-retry]")).toBeNull());
+  expect(reconcilePayloads[1].items).toEqual([expect.objectContaining({ adId: "sp-3", opSeq: 42 })]);
+  expect(gridRows()[2].querySelector("[data-product-ad-toggle]").textContent).toBe("Paused");
+
+  // Release held auto-reconcile #1 with equal syncedAt (00:02:00Z) and higher opSeq (43 > 42) -> accepted, setting state to Enabled!
+  resolveHeldAutoReconcile();
   await vi.waitFor(() => expect(gridRows()[2].querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled"));
 });

@@ -328,16 +328,13 @@ describe("productAdsPerformance", () => {
   it("keeps aggregation separate independently by adId alone and by campaignId alone", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     const d = "2026-11-20";
-    // Case A: identical date, campaignId, adGroupId, asin, and sku — differ ONLY by adId
-    const sameCampRows = normalizeProductAds("SP", [
+    // Distinct by adId alone (c1) and by campaignId alone (c1 vs c2) inside a single normalizeProductAds call
+    const combinedRows = normalizeProductAds("SP", [
       { date: d, campaignId: "c1", adGroupId: "g1", adId: "ad-1", advertisedAsin: "B0PINK0000", advertisedSku: "SLX-PINK", impressions: 100, clicks: 5, cost: 4, purchases7d: 1, unitsSoldClicks7d: 1, sales7d: 25 },
       { date: d, campaignId: "c1", adGroupId: "g1", adId: "ad-2", advertisedAsin: "B0PINK0000", advertisedSku: "SLX-PINK", impressions: 200, clicks: 8, cost: 6, purchases7d: 0, unitsSoldClicks7d: 0, sales7d: 0 },
-    ]);
-    // Case B: identical date, adGroupId, adId, asin, and sku — differ ONLY by campaignId
-    const crossCampRows = normalizeProductAds("SP", [
       { date: d, campaignId: "c2", adGroupId: "g1", adId: "ad-1", advertisedAsin: "B0PINK0000", advertisedSku: "SLX-PINK", impressions: 300, clicks: 12, cost: 9, purchases7d: 2, unitsSoldClicks7d: 2, sales7d: 50 },
     ]);
-    await storeWindow(db, { profileId, product: "SP", start: d, end: d, syncedAt: "now", rows: [], productAdRows: [...sameCampRows, ...crossCampRows] });
+    await storeWindow(db, { profileId, product: "SP", start: d, end: d, syncedAt: "now", rows: [], productAdRows: combinedRows });
     const res = await productAdsPerformance(db, { profileId, from: d, to: d });
     expect(res.rows.map(r => [r.campaignId, r.adId, r.asin, r.sku, r.impressions, r.clicks, r.spend])).toEqual([
       ["c2", "ad-1", "B0PINK0000", "SLX-PINK", 300, 12, 9],
@@ -1034,7 +1031,7 @@ describe("productAdsPerformance", () => {
       now: () => Date.parse("2026-11-26T00:07:00Z"),
     });
     expect(rec.reconciled).toEqual([{ adProduct: "SP", adId: "sp-ok", state: "paused" }]);
-    expect(rec.superseded).toEqual([{ adProduct: "SP", adId: "sp-sup", state: "enabled", syncedAt: "2026-11-26T00:06:00Z" }]);
+    expect(rec.superseded).toEqual([{ adProduct: "SP", adId: "sp-sup", state: "enabled", syncedAt: "2026-11-26T00:06:00Z", opSeq: 0 }]);
     expect(rec.missing).toEqual([expect.objectContaining({ adProduct: "SP", adId: "sp-miss", state: "paused" })]);
     expect(rec.refreshed).toEqual([expect.objectContaining({ adProduct: "SP", adId: "sp-miss", state: "enabled" })]);
 
@@ -1104,7 +1101,7 @@ describe("productAdsPerformance", () => {
       expect.objectContaining({ adProduct: "SP", adId: "sp-missing", state: "paused", confirmedAt: "2026-11-26T00:05:00.000Z" }),
     ]);
     expect(spRes.superseded).toEqual([
-      { adProduct: "SP", adId: "sp-newer", state: "enabled", syncedAt: "2026-11-26T00:06:00Z" },
+      { adProduct: "SP", adId: "sp-newer", state: "enabled", syncedAt: "2026-11-26T00:06:00Z", opSeq: 0 },
     ]);
     expect(spRes.persistenceFailed).toEqual([
       expect.objectContaining({
@@ -1359,7 +1356,7 @@ describe("productAdsPerformance", () => {
     });
     vi.restoreAllMocks();
     expect(partialRetryRes.reconciled).toEqual([{ adProduct: "SP", adId: "sp-rec", state: "paused" }]);
-    expect(partialRetryRes.superseded).toEqual([{ adProduct: "SP", adId: "sp-sup", state: "enabled", syncedAt: "2026-11-26T00:06:00Z" }]);
+    expect(partialRetryRes.superseded).toEqual([{ adProduct: "SP", adId: "sp-sup", state: "enabled", syncedAt: "2026-11-26T00:06:00Z", opSeq: 0 }]);
     expect(partialRetryRes.persistenceFailed.map(i => i.adId)).toEqual(["sp-still"]);
     const recDbRow = await db.execute("SELECT state FROM ads_product_ads WHERE ad_id = 'sp-rec'");
     expect(recDbRow.rows[0].state).toBe("paused");
@@ -1400,8 +1397,8 @@ describe("productAdsPerformance", () => {
       now: () => Date.parse("2026-11-26T00:05:00Z"),
     });
     expect(sdRes.superseded).toEqual([
-      { adProduct: "SD", adId: "sd-guard", state: "enabled", syncedAt: "2026-11-26T00:06:00Z" },
-      { adProduct: "SD", adId: "sd-pri-newer", state: "enabled", syncedAt: "2026-11-26T00:06:00Z" },
+      { adProduct: "SD", adId: "sd-guard", state: "enabled", syncedAt: "2026-11-26T00:06:00Z", opSeq: 0 },
+      { adProduct: "SD", adId: "sd-pri-newer", state: "enabled", syncedAt: "2026-11-26T00:06:00Z", opSeq: 0 },
     ]);
     const sdMirrors = await db.execute("SELECT ad_id, state FROM ads_sd_product_ads ORDER BY ad_id");
     expect(sdMirrors.rows.map(r => [r.ad_id, r.state])).toEqual([["sd-guard", "enabled"], ["sd-pri-newer", "enabled"], ["sd-repair", "paused"]]);
@@ -1757,5 +1754,205 @@ describe("productAdsPerformance", () => {
       sleep: async () => {},
     });
     expect(requestedWindows.some(([s, e]) => s <= "2026-11-25" && e >= "2026-11-25")).toBe(true);
+  });
+
+  it("backfills v4 SB rows lacking boolean isMultiAdGroupsEnabled and historical ads_product_ads_daily campaigns without double-counting spend", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      // v4 SB details missing flag & non-boolean string flag -> both must trigger refresh; explicit false stays valid
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-missing-v4', 'NoFlag', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{\"v\":4}')", args: [profileId] },
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-nonbool', 'StrFlag', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{\"v\":4,\"isMultiAdGroupsEnabled\":\"false\"}')", args: [profileId] },
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-explicit-false', 'LegFlag', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{\"v\":3,\"isMultiAdGroupsEnabled\":false}')", args: [profileId] },
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-high-spend', 'HighDaily', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{\"v\":4}')", args: [profileId] },
+      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', '2026-11-21', 'sb-high-spend', 'g1', '', 100, 5, 50, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', '2026-11-21', 'sb-missing-v4', 'g2', '', 100, 5, 10, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', '2026-11-21', 'sb-nonbool', 'g3', '', 100, 5, 5, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', '2026-11-21', 'sb-explicit-false', 'g4', '', 100, 5, 100, 0, 0, 0)", args: [profileId] },
+      // Campaign present ONLY in ads_product_ads_daily (absent from ads_product_ads & ads_daily), plus high product-ad spend that must not inflate priority above sb-high-spend
+      { sql: "INSERT INTO ads_product_ads_daily VALUES (?, 'SB', '2026-11-21', 'sb-pad-only', 'g5', 'ad-hist', '', '', 50, 2, 999, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads_daily VALUES (?, 'SB', '2026-11-21', 'sb-nonbool', 'g3', 'ad-nb', '', '', 50, 2, 999, 0, 0, 0)", args: [profileId] },
+      // Out-of-range campaign in ads_product_ads_daily must not be included when range is specified
+      { sql: "INSERT INTO ads_product_ads_daily VALUES (?, 'SB', '2026-10-01', 'sb-out-range', 'g6', 'ad-old', '', '', 10, 1, 1, 0, 0, 0)", args: [profileId] },
+    ], "write");
+
+    const { refreshCampaignMetadata } = await import("../../server/ads/campaign-metadata.js");
+    const requested = [];
+    await refreshCampaignMetadata(db, {
+      async request(_m, path, { body } = {}) {
+        if (path === "/portfolios/list") return { status: 200, data: { portfolios: [] } };
+        if (path === "/sb/v4/campaigns/list") {
+          requested.push(...body.campaignIdFilter.include);
+          return {
+            status: 200,
+            data: {
+              campaigns: body.campaignIdFilter.include.map(campaignId => ({
+                campaignId, state: "ENABLED", isMultiAdGroupsEnabled: true,
+              })),
+            },
+          };
+        }
+        return { status: 200, data: {} };
+      },
+    }, profileId, ["SB"], "2026-11-26T00:00:00Z", { missingOnly: true, range: { from: "2026-11-21", to: "2026-11-21" } });
+
+    // sb-pad-only (missing row) ordered before synced_at DESC -> then sb-high-spend (50) BEFORE sb-missing-v4 (10) BEFORE sb-nonbool (5, not inflated by 999 pad spend); sb-explicit-false & sb-out-range excluded
+    expect(requested).toEqual(["sb-pad-only", "sb-high-spend", "sb-missing-v4", "sb-nonbool"]);
+  });
+
+  it("wins PUT over overlapping earlier list, handles allocateOpSeq and post-alloc deadlines in notAttempted, and orders equal-timestamp list generations", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-1', 'c1', 'g1', 'B01', 'S1', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-2', 'c1', 'g1', 'B02', 'S2', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SD', 'sd-gen', 'c2', 'g2', 'B03', 'S3', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_sd_product_ads VALUES (?, 'sd-gen', 'c2', 'g2', 'B03', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+    ], "write");
+    vi.stubEnv("SESSION_SECRET", "secret");
+
+    // 1. Equal-timestamp list after confirmed PUT with state_seq > 0 -> noNewerConfirmedOp blocks overwrite even when synced_at matches
+    const { refreshSpProductAds, refreshSdProductAds } = await import("../../server/ads/products.js");
+    const putTs = Date.parse("2026-11-26T00:04:00Z");
+    await updateProductAdStates(db, {
+      async request(_m, path) {
+        if (path === "/sp/productAds") {
+          return { status: 200, data: { productAds: { success: [{ index: 0, adId: "sp-1" }], error: [] } } };
+        }
+        throw new Error(`Unexpected ${path}`);
+      },
+    }, profileId, { items: [{ adProduct: "SP", adId: "sp-1" }], state: "paused", now: () => putTs });
+    expect((await db.execute("SELECT state_seq FROM ads_product_ad_state_seq WHERE ad_product = 'SP' AND ad_id = 'sp-1'")).rows[0]?.state_seq)
+      .toBeGreaterThan(0);
+    await refreshSpProductAds(db, {
+      async request() {
+        return { status: 200, data: { productAds: [{ adId: "sp-1", campaignId: "c1", adGroupId: "g1", asin: "B01", sku: "S1", state: "ENABLED" }] } };
+      },
+    }, profileId, { now: () => putTs });
+    expect((await db.execute("SELECT state, synced_at FROM ads_product_ads WHERE ad_id = 'sp-1'")).rows[0])
+      .toEqual({ state: "paused", synced_at: "2026-11-26T00:04:00.000Z" });
+
+    // 2. allocateOpSeq failure on chunk 2 preserves chunk 1 updated and puts chunk 2 into notAttempted (never failed)
+    const origExec = db.execute.bind(db);
+    let failSecondSeq = 0;
+    vi.spyOn(db, "execute").mockImplementation(async stmt => {
+      if (typeof stmt === "object" && String(stmt.sql).includes("ads_product_ad_op_seq")) {
+        failSecondSeq++;
+        if (failSecondSeq === 2) throw new Error("Seq table locked");
+      }
+      return origExec(stmt);
+    });
+    const seqFailRes = await updateProductAdStates(db, {
+      async request(_m, path) {
+        if (path === "/sp/productAds") return { status: 200, data: { productAds: { success: [{ index: 0, adId: "sp-1" }], error: [] } } };
+        throw new Error(`Unexpected ${path}`);
+      },
+    }, profileId, {
+      items: [{ adProduct: "SP", adId: "sp-1" }, { adProduct: "SB", adId: "sb-2", adGroupId: "g1" }],
+      state: "enabled",
+    });
+    vi.restoreAllMocks();
+    expect(seqFailRes.updated.map(u => u.adId)).toEqual(["sp-1"]);
+    expect(seqFailRes.failed).toEqual([]);
+    expect(seqFailRes.notAttempted).toEqual([{ adProduct: "SB", adId: "sb-2" }]);
+
+    // 3. Deadline expiring right after allocateOpSeq skips PUT and places current chunk in notAttempted
+    let postAllocClock = Date.parse("2026-11-26T00:10:00Z");
+    const deadlineCalls = [];
+    vi.spyOn(db, "execute").mockImplementation(async stmt => {
+      const r = await origExec(stmt);
+      if (typeof stmt === "object" && String(stmt.sql).includes("ads_product_ad_op_seq")) {
+        postAllocClock += 200; // exhaust budgetMs=50 during sequence allocation
+      }
+      return r;
+    });
+    const preDlRes = await updateProductAdStates(db, {
+      async request(_m, path) { deadlineCalls.push(path); return { status: 200, data: {} }; },
+    }, profileId, {
+      items: [{ adProduct: "SP", adId: "sp-1" }],
+      state: "paused",
+      now: () => postAllocClock,
+      budgetMs: 50,
+    });
+    vi.restoreAllMocks();
+    expect(deadlineCalls).toEqual([]);
+    expect(preDlRes.failed).toEqual([]);
+    expect(preDlRes.notAttempted).toEqual([{ adProduct: "SP", adId: "sp-1" }]);
+
+    // 4. Same-timestamp SD list generations: gen1 starts at 00:20, gen2 starts at SAME 00:20 and commits removing sd-gen -> late gen1 must not re-insert sd-gen into ads_product_ads or ads_sd_product_ads
+    const sameTs = () => Date.parse("2026-11-26T00:20:00Z");
+    await refreshSdProductAds(db, {
+      async request() {
+        await refreshSdProductAds(db, { async request() { return { status: 200, data: [] }; } }, profileId, { now: sameTs });
+        return {
+          status: 200,
+          data: [{ adId: "sd-gen", campaignId: "c2", adGroupId: "g2", asin: "B03", state: "paused" }],
+        };
+      },
+    }, profileId, { now: sameTs });
+    expect((await db.execute("SELECT * FROM ads_product_ads WHERE ad_product = 'SD' AND ad_id = 'sd-gen'")).rows).toEqual([]);
+    expect((await db.execute("SELECT * FROM ads_sd_product_ads WHERE ad_id = 'sd-gen'")).rows).toEqual([]);
+  });
+
+  it("persists provisional SB coverage across failed metadata/ad-list runs and guards finalizeSbCoverage against stale listings and newer report versions", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const d = "2026-11-24";
+    const t0 = new Date(Date.UTC(2026, 10, 25, 10)).toISOString();
+    const t1 = Date.UTC(2026, 10, 25, 12);
+    const t1Iso = new Date(t1).toISOString();
+    await db.batch([
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-leg', 'SB Legacy', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{\"v\":4}')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ad_sync VALUES (?, 'SB', ?)", args: [profileId, t0] },
+      { sql: "INSERT INTO ads_product_ad_days VALUES (?, 'SB', ?, ?)", args: [profileId, d, t0] },
+      { sql: "INSERT INTO ads_report_requests (report_id, profile_id, ad_product, start_date, end_date, status, requested_at, updated_at, product_ad_details) VALUES ('sb-rep-fail', ?, 'SB_PRODUCT_ADS', ?, ?, 'PENDING', '2026-11-25T00:00:00Z', '2026-11-25T00:00:00Z', 0)", args: [profileId, d, d] },
+    ], "write");
+
+    let failMetaAndList = true;
+    let downloads = 0;
+    const ads = {
+      async request(_m, path) {
+        if (path === "/sb/v4/campaigns/list") {
+          if (failMetaAndList) return { status: 500, data: {} };
+          return { status: 200, data: { campaigns: [{ campaignId: "sb-leg", name: "SB Legacy", state: "ENABLED", isMultiAdGroupsEnabled: false }] } };
+        }
+        if (path === "/sb/v4/ads/list") {
+          if (failMetaAndList) return { status: 500, data: {} };
+          return { status: 200, data: { ads: [{ adId: "sbv-leg", campaignId: "sb-leg", adGroupId: "g1", state: "ENABLED", creative: { type: "VIDEO", asins: ["B01"] } }] } };
+        }
+        if (path === "/portfolios/list") return { status: 200, data: { portfolios: [] } };
+        return { status: 200, data: {} };
+      },
+      async getReport(_profileId, id) {
+        return id === "sb-rep-fail" ? { status: "COMPLETED", url: "https://s3.test/sb-rep-fail" } : { status: "PENDING" };
+      },
+      async downloadReport() { downloads++; return []; },
+      async createReport() { return "rep-next"; },
+    };
+
+    // Run 1: collects replacement at t1 while SB list + campaign metadata fail -> clears stale t0 coverage marker & keeps day provisional
+    await syncAds({ db, ads, profileId, products: ["SB", "SB_PRODUCT_ADS"], budgetMs: 0, now: () => t1, sleep: async () => {} });
+    expect(downloads).toBe(1);
+    expect((await db.execute("SELECT date FROM ads_synced_days WHERE ad_product = 'SB_PRODUCT_ADS'")).rows).toEqual([{ date: d }]);
+    expect((await db.execute("SELECT * FROM ads_product_ad_days WHERE ad_product = 'SB'")).rows).toEqual([]);
+    expect((await db.execute("SELECT date FROM ads_sb_coverage_pending")).rows).toEqual([{ date: d }]);
+
+    // Run 1b: default sync without SB_PRODUCT_ADS leaves pending row un-finalized because ads_product_ad_sync is still at t0 (< t1)
+    failMetaAndList = false;
+    await syncAds({ db, ads, profileId, products: ["SP", "SB", "SD"], budgetMs: 0, now: () => t1 + 30_000, sleep: async () => {} });
+    expect((await db.execute("SELECT date FROM ads_sb_coverage_pending")).rows).toEqual([{ date: d }]);
+    expect((await db.execute("SELECT * FROM ads_product_ad_days WHERE ad_product = 'SB'")).rows).toEqual([]);
+
+    // Simulate a newer report stored cleanly for day d at T2 (> T1) while ads_product_ad_days still carries T1 (<= T1):
+    // In Run 2 when stale T1 finalizes as omitted, ONLY the NOT EXISTS (... ads_synced_days.synced_at > T1) guard protects the marker!
+    const t2 = new Date(t1 + 60_000).toISOString();
+    await db.batch([
+      { sql: "INSERT OR REPLACE INTO ads_synced_days VALUES (?, 'SB_PRODUCT_ADS', ?, ?)", args: [profileId, d, t2] },
+      { sql: "INSERT OR REPLACE INTO ads_product_ad_days VALUES (?, 'SB', ?, ?)", args: [profileId, d, t1Iso] },
+    ], "write");
+
+    await syncAds({ db, ads, profileId, products: ["SB", "SB_PRODUCT_ADS"], budgetMs: 0, now: () => t1 + 120_000, sleep: async () => {} });
+    // Report was NOT re-downloaded, pending row cleared after evaluation, and coverage marker preserved solely via NOT EXISTS guard!
+    expect(downloads).toBe(1);
+    expect((await db.execute("SELECT * FROM ads_sb_coverage_pending")).rows).toEqual([]);
+    expect((await db.execute({ sql: "SELECT synced_at FROM ads_product_ad_days WHERE ad_product = 'SB' AND date = ?", args: [d] })).rows)
+      .toEqual([{ synced_at: t1Iso }]);
   });
 });

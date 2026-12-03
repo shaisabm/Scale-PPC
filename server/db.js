@@ -203,6 +203,23 @@ const SCHEMA = [
     synced_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (profile_id, ad_product, ad_id)
   )`,
+  // Monotonic generation per product-ad list refresh so equal-timestamp snapshots stay ordered.
+  `CREATE TABLE IF NOT EXISTS ads_product_ad_sync_gen (
+    profile_id TEXT NOT NULL,
+    ad_product TEXT NOT NULL,
+    next_gen INTEGER NOT NULL DEFAULT 0,
+    active_gen INTEGER NOT NULL DEFAULT 0,
+    synced_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (profile_id, ad_product)
+  )`,
+  // Provisional SB product-ad coverage awaiting entity list and campaign metadata confirmation.
+  `CREATE TABLE IF NOT EXISTS ads_sb_coverage_pending (
+    profile_id TEXT NOT NULL,
+    date TEXT NOT NULL,
+    synced_at TEXT NOT NULL,
+    campaigns_json TEXT NOT NULL,
+    PRIMARY KEY (profile_id, date)
+  )`,
   // Daily performance at individual product-ad grain (campaign, ad group, adId, ASIN, SKU).
   `CREATE TABLE IF NOT EXISTS ads_product_ads_daily (
     profile_id TEXT NOT NULL,

@@ -1890,8 +1890,16 @@
       const pendingReconcile = new Map();
       const missingReconcile = new Map();
       let reconcileBusy = false;
-      const recordConfirmedState = (key, state, seq, order, confirmedAt) => {
-        confirmedAdStates.set(key, { state, seq, order, confirmedAt: confirmedAt || null });
+      const recordConfirmedState = (key, state, seq, order, confirmedAt, opSeq = 0) => {
+        confirmedAdStates.set(key, { state, seq, order, confirmedAt: confirmedAt || null, opSeq: Number(opSeq || 0) });
+      };
+      const isNewerAuthState = (candTs, candOpSeq, baseTs, baseOpSeq) => {
+        const cTs = candTs ? String(candTs) : "";
+        const bTs = baseTs ? String(baseTs) : "";
+        if (!cTs) return false;
+        if (!bTs || cTs > bTs) return true;
+        if (cTs < bTs) return false;
+        return Number(candOpSeq || 0) > Number(baseOpSeq || 0);
       };
       const recordReportedStates = (rows, reportOrder) => {
         for (const r of rows || []) {
@@ -1907,13 +1915,14 @@
         const conf = confirmedAdStates.get(key);
         const rep = latestReportedStates.get(key);
         const confTs = conf?.confirmedAt ? String(conf.confirmedAt) : "";
+        const confSeq = Number(conf?.opSeq || 0);
         const repTs = rep?.syncedAt ? String(rep.syncedAt) : "";
         if (conf && rep) {
-          if (repTs && (!confTs || repTs > confTs)) return { state: rep.state, ts: repTs, fromReport: true };
-          return { state: conf.state, ts: confTs, fromReport: false };
+          if (repTs && (!confTs || repTs > confTs)) return { state: rep.state, ts: repTs, opSeq: 0, fromReport: true };
+          return { state: conf.state, ts: confTs, opSeq: confSeq, fromReport: false };
         }
-        if (conf) return { state: conf.state, ts: confTs, fromReport: false };
-        if (rep) return { state: rep.state, ts: repTs, fromReport: true };
+        if (conf) return { state: conf.state, ts: confTs, opSeq: confSeq, fromReport: false };
+        if (rep) return { state: rep.state, ts: repTs, opSeq: 0, fromReport: true };
         return null;
       };
       const mergeConfirmedRows = (rows, reportOrder) => {
@@ -2200,21 +2209,26 @@
             const persistenceByKey = new Map((res.persistenceFailed || []).map(item => [adEntityKey(item), item]));
             const updatedMap = new Map();
             const retiredStaleKeys = new Set();
+            const updatedThisChunk = [];
             for (const u of res.updated || []) {
               const key = adEntityKey(u);
-              const itemConfirmedAt = u.confirmedAt || persistenceByKey.get(key)?.confirmedAt || fallbackConfirmedAt;
+              const persistItem = persistenceByKey.get(key);
+              const itemConfirmedAt = u.confirmedAt || persistItem?.confirmedAt || fallbackConfirmedAt;
+              const itemOpSeq = u.opSeq ?? persistItem?.opSeq ?? 0;
               const newest = getNewestObserved(key);
-              if (newest?.ts && itemConfirmedAt && newest.ts > itemConfirmedAt) {
+              if (isNewerAuthState(newest?.ts, newest?.opSeq, itemConfirmedAt, itemOpSeq)) {
                 updatedMap.set(key, newest.state);
                 retiredStaleKeys.add(key);
                 resolvedEntityKeys.add(key);
+                superseded.push(u);
                 continue;
               }
               updatedMap.set(key, u.state);
               latestConfirmedSeq.set(key, confirmSeq);
-              recordConfirmedState(key, u.state, confirmSeq, confirmOrder, itemConfirmedAt);
+              recordConfirmedState(key, u.state, confirmSeq, confirmOrder, itemConfirmedAt, itemOpSeq);
               missingReconcile.delete(key);
               resolvedEntityKeys.add(key);
+              updatedThisChunk.push(u);
             }
             const failedKeys = new Set(persistenceByKey.keys());
             for (const key of updatedMap.keys()) {
@@ -2223,8 +2237,9 @@
             for (const s of res.superseded || []) {
               const key = adEntityKey(s);
               const itemConfirmedAt = s.syncedAt || persistenceByKey.get(key)?.confirmedAt || fallbackConfirmedAt;
+              const itemOpSeq = s.opSeq ?? 0;
               const newest = getNewestObserved(key);
-              if (newest?.ts && itemConfirmedAt && newest.ts > itemConfirmedAt) {
+              if (isNewerAuthState(newest?.ts, newest?.opSeq, itemConfirmedAt, itemOpSeq)) {
                 updatedMap.set(key, newest.state);
                 retiredStaleKeys.add(key);
                 resolvedEntityKeys.add(key);
@@ -2233,7 +2248,7 @@
               }
               updatedMap.set(key, s.state);
               latestConfirmedSeq.set(key, confirmSeq);
-              recordConfirmedState(key, s.state, confirmSeq, confirmOrder, itemConfirmedAt);
+              recordConfirmedState(key, s.state, confirmSeq, confirmOrder, itemConfirmedAt, itemOpSeq);
               pendingReconcile.delete(key);
               missingReconcile.delete(key);
               resolvedEntityKeys.add(key);
@@ -2249,7 +2264,7 @@
             releaseChunkOps(chunkKeys, chunkOpId);
             applyChunkToRows(targetRows, chunkKeys, updatedMap, confirmSeq);
             if (activeTab === productAdTab) applyChunkToRows(grid.rows, chunkKeys, updatedMap, confirmSeq);
-            updated.push(...(res.updated || []));
+            updated.push(...updatedThisChunk);
             failed.push(...(res.failed || []));
             if (res.notAttempted?.length) notAttempted.push(...res.notAttempted);
             if (keptPersistenceFailed.length) persistenceFailed.push(...keptPersistenceFailed);
@@ -2288,7 +2303,7 @@
           SP.refreshGrid("perf");
         }
         const parts = [];
-        if (updated.length || (!failed.length && !batchErrors.length && !unpersistedCount && !notAttempted.length)) {
+        if (updated.length || (!failed.length && !batchErrors.length && !unpersistedCount && !notAttempted.length && !superseded.length)) {
           parts.push(`${targetState === "enabled" ? "Enabled" : "Paused"} ${updated.length} product ad${updated.length === 1 ? "" : "s"}`);
         }
         if (failed.length) parts.push(`${failed.length} failed: ${failed[0].error || "error"}`);
@@ -2313,11 +2328,13 @@
         for (const entry of sentItems) {
           const key = adEntityKey(entry);
           const sup = supersededMap.get(key);
-          const newestTs = getNewestObserved(key)?.ts || "";
-          const baselineTs = newestTs && (!entry.confirmedAt || newestTs > String(entry.confirmedAt))
-            ? newestTs
-            : String(entry.confirmedAt || "");
-          const isNewerSuperseded = Boolean(sup && sup.syncedAt && String(sup.syncedAt) > baselineTs);
+          const newest = getNewestObserved(key);
+          const entryTs = entry.confirmedAt ? String(entry.confirmedAt) : "";
+          const entryOpSeq = Number(entry.opSeq || 0);
+          const newestIsBaseline = Boolean(newest && isNewerAuthState(newest.ts, newest.opSeq, entryTs, entryOpSeq));
+          const baselineTs = newestIsBaseline ? newest.ts : entryTs;
+          const baselineOpSeq = newestIsBaseline ? Number(newest.opSeq || 0) : entryOpSeq;
+          const isNewerSuperseded = Boolean(sup && isNewerAuthState(sup.syncedAt, sup.opSeq, baselineTs, baselineOpSeq));
           const seqMatches = entry.seq === latestConfirmedSeq.get(key);
           if (!seqMatches && !isNewerSuperseded) continue;
           const setMatchingRows = nextState => {
@@ -2330,14 +2347,14 @@
             latestConfirmedSeq.set(key, nextSeq);
             pendingReconcile.delete(key);
             missingReconcile.delete(key);
-            recordConfirmedState(key, sup.state, nextSeq, ++productAdOpOrder, sup.syncedAt || entry.confirmedAt || null);
+            recordConfirmedState(key, sup.state, nextSeq, ++productAdOpOrder, sup.syncedAt || entry.confirmedAt || null, sup.opSeq || 0);
             setMatchingRows(sup.state);
           } else if (reconciledSet.has(key)) {
             const nextSeq = ++productAdConfirmSeq;
             latestConfirmedSeq.set(key, nextSeq);
             pendingReconcile.delete(key);
             missingReconcile.delete(key);
-            recordConfirmedState(key, entry.state, nextSeq, ++productAdOpOrder, entry.confirmedAt || null);
+            recordConfirmedState(key, entry.state, nextSeq, ++productAdOpOrder, entry.confirmedAt || null, entryOpSeq);
             setMatchingRows(entry.state);
             savedCount++;
           } else if (missingMap.has(key)) {

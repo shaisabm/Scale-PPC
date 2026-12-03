@@ -164,6 +164,9 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
   // metadata first so repeated short syncs can make progress through a large account.
   const version = `"v":${DETAILS_VERSION}`;
   const rangeArgs = range ? [range.from, range.to] : [];
+  const staleCond = `c.campaign_id IS NULL OR c.details IS NULL OR c.state = ''
+            OR (? <> 'SB' AND instr(c.details, ?) = 0)
+            OR (? = 'SB' AND (NOT json_valid(c.details) OR COALESCE(json_type(c.details, '$.isMultiAdGroupsEnabled'), '') NOT IN ('true', 'false')))`;
   const { rows } = await db.execute({
     sql: `WITH reported AS (
             SELECT d.campaign_id, SUM(d.cost) AS cost
@@ -179,18 +182,29 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
             SELECT p.campaign_id, 0 AS cost
             FROM ads_product_ads p
             WHERE p.profile_id = ? AND p.ad_product = ? AND p.campaign_id <> ''
+            UNION ALL
+            SELECT pad.campaign_id, 0 AS cost
+            FROM ads_product_ads_daily pad
+            WHERE pad.profile_id = ? AND pad.ad_product = ? AND pad.campaign_id <> ''${range ? " AND pad.date BETWEEN ? AND ?" : ""}
+            GROUP BY pad.campaign_id
           ),
           grouped AS (
             SELECT campaign_id, SUM(cost) AS cost FROM reported GROUP BY campaign_id
           )
           SELECT g.campaign_id FROM grouped g
           LEFT JOIN ads_campaigns c ON c.profile_id = ? AND c.ad_product = ? AND c.campaign_id = g.campaign_id
-          WHERE (? = 0 OR c.campaign_id IS NULL OR c.details IS NULL OR c.state = ''
-            OR (instr(c.details, ?) = 0 AND NOT (? = 'SB' AND (instr(c.details, '"isMultiAdGroupsEnabled":true') > 0 OR instr(c.details, '"isMultiAdGroupsEnabled":false') > 0))))
-          ORDER BY (c.campaign_id IS NULL OR c.details IS NULL OR c.state = ''
-            OR (instr(c.details, ?) = 0 AND NOT (? = 'SB' AND (instr(c.details, '"isMultiAdGroupsEnabled":true') > 0 OR instr(c.details, '"isMultiAdGroupsEnabled":false') > 0)))) DESC,
+          WHERE (? = 0 OR ${staleCond})
+          ORDER BY (${staleCond}) DESC,
             c.synced_at ASC, g.cost DESC, g.campaign_id`,
-    args: [profileId, product, ...rangeArgs, profileId, `${product}_PLACEMENT`, ...rangeArgs, profileId, product, profileId, product, missingOnly ? 1 : 0, version, product, version, product],
+    args: [
+      profileId, product, ...rangeArgs,
+      profileId, `${product}_PLACEMENT`, ...rangeArgs,
+      profileId, product,
+      profileId, product, ...rangeArgs,
+      profileId, product,
+      missingOnly ? 1 : 0, product, version, product,
+      product, version, product,
+    ],
   });
   const ids = rows.map(row => row.campaign_id);
   // SB v4 allows 100 results per page but only 10 IDs per campaignIdFilter. The Display list

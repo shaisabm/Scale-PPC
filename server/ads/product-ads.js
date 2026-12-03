@@ -556,8 +556,7 @@ const isOlderOrEqualSnapshot = col => `(${col} NOT GLOB '[0-9][0-9][0-9][0-9]-*'
 const noNewerStateSeq = (productExpr, idExpr) => `NOT EXISTS (
   SELECT 1 FROM ads_product_ad_state_seq q
   WHERE q.profile_id = ? AND q.ad_product = ${productExpr} AND q.ad_id = ${idExpr}
-    AND q.synced_at GLOB '[0-9][0-9][0-9][0-9]-*'
-    AND (q.synced_at > ? OR (q.synced_at = ? AND q.state_seq > ?))
+    AND q.state_seq > ?
 )`;
 
 const persistProductAdStateBatch = async (db, profileId, items) => {
@@ -582,7 +581,7 @@ const persistProductAdStateBatch = async (db, profileId, items) => {
         args: [
           item.state, item.confirmedAt,
           profileId, item.adId, item.confirmedAt,
-          profileId, item.confirmedAt, item.confirmedAt, opSeq,
+          profileId, opSeq,
           item.confirmedAt,
         ],
       });
@@ -603,7 +602,7 @@ const persistProductAdStateBatch = async (db, profileId, items) => {
         args: [
           item.state, item.confirmedAt,
           profileId, item.adId, item.confirmedAt,
-          profileId, item.confirmedAt, item.confirmedAt, opSeq,
+          profileId, opSeq,
           item.confirmedAt,
           item.confirmedAt,
         ],
@@ -618,7 +617,7 @@ const persistProductAdStateBatch = async (db, profileId, items) => {
         args: [
           item.state, item.confirmedAt,
           profileId, item.adProduct, item.adId, item.confirmedAt,
-          profileId, item.confirmedAt, item.confirmedAt, opSeq,
+          profileId, opSeq,
         ],
       });
     }
@@ -636,9 +635,7 @@ const persistProductAdStateBatch = async (db, profileId, items) => {
               )
             ON CONFLICT (profile_id, ad_product, ad_id) DO UPDATE SET
               state_seq = excluded.state_seq, synced_at = excluded.synced_at
-            WHERE (ads_product_ad_state_seq.synced_at NOT GLOB '[0-9][0-9][0-9][0-9]-*'
-              OR ads_product_ad_state_seq.synced_at < excluded.synced_at
-              OR (ads_product_ad_state_seq.synced_at = excluded.synced_at AND ads_product_ad_state_seq.state_seq <= excluded.state_seq))`,
+            WHERE excluded.state_seq >= ads_product_ad_state_seq.state_seq`,
       args: [
         profileId, item.adProduct, item.adId, opSeq, item.confirmedAt,
         profileId, item.adProduct, item.adId, item.confirmedAt,
@@ -685,17 +682,20 @@ const classifyUnupdatedItems = async (db, profileId, unresolved, allowRetry = tr
     const key = `${item.adProduct}|${item.adId}`;
     const existing = byKey.get(key);
     const seqRow = seqByKey.get(key);
-    const rowSeq = seqRow && existing && String(seqRow.synced_at) === String(existing.synced_at) ? seqRow.state_seq : 0;
+    const existingSeq = Number(seqRow?.state_seq || 0);
+    const rowSeq = existing && String(seqRow?.synced_at) === String(existing.synced_at) ? existingSeq : 0;
     const sdExisting = item.adProduct === "SD" ? sdById.get(item.adId) : null;
-    const sdSeq = seqRow && sdExisting && String(seqRow.synced_at) === String(sdExisting.synced_at) ? seqRow.state_seq : 0;
+    const sdSeq = sdExisting && String(seqRow?.synced_at) === String(sdExisting.synced_at) ? existingSeq : 0;
+    const supersededBySeq = existingSeq > Number(item.opSeq || 0);
     if (!existing) {
       missing.push({ ...item, error: "Product ad row is missing locally." });
-    } else if (isNewerSnapshot(existing.synced_at, rowSeq, item.confirmedAt, item.opSeq)) {
+    } else if (supersededBySeq || isNewerSnapshot(existing.synced_at, rowSeq, item.confirmedAt, item.opSeq)) {
       superseded.push({
         adProduct: item.adProduct,
         adId: item.adId,
         state: String(existing.state || "unknown").toLowerCase(),
         syncedAt: String(existing.synced_at || ""),
+        opSeq: existingSeq,
       });
     } else if (sdExisting && isNewerSnapshot(sdExisting.synced_at, sdSeq, item.confirmedAt, item.opSeq)) {
       superseded.push({
@@ -703,6 +703,7 @@ const classifyUnupdatedItems = async (db, profileId, unresolved, allowRetry = tr
         adId: item.adId,
         state: String(sdExisting.state || "unknown").toLowerCase(),
         syncedAt: String(sdExisting.synced_at || ""),
+        opSeq: existingSeq,
       });
     } else if (allowRetry) {
       retryable.push(item);
@@ -927,13 +928,18 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
   };
 
   const sendChunk = async (adProduct, path, reqOpts, chunk, correlate) => {
-    const remaining = deadline - now();
-    if (remaining <= 0) return true;
-    const confirmedAt = new Date(now()).toISOString();
-    const opSeq = await allocateOpSeq(db, profileId);
+    if (deadline - now() <= 0) return { dispatched: false };
+    let opSeq;
+    try {
+      opSeq = await allocateOpSeq(db, profileId);
+    } catch {
+      return { dispatched: false };
+    }
+    const sendRemaining = deadline - now();
+    if (sendRemaining <= 0) return { dispatched: false };
     const ac = new AbortController();
-    const timer = Number.isFinite(remaining)
-      ? setTimeout(() => ac.abort(new Error("Product ad update deadline exceeded")), remaining)
+    const timer = Number.isFinite(sendRemaining)
+      ? setTimeout(() => ac.abort(new Error("Product ad update deadline exceeded")), sendRemaining)
       : null;
     let status, data;
     try {
@@ -941,16 +947,17 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
     } catch (err) {
       if (/^Blocked\b/.test(err.message) && !updated.length && !failed.length && !persistenceFailed.length) throw err;
       failUnconfirmed(chunk, adProduct, err.message);
-      return ac.signal.aborted || now() >= deadline;
+      return { dispatched: true, stopAfter: ac.signal.aborted || now() >= deadline };
     } finally {
       if (timer) clearTimeout(timer);
     }
     if (status !== 200 && status !== 207) {
       failUnconfirmed(chunk, adProduct, `${adProduct} product ad update failed: HTTP ${status}`);
-      return ac.signal.aborted || now() >= deadline;
+      return { dispatched: true, stopAfter: ac.signal.aborted || now() >= deadline };
     }
     const { chunkUpdated, chunkFailed } = correlate(chunk, data);
     if (chunkUpdated.length) {
+      const confirmedAt = new Date(now()).toISOString();
       if (!lastConfirmedAt || confirmedAt > lastConfirmedAt) lastConfirmedAt = confirmedAt;
       const operationId = randomUUID();
       const confirmedItems = chunkUpdated.map(item => ({
@@ -1000,7 +1007,7 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
       }
     }
     failed.push(...chunkFailed);
-    return ac.signal.aborted || now() >= deadline;
+    return { dispatched: true, stopAfter: ac.signal.aborted || now() >= deadline };
   };
 
   const correlateBatchWrapper = (adProduct, wrapperKey) => (chunk, data) => {
@@ -1129,17 +1136,10 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
 
   for (let idx = 0; idx < plannedChunks.length; idx++) {
     const plan = plannedChunks[idx];
-    if (now() >= deadline) {
-      for (let rest = idx; rest < plannedChunks.length; rest++) {
-        for (const item of plannedChunks[rest].chunk) {
-          notAttempted.push({ adProduct: plannedChunks[rest].adProduct, adId: item.adId });
-        }
-      }
-      break;
-    }
-    const stopAfter = await sendChunk(plan.adProduct, plan.path, plan.reqOpts, plan.chunk, plan.correlate);
-    if (stopAfter) {
-      for (let rest = idx + 1; rest < plannedChunks.length; rest++) {
+    const outcome = await sendChunk(plan.adProduct, plan.path, plan.reqOpts, plan.chunk, plan.correlate);
+    if (!outcome.dispatched || outcome.stopAfter) {
+      const startRest = outcome.dispatched ? idx + 1 : idx;
+      for (let rest = startRest; rest < plannedChunks.length; rest++) {
         for (const item of plannedChunks[rest].chunk) {
           notAttempted.push({ adProduct: plannedChunks[rest].adProduct, adId: item.adId });
         }

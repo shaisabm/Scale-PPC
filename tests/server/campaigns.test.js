@@ -167,7 +167,7 @@ it("fills missing SB states within the report dates using at most ten campaign I
       if (path === "/portfolios/list") return { status: 200, data: { portfolios: [] } };
       const ids = body.campaignIdFilter.include;
       return ids.length > 10 ? { status: 400 } : { status: 200,
-        data: { campaigns: ids.map(campaignId => ({ campaignId, state: "ENABLED", budget: 10, startDate: date })) } };
+        data: { campaigns: ids.map(campaignId => ({ campaignId, state: "ENABLED", budget: 10, startDate: date, isMultiAdGroupsEnabled: true })) } };
     }) };
     const refresh = range => refreshCampaignMetadata(db, ads, profileId, ["SB"], date, { missingOnly: true, range });
     await refresh({ from: "2026-10-01", to: "2026-10-31" });

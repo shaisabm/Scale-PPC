@@ -65,13 +65,34 @@ const noNewerConfirmedOp = (profileExpr, productExpr, idExpr, boundExpr) => `NOT
     AND q.synced_at GLOB '[0-9][0-9][0-9][0-9]-*'
     AND (q.synced_at > ${boundExpr} OR (q.synced_at = ${boundExpr} AND q.state_seq > 0))
 )`;
-const latestProductAdSnapshot = `NOT EXISTS (
-  SELECT 1 FROM ads_product_ad_sync
-  WHERE profile_id = ? AND ad_product = ?
-    AND synced_at GLOB '[0-9][0-9][0-9][0-9]-*' AND synced_at > ?
+const latestProductAdSnapshot = `(
+  NOT EXISTS (
+    SELECT 1 FROM ads_product_ad_sync s
+    WHERE s.profile_id = ? AND s.ad_product = ?
+      AND s.synced_at GLOB '[0-9][0-9][0-9][0-9]-*' AND s.synced_at > ?
+  ) AND NOT EXISTS (
+    SELECT 1 FROM ads_product_ad_sync_gen g
+    WHERE g.profile_id = ? AND g.ad_product = ?
+      AND g.active_gen > 0
+      AND ((g.synced_at GLOB '[0-9][0-9][0-9][0-9]-*' AND g.synced_at > ?)
+        OR (g.synced_at = ? AND g.active_gen > ?))
+  )
 )`;
+const latestSnapshotArgs = (profileId, adProduct, startedAt, syncGen) =>
+  [profileId, adProduct, startedAt, profileId, adProduct, startedAt, startedAt, syncGen];
 
-const productAdUpsert = (profileId, adProduct, ad, at) => ({
+const allocateSyncGen = async (db, profileId, adProduct) => {
+  const res = await db.execute({
+    sql: `INSERT INTO ads_product_ad_sync_gen (profile_id, ad_product, next_gen, active_gen, synced_at)
+          VALUES (?, ?, 1, 0, '')
+          ON CONFLICT (profile_id, ad_product) DO UPDATE SET next_gen = next_gen + 1
+          RETURNING next_gen`,
+    args: [profileId, adProduct],
+  });
+  return Number(res.rows[0].next_gen);
+};
+
+const productAdUpsert = (profileId, adProduct, ad, at, syncGen) => ({
   sql: `INSERT INTO ads_product_ads (profile_id, ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at)
         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${latestProductAdSnapshot}
         ON CONFLICT (profile_id, ad_product, ad_id) DO UPDATE SET
@@ -82,27 +103,40 @@ const productAdUpsert = (profileId, adProduct, ad, at) => ({
   args: [
     profileId, adProduct, String(ad.adId), String(ad.campaignId), String(ad.adGroupId),
     String(ad.asin), String(ad.sku || ""), normalizeAdState(ad.state), at,
-    profileId, adProduct, at,
+    ...latestSnapshotArgs(profileId, adProduct, at, syncGen),
   ],
 });
 
-const productAdSyncStamp = (profileId, adProduct, at) => ({
-  sql: `INSERT INTO ads_product_ad_sync (profile_id, ad_product, synced_at) VALUES (?, ?, ?)
+const productAdSyncStamp = (profileId, adProduct, at, syncGen) => ({
+  sql: `INSERT INTO ads_product_ad_sync (profile_id, ad_product, synced_at)
+        SELECT ?, ?, ? WHERE ${latestProductAdSnapshot}
         ON CONFLICT (profile_id, ad_product) DO UPDATE SET synced_at = excluded.synced_at
         WHERE ${isOlderSnapshot("ads_product_ad_sync.synced_at", "excluded.synced_at")}`,
-  args: [profileId, adProduct, at],
+  args: [profileId, adProduct, at, ...latestSnapshotArgs(profileId, adProduct, at, syncGen)],
 });
 
-const replaceProductAdsStatements = (profileId, adProduct, valid, startedAt) => [
+const productAdSyncGenCommit = (profileId, adProduct, at, syncGen) => ({
+  sql: `INSERT INTO ads_product_ad_sync_gen (profile_id, ad_product, next_gen, active_gen, synced_at)
+        SELECT ?, ?, ?, ?, ? WHERE ${latestProductAdSnapshot}
+        ON CONFLICT (profile_id, ad_product) DO UPDATE SET
+          active_gen = excluded.active_gen, synced_at = excluded.synced_at
+        WHERE (ads_product_ad_sync_gen.synced_at NOT GLOB '[0-9][0-9][0-9][0-9]-*'
+          OR ads_product_ad_sync_gen.synced_at < excluded.synced_at
+          OR (ads_product_ad_sync_gen.synced_at = excluded.synced_at AND ads_product_ad_sync_gen.active_gen <= excluded.active_gen))`,
+  args: [profileId, adProduct, syncGen, syncGen, at, ...latestSnapshotArgs(profileId, adProduct, at, syncGen)],
+});
+
+const replaceProductAdsStatements = (profileId, adProduct, valid, startedAt, syncGen) => [
   {
     sql: `DELETE FROM ads_product_ads WHERE profile_id = ? AND ad_product = ?
           AND ${isOlderSnapshot("synced_at", "?")}
           AND ${noNewerConfirmedOp("ads_product_ads.profile_id", "ads_product_ads.ad_product", "ads_product_ads.ad_id", "?")}
           AND ${latestProductAdSnapshot}`,
-    args: [profileId, adProduct, startedAt, startedAt, startedAt, profileId, adProduct, startedAt],
+    args: [profileId, adProduct, startedAt, startedAt, startedAt, ...latestSnapshotArgs(profileId, adProduct, startedAt, syncGen)],
   },
-  ...valid.map(ad => productAdUpsert(profileId, adProduct, { ...ad, asin: ad.asin || "" }, startedAt)),
-  productAdSyncStamp(profileId, adProduct, startedAt),
+  ...valid.map(ad => productAdUpsert(profileId, adProduct, { ...ad, asin: ad.asin || "" }, startedAt, syncGen)),
+  productAdSyncStamp(profileId, adProduct, startedAt, syncGen),
+  productAdSyncGenCommit(profileId, adProduct, startedAt, syncGen),
 ];
 
 const recordListedIds = (listed, listedAdIds) => {
@@ -118,6 +152,7 @@ const recordListedIds = (listed, listedAdIds) => {
  */
 export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000, listedAdIds } = {}) {
   const startedAt = new Date(now()).toISOString();
+  const syncGen = await allocateSyncGen(db, profileId, "SD");
   const signal = AbortSignal.timeout(timeoutMs);
   const listed = [];
   for (let startIndex = 0; ; startIndex += SD_PAGE) {
@@ -139,7 +174,7 @@ export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, 
             AND ${isOlderSnapshot("synced_at", "?")}
             AND ${noNewerConfirmedOp("ads_sd_product_ads.profile_id", "'SD'", "ads_sd_product_ads.ad_id", "?")}
             AND ${latestProductAdSnapshot}`,
-      args: [profileId, startedAt, startedAt, startedAt, profileId, "SD", startedAt],
+      args: [profileId, startedAt, startedAt, startedAt, ...latestSnapshotArgs(profileId, "SD", startedAt, syncGen)],
     },
     ...valid.map(ad => ({
       sql: `INSERT INTO ads_sd_product_ads (profile_id, ad_id, campaign_id, ad_group_id, asin, state, synced_at)
@@ -151,10 +186,10 @@ export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, 
               AND ${noNewerConfirmedOp("ads_sd_product_ads.profile_id", "'SD'", "ads_sd_product_ads.ad_id", "excluded.synced_at")}`,
       args: [
         profileId, String(ad.adId), String(ad.campaignId), String(ad.adGroupId), String(ad.asin), normalizeAdState(ad.state), startedAt,
-        profileId, "SD", startedAt,
+        ...latestSnapshotArgs(profileId, "SD", startedAt, syncGen),
       ],
     })),
-    ...replaceProductAdsStatements(profileId, "SD", valid, startedAt),
+    ...replaceProductAdsStatements(profileId, "SD", valid, startedAt, syncGen),
   ];
   await db.batch(stmts, "write");
   return valid.length;
@@ -166,6 +201,7 @@ export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, 
  */
 export async function refreshSpProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000, listedAdIds } = {}) {
   const startedAt = new Date(now()).toISOString();
+  const syncGen = await allocateSyncGen(db, profileId, "SP");
   const signal = AbortSignal.timeout(timeoutMs);
   const listed = [], seen = new Set();
   let nextToken;
@@ -190,7 +226,7 @@ export async function refreshSpProductAds(db, ads, profileId, { now = Date.now, 
   for (const ad of valid) {
     if (ad.adId == null || ad.campaignId == null || ad.adGroupId == null) throw new Error("Missing ad identity");
   }
-  await db.batch(replaceProductAdsStatements(profileId, "SP", valid, startedAt), "write");
+  await db.batch(replaceProductAdsStatements(profileId, "SP", valid, startedAt, syncGen), "write");
   return valid.length;
 }
 
@@ -200,6 +236,7 @@ export async function refreshSpProductAds(db, ads, profileId, { now = Date.now, 
  */
 export async function refreshSbProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000, timeZone = "America/Los_Angeles", listedAdIds } = {}) {
   const startedAt = new Date(now()).toISOString();
+  const syncGen = await allocateSyncGen(db, profileId, "SB");
   const signal = AbortSignal.timeout(timeoutMs);
   const listed = [], seen = new Set();
   let nextToken;
@@ -250,7 +287,7 @@ export async function refreshSbProductAds(db, ads, profileId, { now = Date.now, 
         historyStmts.push({
           sql: `UPDATE ads_sb_ad_product_history SET valid_to = ?, observed_at = ?
                 WHERE profile_id = ? AND ad_id = ? AND valid_from = ? AND ${latestProductAdSnapshot}`,
-          args: [through, startedAt, profileId, adId, prev.valid_from, profileId, "SB", startedAt],
+          args: [through, startedAt, profileId, adId, prev.valid_from, ...latestSnapshotArgs(profileId, "SB", startedAt, syncGen)],
         });
       }
       continue;
@@ -262,10 +299,10 @@ export async function refreshSbProductAds(db, ads, profileId, { now = Date.now, 
     historyStmts.push({
       sql: `INSERT OR REPLACE INTO ads_sb_ad_product_history (profile_id, ad_id, campaign_id, ad_group_id, ad_format, asins, valid_from, valid_to, observed_at)
             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${latestProductAdSnapshot}`,
-      args: [profileId, adId, String(ad.campaignId), String(ad.adGroupId), format, asins, start, through, startedAt, profileId, "SB", startedAt],
+      args: [profileId, adId, String(ad.campaignId), String(ad.adGroupId), format, asins, start, through, startedAt, ...latestSnapshotArgs(profileId, "SB", startedAt, syncGen)],
     });
   }
-  await db.batch([...historyStmts, ...replaceProductAdsStatements(profileId, "SB", valid, startedAt)], "write");
+  await db.batch([...historyStmts, ...replaceProductAdsStatements(profileId, "SB", valid, startedAt, syncGen)], "write");
   return valid.length;
 }
 

@@ -759,13 +759,13 @@ it("uses per-item confirmedAt overlays, preserves retry on failed missing-ad ref
           }), { status: 200 }));
         });
       }
-      // Bulk edit with distinct per-item confirmedAt (sp-a at 00:02:00Z, sp-b at 00:08:00Z)
+      // Bulk edit with distinct per-item confirmedAt (sp-a at 00:02:00Z, sp-b at 00:04:00Z) while response-wide is 00:08:00Z
       return new Response(JSON.stringify({
         state: "paused",
         confirmedAt: "2026-11-30T00:08:00Z",
         updated: [
           { adProduct: "SP", adId: "sp-a", state: "paused", confirmedAt: "2026-11-30T00:02:00Z" },
-          { adProduct: "SP", adId: "sp-b", state: "paused", confirmedAt: "2026-11-30T00:08:00Z" },
+          { adProduct: "SP", adId: "sp-b", state: "paused", confirmedAt: "2026-11-30T00:04:00Z" },
         ],
         failed: [],
         persistenceFailed: [
@@ -801,7 +801,7 @@ it("uses per-item confirmedAt overlays, preserves retry on failed missing-ad ref
 
   // Report GET arrives with stateSyncedAt=00:05:00Z:
   // - Newer than sp-a's 00:02:00Z -> sp-a accepts "enabled" AND retires sp-a's seq + clears Retry button!
-  // - Older than sp-b's 00:08:00Z -> sp-b preserves confirmed "Paused" (not overwritten by 00:05:00Z "enabled")!
+  // - Newer than sp-b's per-item 00:04:00Z (even though response-wide confirmedAt was 00:08:00Z!) -> sp-b also accepts "enabled"!
   getOverride = () => new Response(JSON.stringify({
     from: "2026-11-01", to: "2026-11-29",
     rows: [
@@ -813,7 +813,7 @@ it("uses per-item confirmedAt overlays, preserves retry on failed missing-ad ref
   }), { status: 200 });
   document.querySelector("[data-apply]").click();
   await vi.waitFor(() => expect(gridRows()[0].querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled"));
-  expect(gridRows()[1].querySelector("[data-product-ad-toggle]").textContent).toBe("Paused");
+  expect(gridRows()[1].querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled");
   expect(document.querySelector("[data-reconcile-retry]")).toBeNull();
 
   // Resolving retired in-flight retry (#2 saying sp-a="paused") must be rejected -> sp-a stays "Enabled"
@@ -822,5 +822,97 @@ it("uses per-item confirmedAt overlays, preserves retry on failed missing-ad ref
   resolveSlowRetry();
   await vi.waitFor(() => expect(refreshedAfterRetired).toBeGreaterThanOrEqual(1));
   expect(gridRows()[0].querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled");
-  expect(gridRows()[1].querySelector("[data-product-ad-toggle]").textContent).toBe("Paused");
+  expect(gridRows()[1].querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled");
+});
+
+it("advances sequence on superseded reconcile and respects per-item authoritativeAbsent over batch refreshError", async () => {
+  const mkRow = (adProduct, id) => ({
+    adProduct, adId: id, campaignId: "c1", adGroupId: "g1",
+    asin: "B0PINK0000", sku: `SKU-${id}`, title: "Cordless Battle Ropes",
+    image: null, products: [{ asin: "B0PINK0000", title: "Cordless Battle Ropes", image: null }],
+    state: "enabled", stateSyncedAt: "2026-11-30T00:00:00Z", type: adProduct === "SD" ? "SD" : "SP Manual", portfolio: null,
+    campaign: "Camp 1", campaignState: "enabled", adGroup: "Group 1", adGroupState: "enabled",
+    impressions: 100, clicks: 5, orders: 0, units: 0, sales: 0,
+    conversion: 0, spend: 5, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -5, breakEvenBid: null, lastDate: "2026-11-29",
+  });
+  let reconcileAttempt = 0;
+  vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+    const u = String(url);
+    if (init.method === "POST" && u.includes("/api/ads/keywords?view=product-ads")) {
+      const body = JSON.parse(init.body);
+      if (body.action === "reconcile") {
+        reconcileAttempt++;
+        // Auto-reconcile #1: sp-absent has authoritativeAbsent: true alongside batch refreshError (only sd-fail failed refresh);
+        // sp-sup receives superseded "enabled" (advancing its seq!).
+        if (reconcileAttempt === 1) {
+          return new Response(JSON.stringify({
+            reconciled: [],
+            missing: [
+              { adProduct: "SP", adId: "sp-absent", state: "paused", authoritativeAbsent: true },
+              { adProduct: "SD", adId: "sd-fail", state: "paused", refreshFailed: true },
+            ],
+            superseded: [{ adProduct: "SP", adId: "sp-sup", state: "enabled", syncedAt: "2026-11-30T00:06:00Z" }],
+            refreshed: [],
+            refreshError: "SD list failed",
+          }), { status: 200 });
+        }
+        // Retry #2 should only send sd-fail (sp-absent was retired by authoritativeAbsent: true!)
+        return new Response(JSON.stringify({
+          reconciled: body.items.map(({ adProduct, adId, state }) => ({ adProduct, adId, state })),
+          missing: [],
+          superseded: [],
+          refreshed: [],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        state: "paused",
+        updated: [
+          { adProduct: "SP", adId: "sp-absent", state: "paused", confirmedAt: "2026-11-30T00:02:00Z" },
+          { adProduct: "SD", adId: "sd-fail", state: "paused", confirmedAt: "2026-11-30T00:02:00Z" },
+          { adProduct: "SP", adId: "sp-sup", state: "paused", confirmedAt: "2026-11-30T00:02:00Z" },
+        ],
+        failed: [],
+        persistenceFailed: [
+          { adProduct: "SP", adId: "sp-absent", state: "paused", operationId: "o1", confirmedAt: "2026-11-30T00:02:00Z", proof: "p1", error: "missing" },
+          { adProduct: "SD", adId: "sd-fail", state: "paused", operationId: "o2", confirmedAt: "2026-11-30T00:02:00Z", proof: "p2", error: "missing" },
+          { adProduct: "SP", adId: "sp-sup", state: "paused", operationId: "o3", confirmedAt: "2026-11-30T00:02:00Z", proof: "p3", error: "db err" },
+        ],
+        superseded: [],
+      }), { status: 200 });
+    }
+    if (u.includes("view=product-ads")) {
+      return new Response(JSON.stringify({
+        from: "2026-11-01", to: "2026-11-29",
+        rows: [mkRow("SP", "sp-absent"), mkRow("SD", "sd-fail"), mkRow("SP", "sp-sup")],
+        totals: { impressions: 300, clicks: 15, orders: 0, units: 0, spend: 15, sales: 0, conversion: 0, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -15, breakEvenBid: null },
+        coverage: {}, hasSbCampaigns: false, hasLegacySbCampaigns: false, filterId: "", settings: { sort: "spend", dir: "desc", filters: {}, pageSize: 20 },
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ products: [] }), { status: 200 });
+  }));
+
+  openApp("/Ads/Performance/ProductAds?from=2026-11-01&to=2026-11-29", { env: "production", realData: true });
+  await vi.waitFor(() => expect(gridRows()).toHaveLength(3));
+
+  document.querySelector('[data-grid="perf"] [data-gall]').click();
+  document.querySelector("[data-product-ads-bulk]").click();
+  [...document.querySelectorAll(".popover.bulkmenu button")].find(b => b.textContent.includes("Pause product ads")).click();
+  await vi.waitFor(() => expect(reconcileAttempt).toBe(1));
+
+  // Superseded item sp-sup shows newer "Enabled" state; retry banner only retains the 1 SD ad whose refresh failed (not sp-absent)!
+  expect(gridRows()[2].querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled");
+  const notices = document.querySelector("[data-perf-notices]").textContent;
+  expect(notices).toContain("1 product ad was updated on Amazon, but failed to save locally");
+  expect(notices).toContain("1 confirmed product ad is missing from local storage");
+
+  // Manual retry #2 submits ONLY sd-fail (not sp-absent)
+  let retryBody;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = vi.fn(async (url, init = {}) => {
+    if (init.method === "POST") retryBody = JSON.parse(init.body);
+    return origFetch(url, init);
+  });
+  document.querySelector("[data-reconcile-retry]").click();
+  await vi.waitFor(() => expect(reconcileAttempt).toBe(2));
+  expect(retryBody.items.map(i => i.adId)).toEqual(["sd-fail"]);
 });

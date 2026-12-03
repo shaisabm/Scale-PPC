@@ -2136,6 +2136,7 @@
         const supersededMap = new Map((recRes.superseded || []).map(u => [adEntityKey(u), u]));
         const missingMap = new Map((recRes.missing || []).map(u => [adEntityKey(u), u]));
         const refreshedMap = new Map((recRes.refreshed || []).map(u => [adEntityKey(u), u]));
+        const retryFailedSet = new Set((recRes.persistenceFailed || []).map(adEntityKey));
         let savedCount = 0;
         let refreshedCount = 0;
         let missingCount = 0;
@@ -2156,21 +2157,27 @@
             savedCount++;
           } else if (supersededMap.has(key)) {
             const sup = supersededMap.get(key);
+            const nextSeq = ++productAdConfirmSeq;
+            latestConfirmedSeq.set(key, nextSeq);
             pendingReconcile.delete(key);
             missingReconcile.delete(key);
-            recordConfirmedState(key, sup.state, entry.seq, ++productAdOpOrder, sup.syncedAt || entry.confirmedAt || null);
+            recordConfirmedState(key, sup.state, nextSeq, ++productAdOpOrder, sup.syncedAt || entry.confirmedAt || null);
             setMatchingRows(sup.state);
           } else if (missingMap.has(key)) {
             const missingInfo = missingMap.get(key);
             const fresh = refreshedMap.get(key);
             if (fresh) {
+              const nextSeq = ++productAdConfirmSeq;
+              latestConfirmedSeq.set(key, nextSeq);
               pendingReconcile.delete(key);
               missingReconcile.delete(key);
-              recordConfirmedState(key, fresh.state, entry.seq, ++productAdOpOrder, fresh.syncedAt || entry.confirmedAt || null);
+              recordConfirmedState(key, fresh.state, nextSeq, ++productAdOpOrder, fresh.syncedAt || entry.confirmedAt || null);
               setMatchingRows(fresh.state);
               refreshedCount++;
             } else {
-              const refreshFailed = Boolean(recRes.refreshError || missingInfo?.refreshFailed || missingInfo?.authoritativeAbsent === false);
+              const refreshFailed = missingInfo?.authoritativeAbsent === true
+                ? false
+                : Boolean(missingInfo?.refreshFailed || missingInfo?.authoritativeAbsent === false || recRes.refreshError);
               if (refreshFailed) {
                 pendingReconcile.set(key, entry);
                 missingReconcile.delete(key);
@@ -2181,6 +2188,10 @@
                 missingCount++;
               }
             }
+          } else if (retryFailedSet.has(key)) {
+            pendingReconcile.set(key, entry);
+            missingReconcile.delete(key);
+            retryPendingCount++;
           }
         }
         return { savedCount, refreshedCount, missingCount, retryPendingCount };

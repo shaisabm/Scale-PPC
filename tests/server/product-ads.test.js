@@ -1163,12 +1163,12 @@ describe("productAdsPerformance", () => {
         throw new Error(`Unexpected ${method} ${path}`);
       },
     };
-    const origExec = db.execute.bind(db);
-    vi.spyOn(db, "execute").mockImplementation(async stmt => {
-      if (typeof stmt === "object" && String(stmt.sql).includes("SELECT ad_product, ad_id, state, synced_at FROM ads_product_ads")) {
+    const origBatchRead = db.batch.bind(db);
+    vi.spyOn(db, "batch").mockImplementation(async (stmts, mode) => {
+      if (mode === "read" && stmts.some(s => String(s.sql).includes("SELECT ad_product, ad_id, state, synced_at FROM ads_product_ads"))) {
         throw new Error("Classification read timeout");
       }
-      return origExec(stmt);
+      return origBatchRead(stmts, mode);
     });
     const partialClassifyFail = await updateProductAdStates(db, putAds, profileId, {
       items: [{ adProduct: "SP", adId: "sp-ok" }, { adProduct: "SP", adId: "sp-missing" }],
@@ -1226,5 +1226,140 @@ describe("productAdsPerformance", () => {
       args: [profileId],
     });
     expect(racedRow.rows[0]).toMatchObject({ state: "paused", synced_at: "2026-11-26T00:05:00.000Z" });
+  });
+
+  it("preserves partial recovered/superseded results when stillUnupdated recheck fails, blocks failed-product refreshed rows, and keeps SD mirror consistent", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-rec', 'c1', 'g1', 'B01', 'S1', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-still', 'c1', 'g1', 'B02', 'S2', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-sup', 'c1', 'g1', 'B03', 'S3', 'enabled', '2026-11-26T00:06:00Z')", args: [profileId] },
+      // sp-stale-fail exists in DB during refresh failure: must NOT be emitted in refreshed!
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-stale-fail', 'c1', 'g1', 'B04', 'S4', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      // sd-missing-mirror has row in ads_product_ads but missing in ads_sd_product_ads; sd-newer-mirror has newer ads_sd_product_ads
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SD', 'sd-repair', 'c2', 'g2', 'B05', '', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SD', 'sd-guard', 'c2', 'g2', 'B06', '', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_sd_product_ads VALUES (?, 'sd-guard', 'c2', 'g2', 'B06', 'enabled', '2026-11-26T00:06:00Z')", args: [profileId] },
+    ], "write");
+
+    vi.stubEnv("SESSION_SECRET", "secret");
+    const adsClient = {
+      async request(method, path) {
+        if (method === "PUT" && path === "/sp/productAds") {
+          return {
+            status: 200,
+            data: {
+              productAds: {
+                success: [
+                  { index: 0, adId: "sp-rec" },
+                  { index: 1, adId: "sp-still" },
+                  { index: 2, adId: "sp-sup" },
+                  { index: 3, adId: "sp-stale-fail" },
+                ],
+                error: [],
+              },
+            },
+          };
+        }
+        if (method === "PUT" && path === "/sd/productAds") {
+          return {
+            status: 200,
+            data: [
+              { code: "SUCCESS", adId: "sd-repair" },
+              { code: "SUCCESS", adId: "sd-guard" },
+            ],
+          };
+        }
+        if (method === "POST" && path === "/sp/productAds/list") {
+          return { status: 502, data: {} };
+        }
+        throw new Error(`Unexpected ${method} ${path}`);
+      },
+    };
+
+    // Fail initial DB batch writes so we get signed recovery items
+    const origBatch = db.batch.bind(db);
+    let failWrites = 2;
+    vi.spyOn(db, "batch").mockImplementation(async (stmts, mode) => {
+      if (mode === "write" && failWrites > 0 && stmts.some(s => String(s.sql).includes("UPDATE ads_product_ads"))) {
+        failWrites--;
+        throw new Error("DB write outage");
+      }
+      return origBatch(stmts, mode);
+    });
+    const spInitial = await updateProductAdStates(db, adsClient, profileId, {
+      items: [
+        { adProduct: "SP", adId: "sp-rec" },
+        { adProduct: "SP", adId: "sp-still" },
+        { adProduct: "SP", adId: "sp-sup" },
+        { adProduct: "SP", adId: "sp-stale-fail" },
+      ],
+      state: "paused",
+      now: () => Date.parse("2026-11-26T00:05:00Z"),
+    });
+    vi.restoreAllMocks();
+
+    // 1. Test classifyUnupdatedItems retry failure: first write hits 0 rows, retry updates sp-rec only, and recheck read throws
+    let writeCall = 0;
+    let readCall = 0;
+    vi.spyOn(db, "batch").mockImplementation(async (stmts, mode) => {
+      if (mode === "write" && stmts.some(s => String(s.sql).includes("UPDATE ads_product_ads"))) {
+        writeCall++;
+        if (writeCall === 1) return stmts.map(() => ({ rowsAffected: 0 })); // force all to classifyUnupdatedItems
+        if (writeCall === 2) return stmts.map((_, idx) => ({ rowsAffected: idx === 0 ? 1 : 0 })); // sp-rec succeeds, sp-still fails
+      }
+      if (mode === "read" && stmts.some(s => String(s.sql).includes("SELECT ad_product, ad_id, state, synced_at"))) {
+        readCall++;
+        if (readCall === 2) throw new Error("Recheck read failed"); // second read for stillUnupdated throws!
+      }
+      return origBatch(stmts, mode);
+    });
+    const partialRetryRes = await reconcileProductAdStates(db, profileId, {
+      items: spInitial.persistenceFailed.slice(0, 3),
+    });
+    vi.restoreAllMocks();
+    expect(partialRetryRes.reconciled).toEqual([{ adProduct: "SP", adId: "sp-rec", state: "paused" }]);
+    expect(partialRetryRes.superseded).toEqual([{ adProduct: "SP", adId: "sp-sup", state: "enabled", syncedAt: "2026-11-26T00:06:00Z" }]);
+    expect(partialRetryRes.persistenceFailed.map(i => i.adId)).toEqual(["sp-still"]);
+
+    // 2. Test failed SP refresh with an existing DB row for sp-stale-fail: must NOT add sp-stale-fail to refreshed!
+    // Force write=0 & delete from first read? Simpler: simulate 0 rowsAffected then return row on second read (during failed refresh)
+    let phase = 0;
+    vi.spyOn(db, "batch").mockImplementation(async (stmts, mode) => {
+      if (mode === "write" && stmts.some(s => String(s.sql).includes("UPDATE ads_product_ads"))) {
+        return stmts.map(() => ({ rowsAffected: 0 }));
+      }
+      if (mode === "read" && stmts.some(s => String(s.sql).includes("SELECT ad_product, ad_id, state, synced_at"))) {
+        phase++;
+        if (phase === 1) return [{ rows: [] }]; // missing during initial classify
+      }
+      return origBatch(stmts, mode);
+    });
+    const origExec = db.execute.bind(db);
+    vi.spyOn(db, "execute").mockImplementation(async stmt => {
+      if (typeof stmt === "object" && String(stmt.sql).includes("SELECT ad_product, ad_id, state, campaign_id") && phase > 0) {
+        return { rows: [{ ad_product: "SP", ad_id: "sp-stale-fail", state: "enabled", campaign_id: "c1", ad_group_id: "g1", asin: "B04", sku: "S4", synced_at: "2026-11-26T00:00:00Z" }] };
+      }
+      return origExec(stmt);
+    });
+    const failedProdRec = await reconcileProductAdStates(db, profileId, {
+      items: [spInitial.persistenceFailed[3]],
+      ads: adsClient,
+    });
+    vi.restoreAllMocks();
+    expect(failedProdRec.refreshed).toEqual([]);
+    expect(failedProdRec.missing).toEqual([expect.objectContaining({ adId: "sp-stale-fail", refreshFailed: true })]);
+
+    // 3. Test SD mirror: repairs missing ads_sd_product_ads (sd-repair) and blocks ads_product_ads when ads_sd_product_ads is newer (sd-guard)
+    const sdRes = await updateProductAdStates(db, adsClient, profileId, {
+      items: [{ adProduct: "SD", adId: "sd-repair" }, { adProduct: "SD", adId: "sd-guard" }],
+      state: "paused",
+      now: () => Date.parse("2026-11-26T00:05:00Z"),
+    });
+    expect(sdRes.superseded).toEqual([{ adProduct: "SD", adId: "sd-guard", state: "enabled", syncedAt: "2026-11-26T00:06:00Z" }]);
+    const sdMirrors = await db.execute("SELECT ad_id, state FROM ads_sd_product_ads ORDER BY ad_id");
+    expect(sdMirrors.rows.map(r => [r.ad_id, r.state])).toEqual([["sd-guard", "enabled"], ["sd-repair", "paused"]]);
+    const sdPrimary = await db.execute("SELECT ad_id, state FROM ads_product_ads WHERE ad_product = 'SD' ORDER BY ad_id");
+    expect(sdPrimary.rows.map(r => [r.ad_id, r.state])).toEqual([["sd-guard", "enabled"], ["sd-repair", "paused"]]);
   });
 });

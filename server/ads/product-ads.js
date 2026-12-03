@@ -506,18 +506,40 @@ const persistProductAdStateBatch = async (db, profileId, items) => {
   const primaryIndices = [];
   for (const item of items) {
     primaryIndices.push(stmts.length);
-    stmts.push({
-      sql: `UPDATE ads_product_ads
-            SET state = ?, synced_at = ?
-            WHERE profile_id = ? AND ad_product = ? AND ad_id = ? AND ${isOlderOrEqualSnapshot("synced_at")}`,
-      args: [item.state, item.confirmedAt, profileId, item.adProduct, item.adId, item.confirmedAt],
-    });
     if (item.adProduct === "SD") {
       stmts.push({
-        sql: `UPDATE ads_sd_product_ads
+        sql: `UPDATE ads_product_ads
               SET state = ?, synced_at = ?
-              WHERE profile_id = ? AND ad_id = ? AND ${isOlderOrEqualSnapshot("synced_at")}`,
-        args: [item.state, item.confirmedAt, profileId, item.adId, item.confirmedAt],
+              WHERE profile_id = ? AND ad_product = 'SD' AND ad_id = ?
+                AND ${isOlderOrEqualSnapshot("synced_at")}
+                AND NOT EXISTS (
+                  SELECT 1 FROM ads_sd_product_ads sd
+                  WHERE sd.profile_id = ads_product_ads.profile_id AND sd.ad_id = ads_product_ads.ad_id
+                    AND sd.synced_at GLOB '[0-9][0-9][0-9][0-9]-*' AND sd.synced_at > ?
+                )`,
+        args: [item.state, item.confirmedAt, profileId, item.adId, item.confirmedAt, item.confirmedAt],
+      });
+      stmts.push({
+        sql: `INSERT INTO ads_sd_product_ads (profile_id, ad_id, campaign_id, ad_group_id, asin, state, synced_at)
+              SELECT profile_id, ad_id, campaign_id, ad_group_id, asin, ?, ?
+              FROM ads_product_ads
+              WHERE profile_id = ? AND ad_product = 'SD' AND ad_id = ? AND asin <> ''
+                AND NOT EXISTS (
+                  SELECT 1 FROM ads_sd_product_ads sd
+                  WHERE sd.profile_id = ads_product_ads.profile_id AND sd.ad_id = ads_product_ads.ad_id
+                    AND sd.synced_at GLOB '[0-9][0-9][0-9][0-9]-*' AND sd.synced_at > ?
+                )
+              ON CONFLICT (profile_id, ad_id) DO UPDATE SET
+                state = excluded.state, synced_at = excluded.synced_at
+              WHERE ${isOlderOrEqualSnapshot("ads_sd_product_ads.synced_at")}`,
+        args: [item.state, item.confirmedAt, profileId, item.adId, item.confirmedAt, item.confirmedAt],
+      });
+    } else {
+      stmts.push({
+        sql: `UPDATE ads_product_ads
+              SET state = ?, synced_at = ?
+              WHERE profile_id = ? AND ad_product = ? AND ad_id = ? AND ${isOlderOrEqualSnapshot("synced_at")}`,
+        args: [item.state, item.confirmedAt, profileId, item.adProduct, item.adId, item.confirmedAt],
       });
     }
   }
@@ -540,15 +562,20 @@ const classifyUnupdatedItems = async (db, profileId, unresolved, allowRetry = tr
   const missing = [];
   const superseded = [];
   const recovered = [];
-  if (!unresolved.length) return { missing, superseded, recovered };
-  const existingRows = await db.execute({
-    sql: "SELECT ad_product, ad_id, state, synced_at FROM ads_product_ads WHERE profile_id = ?",
-    args: [profileId],
-  });
+  const retryFailed = [];
+  if (!unresolved.length) return { missing, superseded, recovered, retryFailed };
+  const hasSd = unresolved.some(u => u.adProduct === "SD");
+  const reads = [
+    { sql: "SELECT ad_product, ad_id, state, synced_at FROM ads_product_ads WHERE profile_id = ?", args: [profileId] },
+    ...(hasSd ? [{ sql: "SELECT ad_id, state, synced_at FROM ads_sd_product_ads WHERE profile_id = ?", args: [profileId] }] : []),
+  ];
+  const [existingRows, sdRows] = await db.batch(reads, "read");
   const byKey = new Map(existingRows.rows.map(r => [`${r.ad_product}|${r.ad_id}`, r]));
+  const sdById = new Map((sdRows?.rows || []).map(r => [String(r.ad_id), r]));
   const retryable = [];
   for (const item of unresolved) {
     const existing = byKey.get(`${item.adProduct}|${item.adId}`);
+    const sdExisting = item.adProduct === "SD" ? sdById.get(item.adId) : null;
     if (!existing) {
       missing.push({ ...item, error: "Product ad row is missing locally." });
     } else if (isNewerSnapshot(existing.synced_at, item.confirmedAt)) {
@@ -558,6 +585,13 @@ const classifyUnupdatedItems = async (db, profileId, unresolved, allowRetry = tr
         state: String(existing.state || "unknown").toLowerCase(),
         syncedAt: String(existing.synced_at || ""),
       });
+    } else if (sdExisting && isNewerSnapshot(sdExisting.synced_at, item.confirmedAt)) {
+      superseded.push({
+        adProduct: item.adProduct,
+        adId: item.adId,
+        state: String(sdExisting.state || "unknown").toLowerCase(),
+        syncedAt: String(sdExisting.synced_at || ""),
+      });
     } else if (allowRetry) {
       retryable.push(item);
     } else {
@@ -565,19 +599,29 @@ const classifyUnupdatedItems = async (db, profileId, unresolved, allowRetry = tr
     }
   }
   if (retryable.length) {
-    const retryMask = await persistProductAdStateBatch(db, profileId, retryable);
+    let retryMask;
+    try {
+      retryMask = await persistProductAdStateBatch(db, profileId, retryable);
+    } catch (err) {
+      for (const item of retryable) retryFailed.push({ ...item, error: err.message });
+      return { missing, superseded, recovered, retryFailed };
+    }
     const stillUnupdated = [];
     retryable.forEach((item, i) => {
       if (retryMask[i]) recovered.push(item);
       else stillUnupdated.push(item);
     });
     if (stillUnupdated.length) {
-      const rechecked = await classifyUnupdatedItems(db, profileId, stillUnupdated, false);
-      missing.push(...rechecked.missing);
-      superseded.push(...rechecked.superseded);
+      try {
+        const rechecked = await classifyUnupdatedItems(db, profileId, stillUnupdated, false);
+        missing.push(...rechecked.missing);
+        superseded.push(...rechecked.superseded);
+      } catch (err) {
+        for (const item of stillUnupdated) retryFailed.push({ ...item, error: err.message });
+      }
     }
   }
-  return { missing, superseded, recovered };
+  return { missing, superseded, recovered, retryFailed };
 };
 
 /**
@@ -615,7 +659,7 @@ export async function reconcileProductAdStates(db, profileId, { items, ads, time
     else unresolved.push(item);
   });
 
-  const { missing: rawMissing, superseded, recovered } = await classifyUnupdatedItems(db, profileId, unresolved);
+  const { missing: rawMissing, superseded, recovered, retryFailed } = await classifyUnupdatedItems(db, profileId, unresolved);
   for (const item of recovered) {
     reconciled.push({ adProduct: item.adProduct, adId: item.adId, state: item.state });
   }
@@ -641,7 +685,7 @@ export async function reconcileProductAdStates(db, profileId, { items, ads, time
     });
     const reloadedMap = new Map(reloaded.rows.map(r => [`${r.ad_product}|${r.ad_id}`, r]));
     for (const item of rawMissing) {
-      const fresh = reloadedMap.get(`${item.adProduct}|${item.adId}`);
+      const fresh = !failedProducts.has(item.adProduct) ? reloadedMap.get(`${item.adProduct}|${item.adId}`) : null;
       if (fresh) {
         const refreshedItem = {
           adProduct: String(fresh.ad_product),
@@ -675,7 +719,7 @@ export async function reconcileProductAdStates(db, profileId, { items, ads, time
     missing,
     superseded,
     refreshed,
-    persistenceFailed: [],
+    persistenceFailed: retryFailed,
     ...(refreshError ? { refreshError } : {}),
   };
 }
@@ -782,8 +826,8 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
         const unupdated = confirmedItems.filter((_, idx) => !updatedMask[idx]);
         if (unupdated.length) {
           try {
-            const { missing, superseded: blocked } = await classifyUnupdatedItems(db, profileId, unupdated);
-            persistenceFailed.push(...missing);
+            const { missing, superseded: blocked, retryFailed } = await classifyUnupdatedItems(db, profileId, unupdated);
+            persistenceFailed.push(...missing, ...retryFailed);
             superseded.push(...blocked);
           } catch (err) {
             for (const item of unupdated) {

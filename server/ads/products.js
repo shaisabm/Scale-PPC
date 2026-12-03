@@ -59,6 +59,12 @@ const SP_PAGE = 100;
 const SB_PAGE = 100;
 
 const isOlderSnapshot = (col, bound) => `(${col} NOT GLOB '[0-9][0-9][0-9][0-9]-*' OR ${col} <= ${bound})`;
+const noNewerConfirmedOp = (profileExpr, productExpr, idExpr, boundExpr) => `NOT EXISTS (
+  SELECT 1 FROM ads_product_ad_state_seq q
+  WHERE q.profile_id = ${profileExpr} AND q.ad_product = ${productExpr} AND q.ad_id = ${idExpr}
+    AND q.synced_at GLOB '[0-9][0-9][0-9][0-9]-*'
+    AND (q.synced_at > ${boundExpr} OR (q.synced_at = ${boundExpr} AND q.state_seq > 0))
+)`;
 const latestProductAdSnapshot = `NOT EXISTS (
   SELECT 1 FROM ads_product_ad_sync
   WHERE profile_id = ? AND ad_product = ?
@@ -71,7 +77,8 @@ const productAdUpsert = (profileId, adProduct, ad, at) => ({
         ON CONFLICT (profile_id, ad_product, ad_id) DO UPDATE SET
           campaign_id = excluded.campaign_id, ad_group_id = excluded.ad_group_id,
           asin = excluded.asin, sku = excluded.sku, state = excluded.state, synced_at = excluded.synced_at
-        WHERE ${isOlderSnapshot("ads_product_ads.synced_at", "excluded.synced_at")}`,
+        WHERE ${isOlderSnapshot("ads_product_ads.synced_at", "excluded.synced_at")}
+          AND ${noNewerConfirmedOp("ads_product_ads.profile_id", "ads_product_ads.ad_product", "ads_product_ads.ad_id", "excluded.synced_at")}`,
   args: [
     profileId, adProduct, String(ad.adId), String(ad.campaignId), String(ad.adGroupId),
     String(ad.asin), String(ad.sku || ""), normalizeAdState(ad.state), at,
@@ -88,8 +95,11 @@ const productAdSyncStamp = (profileId, adProduct, at) => ({
 
 const replaceProductAdsStatements = (profileId, adProduct, valid, startedAt) => [
   {
-    sql: `DELETE FROM ads_product_ads WHERE profile_id = ? AND ad_product = ? AND ${isOlderSnapshot("synced_at", "?")} AND ${latestProductAdSnapshot}`,
-    args: [profileId, adProduct, startedAt, profileId, adProduct, startedAt],
+    sql: `DELETE FROM ads_product_ads WHERE profile_id = ? AND ad_product = ?
+          AND ${isOlderSnapshot("synced_at", "?")}
+          AND ${noNewerConfirmedOp("ads_product_ads.profile_id", "ads_product_ads.ad_product", "ads_product_ads.ad_id", "?")}
+          AND ${latestProductAdSnapshot}`,
+    args: [profileId, adProduct, startedAt, startedAt, startedAt, profileId, adProduct, startedAt],
   },
   ...valid.map(ad => productAdUpsert(profileId, adProduct, { ...ad, asin: ad.asin || "" }, startedAt)),
   productAdSyncStamp(profileId, adProduct, startedAt),
@@ -125,8 +135,11 @@ export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, 
   }
   const stmts = [
     {
-      sql: `DELETE FROM ads_sd_product_ads WHERE profile_id = ? AND ${isOlderSnapshot("synced_at", "?")} AND ${latestProductAdSnapshot}`,
-      args: [profileId, startedAt, profileId, "SD", startedAt],
+      sql: `DELETE FROM ads_sd_product_ads WHERE profile_id = ?
+            AND ${isOlderSnapshot("synced_at", "?")}
+            AND ${noNewerConfirmedOp("ads_sd_product_ads.profile_id", "'SD'", "ads_sd_product_ads.ad_id", "?")}
+            AND ${latestProductAdSnapshot}`,
+      args: [profileId, startedAt, startedAt, startedAt, profileId, "SD", startedAt],
     },
     ...valid.map(ad => ({
       sql: `INSERT INTO ads_sd_product_ads (profile_id, ad_id, campaign_id, ad_group_id, asin, state, synced_at)
@@ -134,7 +147,8 @@ export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, 
             ON CONFLICT (profile_id, ad_id) DO UPDATE SET
               campaign_id = excluded.campaign_id, ad_group_id = excluded.ad_group_id,
               asin = excluded.asin, state = excluded.state, synced_at = excluded.synced_at
-            WHERE ${isOlderSnapshot("ads_sd_product_ads.synced_at", "excluded.synced_at")}`,
+            WHERE ${isOlderSnapshot("ads_sd_product_ads.synced_at", "excluded.synced_at")}
+              AND ${noNewerConfirmedOp("ads_sd_product_ads.profile_id", "'SD'", "ads_sd_product_ads.ad_id", "excluded.synced_at")}`,
       args: [
         profileId, String(ad.adId), String(ad.campaignId), String(ad.adGroupId), String(ad.asin), normalizeAdState(ad.state), startedAt,
         profileId, "SD", startedAt,

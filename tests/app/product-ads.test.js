@@ -531,14 +531,23 @@ it("dedupes duplicate SB rows in bulk edits, scopes chunk _updating release, sep
 
   // Wait for chunk 1 to complete and chunk 2 (sp-200) to start:
   await vi.waitFor(() => expect(postCalls.some(b => b.items?.length === 1 && b.state === "paused")).toBe(true));
-  // Both duplicate sb-dup rows on page 1 received chunk 1's paused state and released _updating
-  expect(gridRows()[0].querySelector("[data-product-ad-toggle]").textContent).toBe("Paused");
-  expect(gridRows()[0].querySelector("[data-product-ad-toggle]").disabled).toBe(false);
-  expect(gridRows()[1].querySelector("[data-product-ad-toggle]").textContent).toBe("Paused");
-  expect(gridRows()[1].querySelector("[data-product-ad-toggle]").disabled).toBe(false);
+  // Locate both duplicate sb-dup rows by adId across pages and verify each switch shows Paused and is enabled
+  const sbDupStates = [];
+  while (true) {
+    for (const tr of gridRows().filter(r => r.dataset.k.includes("|sb-dup|"))) {
+      const btn = tr.querySelector("[data-product-ad-toggle]");
+      sbDupStates.push({ text: btn.textContent, disabled: btn.disabled });
+    }
+    const next = document.querySelector('[data-gpage="next"]');
+    if (!next || next.disabled) break;
+    next.click();
+  }
+  expect(sbDupStates).toEqual([
+    { text: "Paused", disabled: false },
+    { text: "Paused", disabled: false },
+  ]);
 
-  // Navigate to last page where sp-200 (chunk 2) lives: sp-200 still has _updating / disabled = true until chunk 2 resolves!
-  while (!document.querySelector('[data-gpage="next"]').disabled) document.querySelector('[data-gpage="next"]').click();
+  // Last page (already open) holds sp-200 (chunk 2): sp-200 still has _updating / disabled = true until chunk 2 resolves!
   const sp200RowBefore = gridRows().find(tr => tr.dataset.k.includes("sp-200"));
   expect(sp200RowBefore.querySelector("[data-product-ad-toggle]").disabled).toBe(true);
 
@@ -563,7 +572,7 @@ it("dedupes duplicate SB rows in bulk edits, scopes chunk _updating release, sep
   // Superseding guard on Retry: trigger Enable on sp-1 with failed persistence, start slow retry,
   // then confirm a newer "paused" toggle on sp-1 while retry is in-flight; settling slow retry keeps "Paused".
   while (!document.querySelector('[data-gpage="prev"]').disabled) document.querySelector('[data-gpage="prev"]').click();
-  const findSp1Btn = () => gridRows().find(tr => tr.dataset.k.endsWith("|sp-1")).querySelector("[data-product-ad-toggle]");
+  const findSp1Btn = () => gridRows().find(tr => tr.dataset.k.includes("|sp-1|")).querySelector("[data-product-ad-toggle]");
   findSp1Btn().click(); // Enables sp-1 -> persistenceFailed -> auto-reconcile #3 fails -> shows Retry
   await vi.waitFor(() => expect(document.querySelector("[data-reconcile-retry]")).not.toBeNull());
   document.querySelector("[data-reconcile-retry]").click(); // launches reconcile #4 (in-flight slowRetry saying "enabled")
@@ -1141,4 +1150,189 @@ it("retires client sequence on terminal reconciled and authoritativeAbsent respo
   resolveHeldAuto();
   await vi.waitFor(() => expect(refreshedAfterLateFail).toBeGreaterThanOrEqual(1));
   expect(document.querySelector("[data-reconcile-retry]")).toBeNull();
+});
+
+it("clears only updated/superseded selections on partial failure and supports distinct row keys per ASIN/SKU", async () => {
+  const mkRow = (adProduct, id, overrides = {}) => ({
+    adProduct, adId: id, campaignId: "c1", adGroupId: "g1",
+    asin: "B0PINK0000", sku: `SKU-${id}`, title: "Cordless Battle Ropes",
+    image: null, products: [{ asin: "B0PINK0000", title: "Cordless Battle Ropes", image: null }],
+    state: "enabled", stateSyncedAt: "2026-11-30T00:00:00Z", type: adProduct === "SB" ? "SB Video" : "SP Manual", portfolio: null,
+    campaign: "Camp 1", campaignState: "enabled", adGroup: "Group 1", adGroupState: "enabled",
+    impressions: 100, clicks: 5, orders: 0, units: 0, sales: 0,
+    conversion: 0, spend: 5, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -5, breakEvenBid: null, lastDate: "2026-11-29",
+    ...overrides,
+  });
+  const rows = [
+    mkRow("SB", "sb-shared", { asin: "B0PINK0000", sku: "SKU-A", spend: 20 }),
+    mkRow("SB", "sb-shared", { asin: "B0BLACK000", sku: "SKU-B", spend: 15 }),
+    mkRow("SP", "sp-fail", { spend: 10 }),
+  ];
+  const postBodies = [];
+  vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+    const u = String(url);
+    if (init.method === "POST" && u.includes("/api/ads/keywords?view=product-ads")) {
+      const body = JSON.parse(init.body);
+      postBodies.push(body);
+      return new Response(JSON.stringify({
+        state: "paused",
+        updated: [{ adProduct: "SB", adId: "sb-shared", state: "paused", confirmedAt: "2026-11-30T00:02:00Z" }],
+        failed: [{ adProduct: "SP", adId: "sp-fail", error: "Rate limited" }],
+        persistenceFailed: [],
+        superseded: [],
+      }), { status: 200 });
+    }
+    if (u.includes("view=product-ads")) {
+      return new Response(JSON.stringify({
+        from: "2026-11-01", to: "2026-11-29", rows,
+        totals: { impressions: 300, clicks: 15, orders: 0, units: 0, spend: 45, sales: 0, conversion: 0, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -45, breakEvenBid: null },
+        coverage: {}, hasSbCampaigns: false, hasLegacySbCampaigns: false, filterId: "", settings: { sort: "spend", dir: "desc", filters: {}, pageSize: 20 },
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ products: [] }), { status: 200 });
+  }));
+
+  openApp("/Ads/Performance/ProductAds?from=2026-11-01&to=2026-11-29", { env: "production", realData: true });
+  await vi.waitFor(() => expect(gridRows()).toHaveLength(3));
+
+  // Same adId with different ASIN/SKU has distinct row keys
+  const keys = gridRows().map(tr => tr.dataset.k);
+  expect(new Set(keys).size).toBe(3);
+
+  document.querySelector('[data-grid="perf"] [data-gall]').click();
+  document.querySelector("[data-product-ads-bulk]").click();
+  [...document.querySelectorAll(".popover.bulkmenu button")].find(b => b.textContent.includes("Pause product ads")).click();
+  await vi.waitFor(() => expect(postBodies).toHaveLength(1));
+
+  // Dedupe sends only 1 sb-shared + 1 sp-fail
+  expect(postBodies[0].items.map(i => i.adId)).toEqual(["sb-shared", "sp-fail"]);
+
+  // Updated sb-shared rows are unchecked while failed sp-fail stays checked for retry
+  await vi.waitFor(() => expect(gridRows()[0].querySelector("[data-gchk]").checked).toBe(false));
+  expect(gridRows()[1].querySelector("[data-gchk]").checked).toBe(false);
+  expect(gridRows()[2].querySelector("[data-gchk]").checked).toBe(true);
+});
+
+it("retains newer observed state over stale POST responses and accepts newer superseded reconcile timestamps", async () => {
+  const mkRow = (id, syncTs) => ({
+    adProduct: "SP", adId: id, campaignId: "c1", adGroupId: "g1",
+    asin: "B0PINK0000", sku: `SKU-${id}`, title: "Cordless Battle Ropes",
+    image: null, products: [{ asin: "B0PINK0000", title: "Cordless Battle Ropes", image: null }],
+    state: "enabled", stateSyncedAt: syncTs, type: "SP Manual", portfolio: null,
+    campaign: "Camp 1", campaignState: "enabled", adGroup: "Group 1", adGroupState: "enabled",
+    impressions: 100, clicks: 5, orders: 0, units: 0, sales: 0,
+    conversion: 0, spend: 5, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -5, breakEvenBid: null, lastDate: "2026-11-29",
+  });
+  let resolveSlowPost;
+  let resolveHeldRetry;
+  let getCount = 0;
+  let recCount = 0;
+  vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+    const u = String(url);
+    if (init.method === "POST" && u.includes("/api/ads/keywords?view=product-ads")) {
+      const body = JSON.parse(init.body);
+      if (body.action === "reconcile") {
+        recCount++;
+        if (recCount === 1) {
+          return new Response(JSON.stringify({
+            reconciled: [],
+            missing: [{ adProduct: "SP", adId: "sp-3", state: "paused", refreshFailed: true }],
+            superseded: [],
+            refreshed: [],
+            refreshError: "transient",
+          }), { status: 200 });
+        }
+        if (recCount === 2) {
+          return await new Promise(resolve => {
+            resolveHeldRetry = () => resolve(new Response(JSON.stringify({
+              reconciled: [],
+              missing: [],
+              superseded: [{ adProduct: "SP", adId: "sp-3", state: "enabled", syncedAt: "2026-11-30T00:06:00Z" }],
+              refreshed: [],
+            }), { status: 200 }));
+          });
+        }
+        return new Response(JSON.stringify({
+          reconciled: [{ adProduct: "SP", adId: "sp-3", state: "paused" }],
+          missing: [],
+          superseded: [],
+          refreshed: [],
+        }), { status: 200 });
+      }
+      if (body.items[0].adId === "sp-1") {
+        return await new Promise(resolve => {
+          resolveSlowPost = () => resolve(new Response(JSON.stringify({
+            state: "paused",
+            confirmedAt: "2026-11-30T00:02:00Z",
+            updated: [{ adProduct: "SP", adId: "sp-1", state: "paused", confirmedAt: "2026-11-30T00:02:00Z" }],
+            failed: [], persistenceFailed: [], superseded: [],
+          }), { status: 200 }));
+        });
+      }
+      if (body.items[0].adId === "sp-2") {
+        return new Response(JSON.stringify({
+          state: "paused",
+          confirmedAt: "2026-11-30T00:03:00Z",
+          updated: [{ adProduct: "SP", adId: "sp-2", state: "paused", confirmedAt: "2026-11-30T00:03:00Z" }],
+          failed: [], persistenceFailed: [], superseded: [],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        state: "paused",
+        confirmedAt: "2026-11-30T00:02:00Z",
+        updated: [{ adProduct: "SP", adId: "sp-3", state: "paused", confirmedAt: "2026-11-30T00:02:00Z" }],
+        failed: [],
+        persistenceFailed: [{ adProduct: "SP", adId: "sp-3", state: "paused", operationId: "op3", confirmedAt: "2026-11-30T00:02:00Z", proof: "p3", error: "err" }],
+        superseded: [],
+      }), { status: 200 });
+    }
+    if (u.includes("view=product-ads")) {
+      getCount++;
+      if (getCount === 1) {
+        return new Response(JSON.stringify({
+          from: "2026-11-01", to: "2026-11-29",
+          rows: [mkRow("sp-1", "2026-11-30T00:00:00Z"), mkRow("sp-2", "2026-11-30T00:01:00Z"), mkRow("sp-3", "2026-11-30T00:00:00Z")],
+          totals: { impressions: 300, clicks: 15, orders: 0, units: 0, spend: 15, sales: 0, conversion: 0, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -15, breakEvenBid: null },
+          coverage: {}, hasSbCampaigns: false, hasLegacySbCampaigns: false, filterId: "", settings: { sort: "spend", dir: "desc", filters: {}, pageSize: 20 },
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        from: "2026-11-01", to: "2026-11-29",
+        rows: [mkRow("sp-1", "2026-11-30T00:05:00Z"), mkRow("sp-2", "2026-11-30T00:01:00Z"), mkRow("sp-3", "2026-11-30T00:00:00Z")],
+        totals: { impressions: 300, clicks: 15, orders: 0, units: 0, spend: 15, sales: 0, conversion: 0, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -15, breakEvenBid: null },
+        coverage: {}, hasSbCampaigns: false, hasLegacySbCampaigns: false, filterId: "", settings: { sort: "spend", dir: "desc", filters: {}, pageSize: 20 },
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ products: [] }), { status: 200 });
+  }));
+
+  openApp("/Ads/Performance/ProductAds?from=2026-11-01&to=2026-11-29", { env: "production", realData: true });
+  await vi.waitFor(() => expect(gridRows()).toHaveLength(3));
+
+  // Start slow pause on sp-1 (00:02:00Z); while in-flight, reload report with newer enabled state at 00:05:00Z
+  gridRows()[0].querySelector("[data-product-ad-toggle]").click();
+  await vi.waitFor(() => expect(typeof resolveSlowPost).toBe("function"));
+  document.querySelector("[data-apply]").click();
+  await vi.waitFor(() => expect(getCount).toBe(2));
+
+  let refreshes = 0;
+  document.addEventListener("gridrefresh", () => { refreshes++; });
+  resolveSlowPost();
+  await vi.waitFor(() => expect(refreshes).toBeGreaterThanOrEqual(1));
+  expect(gridRows()[0].querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled");
+
+  // sp-2 has older report state (00:01:00Z) so 00:03:00Z pause applies normally
+  gridRows()[1].querySelector("[data-product-ad-toggle]").click();
+  await vi.waitFor(() => expect(gridRows()[1].querySelector("[data-product-ad-toggle]").textContent).toBe("Paused"));
+
+  // sp-3 fails initial save, slow manual retry (#2) is held while another reconcile (#3) advances latestConfirmedSeq
+  gridRows()[2].querySelector("[data-product-ad-toggle]").click();
+  await vi.waitFor(() => expect(document.querySelector("[data-reconcile-retry]")).not.toBeNull());
+  document.querySelector("[data-reconcile-retry]").click();
+  await vi.waitFor(() => expect(typeof resolveHeldRetry).toBe("function"));
+  // Toggle sp-3 again (or retire sequence) then release held retry #2 carrying strictly newer superseded syncedAt (00:06:00Z > 00:02:00Z)
+  gridRows()[2].querySelector("[data-product-ad-toggle]").click();
+  await vi.waitFor(() => expect(recCount).toBe(3));
+  resolveHeldRetry();
+  await vi.waitFor(() => expect(gridRows()[2].querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled"));
 });

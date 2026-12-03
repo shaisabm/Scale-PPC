@@ -6,7 +6,7 @@ const sources = {
 const PAGE = 100;
 const PORTFOLIO_MEDIA = "application/vnd.spPortfolio.v3+json";
 // Bumping this re-reads stored campaign details once, so earlier rows pick up new fields.
-const DETAILS_VERSION = 3;
+const DETAILS_VERSION = 4;
 // The v4 Sponsored Brands payload marks every audience cohort AUDIENCE_SEGMENT and names no
 // audience, so the console shows "Choose an audience" until one is picked.
 const GENERIC_COHORTS = new Set(["AUDIENCE_SEGMENT"]);
@@ -185,10 +185,12 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
           )
           SELECT g.campaign_id FROM grouped g
           LEFT JOIN ads_campaigns c ON c.profile_id = ? AND c.ad_product = ? AND c.campaign_id = g.campaign_id
-          WHERE (? = 0 OR c.campaign_id IS NULL OR c.details IS NULL OR c.state = '' OR instr(c.details, ?) = 0)
-          ORDER BY (c.campaign_id IS NULL OR c.details IS NULL OR c.state = '' OR instr(c.details, ?) = 0) DESC,
+          WHERE (? = 0 OR c.campaign_id IS NULL OR c.details IS NULL OR c.state = ''
+            OR (instr(c.details, ?) = 0 AND NOT (? = 'SB' AND (instr(c.details, '"isMultiAdGroupsEnabled":true') > 0 OR instr(c.details, '"isMultiAdGroupsEnabled":false') > 0))))
+          ORDER BY (c.campaign_id IS NULL OR c.details IS NULL OR c.state = ''
+            OR (instr(c.details, ?) = 0 AND NOT (? = 'SB' AND (instr(c.details, '"isMultiAdGroupsEnabled":true') > 0 OR instr(c.details, '"isMultiAdGroupsEnabled":false') > 0)))) DESC,
             c.synced_at ASC, g.cost DESC, g.campaign_id`,
-    args: [profileId, product, ...rangeArgs, profileId, `${product}_PLACEMENT`, ...rangeArgs, profileId, product, profileId, product, missingOnly ? 1 : 0, version, version],
+    args: [profileId, product, ...rangeArgs, profileId, `${product}_PLACEMENT`, ...rangeArgs, profileId, product, profileId, product, missingOnly ? 1 : 0, version, product, version, product],
   });
   const ids = rows.map(row => row.campaign_id);
   // SB v4 allows 100 results per page but only 10 IDs per campaignIdFilter. The Display list

@@ -190,6 +190,19 @@ const SCHEMA = [
     synced_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, ad_product, ad_id)
   )`,
+  // Monotonic operation-ordering sequence per profile and last applied sequence per ad.
+  `CREATE TABLE IF NOT EXISTS ads_product_ad_op_seq (
+    profile_id TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE TABLE IF NOT EXISTS ads_product_ad_state_seq (
+    profile_id TEXT NOT NULL,
+    ad_product TEXT NOT NULL,
+    ad_id TEXT NOT NULL,
+    state_seq INTEGER NOT NULL DEFAULT 0,
+    synced_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (profile_id, ad_product, ad_id)
+  )`,
   // Daily performance at individual product-ad grain (campaign, ad group, adId, ASIN, SKU).
   `CREATE TABLE IF NOT EXISTS ads_product_ads_daily (
     profile_id TEXT NOT NULL,
@@ -208,6 +221,7 @@ const SCHEMA = [
     sales REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (profile_id, ad_product, date, campaign_id, ad_group_id, ad_id, asin, sku)
   )`,
+  `CREATE INDEX IF NOT EXISTS ads_product_ads_daily_profile_date ON ads_product_ads_daily (profile_id, date)`,
   `CREATE TABLE IF NOT EXISTS ads_product_ad_days (
     profile_id TEXT NOT NULL,
     ad_product TEXT NOT NULL,

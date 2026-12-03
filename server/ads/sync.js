@@ -583,7 +583,7 @@ async function requestReport(ads, profileId, product, w, remember) {
 }
 
 /** Replaces one window's rows and marks its days as stored, in one transaction. */
-export async function storeWindow(db, { profileId, product, start, end, rows, syncedAt, detailRows, productAdRows, omittedDays }) {
+export async function storeWindow(db, { profileId, product, start, end, rows, syncedAt, detailRows, productAdRows, omittedDays, deferProductAdDays = false }) {
   const productAd = PRODUCT_AD_PRODUCTS.includes(product);
   const search = SEARCH_PRODUCTS.includes(product), targeting = TARGETING_PRODUCTS.includes(product), placement = PLACEMENT_PRODUCTS.includes(product);
   const dailyAdProduct = product === "SD_PRODUCT_ADS" ? "SD" : product === "SB_PRODUCT_ADS" ? "SB" : product;
@@ -635,10 +635,9 @@ export async function storeWindow(db, { profileId, product, start, end, rows, sy
     const skipMarkers = omittedDays?.has(d);
     if (search && detailRows) stmts.push({ sql: "INSERT OR REPLACE INTO ads_search_detail_days VALUES (?, ?, ?, ?)", args: [profileId, product, d, syncedAt] });
     if (product === "SP" && productAdRows) stmts.push({ sql: "INSERT OR REPLACE INTO ads_product_ad_days VALUES (?, 'SP', ?, ?)", args: [profileId, d, syncedAt] });
-    if (skipMarkers) {
-      if (productAd) stmts.push({ sql: "DELETE FROM ads_product_ad_days WHERE profile_id = ? AND ad_product = ? AND date = ?", args: [profileId, dailyAdProduct, d] });
-    } else if (productAd) {
-      stmts.push({ sql: "INSERT OR REPLACE INTO ads_product_ad_days VALUES (?, ?, ?, ?)", args: [profileId, dailyAdProduct, d, syncedAt] });
+    if (productAd && !deferProductAdDays) {
+      if (skipMarkers) stmts.push({ sql: "DELETE FROM ads_product_ad_days WHERE profile_id = ? AND ad_product = ? AND date = ?", args: [profileId, dailyAdProduct, d] });
+      else stmts.push({ sql: "INSERT OR REPLACE INTO ads_product_ad_days VALUES (?, ?, ?, ?)", args: [profileId, dailyAdProduct, d, syncedAt] });
     }
     stmts.push({ sql: "INSERT OR REPLACE INTO ads_synced_days (profile_id, ad_product, date, synced_at) VALUES (?, ?, ?, ?)", args: [profileId, product, d, syncedAt] });
   }
@@ -646,10 +645,11 @@ export async function storeWindow(db, { profileId, product, start, end, rows, sy
 }
 
 async function sbOmittedMultiAdGroupDays(db, { profileId, start, end, rows }) {
-  const [sbCamps, sbAds, sbDaily] = await db.batch([
+  const [sbCamps, sbAds, sbDaily, sbHistory] = await db.batch([
     { sql: "SELECT campaign_id, state, details FROM ads_campaigns WHERE profile_id = ? AND ad_product = 'SB'", args: [profileId] },
     { sql: "SELECT ad_id, campaign_id FROM ads_product_ads WHERE profile_id = ? AND ad_product = 'SB'", args: [profileId] },
     { sql: "SELECT date, campaign_id FROM ads_daily WHERE profile_id = ? AND ad_product = 'SB' AND date BETWEEN ? AND ? AND campaign_id <> ''", args: [profileId, start, end] },
+    { sql: "SELECT ad_id, campaign_id, valid_from, valid_to FROM ads_sb_ad_product_history WHERE profile_id = ?", args: [profileId] },
   ], "read");
   const legacyCampaigns = new Map();
   for (const c of sbCamps.rows) {
@@ -660,10 +660,23 @@ async function sbOmittedMultiAdGroupDays(db, { profileId, start, end, rows }) {
     }
   }
   if (!legacyCampaigns.size) return new Set();
+  const historyByAdId = new Map();
+  const historyByCampaign = new Map();
+  for (const h of sbHistory.rows) {
+    const adId = String(h.ad_id);
+    const cid = String(h.campaign_id);
+    const interval = { validFrom: String(h.valid_from || ""), validTo: String(h.valid_to || "") };
+    if (!historyByAdId.has(adId)) historyByAdId.set(adId, []);
+    historyByAdId.get(adId).push(interval);
+    if (legacyCampaigns.has(cid)) {
+      if (!historyByCampaign.has(cid)) historyByCampaign.set(cid, []);
+      historyByCampaign.get(cid).push(interval);
+    }
+  }
   const affectedAdCampaigns = new Set();
   for (const ad of sbAds.rows) {
     const cid = String(ad.campaign_id);
-    if (legacyCampaigns.has(cid)) affectedAdCampaigns.add(cid);
+    if (legacyCampaigns.has(cid) && !historyByAdId.has(String(ad.ad_id))) affectedAdCampaigns.add(cid);
   }
   const reportedByDay = new Map();
   for (const r of rows || []) {
@@ -681,7 +694,8 @@ async function sbOmittedMultiAdGroupDays(db, { profileId, start, end, rows }) {
     const activeDaily = dailyByDay.get(d);
     for (const [cid, state] of legacyCampaigns) {
       if (reported?.has(cid)) continue;
-      if (activeDaily?.has(cid) || (state !== "archived" && affectedAdCampaigns.has(cid))) {
+      const inVerifiedHistory = historyByCampaign.get(cid)?.some(h => h.validFrom <= d && d <= h.validTo);
+      if (activeDaily?.has(cid) || inVerifiedHistory || (state !== "archived" && affectedAdCampaigns.has(cid))) {
         omitted.add(d);
         break;
       }
@@ -704,6 +718,28 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
     (await db.execute({ sql: "SELECT * FROM ads_report_requests WHERE profile_id = ? AND status IN ('PENDING', 'PROCESSING') ORDER BY requested_at", args: [profileId] })).rows;
   const setStatus = (id, status, error = null) =>
     db.execute({ sql: "UPDATE ads_report_requests SET status = ?, updated_at = ?, error = ? WHERE report_id = ?", args: [status, iso(), error, id] });
+
+  const sbCollectedWindows = [];
+  const listSpProductAds = products.some(p => PRODUCT_AD_PRODUCTS.includes(p));
+  const listSbProductAds = products.includes("SB_PRODUCT_ADS");
+  const listSdProductAds = products.some(p => ["SD_TARGETING", "SD_PRODUCT_ADS"].includes(p));
+  const deferSbCoverage = listSbProductAds && typeof ads.request === "function";
+
+  const finalizeSbCoverage = async () => {
+    if (!sbCollectedWindows.length) return;
+    const stmts = [];
+    for (const w of sbCollectedWindows.splice(0)) {
+      const omittedDays = await sbOmittedMultiAdGroupDays(db, { profileId, start: w.start, end: w.end, rows: w.rows });
+      for (let d = w.start; d <= w.end; d = addDays(d, 1)) {
+        if (omittedDays.has(d)) {
+          stmts.push({ sql: "DELETE FROM ads_product_ad_days WHERE profile_id = ? AND ad_product = 'SB' AND date = ?", args: [profileId, d] });
+        } else {
+          stmts.push({ sql: "INSERT OR REPLACE INTO ads_product_ad_days VALUES (?, 'SB', ?, ?)", args: [profileId, d, w.syncedAt] });
+        }
+      }
+    }
+    if (stmts.length) await db.batch(stmts, "write");
+  };
 
   async function collect() {
     for (const req of await pendingRequests()) {
@@ -730,13 +766,21 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
             const productAdRows = req.ad_product === "SP" && Number(req.product_ad_details) === 1
               ? normalizeProductAds("SP", rawRows)
               : undefined;
-            if (req.ad_product === "SB_PRODUCT_ADS" && typeof ads.request === "function") {
-              await refreshCampaignMetadata(db, ads, profileId, ["SB"], iso(), { missingOnly: true });
+            const syncedAt = iso();
+            if (req.ad_product === "SB_PRODUCT_ADS" && !deferSbCoverage && typeof ads.request === "function") {
+              await refreshCampaignMetadata(db, ads, profileId, ["SB"], syncedAt, { missingOnly: true });
             }
-            const omittedDays = req.ad_product === "SB_PRODUCT_ADS"
+            const omittedDays = req.ad_product === "SB_PRODUCT_ADS" && !deferSbCoverage
               ? await sbOmittedMultiAdGroupDays(db, { profileId, start: req.start_date, end: req.end_date, rows })
               : undefined;
-            await storeWindow(db, { profileId, product: req.ad_product, start: req.start_date, end: req.end_date, rows, syncedAt: iso(), detailRows, productAdRows, omittedDays });
+            await storeWindow(db, {
+              profileId, product: req.ad_product, start: req.start_date, end: req.end_date,
+              rows, syncedAt, detailRows, productAdRows, omittedDays,
+              deferProductAdDays: req.ad_product === "SB_PRODUCT_ADS" && deferSbCoverage,
+            });
+            if (req.ad_product === "SB_PRODUCT_ADS" && deferSbCoverage) {
+              sbCollectedWindows.push({ start: req.start_date, end: req.end_date, rows, syncedAt });
+            }
             await setStatus(req.report_id, "STORED");
             summary.stored++;
             summary.rows += rows.length;
@@ -768,12 +812,22 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
     summary.errors.push(...await refreshKeywordStates(db, ads, profileId, { now, products }));
   }
   // Product ad states (SP, SB + SD) for Product Ads and Sponsored Display targeting insights.
-  const listSpProductAds = products.some(p => PRODUCT_AD_PRODUCTS.includes(p));
-  const listSbProductAds = products.includes("SB_PRODUCT_ADS");
-  const listSdProductAds = products.some(p => ["SD_TARGETING", "SD_PRODUCT_ADS"].includes(p));
+  let sbRefreshFailed = false;
   if ((listSpProductAds || listSbProductAds || listSdProductAds) && typeof ads.request === "function") {
     const adProductsToList = [...(listSpProductAds ? ["SP"] : []), ...(listSbProductAds ? ["SB"] : []), ...(listSdProductAds ? ["SD_TARGETING"] : [])];
-    summary.errors.push(...await refreshProductAds(db, ads, profileId, { now, products: adProductsToList, timeZone }));
+    const adErrors = await refreshProductAds(db, ads, profileId, { now, products: adProductsToList, timeZone });
+    sbRefreshFailed = adErrors.some(e => e.startsWith("SB product ads:"));
+    summary.errors.push(...adErrors);
+  }
+  const ensureSbCampaignMeta = async () => {
+    if (sbCollectedWindows.length && typeof ads.request === "function") {
+      summary.errors.push(...await refreshCampaignMetadata(db, ads, profileId, ["SB"], iso(), { missingOnly: true }));
+    }
+  };
+  const metaErrors = await metadata;
+  if (!sbRefreshFailed) {
+    await ensureSbCampaignMeta();
+    await finalizeSbCoverage();
   }
 
   const lastDate = addDays(todayIn(timeZone, now()), -1);
@@ -866,10 +920,14 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
     await sleep(POLL_MS);
     await collect();
   }
-  summary.errors.push(...await metadata);
+  summary.errors.push(...metaErrors);
   // The refresh above starts before this run stores its reports, so a campaign seen for the
   // first time here has no name or budget yet. List those once the reports are in.
   if (typeof ads.request === "function") summary.errors.push(...await refreshCampaignMetadata(db, ads, profileId, products, iso(), { missingOnly: true }));
+  if (!sbRefreshFailed) {
+    await ensureSbCampaignMeta();
+    await finalizeSbCoverage();
+  }
   summary.pending = (await pendingRequests()).length;
 
   if ((products.some(p => TARGETING_PRODUCTS.includes(p)) || products.some(p => PRODUCT_AD_PRODUCTS.includes(p))) && typeof ads.request === "function") {

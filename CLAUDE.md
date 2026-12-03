@@ -9,7 +9,8 @@ Scale PPC is a static web app with Vercel Functions behind it. `app/build.mjs` c
 - `app/dist/` is build output and is gitignored. Never edit or commit it.
 - Most pages still show invented sample data (`SP.period`, `SP.PRODUCTS` and per-page constants). A page with live data defines `load()`, which `route()` in `app.js` awaits before calling `render(data)` and `wire(root, data)`. It fetches through `SP.api.get/post`, which sends a signed-out person to `/Identity/Login`. So far only `/Ads/AdvertisingTrend` is live.
 - `app/build.mjs` writes `window.SP_ENV` (Vercel's `VERCEL_ENV`, or `development` outside Vercel) into every page. Production always uses the real account. Preview deployments and local development start on sample data and show a "Real data" switch in the top bar (`SP.usesRealData()`, remembered in `localStorage` as `sp-data-source`). A live page's `load()` returns sample data in the API's shape while the switch is off, so it needs no sign-in.
-- `api/` are Vercel Functions using the Web signature (`export async function GET(request)` returning a `Response`). Shared server code lives in `server/`: `amazon/` (Login with Amazon tokens and the Ads client), `ads/` (sync and queries), `auth.js`, `db.js` (Turso) and `http.js`. ES modules, no build step.
+- `api/` are Vercel Functions using the Web signature (`export async function GET(request)` returning a `Response`). Shared server code lives in `server/`: `amazon/` (Login with Amazon tokens and the Ads client), `ads/` (sync and queries), `spapi/` (the Selling Partner API client and sync), `mcp/` (the Scale PPC MCP server), `auth.js`, `db.js` (Turso) and `http.js`. ES modules, no build step.
+- `api/[route].js` serves every single-segment route: sign-in (`/api/login`, `/api/logout`, `/api/session`), the remote MCP server (`/api/mcp`) and its OAuth endpoints (`/api/authorize`, `/api/token`, `/api/register`, and `/.well-known/*`, rewritten to it in `vercel.json`).
 - `scripts/` are local tools; `tests/` are the Vitest suites.
 
 ## Commands
@@ -27,6 +28,9 @@ At the repo root:
 - `npm test`: Vitest, server and app tests
 - `npm run lint`: ESLint for `api/`, `server/`, `scripts/` and `tests/`
 - `npm run sync:ads`: run the Amazon Ads sync from this machine with `.env.local` (reads only; waits up to 10 minutes for Amazon's reports)
+- `npm run sync:sp`: run the Selling Partner API sync from this machine (reads only). Amazon allows about one report request and one download a minute, so a 90-day backfill takes a couple of hours
+- `npm run -s mcp`: the Scale PPC MCP server over stdio, for an MCP client on this machine
+- `npm run import:ranks -- file.csv`: import organic rank checks from a rank tracker's CSV export
 
 CI (`.github/workflows/ci.yml`) runs Lint (both configs), Typecheck and Test on every PR.
 
@@ -41,13 +45,15 @@ CI (`.github/workflows/ci.yml`) runs Lint (both configs), Typecheck and Test on 
 - The real profile's seller ID and its Ads profile ID (`AMAZON_ADS_PROFILE_ID`, the US seller profile) are sensitive. Never write them in code, comments, docs, commits, PRs, logs or messages. Call the profile Shaisab.
 - Ads data flow: `/api/sync/ads` requests daily reports (Sponsored Products per advertised ASIN for 90 days, Sponsored Brands and Sponsored Display per campaign for 60 days, which is as far back as Amazon keeps them), waits for them, and stores them in Turso (`ads_daily`, `ads_synced_days`, `ads_report_requests`). Missing days are fetched once. The last 14 days are refreshed daily, and the day that just left that window is refreshed once it is 20 hours old. Vercel Cron calls it at 13:00 and 14:00 UTC; signed-in people can also POST to it ("Sync now"). Pages read from Turso through `/api/ads/trend`, never from Amazon directly.
 - The word insight ("Missing good Word In Title") and the Main words page (`/Ads/MainKeywords`) split the stored search terms into words on spaces and add them up per product set and ad type, through `/api/ads/search-terms` with `view=word-insight` (one card page) or `view=words` (grouped by product, each word with its search terms). A word is in the title when every product the row names has it in its title.
-- `api/` holds 12 functions, the Hobby plan's limit, so new data goes through an existing route rather than a new file.
+- `api/` holds 10 functions; the Hobby plan allows 12, so new data goes through an existing route rather than a new file where it can.
+- Sponsored Products reports also store 14-day attribution (`orders14`, `units14`, `sales14`) and Sponsored Display reports click-only attribution (`orders_click`, `units_click`, `sales_click`) next to the console's columns, which the pages keep using. The MCP tools use the 14-day figures, as other Amazon Ads tools report them, except for placements, whose 14-day figures Amazon under-reports. The sync fetches again any stored day whose rows lack them (`refetchDates`).
 - The keyword insights ("Keywords with 0 Sales" and "Keywords with High ACOS", each a `filterId` with its own saved settings) read the daily targeting reports (`SP_TARGETING` for 90 days, `SB_TARGETING` and `SD_TARGETING` for 60 days), which the same sync stores in `ads_targets_daily`, through `/api/ads/keywords`. Each keyword's current bid comes from the ads lists the sync reads (`ads_keyword_bids`, next to `ads_keyword_states`), else the bid last reported. Each keyword's product is what its ad group advertised: Sponsored Products through `ads_daily`, Sponsored Brands through `ads_search_product_history`, and Sponsored Display through its current product ads list (`ads_sd_product_ads`), since its reports name no product.
 - The Advertising trend page's first table adds up every ad type and matches the Ads console's Performance chart when the console shows all campaigns. The console can hide paused or archived campaigns through its status filter, and those still count here for the days they ran.
-- Every `/api` route that returns account data must start with `requireUser` from `server/auth.js`. Sign-in is one shared password (`APP_PASSWORD`) and a signed `sp_session` cookie.
+- Send every Selling Partner API call through `createSpClient` in `server/spapi/client.js`. Its guard (`assertSpAllowed`) lets the production app read (GETs, report requests, fee estimates) and allows anything else only on the sandbox. It also strips seller and merchant IDs from every answer. Never bypass or loosen it.
+- Every `/api` route that returns account data must start with `requireUser` from `server/auth.js`. Sign-in is one shared password (`APP_PASSWORD`) and a signed `sp_session` cookie. The MCP endpoint instead takes an OAuth access token, issued after the same password on `/api/authorize` and signed with `SESSION_SECRET`.
 - Credentials are environment variables in `.env.local` (gitignored) and on the Vercel project `scale-insights` (Secrets in Production and Preview, plain encrypted variables in Development). `.env.example` lists the names:
-  - `SP_API_SANDBOX_CLIENT_ID`, `SP_API_SANDBOX_CLIENT_SECRET`: SP-API sandbox app
-  - `SP_API_PROD_CLIENT_ID`, `SP_API_PROD_CLIENT_SECRET`: SP-API production app
+  - `SP_API_SANDBOX_CLIENT_ID`, `SP_API_SANDBOX_CLIENT_SECRET`, `SP_API_SANDBOX_REFRESH_TOKEN`: SP-API sandbox app
+  - `SP_API_PROD_CLIENT_ID`, `SP_API_PROD_CLIENT_SECRET`, `SP_API_PROD_REFRESH_TOKEN`: SP-API production app, authorized on Shaisab (reads only)
   - `AMAZON_ADS_CLIENT_ID`, `AMAZON_ADS_CLIENT_SECRET`, `AMAZON_ADS_REFRESH_TOKEN`: Amazon Ads API
   - `AMAZON_ADS_TEST_REFRESH_TOKEN`: Amazon Ads API, separate test login that manages no real ad accounts. Use it for creating and writing to Ads test accounts.
   - `AMAZON_ADS_PROFILE_ID`: the real US profile (reads only). `AMAZON_ADS_TEST_PROFILE_ID`: the test account's profile.
@@ -55,6 +61,13 @@ CI (`.github/workflows/ci.yml`) runs Lint (both configs), Typecheck and Test on 
   - `APP_PASSWORD`: the sign-in password, a readable (not Secret) variable on Vercel so the owner can look it up. `SESSION_SECRET` signs session cookies. `CRON_SECRET` authenticates Vercel Cron.
 - They are server-side secrets. Read them only in server code (`api/`, `server/`, `scripts/`), never in `app/src/`, which is copied to `app/dist/` and served publicly.
 - Never print or commit credential values. `vercel env pull` rewrites `.env.local` from the Development variables.
+
+## Scale PPC MCP
+
+- The MCP server (`server/mcp/`) exposes 87 tools: AdBadger-style table and write tools (kebab-case names such as `get-campaigns`, `pause-keyword`) and Scale Insights-style decision tools (snake_case names such as `get_executive_brief`, `propose_bid_changes`). `server/mcp/server.js` lists them; `tools/` holds them by area and `lib/` the shared parts (dates, metrics, the filter and sort engine, Amazon entity lists cached in `mcp_entities`, change history, product economics, series).
+- It runs over stdio (`npm run -s mcp`) and over HTTP at `/api/mcp` (stateless Streamable HTTP, JSON answers). A web MCP client adds the HTTP one as a custom connector: dynamic client registration, PKCE and the app password, with no state kept except used authorization codes (`mcp_oauth_codes`).
+- Tools take the profile aliases `shaisab` and `test` and never return Amazon profile IDs. Write tools (state, bids, budgets, placements, negatives, `apply_change_set`, `undo_change_set`) refuse Shaisab before any request and only change the Ads test account, whose guard check in `createAdsClient` still applies. Product costs and automation rules are Scale PPC's own data in Turso.
+- Seller Central data comes from the SP-API sync (`server/spapi/sync.js`): Sales and Traffic per child ASIN (daily, weekly, monthly), Search Query Performance (weekly, monthly) and daily snapshots of FBA stock, catalog, Best Seller Rank, price and fees. The cron runs a short pass after the Ads sync. Organic ranks only come from `npm run import:ranks`.
 
 ## Commits and pull requests
 

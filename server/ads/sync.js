@@ -9,14 +9,22 @@ import { refreshKeywordStates } from "./keyword-states.js";
 // Sponsored Products per advertised ASIN (7-day attribution); Sponsored Brands and Sponsored
 // Display per campaign (14-day). These match the Amazon Ads console's columns for each ad type.
 // `historyDays` is how far back Amazon keeps each report type.
+// Sponsored Products reports also carry 14-day attribution (sales14 and the like) and Sponsored
+// Display reports click-only attribution (salesClick), which the MCP tools use to match other
+// tools' figures. The pages keep the console's columns.
+const SP_14D = ["purchases14d", "unitsSoldClicks14d", "sales14d"];
+const SD_CLICKS = ["purchasesClicks", "unitsSoldClicks", "salesClicks"];
+const sp14 = r => ({ orders14: r.purchases14d, units14: r.unitsSoldClicks14d, sales14: r.sales14d });
+const sdClicks = r => ({ ordersClick: r.purchasesClicks, unitsClick: r.unitsSoldClicks, salesClick: r.salesClicks });
+export const ALT_METRICS = ["orders14", "units14", "sales14", "ordersClick", "unitsClick", "salesClick"];
 export const REPORTS = {
   SP: {
     historyDays: 90,
     adProduct: "SPONSORED_PRODUCTS",
     reportTypeId: "spAdvertisedProduct",
     groupBy: ["advertiser"],
-    columns: ["date", "campaignId", "adGroupId", "advertisedAsin", "impressions", "clicks", "cost", "purchases7d", "unitsSoldClicks7d", "sales7d"],
-    row: r => ({ campaignId: r.campaignId, adGroupId: r.adGroupId, asin: r.advertisedAsin, orders: r.purchases7d, units: r.unitsSoldClicks7d, sales: r.sales7d }),
+    columns: ["date", "campaignId", "adGroupId", "advertisedAsin", "impressions", "clicks", "cost", "purchases7d", "unitsSoldClicks7d", "sales7d", ...SP_14D],
+    row: r => ({ campaignId: r.campaignId, adGroupId: r.adGroupId, asin: r.advertisedAsin, orders: r.purchases7d, units: r.unitsSoldClicks7d, sales: r.sales7d, ...sp14(r) }),
   },
   SB: {
     historyDays: 60,
@@ -31,16 +39,16 @@ export const REPORTS = {
     adProduct: "SPONSORED_DISPLAY",
     reportTypeId: "sdCampaigns",
     groupBy: ["campaign"],
-    columns: ["date", "campaignId", "impressions", "clicks", "cost", "purchases", "unitsSold", "sales"],
-    row: r => ({ campaignId: r.campaignId, orders: r.purchases, units: r.unitsSold, sales: r.sales }),
+    columns: ["date", "campaignId", "impressions", "clicks", "cost", "purchases", "unitsSold", "sales", ...SD_CLICKS],
+    row: r => ({ campaignId: r.campaignId, orders: r.purchases, units: r.unitsSold, sales: r.sales, ...sdClicks(r) }),
   },
   SP_SEARCH: {
     historyDays: 90,
     adProduct: "SPONSORED_PRODUCTS",
     reportTypeId: "spSearchTerm",
     groupBy: ["searchTerm"],
-    columns: ["date", "campaignId", "adGroupId", "campaignName", "adGroupName", "keywordId", "keyword", "matchType", "searchTerm", "impressions", "clicks", "cost", "purchases7d", "unitsSoldClicks7d", "sales7d"],
-    row: r => ({ campaignId: r.campaignId, adGroupId: r.adGroupId, term: r.searchTerm, orders: r.purchases7d, units: r.unitsSoldClicks7d, sales: r.sales7d }),
+    columns: ["date", "campaignId", "adGroupId", "campaignName", "adGroupName", "keywordId", "keyword", "matchType", "searchTerm", "impressions", "clicks", "cost", "purchases7d", "unitsSoldClicks7d", "sales7d", ...SP_14D],
+    row: r => ({ campaignId: r.campaignId, adGroupId: r.adGroupId, term: r.searchTerm, orders: r.purchases7d, units: r.unitsSoldClicks7d, sales: r.sales7d, ...sp14(r) }),
   },
   SB_SEARCH: {
     historyDays: 60,
@@ -57,8 +65,8 @@ export const REPORTS = {
     adProduct: "SPONSORED_PRODUCTS",
     reportTypeId: "spTargeting",
     groupBy: ["targeting"],
-    columns: ["date", "campaignId", "campaignName", "adGroupId", "adGroupName", "keywordId", "keyword", "matchType", "keywordType", "targeting", "keywordBid", "topOfSearchImpressionShare", "impressions", "clicks", "cost", "purchases7d", "unitsSoldClicks7d", "sales7d"],
-    row: r => ({ campaignId: r.campaignId, adGroupId: r.adGroupId, targetId: r.keywordId, target: r.targeting ?? r.keyword, type: r.keywordType ?? r.matchType, bid: r.keywordBid, topShare: r.topOfSearchImpressionShare, orders: r.purchases7d, units: r.unitsSoldClicks7d, sales: r.sales7d }),
+    columns: ["date", "campaignId", "campaignName", "adGroupId", "adGroupName", "keywordId", "keyword", "matchType", "keywordType", "targeting", "keywordBid", "topOfSearchImpressionShare", "impressions", "clicks", "cost", "purchases7d", "unitsSoldClicks7d", "sales7d", ...SP_14D],
+    row: r => ({ campaignId: r.campaignId, adGroupId: r.adGroupId, targetId: r.keywordId, target: r.targeting ?? r.keyword, type: r.keywordType ?? r.matchType, bid: r.keywordBid, topShare: r.topOfSearchImpressionShare, orders: r.purchases7d, units: r.unitsSoldClicks7d, sales: r.sales7d, ...sp14(r) }),
   },
   SB_TARGETING: {
     historyDays: 60,
@@ -73,16 +81,16 @@ export const REPORTS = {
     adProduct: "SPONSORED_DISPLAY",
     reportTypeId: "sdTargeting",
     groupBy: ["targeting"],
-    columns: ["date", "campaignId", "campaignName", "adGroupId", "adGroupName", "targetingId", "targetingExpression", "targetingText", "impressions", "clicks", "cost", "purchases", "unitsSold", "sales"],
-    row: r => ({ campaignId: r.campaignId, adGroupId: r.adGroupId, targetId: r.targetingId, target: r.targetingText ?? r.targetingExpression, type: "TARGETING_EXPRESSION", bid: null, topShare: null, orders: r.purchases, units: r.unitsSold, sales: r.sales }),
+    columns: ["date", "campaignId", "campaignName", "adGroupId", "adGroupName", "targetingId", "targetingExpression", "targetingText", "impressions", "clicks", "cost", "purchases", "unitsSold", "sales", ...SD_CLICKS],
+    row: r => ({ campaignId: r.campaignId, adGroupId: r.adGroupId, targetId: r.targetingId, target: r.targetingText ?? r.targetingExpression, type: "TARGETING_EXPRESSION", bid: null, topShare: null, orders: r.purchases, units: r.unitsSold, sales: r.sales, ...sdClicks(r) }),
   },
   SP_PLACEMENT: {
     historyDays: 90,
     adProduct: "SPONSORED_PRODUCTS",
     reportTypeId: "spCampaigns",
     groupBy: ["campaign", "campaignPlacement"],
-    columns: ["date", "campaignId", "campaignName", "campaignStatus", "placementClassification", "impressions", "clicks", "cost", "purchases7d", "unitsSoldClicks7d", "sales7d"],
-    row: r => ({ campaignId: r.campaignId, placement: r.placementClassification, campaignName: r.campaignName, campaignStatus: r.campaignStatus, orders: r.purchases7d, units: r.unitsSoldClicks7d, sales: r.sales7d }),
+    columns: ["date", "campaignId", "campaignName", "campaignStatus", "placementClassification", "impressions", "clicks", "cost", "purchases7d", "unitsSoldClicks7d", "sales7d", ...SP_14D],
+    row: r => ({ campaignId: r.campaignId, placement: r.placementClassification, campaignName: r.campaignName, campaignStatus: r.campaignStatus, orders: r.purchases7d, units: r.unitsSoldClicks7d, sales: r.sales7d, ...sp14(r) }),
   },
   SB_PLACEMENT: {
     historyDays: 60,
@@ -383,6 +391,28 @@ export function planWindows({ lastDate, synced, now, historyDays, freshDays = FR
 
 const num = v => Number(v) || 0;
 
+// Adds the optional attribution columns a row carries; a report without them leaves them out.
+function addAlt(acc, r) {
+  for (const k of ALT_METRICS) if (k in r) acc[k] = (acc[k] ?? 0) + num(r[k]);
+}
+
+// Which column shows a stored row has the extra attribution, per report type that carries it.
+const ALT_CHECK = {
+  SP: ["ads_daily", "sales14"], SP_SEARCH: ["ads_search_term_details_daily", "sales14"], SP_TARGETING: ["ads_targets_daily", "sales14"],
+  SP_PLACEMENT: ["ads_placements_daily", "sales14"], SD: ["ads_daily", "sales_click"], SD_TARGETING: ["ads_targets_daily", "sales_click"],
+};
+
+/**
+ * Stored days of `product` whose rows lack its extra attribution columns: stored before the
+ * columns existed, or by a sync that doesn't request them. They are fetched again.
+ */
+export async function refetchDates(db, profileId, product) {
+  const check = ALT_CHECK[product];
+  if (!check) return [];
+  const { rows } = await db.execute({ sql: `SELECT DISTINCT date FROM ${check[0]} WHERE profile_id = ? AND ad_product = ? AND ${check[1]} IS NULL`, args: [profileId, product] });
+  return rows.map(r => r.date);
+}
+
 /** Preserve each keyword/match contribution before summing the summary report. */
 export function normalizeSearchDetails(product, rows) {
   const grouped = new Map();
@@ -392,8 +422,10 @@ export function normalizeSearchDetails(product, rows) {
       keywordId: String(raw.keywordId ?? ""), keyword: String(raw.keyword || raw.keywordText || raw.targeting || ""), matchType: String(raw.matchType || "") };
     const key = JSON.stringify([row.date, row.campaignId, row.adGroupId, row.term, row.keywordId, row.keyword, row.matchType]);
     const prev = grouped.get(key);
-    if (prev) for (const k of ["impressions", "clicks", "cost", "orders", "units", "sales"]) prev[k] += row[k];
-    else grouped.set(key, row);
+    if (prev) {
+      for (const k of ["impressions", "clicks", "cost", "orders", "units", "sales"]) prev[k] += row[k];
+      addAlt(prev, row);
+    } else grouped.set(key, row);
   }
   return [...grouped.values()];
 }
@@ -473,6 +505,7 @@ export function normalizeTargets(product, rows) {
     acc.orders += num(r.orders);
     acc.units += num(r.units);
     acc.sales += num(r.sales);
+    addAlt(acc, r);
     out.set(key, acc);
   }
   return [...out.values()];
@@ -499,6 +532,7 @@ export function normalizePlacements(product, rows) {
     acc.orders += num(r.orders);
     acc.units += num(r.units);
     acc.sales += num(r.sales);
+    addAlt(acc, r);
     out.set(key, acc);
   }
   return [...out.values()];
@@ -520,6 +554,7 @@ export function normalizeRows(product, rows) {
     acc.orders += num(r.orders);
     acc.units += num(r.units);
     acc.sales += num(r.sales);
+    addAlt(acc, r);
     out.set(key, acc);
   }
   return [...out.values()];
@@ -543,6 +578,9 @@ async function requestReport(ads, profileId, product, w, remember) {
   }
 }
 
+const ALT_COLUMNS = "orders14, units14, sales14, orders_click, units_click, sales_click";
+const alt = r => ALT_METRICS.map(k => r[k] ?? null);
+
 /** Replaces one window's rows and marks its days as stored, in one transaction. */
 export async function storeWindow(db, { profileId, product, start, end, rows, syncedAt, detailRows }) {
   const search = SEARCH_PRODUCTS.includes(product), targeting = TARGETING_PRODUCTS.includes(product), placement = PLACEMENT_PRODUCTS.includes(product);
@@ -551,19 +589,19 @@ export async function storeWindow(db, { profileId, product, start, end, rows, sy
   for (const r of rows) {
     if (r.date < start || r.date > end) continue;
     stmts.push(targeting ? {
-      sql: `INSERT INTO ads_targets_daily (profile_id, ad_product, date, campaign_id, ad_group_id, target_id, campaign_name, ad_group_name, target, match_type, kind, bid, top_share, impressions, clicks, cost, orders, units, sales)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      args: [profileId, product, r.date, r.campaignId, r.adGroupId, r.targetId, r.campaignName, r.adGroupName, r.target, r.matchType, r.kind, r.bid, r.topShare, r.impressions, r.clicks, r.cost, r.orders, r.units, r.sales],
+      sql: `INSERT INTO ads_targets_daily (profile_id, ad_product, date, campaign_id, ad_group_id, target_id, campaign_name, ad_group_name, target, match_type, kind, bid, top_share, impressions, clicks, cost, orders, units, sales, ${ALT_COLUMNS})
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [profileId, product, r.date, r.campaignId, r.adGroupId, r.targetId, r.campaignName, r.adGroupName, r.target, r.matchType, r.kind, r.bid, r.topShare, r.impressions, r.clicks, r.cost, r.orders, r.units, r.sales, ...alt(r)],
     } : placement ? {
-      sql: `INSERT INTO ads_placements_daily (profile_id, ad_product, date, campaign_id, placement, campaign_name, campaign_status, impressions, clicks, cost, orders, units, sales)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      args: [profileId, product, r.date, r.campaignId, r.placement, r.campaignName, r.campaignStatus || "", r.impressions, r.clicks, r.cost, r.orders, r.units, r.sales],
+      sql: `INSERT INTO ads_placements_daily (profile_id, ad_product, date, campaign_id, placement, campaign_name, campaign_status, impressions, clicks, cost, orders, units, sales, ${ALT_COLUMNS})
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [profileId, product, r.date, r.campaignId, r.placement, r.campaignName, r.campaignStatus || "", r.impressions, r.clicks, r.cost, r.orders, r.units, r.sales, ...alt(r)],
     } : search ? {
       sql: "INSERT INTO ads_search_terms_daily (profile_id, ad_product, date, campaign_id, ad_group_id, search_term, impressions, clicks, cost, orders, units, sales) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       args: [profileId, product, r.date, r.campaignId, r.adGroupId, r.term, r.impressions, r.clicks, r.cost, r.orders, r.units, r.sales],
     } : {
-      sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      args: [profileId, product, r.date, r.campaignId, r.adGroupId, r.asin, r.impressions, r.clicks, r.cost, r.orders, r.units, r.sales],
+      sql: `INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales, ${ALT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [profileId, product, r.date, r.campaignId, r.adGroupId, r.asin, r.impressions, r.clicks, r.cost, r.orders, r.units, r.sales, ...alt(r)],
     });
   }
   if (search) {
@@ -572,9 +610,9 @@ export async function storeWindow(db, { profileId, product, start, end, rows, sy
     for (const r of detailRows || []) {
       if (r.date < start || r.date > end) continue;
       stmts.push({ sql: `INSERT INTO ads_search_term_details_daily
-        (profile_id, ad_product, date, campaign_id, ad_group_id, search_term, keyword_id, keyword, match_type, campaign_name, ad_group_name, impressions, clicks, cost, orders, units, sales)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      args: [profileId, product, r.date, r.campaignId, r.adGroupId, r.term, r.keywordId, r.keyword, r.matchType, r.campaignName, r.adGroupName, r.impressions, r.clicks, r.cost, r.orders, r.units, r.sales] });
+        (profile_id, ad_product, date, campaign_id, ad_group_id, search_term, keyword_id, keyword, match_type, campaign_name, ad_group_name, impressions, clicks, cost, orders, units, sales, ${ALT_COLUMNS})
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [profileId, product, r.date, r.campaignId, r.adGroupId, r.term, r.keywordId, r.keyword, r.matchType, r.campaignName, r.adGroupName, r.impressions, r.clicks, r.cost, r.orders, r.units, r.sales, ...alt(r)] });
     }
   }
   for (let d = start; d <= end; d = addDays(d, 1)) {
@@ -664,6 +702,7 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
       ? `SELECT s.date, s.synced_at FROM ads_synced_days s JOIN ads_search_detail_days d ON d.profile_id = s.profile_id AND d.ad_product = s.ad_product AND d.date = s.date AND d.synced_at = s.synced_at WHERE s.profile_id = ? AND s.ad_product = ?`
       : "SELECT date, synced_at FROM ads_synced_days WHERE profile_id = ? AND ad_product = ?", args: [profileId, product] });
     const synced = new Map(stored.rows.map(r => [r.date, r.synced_at]));
+    for (const date of await refetchDates(db, profileId, product)) synced.delete(date);
     try {
       let accepted = false;
       for (const w of planWindows({ lastDate, synced, now: now(), historyDays: REPORTS[product].historyDays })) {

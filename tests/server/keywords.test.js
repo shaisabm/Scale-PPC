@@ -41,7 +41,7 @@ describe("targeting reports", () => {
       { date: to, campaignId: 1, adGroupId: 6, keywordId: 7, targeting: "asin=\"B0ABCDEFGH\"", keywordType: "TARGETING_EXPRESSION", impressions: 1, clicks: 0, cost: 0 },
     ]);
     expect(sp).toEqual([
-      { date: to, campaignId: "1", adGroupId: "2", targetId: "3", campaignName: "SP-EXACT", adGroupName: "Exact", target: "jump rope", kind: "keyword", matchType: "exact", bid: 1.32, topShare: 2.5, impressions: 7, clicks: 1, cost: 1.02, orders: 0, units: 0, sales: 0 },
+      { date: to, campaignId: "1", adGroupId: "2", targetId: "3", campaignName: "SP-EXACT", adGroupName: "Exact", target: "jump rope", kind: "keyword", matchType: "exact", bid: 1.32, topShare: 2.5, impressions: 7, clicks: 1, cost: 1.02, orders: 0, units: 0, sales: 0, orders14: 0, units14: 0, sales14: 0 },
       expect.objectContaining({ targetId: "5", target: "close-match", kind: "auto", matchType: "", bid: 0.75, topShare: null, orders: 1, units: 2, sales: 24.99 }),
       expect.objectContaining({ targetId: "7", target: "asin=\"B0ABCDEFGH\"", kind: "target", matchType: "", bid: null }),
     ]);

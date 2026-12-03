@@ -1,0 +1,400 @@
+import { migrate } from "../db.js";
+import { addDays, todayIn } from "../http.js";
+import { addMonths, monthEnd, weekStart } from "../mcp/lib/dates.js";
+
+// Stores Selling Partner API data in Turso for the MCP tools: Sales and Traffic per child ASIN (daily,
+// weekly and monthly, as Amazon publishes each), Search Query Performance (weekly and monthly),
+// and daily snapshots of FBA stock, catalog details, Best Seller Rank, price and fees. Reports are
+// requested once per period and collected by later runs, like the Amazon Ads sync.
+
+export const SALES_TRAFFIC = "GET_SALES_AND_TRAFFIC_REPORT";
+export const SQP = "GET_BRAND_ANALYTICS_SEARCH_QUERY_PERFORMANCE_REPORT";
+const STALE_MS = 20 * 3600 * 1000;
+const GIVE_UP_MS = 24 * 3600 * 1000;
+const FRESH_DAYS = 3; // Orders this recent can still be cancelled or change, so those days refresh daily.
+const SQP_ASIN_CHARS = 200; // Amazon's limit on the space-separated ASIN list of one SQP request.
+
+const num = v => Number(v) || 0;
+const amount = v => (v && typeof v === "object" ? num(v.amount) : num(v));
+const optional = v => (v == null || v === "" || !Number.isFinite(Number(typeof v === "object" ? v.amount : v)) ? null : Number(typeof v === "object" ? v.amount : v));
+
+/**
+ * Sales and Traffic periods to request, newest first: each day of the last `days` (ending
+ * yesterday), each complete week of the last `weeks` and each complete month of the last `months`.
+ * A period is due when never stored, or when it's recent and was stored more than 20 hours ago.
+ * `synced` maps "PERIOD|start" to { synced_at, end }.
+ */
+export function planSalesTraffic({ today, synced, now, days = 90, weeks = 13, months = 12 }) {
+  const out = [];
+  const due = (period, start, end, fresh) => {
+    const s = synced.get(`${period}|${start}`);
+    return !s || (fresh && now - Date.parse(s.synced_at) > STALE_MS);
+  };
+  const yesterday = addDays(today, -1);
+  for (let i = 0; i < days; i++) {
+    const d = addDays(yesterday, -i);
+    if (due("DAY", d, d, i < FRESH_DAYS)) out.push({ period: "DAY", start: d, end: d });
+  }
+  // A week or month is requested once its last day is two days past, and refreshed the week after.
+  let ws = addDays(weekStart(today), -7);
+  for (let i = 0; i < weeks; i++, ws = addDays(ws, -7)) {
+    const we = addDays(ws, 6);
+    if (we > addDays(today, -2)) continue;
+    if (due("WEEK", ws, we, we >= addDays(today, -9))) out.push({ period: "WEEK", start: ws, end: we });
+  }
+  let ms = addMonths(today, -1);
+  for (let i = 0; i < months; i++, ms = addMonths(ms, -1)) {
+    const me = monthEnd(ms);
+    if (me > addDays(today, -2)) continue;
+    if (due("MONTH", ms, me, me >= addDays(today, -9))) out.push({ period: "MONTH", start: ms, end: me });
+  }
+  return out;
+}
+
+/** Search Query Performance periods: complete weeks (Amazon publishes them a few days late) and months. */
+export function planSqp({ today, synced, weeks = 13, months = 3 }) {
+  const out = [];
+  let ws = addDays(weekStart(today), -7);
+  for (let i = 0; i < weeks; i++, ws = addDays(ws, -7)) {
+    const we = addDays(ws, 6);
+    if (we > addDays(today, -4)) continue;
+    if (!synced.has(`WEEK|${ws}`)) out.push({ period: "WEEK", start: ws, end: we });
+  }
+  let ms = addMonths(today, -1);
+  for (let i = 0; i < months; i++, ms = addMonths(ms, -1)) {
+    const me = monthEnd(ms);
+    if (me > addDays(today, -4)) continue;
+    if (!synced.has(`MONTH|${ms}`)) out.push({ period: "MONTH", start: ms, end: me });
+  }
+  return out;
+}
+
+/** ASINs in groups whose space-separated list fits one SQP request. */
+export function sqpChunks(asins) {
+  const chunks = [];
+  let current = [];
+  for (const asin of [...new Set(asins)].sort()) {
+    if (current.length && [...current, asin].join(" ").length > SQP_ASIN_CHARS) {
+      chunks.push(current);
+      current = [];
+    }
+    current.push(asin);
+  }
+  if (current.length) chunks.push(current);
+  return chunks;
+}
+
+/** Sales and Traffic document -> per-SKU rows and whole-account totals. */
+export function parseSalesTraffic(text) {
+  const doc = JSON.parse(text);
+  const rows = (doc.salesAndTrafficByAsin || []).map(r => {
+    const s = r.salesByAsin || {}, t = r.trafficByAsin || {};
+    return {
+      sku: String(r.sku || ""), asin: String(r.childAsin || r.parentAsin || ""), parentAsin: String(r.parentAsin || ""),
+      orderedSales: amount(s.orderedProductSales), orderedSalesB2b: amount(s.orderedProductSalesB2B),
+      units: num(s.unitsOrdered), unitsB2b: num(s.unitsOrderedB2B), orderItems: num(s.totalOrderItems), orderItemsB2b: num(s.totalOrderItemsB2B),
+      unitsRefunded: num(s.unitsRefunded),
+      sessions: num(t.sessions), sessionsB2b: num(t.sessionsB2B), browserSessions: num(t.browserSessions), mobileSessions: num(t.mobileAppSessions),
+      pageViews: num(t.pageViews), pageViewsB2b: num(t.pageViewsB2B), browserPageViews: num(t.browserPageViews), mobilePageViews: num(t.mobileAppPageViews),
+      buyBoxPct: optional(t.buyBoxPercentage),
+    };
+  });
+  const totals = { orderedSales: 0, units: 0, orderItems: 0, unitsRefunded: 0, sessions: 0, pageViews: 0, browserSessions: 0, mobileSessions: 0, buyBoxPct: null };
+  for (const d of doc.salesAndTrafficByDate || []) {
+    const s = d.salesByDate || {}, t = d.trafficByDate || {};
+    totals.orderedSales += amount(s.orderedProductSales);
+    totals.units += num(s.unitsOrdered);
+    totals.orderItems += num(s.totalOrderItems);
+    totals.unitsRefunded += num(s.unitsRefunded);
+    totals.sessions += num(t.sessions);
+    totals.pageViews += num(t.pageViews);
+    totals.browserSessions += num(t.browserSessions);
+    totals.mobileSessions += num(t.mobileAppSessions);
+    if (t.buyBoxPercentage != null) totals.buyBoxPct = num(t.buyBoxPercentage);
+  }
+  return { rows, totals, hasDates: (doc.salesAndTrafficByDate || []).length > 0 };
+}
+
+/** Search Query Performance document -> one row per ASIN and query. */
+export function parseSqp(text) {
+  const doc = JSON.parse(text);
+  return (doc.dataByAsin || []).map(r => ({
+    asin: String(r.asin || ""), query: String(r.searchQueryData?.searchQuery || ""),
+    queryScore: r.searchQueryData?.searchQueryScore ?? null, queryVolume: num(r.searchQueryData?.searchQueryVolume),
+    impressionsTotal: num(r.impressionData?.totalQueryImpressionCount), impressionsAsin: num(r.impressionData?.asinImpressionCount),
+    clicksTotal: num(r.clickData?.totalClickCount), clicksAsin: num(r.clickData?.asinClickCount),
+    clickPriceTotal: optional(r.clickData?.totalMedianClickPrice), clickPriceAsin: optional(r.clickData?.asinMedianClickPrice),
+    cartAddsTotal: num(r.cartAddData?.totalCartAddCount), cartAddsAsin: num(r.cartAddData?.asinCartAddCount),
+    purchasesTotal: num(r.purchaseData?.totalPurchaseCount), purchasesAsin: num(r.purchaseData?.asinPurchaseCount),
+    purchasePriceTotal: optional(r.purchaseData?.totalMedianPurchasePrice), purchasePriceAsin: optional(r.purchaseData?.asinMedianPurchasePrice),
+  })).filter(r => r.asin && r.query);
+}
+
+const markSynced = (profileId, reportType, period, start, end, status, at, error = null) => ({
+  sql: `INSERT OR REPLACE INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  args: [profileId, reportType, period, start, end, status, at, error],
+});
+
+export async function storeSalesTraffic(db, { profileId, period, start, end, text, at }) {
+  const { rows, totals, hasDates } = parseSalesTraffic(text);
+  const stmts = [
+    { sql: "DELETE FROM sp_sales_traffic WHERE profile_id = ? AND period = ? AND start_date = ?", args: [profileId, period, start] },
+    { sql: "DELETE FROM sp_sales_traffic_totals WHERE profile_id = ? AND period = ? AND start_date = ?", args: [profileId, period, start] },
+  ];
+  // The same SKU can appear once per ASIN it sold under; their numbers are summed.
+  const merged = new Map();
+  for (const r of rows) {
+    const key = `${r.sku}|${r.asin}`;
+    const prev = merged.get(key);
+    if (!prev) merged.set(key, { ...r });
+    else for (const k of Object.keys(r)) if (typeof r[k] === "number" && k !== "buyBoxPct") prev[k] += r[k];
+  }
+  for (const r of merged.values()) {
+    stmts.push({
+      sql: `INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, parent_asin, ordered_sales, ordered_sales_b2b, units, units_b2b,
+              order_items, order_items_b2b, units_refunded, sessions, sessions_b2b, browser_sessions, mobile_sessions, page_views, page_views_b2b,
+              browser_page_views, mobile_page_views, buy_box_pct) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [profileId, period, start, end, r.sku, r.asin, r.parentAsin, r.orderedSales, r.orderedSalesB2b, r.units, r.unitsB2b, r.orderItems, r.orderItemsB2b,
+        r.unitsRefunded, r.sessions, r.sessionsB2b, r.browserSessions, r.mobileSessions, r.pageViews, r.pageViewsB2b, r.browserPageViews, r.mobilePageViews, r.buyBoxPct],
+    });
+  }
+  if (hasDates) {
+    stmts.push({
+      sql: `INSERT INTO sp_sales_traffic_totals (profile_id, period, start_date, end_date, ordered_sales, units, order_items, units_refunded, sessions, page_views,
+              browser_sessions, mobile_sessions, buy_box_pct) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [profileId, period, start, end, totals.orderedSales, totals.units, totals.orderItems, totals.unitsRefunded, totals.sessions, totals.pageViews,
+        totals.browserSessions, totals.mobileSessions, totals.buyBoxPct],
+    });
+  }
+  stmts.push(markSynced(profileId, SALES_TRAFFIC, period, start, end, hasDates || merged.size ? "done" : "empty", at));
+  await db.batch(stmts, "write");
+  return merged.size;
+}
+
+export async function storeSqp(db, { profileId, period, start, end, asins, reportType, text, at }) {
+  const rows = parseSqp(text);
+  const stmts = asins.map(asin => ({ sql: "DELETE FROM sp_sqp WHERE profile_id = ? AND period = ? AND start_date = ? AND asin = ?", args: [profileId, period, start, asin] }));
+  for (const r of rows) {
+    stmts.push({
+      sql: `INSERT OR REPLACE INTO sp_sqp (profile_id, period, start_date, end_date, asin, query, query_score, query_volume, impressions_total, impressions_asin,
+              clicks_total, clicks_asin, click_price_total, click_price_asin, cart_adds_total, cart_adds_asin, purchases_total, purchases_asin,
+              purchase_price_total, purchase_price_asin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [profileId, period, start, end, r.asin, r.query, r.queryScore, r.queryVolume, r.impressionsTotal, r.impressionsAsin, r.clicksTotal, r.clicksAsin,
+        r.clickPriceTotal, r.clickPriceAsin, r.cartAddsTotal, r.cartAddsAsin, r.purchasesTotal, r.purchasesAsin, r.purchasePriceTotal, r.purchasePriceAsin],
+    });
+  }
+  stmts.push(markSynced(profileId, reportType, period, start, end, rows.length ? "done" : "empty", at));
+  await db.batch(stmts, "write");
+  return rows.length;
+}
+
+/** FBA stock per SKU today (plus AWD when the account uses it). */
+export async function refreshInventory(db, sp, profileId, date, at) {
+  const rows = [];
+  let nextToken;
+  do {
+    const res = await sp.request("GET", "/fba/inventory/v1/summaries", { query: {
+      details: "true", granularityType: "Marketplace", granularityId: sp.marketplaceId, marketplaceIds: sp.marketplaceId, ...(nextToken ? { nextToken } : {}),
+    } });
+    if (res.status !== 200) throw new Error(`Inventory list failed: HTTP ${res.status}`);
+    rows.push(...(res.data?.payload?.inventorySummaries || []));
+    nextToken = res.data?.pagination?.nextToken;
+  } while (nextToken);
+  const awd = new Map();
+  try {
+    let token;
+    do {
+      const res = await sp.request("GET", "/awd/2024-05-09/inventory", { query: { details: "SHOW", ...(token ? { nextToken: token } : {}) } });
+      if (res.status !== 200) break;
+      for (const item of res.data?.inventory || []) {
+        awd.set(String(item.sku), { onHand: num(item.inventoryDetails?.availableDistributableQuantity ?? item.totalOnhandQuantity), inbound: num(item.totalInboundQuantity) });
+      }
+      token = res.data?.nextToken;
+    } while (token);
+  } catch {
+    // Most accounts don't use AWD; its absence isn't an error.
+  }
+  const stmts = [{ sql: "DELETE FROM sp_inventory WHERE profile_id = ? AND date = ?", args: [profileId, date] }];
+  for (const r of rows) {
+    const d = r.inventoryDetails || {};
+    const a = awd.get(String(r.sellerSku)) || { onHand: 0, inbound: 0 };
+    stmts.push({
+      sql: `INSERT OR REPLACE INTO sp_inventory (profile_id, date, sku, asin, fn_sku, product_name, fulfillable, inbound_working, inbound_shipped, inbound_receiving,
+              reserved, fc_transfer, researching, unfulfillable, awd_on_hand, awd_inbound, total, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [profileId, date, String(r.sellerSku || ""), String(r.asin || ""), String(r.fnSku || ""), String(r.productName || ""), num(d.fulfillableQuantity),
+        num(d.inboundWorkingQuantity), num(d.inboundShippedQuantity), num(d.inboundReceivingQuantity), num(d.reservedQuantity?.totalReservedQuantity),
+        num(d.reservedQuantity?.fcProcessingQuantity) + num(d.reservedQuantity?.pendingTransshipmentQuantity), num(d.researchingQuantity?.totalResearchingQuantity),
+        num(d.unfulfillableQuantity?.totalUnfulfillableQuantity), a.onHand, a.inbound, num(r.totalQuantity), at],
+    });
+  }
+  await db.batch(stmts, "write");
+  return rows.length;
+}
+
+/** Catalog details, Best Seller Rank, the offer price and Amazon's fee estimate at it, per ASIN. */
+export async function refreshCatalog(db, sp, profileId, date, asins, at) {
+  const stmts = [{ sql: "DELETE FROM sp_bsr WHERE profile_id = ? AND date = ?", args: [profileId, date] }];
+  const errors = [];
+  for (const asin of asins) {
+    try {
+      const item = await sp.request("GET", `/catalog/2022-04-01/items/${asin}`, { query: { marketplaceIds: sp.marketplaceId, includedData: "summaries,salesRanks,relationships,attributes" } });
+      if (item.status !== 200) throw new Error(`catalog HTTP ${item.status}`);
+      const summary = (item.data.summaries || [])[0] || {};
+      const parent = (item.data.relationships || []).flatMap(r => r.relationships || []).find(r => r.parentAsins?.length)?.parentAsins?.[0] || "";
+      for (const ranks of item.data.salesRanks || []) {
+        for (const r of ranks.classificationRanks || []) stmts.push({ sql: "INSERT OR REPLACE INTO sp_bsr VALUES (?, ?, ?, 'classification', ?, ?, ?)", args: [profileId, date, asin, String(r.classificationId), String(r.title || ""), num(r.rank)] });
+        for (const r of ranks.displayGroupRanks || []) stmts.push({ sql: "INSERT OR REPLACE INTO sp_bsr VALUES (?, ?, ?, 'display_group', ?, ?, ?)", args: [profileId, date, asin, String(r.websiteDisplayGroup), String(r.title || ""), num(r.rank)] });
+      }
+      const pricing = await sp.request("GET", "/products/pricing/v0/price", { query: { MarketplaceId: sp.marketplaceId, ItemType: "Asin", Asins: asin } });
+      const offers = pricing.status === 200 ? (pricing.data?.payload || [])[0]?.Product?.Offers || [] : [];
+      const offer = offers[0];
+      const listPrice = optional(item.data.attributes?.list_price?.[0]?.value);
+      const price = optional(offer?.BuyingPrice?.ListingPrice) ?? listPrice;
+      let fees = { referral: null, fba: null, other: null };
+      if (price) {
+        const est = await sp.request("POST", `/products/fees/v0/items/${asin}/feesEstimate`, { body: { FeesEstimateRequest: {
+          MarketplaceId: sp.marketplaceId, IsAmazonFulfilled: (offer?.FulfillmentChannel || "AMAZON") === "AMAZON",
+          PriceToEstimateFees: { ListingPrice: { CurrencyCode: "USD", Amount: price } }, Identifier: `scale-ppc-${asin}`,
+        } } });
+        const list = est.data?.payload?.FeesEstimateResult?.FeesEstimate?.FeeDetailList || [];
+        const fee = type => list.filter(f => f.FeeType === type).reduce((s, f) => s + amount(f.FinalFee), 0);
+        const total = amount(est.data?.payload?.FeesEstimateResult?.FeesEstimate?.TotalFeesEstimate);
+        if (list.length) fees = { referral: fee("ReferralFee"), fba: fee("FBAFees"), other: Math.max(0, total - fee("ReferralFee") - fee("FBAFees")) };
+      }
+      const pkg = item.data.attributes?.item_package_dimensions?.[0] || null;
+      const weight = item.data.attributes?.item_package_weight?.[0] || null;
+      stmts.push({
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?)
+              ON CONFLICT (profile_id, asin, sku) DO UPDATE SET parent_asin = excluded.parent_asin, title = excluded.title, brand = excluded.brand,
+              category = excluded.category, price = excluded.price, referral_fee = excluded.referral_fee, fba_fee = excluded.fba_fee,
+              other_fees = excluded.other_fees, fees_price = excluded.fees_price, package = excluded.package, updated_at = excluded.updated_at`,
+        args: [profileId, asin, String(offer?.SellerSKU || ""), parent, String(summary.itemName || ""), String(summary.brand || ""),
+          String(summary.browseClassification?.displayName || ""), price, fees.referral, fees.fba, fees.other, price,
+          pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, at],
+      });
+    } catch (err) {
+      errors.push(`${asin}: ${err.message}`);
+    }
+  }
+  await db.batch(stmts, "write");
+  return errors;
+}
+
+/** The ASINs the account sells or advertises, for SQP requests and catalog snapshots. */
+export async function knownAsins(db, profileId, adsProfileId = profileId) {
+  const { rows } = await db.execute({
+    sql: `SELECT asin FROM sp_sales_traffic WHERE profile_id = ? AND asin <> '' AND period = 'DAY' AND start_date >= date('now', '-90 days')
+          UNION SELECT asin FROM sp_inventory WHERE profile_id = ? AND asin <> ''
+          UNION SELECT asin FROM ads_daily WHERE profile_id = ? AND asin <> ''`,
+    args: [profileId, profileId, adsProfileId],
+  });
+  return rows.map(r => String(r.asin)).filter(a => /^[A-Z0-9]{10}$/.test(a)).sort();
+}
+
+/**
+ * One sync run: collect finished reports, take today's snapshots, request what is missing (up to
+ * `maxRequests`, since Amazon allows about one report request a minute), then wait for reports
+ * while `budgetMs` allows.
+ */
+export async function syncSellingPartner({ db, sp, profileId, adsProfileId = profileId, timeZone = "America/Los_Angeles", budgetMs = 20_000, maxRequests = 8,
+  days = 90, weeks = 13, months = 12, sqpWeeks = 13, sqpMonths = 3, now = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms)) }) {
+  await migrate(db);
+  const started = now();
+  const iso = () => new Date(now()).toISOString();
+  const today = todayIn(timeZone, now());
+  const summary = { requested: 0, stored: 0, empty: 0, failed: 0, pending: 0, errors: [] };
+
+  const pending = async () => (await db.execute({ sql: "SELECT * FROM sp_report_requests WHERE profile_id = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS') ORDER BY requested_at", args: [profileId] })).rows;
+  const setStatus = (id, status, error = null) => db.execute({ sql: "UPDATE sp_report_requests SET status = ?, updated_at = ?, error = ? WHERE report_id = ?", args: [status, iso(), error, id] });
+
+  async function collect() {
+    for (const req of await pending()) {
+      const options = JSON.parse(req.options || "{}");
+      const expired = now() - Date.parse(req.requested_at) > GIVE_UP_MS;
+      try {
+        const report = await sp.getReport(req.report_id);
+        const state = report.processingStatus;
+        if (state === "DONE" && report.reportDocumentId) {
+          const text = await sp.getDocument(report.reportDocumentId);
+          const stored = req.report_type === SALES_TRAFFIC
+            ? await storeSalesTraffic(db, { profileId, period: req.period, start: req.start_date, end: req.end_date, text, at: iso() })
+            : await storeSqp(db, { profileId, period: req.period, start: req.start_date, end: req.end_date, asins: options.asins || [], reportType: `${SQP}|${(options.asins || []).join(",")}`, text, at: iso() });
+          await setStatus(req.report_id, "DONE");
+          if (stored) summary.stored++; else summary.empty++;
+        } else if (state === "CANCELLED") {
+          // Amazon cancels a report that has no data for the period.
+          await db.batch([markSynced(profileId, req.report_type === SALES_TRAFFIC ? SALES_TRAFFIC : `${SQP}|${(options.asins || []).join(",")}`, req.period, req.start_date, req.end_date, "empty", iso())], "write");
+          await setStatus(req.report_id, "CANCELLED");
+          summary.empty++;
+        } else if (state === "FATAL" || expired) {
+          let reason = state === "FATAL" ? "Amazon could not produce the report" : "Not ready after 24 hours";
+          if (report.reportDocumentId) reason = await sp.getDocument(report.reportDocumentId).then(t => JSON.parse(t).errorDetails || reason).catch(() => reason);
+          await db.batch([markSynced(profileId, req.report_type === SALES_TRAFFIC ? SALES_TRAFFIC : `${SQP}|${(options.asins || []).join(",")}`, req.period, req.start_date, req.end_date, "failed", iso(), reason)], "write");
+          await setStatus(req.report_id, "FATAL", reason);
+          summary.failed++;
+        } else if (state && state !== req.status) {
+          await setStatus(req.report_id, state);
+        }
+      } catch (err) {
+        const message = `${req.report_type} ${req.period} ${req.start_date}: ${err.message}`;
+        if (!summary.errors.includes(message)) summary.errors.push(message);
+        if (/HTTP 429/.test(err.message)) return; // Throttled: the rest waits for the next pass.
+      }
+    }
+  }
+
+  await collect();
+
+  // Today's snapshots, once a day.
+  const snapshotDone = async table => (await db.execute({ sql: `SELECT 1 FROM ${table} WHERE profile_id = ? AND date = ? LIMIT 1`, args: [profileId, today] })).rows.length > 0;
+  if (!(await snapshotDone("sp_inventory"))) {
+    try { await refreshInventory(db, sp, profileId, today, iso()); } catch (err) { summary.errors.push(`Inventory: ${err.message}`); }
+  }
+  if (!(await snapshotDone("sp_bsr"))) {
+    try { summary.errors.push(...(await refreshCatalog(db, sp, profileId, today, await knownAsins(db, profileId, adsProfileId), iso())).map(e => `Catalog ${e}`)); }
+    catch (err) { summary.errors.push(`Catalog: ${err.message}`); }
+  }
+
+  // Request what is missing, newest first, a few per run.
+  const open = await pending();
+  const isOpen = (type, period, start) => open.some(r => r.report_type === type && r.period === period && r.start_date === start);
+  const { rows: syncedRows } = await db.execute({ sql: "SELECT report_type, period, start_date, end_date, synced_at FROM sp_synced_periods WHERE profile_id = ?", args: [profileId] });
+  const syncedFor = type => new Map(syncedRows.filter(r => r.report_type === type).map(r => [`${r.period}|${r.start_date}`, r]));
+  const wanted = planSalesTraffic({ today, synced: syncedFor(SALES_TRAFFIC), now: now(), days, weeks, months })
+    .filter(p => !isOpen(SALES_TRAFFIC, p.period, p.start))
+    // Per child ASIN: a per-SKU report counts sessions per offer, which undercounts an ASIN sold under several SKUs.
+    .map(p => ({ ...p, type: SALES_TRAFFIC, options: { dateGranularity: p.period, asinGranularity: "CHILD" } }));
+  for (const asins of sqpChunks(await knownAsins(db, profileId, adsProfileId))) {
+    const type = `${SQP}|${asins.join(",")}`;
+    for (const p of planSqp({ today, synced: syncedFor(type), weeks: sqpWeeks, months: sqpMonths })) {
+      if (open.some(r => r.report_type === SQP && r.period === p.period && r.start_date === p.start && JSON.parse(r.options || "{}").asins?.join(",") === asins.join(","))) continue;
+      wanted.push({ ...p, type: SQP, options: { reportPeriod: p.period, asin: asins.join(" ") }, asins });
+    }
+  }
+  // Interleave so a long daily backfill doesn't hold back the weekly and SQP reports.
+  wanted.sort((a, b) => (a.period === "DAY" ? 1 : 0) - (b.period === "DAY" ? 1 : 0) || (b.start < a.start ? -1 : 1));
+  const recent = wanted.filter(w => w.period === "DAY").slice(0, Math.ceil(maxRequests / 2));
+  const queue = [...recent, ...wanted.filter(w => !recent.includes(w))];
+  for (const w of queue.slice(0, maxRequests)) {
+    try {
+      const reportId = await sp.createReport({ reportType: w.type, start: w.start, end: w.end, options: w.options });
+      await db.execute({
+        sql: "INSERT OR REPLACE INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'IN_QUEUE', ?, ?)",
+        args: [reportId, profileId, w.type, w.period, w.start, w.end, JSON.stringify({ ...w.options, ...(w.asins ? { asins: w.asins } : {}) }), iso(), iso()],
+      });
+      summary.requested++;
+    } catch (err) {
+      summary.errors.push(`${w.type.split("|")[0]} ${w.period} ${w.start}: ${err.message}`);
+      if (/HTTP 429/.test(err.message)) break;
+    }
+  }
+
+  while ((await pending()).length && now() - started + 15_000 < budgetMs) {
+    await sleep(15_000);
+    await collect();
+  }
+  summary.pending = (await pending()).length;
+  summary.due = Math.max(0, wanted.length - summary.requested);
+  return summary;
+}

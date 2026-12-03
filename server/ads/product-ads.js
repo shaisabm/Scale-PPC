@@ -1,8 +1,29 @@
+import { createHmac, randomUUID } from "node:crypto";
+import { secretMatches } from "../auth.js";
 import { migrate } from "../db.js";
 import { addDays } from "../http.js";
 import { adGroupKey } from "./ad-group-metadata.js";
-import { SB_AD_MEDIA } from "./products.js";
+import { refreshSbProductAds, refreshSdProductAds, refreshSpProductAds, SB_AD_MEDIA } from "./products.js";
 import { cents, dayCount, firstAvailable, metrics, normalizeProductSet, productList, retentionQuery, within } from "./zero-sales.js";
+
+const RUNTIME_CONFIRMATION_SECRET = randomUUID();
+const confirmationSecret = () => process.env.SESSION_SECRET || RUNTIME_CONFIRMATION_SECRET;
+const signConfirmation = ({ profileId, operationId, adProduct, adId, state, confirmedAt }) =>
+  createHmac("sha256", confirmationSecret())
+    .update(`${profileId}|${operationId}|${adProduct}|${adId}|${state}|${confirmedAt}`)
+    .digest("base64url");
+const hasValidConfirmation = (item, profileId) => {
+  if (!item?.operationId || !item?.confirmedAt || !item?.proof) return false;
+  if (!/^\d{4}-\d{2}-\d{2}T/.test(String(item.confirmedAt))) return false;
+  return secretMatches(String(item.proof), signConfirmation({
+    profileId,
+    operationId: String(item.operationId),
+    adProduct: item.adProduct,
+    adId: item.adId,
+    state: item.state,
+    confirmedAt: String(item.confirmedAt),
+  }));
+};
 
 export const ALL_PRODUCT_ADS = {
   filters: {},
@@ -234,6 +255,7 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
   const seenEntities = new Set();
   const reportedSbCampaigns = new Set();
   let hasExcludedSbDaily = false;
+  let hasLegacySbCampaigns = false;
   for (const r of dailyRows.rows) {
     const adProduct = String(r.ad_product);
     const campaignId = String(r.campaign_id);
@@ -314,7 +336,7 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
     const unavailableSbLegacy = adProduct === "SB"
       && parseDetails(camp?.details).isMultiAdGroupsEnabled === false
       && !reportedSbCampaigns.has(String(e.campaign_id));
-    if (unavailableSbLegacy) hasExcludedSbDaily = true;
+    if (unavailableSbLegacy) hasLegacySbCampaigns = true;
     const key = JSON.stringify([adProduct, String(e.campaign_id), String(e.ad_group_id), adId]);
     if (grouped.has(key)) continue;
     grouped.set(key, {
@@ -404,17 +426,31 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
   });
 
   const sum = { impressions: 0, clicks: 0, cost: 0, orders: 0, units: 0, sales: 0 };
+  const measured = { impressions: 0, clicks: 0, cost: 0, orders: 0, units: 0, sales: 0 };
   for (const r of matched) {
-    sum.impressions += Number(r.impressions) || 0;
-    sum.clicks += Number(r.clicks) || 0;
-    sum.cost += Number(r.rawCost) || 0;
-    sum.orders += Number(r.orders) || 0;
-    sum.units += Number(r.units) || 0;
-    sum.sales += Number(r.rawSales) || 0;
+    if (r.impressions != null) { sum.impressions += Number(r.impressions); measured.impressions++; }
+    if (r.clicks != null) { sum.clicks += Number(r.clicks); measured.clicks++; }
+    if (r.rawCost != null) { sum.cost += Number(r.rawCost); measured.cost++; }
+    if (r.orders != null) { sum.orders += Number(r.orders); measured.orders++; }
+    if (r.units != null) { sum.units += Number(r.units); measured.units++; }
+    if (r.rawSales != null) { sum.sales += Number(r.rawSales); measured.sales++; }
   }
+  const baseTotals = metrics(sum);
+  const hasMeasured = count => (matched.length ? count > 0 : true);
   const knownPl = matched.filter(r => r.pl != null);
   const totals = {
-    ...metrics(sum),
+    impressions: hasMeasured(measured.impressions) ? baseTotals.impressions : null,
+    clicks: hasMeasured(measured.clicks) ? baseTotals.clicks : null,
+    orders: hasMeasured(measured.orders) ? baseTotals.orders : null,
+    units: hasMeasured(measured.units) ? baseTotals.units : null,
+    spend: hasMeasured(measured.cost) ? baseTotals.spend : null,
+    sales: hasMeasured(measured.sales) ? baseTotals.sales : null,
+    costPerOrder: hasMeasured(measured.cost) && hasMeasured(measured.orders) ? baseTotals.costPerOrder : null,
+    cpc: hasMeasured(measured.cost) && hasMeasured(measured.clicks) ? baseTotals.cpc : null,
+    ctr: hasMeasured(measured.clicks) && hasMeasured(measured.impressions) ? baseTotals.ctr : null,
+    conversion: hasMeasured(measured.orders) && hasMeasured(measured.clicks) ? baseTotals.conversion : null,
+    acos: hasMeasured(measured.cost) && hasMeasured(measured.sales) ? baseTotals.acos : null,
+    roas: hasMeasured(measured.sales) && hasMeasured(measured.cost) ? baseTotals.roas : null,
     pl: knownPl.length ? cents(knownPl.reduce((n, r) => n + r.pl, 0)) : null,
     breakEvenBid: null,
   };
@@ -439,47 +475,147 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
     coverage,
     settings,
     hasSbCampaigns: Boolean(hasExcludedSbDaily || hasExcludedSbCampaign),
+    hasLegacySbCampaigns,
     ...(metadataWarning ? { metadataWarning } : {}),
   };
 }
 
-const persistProductAdStateBatch = async (db, profileId, items, now = Date.now) => {
-  if (!items.length) return;
-  const stamp = new Date(now()).toISOString();
+const isOlderOrEqualSnapshot = col => `(${col} NOT GLOB '[0-9][0-9][0-9][0-9]-*' OR ${col} <= ?)`;
+
+const persistProductAdStateBatch = async (db, profileId, items) => {
+  if (!items.length) return [];
   const stmts = [];
+  const primaryIndices = [];
   for (const item of items) {
+    primaryIndices.push(stmts.length);
     stmts.push({
-      sql: "UPDATE ads_product_ads SET state = ?, synced_at = ? WHERE profile_id = ? AND ad_product = ? AND ad_id = ?",
-      args: [item.state, stamp, profileId, item.adProduct, item.adId],
+      sql: `UPDATE ads_product_ads
+            SET state = ?, synced_at = ?
+            WHERE profile_id = ? AND ad_product = ? AND ad_id = ? AND ${isOlderOrEqualSnapshot("synced_at")}`,
+      args: [item.state, item.confirmedAt, profileId, item.adProduct, item.adId, item.confirmedAt],
     });
     if (item.adProduct === "SD") {
       stmts.push({
-        sql: "UPDATE ads_sd_product_ads SET state = ?, synced_at = ? WHERE profile_id = ? AND ad_id = ?",
-        args: [item.state, stamp, profileId, item.adId],
+        sql: `UPDATE ads_sd_product_ads
+              SET state = ?, synced_at = ?
+              WHERE profile_id = ? AND ad_id = ? AND ${isOlderOrEqualSnapshot("synced_at")}`,
+        args: [item.state, item.confirmedAt, profileId, item.adId, item.confirmedAt],
       });
     }
   }
-  await db.batch(stmts, "write");
+  const results = await db.batch(stmts, "write");
+  return items.map((item, i) => Number(results?.[primaryIndices[i]]?.rowsAffected ?? 0) > 0);
+};
+
+const REFRESH_PRODUCT_ADS = {
+  SP: refreshSpProductAds,
+  SB: refreshSbProductAds,
+  SD: refreshSdProductAds,
 };
 
 /**
  * Reconciles already-confirmed product ad state updates into the local database
  * without resubmitting any write requests to Amazon Ads.
  */
-export async function reconcileProductAdStates(db, profileId, { items, now = Date.now } = {}) {
+export async function reconcileProductAdStates(db, profileId, { items, ads, now = Date.now } = {}) {
   await migrate(db);
   if (!Array.isArray(items) || !items.length) throw new Error("Select at least one confirmed product ad.");
-  const normalized = items.map(item => {
+  const deduped = new Map();
+  for (const item of items) {
     const adProduct = String(item?.adProduct || "").toUpperCase();
     const adId = String(item?.adId ?? "").trim();
     const state = String(item?.state || "").toLowerCase();
+    const operationId = String(item?.operationId ?? "").trim();
+    const confirmedAt = String(item?.confirmedAt ?? "").trim();
+    const proof = String(item?.proof ?? "").trim();
     if (!adId || !["SP", "SB", "SD"].includes(adProduct) || !["enabled", "paused"].includes(state)) {
       throw new Error("Each confirmed product ad requires adProduct, adId, and state (enabled or paused).");
     }
-    return { adProduct, adId, state };
+    const candidate = { adProduct, adId, state, operationId, confirmedAt, proof };
+    if (!hasValidConfirmation(candidate, profileId)) {
+      throw new Error("Each confirmed product ad requires a valid server confirmation token.");
+    }
+    const key = `${adProduct}|${adId}`;
+    const prev = deduped.get(key);
+    if (!prev || confirmedAt >= prev.confirmedAt) deduped.set(key, candidate);
+  }
+  const normalized = [...deduped.values()];
+  const updatedMask = await persistProductAdStateBatch(db, profileId, normalized);
+  const reconciled = [];
+  const unresolved = [];
+  normalized.forEach((item, i) => {
+    if (updatedMask[i]) reconciled.push({ adProduct: item.adProduct, adId: item.adId, state: item.state });
+    else unresolved.push(item);
   });
-  await persistProductAdStateBatch(db, profileId, normalized, now);
-  return { reconciled: normalized, persistenceFailed: [] };
+
+  const missing = [];
+  const superseded = [];
+  const refreshed = [];
+  let refreshError = null;
+  if (unresolved.length) {
+    const existingRows = await db.execute({
+      sql: "SELECT ad_product, ad_id, state, synced_at FROM ads_product_ads WHERE profile_id = ?",
+      args: [profileId],
+    });
+    const byKey = new Map(existingRows.rows.map(r => [`${r.ad_product}|${r.ad_id}`, r]));
+    for (const item of unresolved) {
+      const existing = byKey.get(`${item.adProduct}|${item.adId}`);
+      if (existing) {
+        superseded.push({
+          adProduct: item.adProduct,
+          adId: item.adId,
+          state: String(existing.state || "unknown").toLowerCase(),
+          syncedAt: String(existing.synced_at || ""),
+        });
+      } else {
+        missing.push({
+          adProduct: item.adProduct,
+          adId: item.adId,
+          state: item.state,
+          error: "Product ad row is missing locally.",
+        });
+      }
+    }
+  }
+
+  if (missing.length && ads) {
+    const missingProducts = [...new Set(missing.map(m => m.adProduct))];
+    for (const adProduct of missingProducts) {
+      try {
+        await REFRESH_PRODUCT_ADS[adProduct](db, ads, profileId, { now });
+      } catch (err) {
+        refreshError = err.message;
+      }
+    }
+    const reloaded = await db.execute({
+      sql: "SELECT ad_product, ad_id, state, campaign_id, ad_group_id, asin, sku FROM ads_product_ads WHERE profile_id = ?",
+      args: [profileId],
+    });
+    const reloadedMap = new Map(reloaded.rows.map(r => [`${r.ad_product}|${r.ad_id}`, r]));
+    for (const item of missing) {
+      const fresh = reloadedMap.get(`${item.adProduct}|${item.adId}`);
+      if (fresh) {
+        refreshed.push({
+          adProduct: String(fresh.ad_product),
+          adId: String(fresh.ad_id),
+          state: String(fresh.state || "unknown").toLowerCase(),
+          campaignId: String(fresh.campaign_id),
+          adGroupId: String(fresh.ad_group_id),
+          asin: String(fresh.asin || ""),
+          sku: String(fresh.sku || ""),
+        });
+      }
+    }
+  }
+
+  return {
+    reconciled,
+    missing,
+    superseded,
+    refreshed,
+    persistenceFailed: [],
+    ...(refreshError ? { refreshError } : {}),
+  };
 }
 
 /**
@@ -548,10 +684,25 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
     const { chunkUpdated, chunkFailed } = correlate(chunk, data);
     if (chunkUpdated.length) {
       updated.push(...chunkUpdated);
+      const confirmedAt = new Date(now()).toISOString();
+      const operationId = randomUUID();
+      const confirmedItems = chunkUpdated.map(item => ({
+        ...item,
+        operationId,
+        confirmedAt,
+        proof: signConfirmation({
+          profileId,
+          operationId,
+          adProduct: item.adProduct,
+          adId: item.adId,
+          state: item.state,
+          confirmedAt,
+        }),
+      }));
       try {
-        await persistProductAdStateBatch(db, profileId, chunkUpdated, now);
+        await persistProductAdStateBatch(db, profileId, confirmedItems);
       } catch (err) {
-        for (const item of chunkUpdated) {
+        for (const item of confirmedItems) {
           persistenceFailed.push({ ...item, error: err.message });
         }
       }

@@ -668,12 +668,19 @@ export async function reconcileProductAdStates(db, profileId, { items, ads, time
   let refreshError = null;
   const failedProducts = new Set();
   const refreshedByKey = new Map();
+  const listedKeys = new Set();
 
   if (rawMissing.length && ads) {
     const missingProducts = [...new Set(rawMissing.map(m => m.adProduct))];
     for (const adProduct of missingProducts) {
+      const listedIds = new Set();
       try {
-        await REFRESH_PRODUCT_ADS[adProduct](db, ads, profileId, { now, ...(timeZone ? { timeZone } : {}) });
+        await REFRESH_PRODUCT_ADS[adProduct](db, ads, profileId, {
+          now,
+          listedAdIds: listedIds,
+          ...(timeZone ? { timeZone } : {}),
+        });
+        for (const id of listedIds) listedKeys.add(`${adProduct}|${id}`);
       } catch (err) {
         failedProducts.add(adProduct);
         refreshError = err.message;
@@ -703,14 +710,22 @@ export async function reconcileProductAdStates(db, profileId, { items, ads, time
     }
   }
   for (const item of rawMissing) {
-    const hasFresh = refreshedByKey.has(`${item.adProduct}|${item.adId}`);
+    const key = `${item.adProduct}|${item.adId}`;
+    const hasFresh = refreshedByKey.has(key);
     const refreshFailed = Boolean(ads && failedProducts.has(item.adProduct));
+    const listedOutsideSubset = Boolean(ads && !refreshFailed && !hasFresh && listedKeys.has(key));
     missing.push({
       adProduct: item.adProduct,
       adId: item.adId,
       state: item.state,
       error: item.error,
-      ...(refreshFailed ? { refreshFailed: true } : !ads ? { authoritativeAbsent: false } : hasFresh ? {} : { authoritativeAbsent: true }),
+      ...(refreshFailed
+        ? { refreshFailed: true }
+        : !ads || listedOutsideSubset
+          ? { authoritativeAbsent: false }
+          : hasFresh
+            ? {}
+            : { authoritativeAbsent: true }),
     });
   }
 

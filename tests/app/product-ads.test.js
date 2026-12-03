@@ -1044,3 +1044,101 @@ it("excludes in-flight product ads from syncBulk count and skips duplicate write
   resolveSlowSp1();
   await vi.waitFor(() => expect(gridRows()[0].querySelector("[data-product-ad-toggle]").disabled).toBe(false));
 });
+
+it("retires client sequence on terminal reconciled and authoritativeAbsent responses so delayed failures cannot reopen retry", async () => {
+  const mkRow = id => ({
+    adProduct: "SP", adId: id, campaignId: "c1", adGroupId: "g1",
+    asin: "B0PINK0000", sku: `SKU-${id}`, title: "Cordless Battle Ropes",
+    image: null, products: [{ asin: "B0PINK0000", title: "Cordless Battle Ropes", image: null }],
+    state: "enabled", stateSyncedAt: "2026-11-30T00:00:00Z", type: "SP Manual", portfolio: null,
+    campaign: "Camp 1", campaignState: "enabled", adGroup: "Group 1", adGroupState: "enabled",
+    impressions: 100, clicks: 5, orders: 0, units: 0, sales: 0,
+    conversion: 0, spend: 5, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -5, breakEvenBid: null, lastDate: "2026-11-29",
+  });
+  let reconcileAttempt = 0;
+  let resolveHeldAuto;
+
+  vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+    const u = String(url);
+    if (init.method === "POST" && u.includes("/api/ads/keywords?view=product-ads")) {
+      const body = JSON.parse(init.body);
+      if (body.action === "reconcile") {
+        reconcileAttempt++;
+        // #1: initial sp-1 failure to mount Retry button
+        if (reconcileAttempt === 1) {
+          return new Response(JSON.stringify({
+            reconciled: [],
+            missing: [{ adProduct: "SP", adId: "sp-1", state: "paused", refreshFailed: true }],
+            superseded: [],
+            refreshed: [],
+            refreshError: "DB err",
+          }), { status: 200 });
+        }
+        // #2: held auto-reconcile for [sp-1, sp-2] that later settles with refreshFailed!
+        if (reconcileAttempt === 2) {
+          return await new Promise(resolve => {
+            resolveHeldAuto = () => resolve(new Response(JSON.stringify({
+              reconciled: [],
+              missing: [
+                { adProduct: "SP", adId: "sp-1", state: "paused", refreshFailed: true },
+                { adProduct: "SP", adId: "sp-2", state: "paused", refreshFailed: true },
+              ],
+              superseded: [],
+              refreshed: [],
+              refreshError: "Late failure",
+            }), { status: 200 }));
+          });
+        }
+        // #3: manual retry settles terminally with sp-1 = reconciled, sp-2 = authoritativeAbsent
+        return new Response(JSON.stringify({
+          reconciled: [{ adProduct: "SP", adId: "sp-1", state: "paused" }],
+          missing: [{ adProduct: "SP", adId: "sp-2", state: "paused", authoritativeAbsent: true }],
+          superseded: [],
+          refreshed: [],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        state: "paused",
+        updated: body.items.map(it => ({ ...it, state: "paused", confirmedAt: "2026-11-30T00:02:00Z" })),
+        failed: [],
+        persistenceFailed: body.items.map((it, i) => ({
+          adProduct: it.adProduct, adId: it.adId, state: "paused", operationId: `op-${i}`, confirmedAt: "2026-11-30T00:02:00Z", proof: "p", error: "err",
+        })),
+        superseded: [],
+      }), { status: 200 });
+    }
+    if (u.includes("view=product-ads")) {
+      return new Response(JSON.stringify({
+        from: "2026-11-01", to: "2026-11-29", rows: [mkRow("sp-1"), mkRow("sp-2")],
+        totals: { impressions: 200, clicks: 10, orders: 0, units: 0, spend: 10, sales: 0, conversion: 0, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -10, breakEvenBid: null },
+        coverage: {}, hasSbCampaigns: false, hasLegacySbCampaigns: false, filterId: "", settings: { sort: "spend", dir: "desc", filters: {}, pageSize: 20 },
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ products: [] }), { status: 200 });
+  }));
+
+  openApp("/Ads/Performance/ProductAds?from=2026-11-01&to=2026-11-29", { env: "production", realData: true });
+  await vi.waitFor(() => expect(gridRows()).toHaveLength(2));
+
+  // Mount retry button via single sp-1 toggle
+  gridRows()[0].querySelector("[data-product-ad-toggle]").click();
+  await vi.waitFor(() => expect(document.querySelector("[data-reconcile-retry]")).not.toBeNull());
+
+  // Bulk pause both -> auto-reconcile #2 is held open
+  document.querySelector('[data-grid="perf"] [data-gall]').click();
+  document.querySelector("[data-product-ads-bulk]").click();
+  [...document.querySelectorAll(".popover.bulkmenu button")].find(b => b.textContent.includes("Pause product ads")).click();
+  await vi.waitFor(() => expect(typeof resolveHeldAuto).toBe("function"));
+
+  // Manual retry #3 completes terminally (reconciled + authoritativeAbsent), removing Retry button
+  document.querySelector("[data-reconcile-retry]").click();
+  await vi.waitFor(() => expect(reconcileAttempt).toBe(3));
+  await vi.waitFor(() => expect(document.querySelector("[data-reconcile-retry]")).toBeNull());
+
+  // Releasing delayed failure #2 must NOT reopen [data-reconcile-retry]!
+  let refreshedAfterLateFail = 0;
+  document.addEventListener("gridrefresh", () => { refreshedAfterLateFail++; });
+  resolveHeldAuto();
+  await vi.waitFor(() => expect(refreshedAfterLateFail).toBeGreaterThanOrEqual(1));
+  expect(document.querySelector("[data-reconcile-retry]")).toBeNull();
+});

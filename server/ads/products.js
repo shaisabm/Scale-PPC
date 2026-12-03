@@ -95,11 +95,18 @@ const replaceProductAdsStatements = (profileId, adProduct, valid, startedAt) => 
   productAdSyncStamp(profileId, adProduct, startedAt),
 ];
 
+const recordListedIds = (listed, listedAdIds) => {
+  if (!listedAdIds) return;
+  for (const ad of listed) {
+    if (ad?.adId != null) listedAdIds.add(String(ad.adId));
+  }
+};
+
 /**
  * The product each Sponsored Display ad advertises, in every state, from the read-only product ads
  * list. A list that fails partway keeps the one stored before.
  */
-export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000 } = {}) {
+export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000, listedAdIds } = {}) {
   const startedAt = new Date(now()).toISOString();
   const signal = AbortSignal.timeout(timeoutMs);
   const listed = [];
@@ -110,6 +117,7 @@ export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, 
     listed.push(...data);
     if (data.length < SD_PAGE) break;
   }
+  recordListedIds(listed, listedAdIds);
   // An ad for a landing page rather than a product has no ASIN.
   const valid = listed.filter(a => a.asin);
   for (const ad of valid) {
@@ -142,7 +150,7 @@ export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, 
  * Current Sponsored Products product ads in every state, from the read-only product ads list.
  * Keeps the previous snapshot if any page fails.
  */
-export async function refreshSpProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000 } = {}) {
+export async function refreshSpProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000, listedAdIds } = {}) {
   const startedAt = new Date(now()).toISOString();
   const signal = AbortSignal.timeout(timeoutMs);
   const listed = [], seen = new Set();
@@ -163,6 +171,7 @@ export async function refreshSpProductAds(db, ads, profileId, { now = Date.now, 
     if (nextToken && seen.has(nextToken)) throw new Error("Repeated pagination token");
     seen.add(nextToken);
   } while (nextToken);
+  recordListedIds(listed, listedAdIds);
   const valid = listed.filter(a => a.asin || a.sku);
   for (const ad of valid) {
     if (ad.adId == null || ad.campaignId == null || ad.adGroupId == null) throw new Error("Missing ad identity");
@@ -175,7 +184,7 @@ export async function refreshSpProductAds(db, ads, profileId, { now = Date.now, 
  * Current single-ASIN Sponsored Brands Video ads in every state, from /sb/v4/ads/list.
  * Non-video and multi-ASIN SB ads are omitted because they cannot be attributed to one product.
  */
-export async function refreshSbProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000, timeZone = "America/Los_Angeles" } = {}) {
+export async function refreshSbProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000, timeZone = "America/Los_Angeles", listedAdIds } = {}) {
   const startedAt = new Date(now()).toISOString();
   const signal = AbortSignal.timeout(timeoutMs);
   const listed = [], seen = new Set();
@@ -196,6 +205,7 @@ export async function refreshSbProductAds(db, ads, profileId, { now = Date.now, 
     if (nextToken && seen.has(nextToken)) throw new Error("Repeated pagination token");
     seen.add(nextToken);
   } while (nextToken);
+  recordListedIds(listed, listedAdIds);
   const valid = [];
   for (const ad of listed) {
     if (ad.adId == null || ad.campaignId == null || ad.adGroupId == null) throw new Error("Missing ad identity");

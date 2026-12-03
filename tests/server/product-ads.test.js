@@ -1378,4 +1378,74 @@ describe("productAdsPerformance", () => {
     const sdPrimary = await db.execute("SELECT ad_id, state FROM ads_product_ads WHERE ad_product = 'SD' ORDER BY ad_id");
     expect(sdPrimary.rows.map(r => [r.ad_id, r.state])).toEqual([["sd-guard", "enabled"], ["sd-pri-newer", "enabled"], ["sd-repair", "paused"]]);
   });
+
+  it("checks unfiltered Amazon listings before marking authoritativeAbsent on reconcile", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SB', 'sb-multi', 'c-sb', 'g-sb', 'B01', '', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SB', 'sb-gone', 'c-sb', 'g-sb', 'B02', '', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+    ], "write");
+
+    vi.stubEnv("SESSION_SECRET", "secret");
+    const origBatch = db.batch.bind(db);
+    let failFirstWrite = true;
+    vi.spyOn(db, "batch").mockImplementation(async (stmts, mode) => {
+      if (mode === "write" && failFirstWrite && stmts.some(s => String(s.sql).includes("UPDATE ads_product_ads"))) {
+        failFirstWrite = false;
+        throw new Error("Transient DB error");
+      }
+      return origBatch(stmts, mode);
+    });
+
+    const sbAdsClient = {
+      async request(method, path) {
+        if (method === "PUT" && path === "/sb/v4/ads") {
+          return {
+            status: 200,
+            data: { ads: { success: [{ index: 0, adId: "sb-multi" }, { index: 1, adId: "sb-gone" }], error: [] } },
+          };
+        }
+        if (method === "POST" && path === "/sb/v4/ads/list") {
+          return {
+            status: 200,
+            data: {
+              ads: [
+                // Listed on Amazon, but multi-ASIN so filtered out of ads_product_ads!
+                {
+                  adId: "sb-multi",
+                  campaignId: "c-sb",
+                  adGroupId: "g-sb",
+                  state: "PAUSED",
+                  creative: { type: "VIDEO", videoAssetIds: ["v1"], asins: ["B01", "B02"] },
+                },
+              ],
+            },
+          };
+        }
+        throw new Error(`Unexpected ${method} ${path}`);
+      },
+    };
+
+    const upd = await updateProductAdStates(db, sbAdsClient, profileId, {
+      items: [
+        { adProduct: "SB", adId: "sb-multi", adGroupId: "g-sb" },
+        { adProduct: "SB", adId: "sb-gone", adGroupId: "g-sb" },
+      ],
+      state: "paused",
+      now: () => Date.parse("2026-11-26T00:05:00Z"),
+    });
+    vi.restoreAllMocks();
+    await db.execute({ sql: "DELETE FROM ads_product_ads WHERE profile_id = ?", args: [profileId] });
+
+    const rec = await reconcileProductAdStates(db, profileId, {
+      items: upd.persistenceFailed,
+      ads: sbAdsClient,
+      now: () => Date.parse("2026-11-26T00:06:00Z"),
+    });
+    expect(rec.refreshed).toEqual([]);
+    expect(rec.missing).toEqual([
+      expect.objectContaining({ adProduct: "SB", adId: "sb-multi", authoritativeAbsent: false }),
+      expect.objectContaining({ adProduct: "SB", adId: "sb-gone", authoritativeAbsent: true }),
+    ]);
+  });
 });

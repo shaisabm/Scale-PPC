@@ -2157,9 +2157,11 @@
             }
           };
           if (reconciledSet.has(key)) {
+            const nextSeq = ++productAdConfirmSeq;
+            latestConfirmedSeq.set(key, nextSeq);
             pendingReconcile.delete(key);
             missingReconcile.delete(key);
-            recordConfirmedState(key, entry.state, entry.seq, ++productAdOpOrder, entry.confirmedAt || null);
+            recordConfirmedState(key, entry.state, nextSeq, ++productAdOpOrder, entry.confirmedAt || null);
             setMatchingRows(entry.state);
             savedCount++;
           } else if (supersededMap.has(key)) {
@@ -2190,6 +2192,7 @@
                 missingReconcile.delete(key);
                 retryPendingCount++;
               } else {
+                latestConfirmedSeq.set(key, ++productAdConfirmSeq);
                 pendingReconcile.delete(key);
                 missingReconcile.set(key, entry);
                 missingCount++;

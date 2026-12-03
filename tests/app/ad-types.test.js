@@ -306,4 +306,50 @@ it("filters sample campaigns when opening /Ads/Performance/Campaigns with adType
   expect(banner.hidden).toBe(true);
   expect(new URLSearchParams(location.search).has("adType")).toBe(false);
   await vi.waitFor(() => expect(gridRows()).toHaveLength(4));
+
+  // Filtering by either ASIN in the SB pair on AdTypes links to Campaigns showing the SB campaign.
+  for (const asin of ["DEMO1001AA", "DEMO1002BB"]) {
+    openApp(`/Ads/Performance/AdTypes?from=2026-11-22&to=2026-11-28&asin=${asin}`, { env: "preview", realData: false });
+    await vi.waitFor(() => expect(sbLink()).toBeTruthy());
+    const filteredTarget = new URL(sbLink().href);
+    expect(filteredTarget.searchParams.get("asin")).toBe(asin);
+    openApp(filteredTarget.pathname + filteredTarget.search, { env: "preview", realData: false });
+    await vi.waitFor(() => expect(gridRows()).toHaveLength(1));
+    expect(gridRows()[0].textContent).toContain("SB | Jump Rope | Video");
+  }
+});
+
+it("shows Ad Types product-filter help text, requests daily SP catalog, and warns when SB map is incomplete", async () => {
+  const fetch = stubFetch({
+    "GET /api/ads/keywords": {
+      from: "2026-11-01", to: "2026-11-08",
+      rows: [],
+      totals: {},
+      coverage: {
+        SP: { days: 8, expectedDays: 8, pending: false },
+        SB: { days: 8, expectedDays: 8, pending: false, mapReady: false },
+        SD: { days: 8, expectedDays: 8, pending: false },
+      },
+      filterId: "",
+      settings: { sort: "spend", dir: "desc", filters: {} },
+    },
+    "GET /api/ads/search-terms": { products: [] },
+  });
+
+  openApp("/Ads/Performance/AdTypes?from=2026-11-01&to=2026-11-08&asin=B0PRODUCTA", { env: "production", realData: true });
+  await vi.waitFor(() => expect(document.querySelector("[data-zero-status]")?.textContent).toContain("Sponsored Brands ads can't be matched to products yet."));
+
+  document.querySelector("[data-products]").click();
+  await vi.waitFor(() => expect(document.querySelector(".products-pop .info-ico")).not.toBeNull());
+  expect(document.querySelector(".products-pop .info-ico").getAttribute("title"))
+    .toBe("Each choice is an advertised product set (one ASIN or several together). Sponsored Products requires an exact set, while Sponsored Brands and Sponsored Display require all selected ASINs to be present.");
+  const catalogCall = fetch.mock.calls.find(([url]) => new URL(url, location.origin).searchParams.get("view") === "catalog");
+  expect(new URL(catalogCall[0], location.origin).searchParams.get("kind")).toBe("ad-types");
+
+  // Switching away from Ad types restores the exact-set picker help text.
+  [...document.querySelectorAll("[data-tabs=perf] button")].find(button => button.textContent === "Match types").click();
+  document.querySelector("[data-products]").click();
+  await vi.waitFor(() => expect(document.querySelector(".products-pop .info-ico")).not.toBeNull());
+  expect(document.querySelector(".products-pop .info-ico").getAttribute("title"))
+    .toBe("Each choice is an advertised product set (one ASIN or several together). Rows must match a selected set exactly.");
 });

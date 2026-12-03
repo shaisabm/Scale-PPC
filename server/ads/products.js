@@ -77,9 +77,12 @@ export const sdProductsQuery = profileId => ({
 });
 
 /** Advertised product sets (one or more ASINs) for pickers, optionally limited to a date range. */
-export async function listAdsProductCatalog(db, profileId, { from, to } = {}) {
+export async function listAdsProductCatalog(db, profileId, { from, to, dailySp = false } = {}) {
   const sets = new Set();
   const dated = from && to;
+  const spGroupBy = dailySp
+    ? "date, campaign_id, CASE WHEN ad_group_id = '' THEN 'asin:' || UPPER(TRIM(asin)) ELSE 'ag:' || ad_group_id END"
+    : "campaign_id, ad_group_id";
   const [history, sp, sd] = await db.batch([
     {
       sql: `SELECT ad_product, campaign_id, ad_group_id, asins FROM ads_search_product_history
@@ -89,7 +92,7 @@ export async function listAdsProductCatalog(db, profileId, { from, to } = {}) {
     {
       sql: `SELECT GROUP_CONCAT(DISTINCT asin) AS asins FROM ads_daily
             WHERE profile_id = ? AND ad_product = 'SP' AND asin <> ''${dated ? " AND date BETWEEN ? AND ?" : ""}
-            GROUP BY campaign_id, ad_group_id`,
+            GROUP BY ${spGroupBy}`,
       args: dated ? [profileId, from, to] : [profileId],
     },
     sdProductsQuery(profileId),

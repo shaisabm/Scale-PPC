@@ -173,9 +173,13 @@ export function adTypeDailyQuery({ profileId, from, to, adProduct = "", asins = 
  */
 export async function adTypePerformance(db, { profileId, from, to, today, settings = DEFAULT_SETTINGS, productSets = [], asins = productSets }) {
   await migrate(db);
+  const productFiltered = Boolean(asins?.length);
   const dailyQuery = adTypeDailyQuery({ profileId, from, to, asins });
   const coverageQueries = targetingCoverageQueries(profileId, from, to, CAMPAIGN_PRODUCTS);
-  const [raw, synced, pending, refused, retention] = await db.batch([dailyQuery, ...coverageQueries], "read");
+  const sbMapQuery = productFiltered
+    ? [{ sql: "SELECT ready_through FROM ads_product_map_status WHERE profile_id = ? AND ad_product = 'SB_SEARCH'", args: [profileId] }]
+    : [];
+  const [raw, synced, pending, refused, retention, sbMap] = await db.batch([dailyQuery, ...coverageQueries, ...sbMapQuery], "read");
 
   const grouped = new Map();
   for (const r of raw.rows) {
@@ -206,6 +210,12 @@ export async function adTypePerformance(db, { profileId, from, to, today, settin
   }
   const totals = metrics(sum);
   const coverage = buildTargetingCoverage({ from, to, today, synced, pending, refused, retention }, CAMPAIGN_PRODUCTS);
+  if (productFiltered && coverage.SB) {
+    const sbThrough = sbMap.rows[0]?.ready_through || null;
+    const start = from > coverage.SB.availableFrom ? from : coverage.SB.availableFrom;
+    const end = to < coverage.SB.reportedThrough ? to : coverage.SB.reportedThrough;
+    coverage.SB.mapReady = Boolean(sbThrough) && (start > end || sbThrough >= end);
+  }
 
   return {
     from, to, page: 0, pageSize: rows.length || 7, total: rows.length, totals, rows,

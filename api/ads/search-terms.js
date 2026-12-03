@@ -27,7 +27,7 @@ export async function GET(request) {
     if (!process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Amazon Ads is not configured." }, 500);
     const query = insightQuery(params);
     const range = query ? { from: query.from, to: query.to } : {};
-    return json({ products: await listAdsProductCatalog(getDb(), process.env.AMAZON_ADS_PROFILE_ID, range) });
+    return json({ products: await listAdsProductCatalog(getDb(), process.env.AMAZON_ADS_PROFILE_ID, { ...range, dailySp: params.get("kind") === "ad-types" }) });
   }
   if (view === "filters") {
     const kind = params.get("kind");

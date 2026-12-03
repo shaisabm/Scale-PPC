@@ -5,6 +5,7 @@ import { GET as listFilters, PUT as saveFilter, DELETE as deleteFilter } from ".
 import { GET as trendRoute } from "../../api/ads/trend.js";
 import { adTypePerformance, normalizeAdType } from "../../server/ads/ad-types.js";
 import { AD_TYPE_INSIGHT_DEFAULTS, cleanInsightSettings } from "../../server/ads/insight-settings.js";
+import { listAdsProductCatalog } from "../../server/ads/products.js";
 import { storeWindow } from "../../server/ads/sync.js";
 import { adTypeTrend } from "../../server/ads/trend.js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
@@ -395,6 +396,95 @@ describe("GET /api/ads/search-terms?view=campaigns with adType filter", () => {
 
       const sdRes = await listFilters(signedIn(`https://app.test/api/ads/search-terms?view=campaigns&adType=Sponsored+Display&from=${from}&to=${to}`));
       expect((await sdRes.json()).rows.map(r => [r.adProduct, r.campaignId])).toEqual([["SD", "sdc1"]]);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("Ad Types product catalog and SB map readiness", () => {
+  it("retains distinct SP product sets per day for kind=ad-types while combining same-day co-advertised sets", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    try {
+      vi.stubEnv("SESSION_SECRET", "secret");
+      vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", profileId);
+      vi.spyOn(await import("../../server/db.js"), "getDb").mockReturnValue(db);
+
+      await storeWindow(db, {
+        profileId,
+        product: "SP",
+        start: "2026-11-01",
+        end: "2026-11-03",
+        syncedAt: "2026-11-04T12:00:00Z",
+        rows: [
+          // g1 advertises A and B on separate days.
+          spRow("2026-11-01", "c1", "g1", "B0AAAAAAAA", { cost: 10 }),
+          spRow("2026-11-02", "c1", "g1", "B0BBBBBBBB", { cost: 12 }),
+          // g2 advertises A and C together on the same day.
+          spRow("2026-11-03", "c2", "g2", "B0AAAAAAAA", { cost: 5 }),
+          spRow("2026-11-03", "c2", "g2", "B0CCCCCCCC", { cost: 5 }),
+        ],
+      });
+
+      const adTypesCatalog = await listAdsProductCatalog(db, profileId, { from: "2026-11-01", to: "2026-11-03", dailySp: true });
+      expect(adTypesCatalog.map(p => p.asin)).toEqual([
+        "B0AAAAAAAA",
+        "B0AAAAAAAA,B0CCCCCCCC",
+        "B0BBBBBBBB",
+      ]);
+
+      const routeRes = await listFilters(signedIn("https://app.test/api/ads/search-terms?view=catalog&kind=ad-types&from=2026-11-01&to=2026-11-03"));
+      expect(routeRes.status).toBe(200);
+      expect((await routeRes.json()).products.map(p => p.asin)).toEqual([
+        "B0AAAAAAAA",
+        "B0AAAAAAAA,B0CCCCCCCC",
+        "B0BBBBBBBB",
+      ]);
+
+      // Default catalog behavior for other reports remains combined across dates.
+      const defaultCatalog = await listAdsProductCatalog(db, profileId, { from: "2026-11-01", to: "2026-11-03" });
+      expect(defaultCatalog.map(p => p.asin)).toEqual([
+        "B0AAAAAAAA,B0BBBBBBBB",
+        "B0AAAAAAAA,B0CCCCCCCC",
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("checks SB product-map readiness only for product-filtered adTypePerformance requests", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    try {
+      await storeWindow(db, {
+        profileId,
+        product: "SB",
+        start: "2026-11-01",
+        end: "2026-11-05",
+        syncedAt: "2026-11-06T12:00:00Z",
+        rows: [campRow("2026-11-05", "sbc1", { cost: 20, orders: 1, sales: 40 })],
+      });
+
+      const unfiltered = await adTypePerformance(db, { profileId, from: "2026-11-01", to: "2026-11-05", today: "2026-11-06" });
+      expect(unfiltered.coverage.SB.days).toBe(5);
+      expect(unfiltered.coverage.SB.mapReady).toBeUndefined();
+
+      const filteredMissingMap = await adTypePerformance(db, { profileId, from: "2026-11-01", to: "2026-11-05", today: "2026-11-06", productSets: ["B0PRODUCTA"] });
+      expect(filteredMissingMap.coverage.SB.mapReady).toBe(false);
+
+      await db.execute({
+        sql: "INSERT INTO ads_product_map_status (profile_id, ad_product, ready_at, ready_through) VALUES (?, 'SB_SEARCH', 'now', '2026-11-04')",
+        args: [profileId],
+      });
+      const filteredStaleMap = await adTypePerformance(db, { profileId, from: "2026-11-01", to: "2026-11-05", today: "2026-11-06", productSets: ["B0PRODUCTA"] });
+      expect(filteredStaleMap.coverage.SB.mapReady).toBe(false);
+
+      await db.execute({
+        sql: "UPDATE ads_product_map_status SET ready_through = '2026-11-05' WHERE profile_id = ? AND ad_product = 'SB_SEARCH'",
+        args: [profileId],
+      });
+      const filteredReadyMap = await adTypePerformance(db, { profileId, from: "2026-11-01", to: "2026-11-05", today: "2026-11-06", productSets: ["B0PRODUCTA"] });
+      expect(filteredReadyMap.coverage.SB.mapReady).toBe(true);
     } finally {
       db.close();
     }

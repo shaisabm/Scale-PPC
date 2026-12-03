@@ -303,7 +303,7 @@
   const sampleCampaigns = (settings = campaignDefaults(), page = 0, asins = [], adType = "") => {
     const [first, second] = sampleProductCatalog();
     const rows = CAMPAIGNS.map(([campaign, budget, units, spend, sales, targeting, state], i) => {
-      const products = i === 0 ? [first, second] : [i % 2 ? second : first];
+      const products = i === 0 || i === 3 ? [first, second] : [i % 2 ? second : first];
       return { ...acosRow([campaign, 10000, 250, spend, sales, units], i), campaignId: String(i + 1), sampleSeed: i + 1,
         campaign, budget, targeting, state, products, adProduct: sampleCampaignAdProduct(i),
         details: { startDate: i % 2 === 0 ? "2026-09-25" : "2026-10-08",
@@ -423,7 +423,7 @@
     return `<div class="zero-pager" data-zero-pager>${sizes}<span class="zero-showing">${first === last ? first : `${first}–${last}`} of ${data.total}</span>${nav}</div>`;
   };
   // `what` the card lists and the `reports` they come from, as the status words them.
-  const zeroStatus = (data, { what = "search terms", reports = "Search term reports" } = {}) => {
+  const zeroStatus = (data, { what = "search terms", reports = "Search term reports", sbUnmatched = "Sponsored Brands search terms can't be matched to products yet." } = {}) => {
     if (!SP.usesRealData()) return "";
     const entries = Object.entries(data.coverage || {}), coverage = entries.map(([, c]) => c);
     // Dates Amazon doesn't provide (older than it keeps, or not reported yet) are explained; a sync can't add them.
@@ -439,7 +439,7 @@
     const incomplete = !coverage.length || coverage.some(c => c.days < c.expectedDays || c.mapReady === false);
     if (!incomplete) return notes.length ? `<div class="zero-status" data-zero-status>${notes.join(" ")}</div>` : "";
     const reason = coverage.some(c => c.pending) ? `${reports} are still being prepared.`
-      : coverage.some(c => c.mapReady === false) && coverage.every(c => c.days >= c.expectedDays) ? "Sponsored Brands search terms can't be matched to products yet."
+      : coverage.some(c => c.mapReady === false) && coverage.every(c => c.days >= c.expectedDays) ? sbUnmatched
       : `${reports} are not fully synced.`;
     return `<div class="zero-status" data-zero-status>${[reason, ...notes].join(" ")} <button class="link-btn" data-zero-sync>Sync now</button></div>`;
   };
@@ -1678,7 +1678,18 @@
       const initial = performanceQuery(tab);
       let activeTab = tab, { filterId, campaignId = "", adGroupId = "", sponsoredType = "", adType = "" } = initial, campaignName = "", adGroupName = "", latest = 0;
       let kwType = sponsoredType ? Math.max(0, KEYWORD_CATEGORIES.findIndex(c => c.id === sponsoredType)) : adGroupId ? -1 : 0;
+      const AD_TYPE_PRODUCT_HELP = "Each choice is an advertised product set (one ASIN or several together). Sponsored Products requires an exact set, while Sponsored Brands and Sponsored Display require all selected ASINs to be present.";
       const product = wireReportProducts(root, initial);
+      const syncProductHelp = () => {
+        if (activeTab === adTypeTab) {
+          product.dataset.productHelp = AD_TYPE_PRODUCT_HELP;
+          product.dataset.catalogKind = "ad-types";
+        } else {
+          delete product.dataset.productHelp;
+          delete product.dataset.catalogKind;
+        }
+      };
+      syncProductHelp();
       showRange($("[data-range]", root), initial.from, initial.to);
       root.addEventListener("rangechange", e => {
         const { from, to } = e.detail;
@@ -1817,7 +1828,7 @@
           coverageEl.innerHTML = activeTab === placementTab && data.coverage
             ? zeroStatus(data, { what: "placements", reports: "Placement reports" })
             : activeTab === adTypeTab && data.coverage
-              ? zeroStatus(data, { what: "ad types", reports: "Ad reports" })
+              ? zeroStatus(data, { what: "ad types", reports: "Ad reports", sbUnmatched: "Sponsored Brands ads can't be matched to products yet." })
               : "";
         } catch (err) {
           if (request === latest) status.textContent = err.message;
@@ -1880,6 +1891,10 @@
         if (e.detail.id !== "perf") return;
         const previous = activeTab, kind = reportKind(previous);
         activeTab = e.detail.i;
+        if ((previous === adTypeTab) !== (activeTab === adTypeTab)) {
+          syncProductHelp();
+          if (SP.usesRealData()) delete product._catalog;
+        }
         if (activeTab !== campaignTab) adType = "";
         if (activeTab !== adGroupTab) { campaignId = ""; campaignName = ""; }
         if (activeTab !== keywordTab) { adGroupId = ""; sponsoredType = ""; adGroupName = ""; kwType = 0; }

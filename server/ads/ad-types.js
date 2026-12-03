@@ -1,8 +1,7 @@
 import { migrate } from "../db.js";
 import { buildTargetingCoverage, targetingCoverageQueries } from "./keywords.js";
-import { sdProductsQuery } from "./products.js";
 import { CAMPAIGN_PRODUCTS } from "./sync.js";
-import { matchesProductSets, metrics, normalizeProductSet, within } from "./zero-sales.js";
+import { metrics, normalizeProductSet, within } from "./zero-sales.js";
 
 export const AD_TYPE_LABELS = {
   SP: "Sponsored Products",
@@ -31,85 +30,141 @@ export function normalizeAdType(raw) {
 
 const DEFAULT_SETTINGS = { filters: {}, sort: "spend", dir: "desc" };
 const SUMS = ["impressions", "clicks", "cost", "orders", "units", "sales"];
+const sumColumns = prefix => SUMS.map(k => `SUM(${prefix}${k}) AS ${k}`).join(", ");
 
 /**
- * Builds the read-only SQL statements needed to aggregate `ads_daily` by ad type (or by date for
- * one ad type), optionally with product-set lookup tables when `asins` are selected.
+ * Builds the read-only SQL statement that aggregates `ads_daily` by ad type (or by date for one ad
+ * type), applying per-date product-set filtering directly in SQL when `asins` are provided.
  */
-export function adTypeDailyQueries({ profileId, from, to, adProduct = "", asins = [], byDate = false }) {
-  const args = [profileId, from, to];
+export function adTypeDailyQuery({ profileId, from, to, adProduct = "", asins = [], byDate = false }) {
   const productClause = adProduct ? "ad_product = ?" : "ad_product IN ('SP', 'SB', 'SD')";
   const productArgs = adProduct ? [adProduct] : [];
   if (!asins?.length) {
-    return [{
-      sql: `SELECT ad_product${byDate ? ", date" : ""}, ${SUMS.map(k => `SUM(${k}) AS ${k}`).join(", ")}
+    return {
+      sql: `SELECT ad_product${byDate ? ", date" : ""}, ${sumColumns("")}
             FROM ads_daily
             WHERE profile_id = ? AND date BETWEEN ? AND ? AND ${productClause}
             GROUP BY ad_product${byDate ? ", date" : ""}${byDate ? " ORDER BY date" : ""}`,
-      args: [...args, ...productArgs],
-    }];
+      args: [profileId, from, to, ...productArgs],
+    };
   }
-  return [
-    {
-      sql: `SELECT ad_product${byDate ? ", date" : ""}, campaign_id, ad_group_id, asin,
-                   ${SUMS.map(k => `SUM(${k}) AS ${k}`).join(", ")}
-            FROM ads_daily
-            WHERE profile_id = ? AND date BETWEEN ? AND ? AND ${productClause}
-            GROUP BY ad_product${byDate ? ", date" : ""}, campaign_id, ad_group_id, asin${byDate ? " ORDER BY date" : ""}`,
-      args: [...args, ...productArgs],
-    },
-    ...(!adProduct || adProduct === "SP"
-      ? [{ sql: "SELECT campaign_id, ad_group_id, asin FROM ads_daily WHERE profile_id = ? AND date BETWEEN ? AND ? AND ad_product = 'SP' AND asin <> '' GROUP BY campaign_id, ad_group_id, asin", args }]
-      : []),
-    ...(!adProduct || adProduct === "SB"
-      ? [{ sql: "SELECT DISTINCT campaign_id, asins AS asin FROM ads_search_product_history WHERE profile_id = ? AND valid_to >= ? AND valid_from <= ? AND ad_product = 'SB_SEARCH'", args }]
-      : []),
-    ...(!adProduct || adProduct === "SD" ? [sdProductsQuery(profileId)] : []),
-  ];
-}
 
-/**
- * Filters `ads_daily` rows by the selected product sets when `asins` are provided.
- */
-export function filterAdTypeDailyRows({ raw, lookupResults = [], adProduct = "", asins = [] }) {
-  if (!asins?.length) return raw.rows;
-  let offset = 0;
-  const take = cond => (cond ? lookupResults[offset++] : null);
-  const spProducts = take(!adProduct || adProduct === "SP");
-  const sbProducts = take(!adProduct || adProduct === "SB");
-  const sdProducts = take(!adProduct || adProduct === "SD");
+  const sets = [...new Set(asins.map(normalizeProductSet).filter(Boolean))];
+  if (!sets.length) return { sql: "SELECT NULL AS ad_product WHERE 0", args: [] };
 
-  const spGroups = new Map();
-  for (const row of spProducts?.rows || []) {
-    const key = JSON.stringify([String(row.campaign_id), String(row.ad_group_id)]);
-    const set = spGroups.get(key) || new Set();
-    set.add(String(row.asin));
-    spGroups.set(key, set);
-  }
-  const campaignAsins = new Map();
-  for (const [product, result] of [["SB", sbProducts], ["SD", sdProducts]]) {
-    for (const row of result?.rows || []) {
-      const key = JSON.stringify([product, String(row.campaign_id)]);
-      const set = campaignAsins.get(key) || new Set();
-      for (const asin of String(row.asin || "").split(",")) {
-        const clean = asin.trim().toUpperCase();
-        if (clean) set.add(clean);
-      }
-      campaignAsins.set(key, set);
+  const selectedRows = [];
+  const selectedArgs = [];
+  sets.forEach((set, setId) => {
+    const items = set.split(",");
+    for (const asin of items) {
+      selectedRows.push("(?, ?, ?)");
+      selectedArgs.push(setId, asin, items.length);
     }
-  }
-
-  return raw.rows.filter(row => {
-    if (row.ad_product === "SP") {
-      const groupSet = row.ad_group_id
-        ? normalizeProductSet([...(spGroups.get(JSON.stringify([String(row.campaign_id), String(row.ad_group_id)])) || [])].join(","))
-        : normalizeProductSet(row.asin);
-      return Boolean(groupSet) && matchesProductSets(groupSet, asins);
-    }
-    const advertised = campaignAsins.get(JSON.stringify([row.ad_product, String(row.campaign_id)]));
-    if (!advertised?.size) return false;
-    return asins.some(set => set.split(",").every(asin => advertised.has(asin)));
   });
+
+  const products = adProduct ? [adProduct] : CAMPAIGN_PRODUCTS;
+  const ctes = [`selected(set_id, asin, set_len) AS (VALUES ${selectedRows.join(", ")})`];
+  const cteArgs = [...selectedArgs];
+  const branches = [];
+  const branchArgs = [];
+
+  if (products.includes("SP")) {
+    ctes.push(
+      `sp_base AS (
+        SELECT date, campaign_id,
+          CASE WHEN ad_group_id = '' THEN 'asin:' || UPPER(TRIM(asin)) ELSE 'ag:' || ad_group_id END AS group_key,
+          UPPER(TRIM(asin)) AS asin,
+          ${SUMS.join(", ")}
+        FROM ads_daily
+        WHERE profile_id = ? AND ad_product = 'SP' AND date BETWEEN ? AND ?
+      )`,
+      `sp_groups AS (
+        SELECT date, campaign_id, group_key,
+          COUNT(DISTINCT CASE WHEN asin <> '' THEN asin END) AS total_asins,
+          ${sumColumns("")}
+        FROM sp_base
+        GROUP BY date, campaign_id, group_key
+      )`,
+      `sp_group_asins AS (
+        SELECT DISTINCT date, campaign_id, group_key, asin
+        FROM sp_base
+        WHERE asin <> ''
+      )`,
+    );
+    cteArgs.push(profileId, from, to);
+    branches.push(
+      `SELECT 'SP' AS ad_product${byDate ? ", g.date AS date" : ""},
+         ${sumColumns("g.")}
+       FROM sp_groups g
+       WHERE EXISTS (
+         SELECT 1
+         FROM sp_group_asins ga
+         JOIN selected s ON s.asin = ga.asin
+         WHERE ga.date = g.date AND ga.campaign_id = g.campaign_id AND ga.group_key = g.group_key
+           AND s.set_len = g.total_asins
+         GROUP BY s.set_id, s.set_len
+         HAVING COUNT(DISTINCT ga.asin) = s.set_len
+       )
+       ${byDate ? "GROUP BY g.date" : "HAVING COUNT(*) > 0"}`,
+    );
+  }
+
+  if (products.includes("SB")) {
+    branches.push(
+      `SELECT d.ad_product${byDate ? ", d.date AS date" : ""},
+         ${sumColumns("d.")}
+       FROM ads_daily d
+       WHERE d.profile_id = ? AND d.ad_product = 'SB' AND d.date BETWEEN ? AND ?
+         AND EXISTS (
+           SELECT 1
+           FROM selected s
+           JOIN ads_search_product_history h
+             ON h.profile_id = d.profile_id AND h.ad_product = 'SB_SEARCH'
+            AND h.campaign_id = d.campaign_id AND d.date BETWEEN h.valid_from AND h.valid_to
+            AND (',' || UPPER(REPLACE(h.asins, ' ', '')) || ',') LIKE '%,' || s.asin || ',%'
+           GROUP BY s.set_id, s.set_len
+           HAVING COUNT(DISTINCT s.asin) = s.set_len
+         )
+       GROUP BY d.ad_product${byDate ? ", d.date" : ""}`,
+    );
+    branchArgs.push(profileId, from, to);
+  }
+
+  if (products.includes("SD")) {
+    ctes.push(
+      `sd_active_ads AS (
+        SELECT DISTINCT campaign_id, UPPER(TRIM(asin)) AS asin
+        FROM ads_sd_product_ads a
+        WHERE profile_id = ? AND TRIM(asin) <> ''
+          AND (state = 'enabled' OR NOT EXISTS (
+            SELECT 1 FROM ads_sd_product_ads e
+            WHERE e.profile_id = a.profile_id AND e.campaign_id = a.campaign_id
+              AND e.ad_group_id = a.ad_group_id AND e.state = 'enabled'
+          ))
+      )`,
+    );
+    cteArgs.push(profileId);
+    branches.push(
+      `SELECT d.ad_product${byDate ? ", d.date AS date" : ""},
+         ${sumColumns("d.")}
+       FROM ads_daily d
+       WHERE d.profile_id = ? AND d.ad_product = 'SD' AND d.date BETWEEN ? AND ?
+         AND EXISTS (
+           SELECT 1
+           FROM selected s
+           JOIN sd_active_ads sd ON sd.campaign_id = d.campaign_id AND sd.asin = s.asin
+           GROUP BY s.set_id, s.set_len
+           HAVING COUNT(DISTINCT s.asin) = s.set_len
+         )
+       GROUP BY d.ad_product${byDate ? ", d.date" : ""}`,
+    );
+    branchArgs.push(profileId, from, to);
+  }
+
+  return {
+    sql: `WITH ${ctes.join(", ")} ${branches.join(" UNION ALL ")}${byDate ? " ORDER BY date" : ""}`,
+    args: [...cteArgs, ...branchArgs],
+  };
 }
 
 /**
@@ -118,21 +173,16 @@ export function filterAdTypeDailyRows({ raw, lookupResults = [], adProduct = "",
  */
 export async function adTypePerformance(db, { profileId, from, to, today, settings = DEFAULT_SETTINGS, productSets = [], asins = productSets }) {
   await migrate(db);
-  const dailyQueries = adTypeDailyQueries({ profileId, from, to, asins });
+  const dailyQuery = adTypeDailyQuery({ profileId, from, to, asins });
   const coverageQueries = targetingCoverageQueries(profileId, from, to, CAMPAIGN_PRODUCTS);
-  const batch = await db.batch([...dailyQueries, ...coverageQueries], "read");
-  const [raw, ...rest] = batch;
-  const lookupCount = dailyQueries.length - 1;
-  const lookupResults = rest.slice(0, lookupCount);
-  const [synced, pending, refused, retention] = rest.slice(lookupCount);
+  const [raw, synced, pending, refused, retention] = await db.batch([dailyQuery, ...coverageQueries], "read");
 
-  const visible = filterAdTypeDailyRows({ raw, lookupResults, asins });
   const grouped = new Map();
-  for (const r of visible) {
+  for (const r of raw.rows) {
     const adProduct = String(r.ad_product);
     const adType = AD_TYPE_LABELS[adProduct] || adProduct;
-    const acc = grouped.get(adProduct) || { adProduct, adType, impressions: 0, clicks: 0, cost: 0, orders: 0, units: 0, sales: 0 };
-    for (const k of SUMS) acc[k] += Number(r[k] || 0);
+    const acc = { adProduct, adType };
+    for (const k of SUMS) acc[k] = Number(r[k] || 0);
     grouped.set(adProduct, acc);
   }
 

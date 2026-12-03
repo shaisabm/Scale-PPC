@@ -1059,11 +1059,17 @@
     ["SB", "Sponsored Brands", "duo", 33487, 181, 5, 129.95, 177.74],
     ["SD", "Sponsored Display", 0, 6778, 21, 0, 0, 8.51],
   ];
+  const matchesAdTypeSampleAsins = (adProduct, asin, asins) => {
+    if (!asins.length) return true;
+    if (adProduct === "SP") return matchesSampleAsins({ asin }, asins);
+    const advertised = new Set(SP.productSetKey(asin).split(",").filter(Boolean));
+    return asins.some(set => SP.productSetKey(set).split(",").filter(Boolean).every(item => advertised.has(item)));
+  };
   const sampleAdTypes = (settings = ALL_AD_TYPES, asins = []) => {
     const grouped = new Map();
     for (const [adProduct, adType, productKey, impressions, clicks, orders, sales, spend] of AD_TYPE_SAMPLES) {
       const asin = productKey === "duo" ? `${P[0].asin},${P[1].asin}` : P[productKey].asin;
-      if (!matchesSampleAsins({ asin }, asins)) continue;
+      if (!matchesAdTypeSampleAsins(adProduct, asin, asins)) continue;
       const acc = grouped.get(adProduct) || { adProduct, adType, impressions: 0, clicks: 0, orders: 0, units: 0, sales: 0, spend: 0 };
       acc.impressions += impressions;
       acc.clicks += clicks;

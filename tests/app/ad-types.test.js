@@ -32,12 +32,20 @@ it("renders sample ad types in the Ad Groups table format with filters, zero-bla
   expect(document.querySelector('[data-grid="perf"] .sumrow').textContent).toContain("$758.47");
   expect(fetch).not.toHaveBeenCalled();
 
-  // Filtering by product narrows and recalculates the ad types.
+  // Filtering by one product from the SB pair includes SB (containment) while keeping SP exact-set matching.
   document.querySelector("[data-products]").click();
   document.querySelector('.product-pick-row input[data-asin="DEMO1001AA"]').click();
   document.querySelector("[data-apply]").click();
-  await vi.waitFor(() => expect(document.querySelector('[data-grid="perf"] .sumrow')?.textContent).toContain("$349.61"));
-  expect(gridRows().map(row => row.children[0].textContent)).toEqual(["Sponsored Products", "Sponsored Display"]);
+  await vi.waitFor(() => expect(document.querySelector('[data-grid="perf"] .sumrow')?.textContent).toContain("$527.35"));
+  expect(gridRows().map(row => row.children[0].textContent)).toEqual(["Sponsored Products", "Sponsored Brands", "Sponsored Display"]);
+
+  // Selecting the second product from the SB pair still includes SB alongside that product's SP slice.
+  document.querySelector("[data-products]").click();
+  document.querySelector("[data-product-clear]").click();
+  document.querySelector('.product-pick-row input[data-asin="DEMO1002BB"]').click();
+  document.querySelector("[data-apply]").click();
+  await vi.waitFor(() => expect(document.querySelector('[data-grid="perf"] .sumrow')?.textContent).toContain("$408.86"));
+  expect(gridRows().map(row => row.children[0].textContent)).toEqual(["Sponsored Products", "Sponsored Brands"]);
 
   // Built-in report filter updates rows and URL.
   document.querySelector("[data-products]").click();

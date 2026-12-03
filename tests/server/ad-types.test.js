@@ -262,6 +262,83 @@ describe("GET /api/ads/trend?view=ad-type and adTypeTrend", () => {
       db.close();
     }
   });
+
+  it("matches adTypePerformance totals on shared dates when advertised products change within the trend window", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    try {
+      await storeWindow(db, {
+        profileId,
+        product: "SP",
+        start: "2026-10-15",
+        end: "2026-10-15",
+        syncedAt: "2026-11-08T12:00:00Z",
+        rows: [
+          // g1 advertised only B0PRODUCTB in Oct; g2 advertised only B0PRODUCTA in Oct.
+          spRow("2026-10-15", "c1", "g1", "B0PRODUCTB", { cost: 12, sales: 30 }),
+          spRow("2026-10-15", "c2", "g2", "B0PRODUCTA", { cost: 18, sales: 45 }),
+        ],
+      });
+      await storeWindow(db, {
+        profileId,
+        product: "SP",
+        start: "2026-11-05",
+        end: "2026-11-06",
+        syncedAt: "2026-11-08T12:00:00Z",
+        rows: [
+          // In Nov, g1 switched to B0PRODUCTA only, while g2 became a multi-product group.
+          spRow("2026-11-05", "c1", "g1", "B0PRODUCTA", { cost: 22, sales: 55 }),
+          spRow("2026-11-06", "c2", "g2", "B0PRODUCTA", { cost: 7, sales: 20 }),
+          spRow("2026-11-06", "c2", "g2", "B0PRODUCTB", { cost: 9, sales: 25 }),
+        ],
+      });
+      await storeWindow(db, {
+        profileId,
+        product: "SB",
+        start: "2026-10-15",
+        end: "2026-10-15",
+        syncedAt: "2026-11-08T12:00:00Z",
+        rows: [campRow("2026-10-15", "sbc1", { cost: 14, sales: 28 })],
+      });
+      await storeWindow(db, {
+        profileId,
+        product: "SB",
+        start: "2026-11-05",
+        end: "2026-11-05",
+        syncedAt: "2026-11-08T12:00:00Z",
+        rows: [campRow("2026-11-05", "sbc1", { cost: 26, sales: 52 })],
+      });
+      await db.execute({
+        sql: "INSERT INTO ads_search_product_history VALUES (?, 'SB_SEARCH', 'sbc1', 'sbg1', 'B0PRODUCTB', '2026-10-01', '2026-10-31', 'now')",
+        args: [profileId],
+      });
+      await db.execute({
+        sql: "INSERT INTO ads_search_product_history VALUES (?, 'SB_SEARCH', 'sbc1', 'sbg1', 'B0PRODUCTA', '2026-11-01', '2026-11-08', 'now')",
+        args: [profileId],
+      });
+
+      const reportFrom = "2026-11-01", reportTo = "2026-11-08", trendFrom = "2026-10-01";
+      for (const productSets of [["B0PRODUCTA"], ["B0PRODUCTB"], ["B0PRODUCTA,B0PRODUCTB"]]) {
+        const report = await adTypePerformance(db, { profileId, from: reportFrom, to: reportTo, productSets });
+        for (const adProduct of ["SP", "SB"]) {
+          const trend = await adTypeTrend(db, { profileId, adProduct, from: trendFrom, to: reportTo, productSets });
+          const sharedDays = trend.days.filter(d => d.date >= reportFrom && d.date <= reportTo);
+          const sharedCost = sharedDays.reduce((sum, d) => sum + d.cost, 0);
+          const reportRow = report.rows.find(r => r.adProduct === adProduct);
+          expect(sharedCost).toBeCloseTo(reportRow?.spend || 0, 6);
+        }
+      }
+
+      const spTrendA = await adTypeTrend(db, { profileId, adProduct: "SP", from: trendFrom, to: reportTo, productSets: ["B0PRODUCTA"] });
+      expect(spTrendA.days.map(d => [d.date, d.cost])).toEqual([
+        ["2026-10-15", 18],
+        ["2026-11-05", 22],
+      ]);
+      const sbTrendA = await adTypeTrend(db, { profileId, adProduct: "SB", from: trendFrom, to: reportTo, productSets: ["B0PRODUCTA"] });
+      expect(sbTrendA.days.map(d => [d.date, d.cost])).toEqual([["2026-11-05", 26]]);
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe("GET /api/ads/search-terms?view=campaigns with adType filter", () => {

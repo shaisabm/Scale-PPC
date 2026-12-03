@@ -1793,6 +1793,7 @@
           const confirmedAt = confirmed.confirmedAt ? String(confirmed.confirmedAt) : "";
           if (confirmedAt && syncedAt && syncedAt > confirmedAt) {
             confirmedAdStates.delete(key);
+            latestConfirmedSeq.set(key, ++productAdConfirmSeq);
             if (pendingReconcile.get(key)?.seq === confirmed.seq) pendingReconcile.delete(key);
             missingReconcile.delete(key);
             continue;
@@ -2051,24 +2052,27 @@
             });
             const confirmSeq = ++productAdConfirmSeq;
             const confirmOrder = ++productAdOpOrder;
-            const confirmedAt = res.confirmedAt || res.persistenceFailed?.[0]?.confirmedAt || null;
+            const fallbackConfirmedAt = res.confirmedAt || null;
+            const persistenceByKey = new Map((res.persistenceFailed || []).map(item => [adEntityKey(item), item]));
             const updatedMap = new Map();
             for (const u of res.updated || []) {
               const key = adEntityKey(u);
+              const itemConfirmedAt = u.confirmedAt || persistenceByKey.get(key)?.confirmedAt || fallbackConfirmedAt;
               updatedMap.set(key, u.state);
               latestConfirmedSeq.set(key, confirmSeq);
-              recordConfirmedState(key, u.state, confirmSeq, confirmOrder, confirmedAt);
+              recordConfirmedState(key, u.state, confirmSeq, confirmOrder, itemConfirmedAt);
               missingReconcile.delete(key);
             }
-            const failedKeys = new Set((res.persistenceFailed || []).map(adEntityKey));
+            const failedKeys = new Set(persistenceByKey.keys());
             for (const key of updatedMap.keys()) {
               if (!failedKeys.has(key)) pendingReconcile.delete(key);
             }
             for (const s of res.superseded || []) {
               const key = adEntityKey(s);
+              const itemConfirmedAt = s.syncedAt || persistenceByKey.get(key)?.confirmedAt || fallbackConfirmedAt;
               updatedMap.set(key, s.state);
               latestConfirmedSeq.set(key, confirmSeq);
-              recordConfirmedState(key, s.state, confirmSeq, confirmOrder, s.syncedAt || confirmedAt);
+              recordConfirmedState(key, s.state, confirmSeq, confirmOrder, itemConfirmedAt);
               pendingReconcile.delete(key);
               missingReconcile.delete(key);
               superseded.push(s);
@@ -2095,7 +2099,7 @@
         if (persistenceFailed.length) {
           const batchToReconcile = persistenceFailed
             .map(item => pendingReconcile.get(adEntityKey(item)))
-            .filter(entry => entry && entry.seq === (latestConfirmedSeq.get(adEntityKey(entry)) ?? entry.seq));
+            .filter(entry => entry && entry.seq === latestConfirmedSeq.get(adEntityKey(entry)));
           if (batchToReconcile.length) {
             try {
               const recRes = await SP.api.post("/api/ads/keywords?view=product-ads", {
@@ -2130,14 +2134,15 @@
       const applyReconcileResult = (recRes, sentItems) => {
         const reconciledSet = new Set((recRes.reconciled || []).map(adEntityKey));
         const supersededMap = new Map((recRes.superseded || []).map(u => [adEntityKey(u), u]));
-        const missingSet = new Set((recRes.missing || []).map(adEntityKey));
+        const missingMap = new Map((recRes.missing || []).map(u => [adEntityKey(u), u]));
         const refreshedMap = new Map((recRes.refreshed || []).map(u => [adEntityKey(u), u]));
         let savedCount = 0;
         let refreshedCount = 0;
         let missingCount = 0;
+        let retryPendingCount = 0;
         for (const entry of sentItems) {
           const key = adEntityKey(entry);
-          if (entry.seq !== (latestConfirmedSeq.get(key) ?? entry.seq)) continue;
+          if (entry.seq !== latestConfirmedSeq.get(key)) continue;
           const setMatchingRows = nextState => {
             for (const r of grid.rows || []) {
               if (adEntityKey(r) === key) r.state = nextState;
@@ -2155,27 +2160,36 @@
             missingReconcile.delete(key);
             recordConfirmedState(key, sup.state, entry.seq, ++productAdOpOrder, sup.syncedAt || entry.confirmedAt || null);
             setMatchingRows(sup.state);
-          } else if (missingSet.has(key)) {
-            pendingReconcile.delete(key);
+          } else if (missingMap.has(key)) {
+            const missingInfo = missingMap.get(key);
             const fresh = refreshedMap.get(key);
             if (fresh) {
+              pendingReconcile.delete(key);
               missingReconcile.delete(key);
               recordConfirmedState(key, fresh.state, entry.seq, ++productAdOpOrder, fresh.syncedAt || entry.confirmedAt || null);
               setMatchingRows(fresh.state);
               refreshedCount++;
             } else {
-              missingReconcile.set(key, entry);
-              missingCount++;
+              const refreshFailed = Boolean(recRes.refreshError || missingInfo?.refreshFailed || missingInfo?.authoritativeAbsent === false);
+              if (refreshFailed) {
+                pendingReconcile.set(key, entry);
+                missingReconcile.delete(key);
+                retryPendingCount++;
+              } else {
+                pendingReconcile.delete(key);
+                missingReconcile.set(key, entry);
+                missingCount++;
+              }
             }
           }
         }
-        return { savedCount, refreshedCount, missingCount };
+        return { savedCount, refreshedCount, missingCount, retryPendingCount };
       };
       const retryProductAdReconcile = async () => {
         if (reconcileBusy || !pendingReconcile.size) return;
         const sentItems = [...pendingReconcile.values()].filter(entry => {
           const key = adEntityKey(entry);
-          if (entry.seq !== (latestConfirmedSeq.get(key) ?? entry.seq)) {
+          if (entry.seq !== latestConfirmedSeq.get(key)) {
             pendingReconcile.delete(key);
             return false;
           }
@@ -2191,9 +2205,11 @@
               adProduct, adId, state, operationId, confirmedAt, proof,
             })),
           });
-          const { savedCount, refreshedCount, missingCount } = applyReconcileResult(recRes, sentItems);
+          const { savedCount, refreshedCount, missingCount, retryPendingCount } = applyReconcileResult(recRes, sentItems);
           if (missingCount) {
             SP.toast(`${missingCount} product ad${missingCount === 1 ? " is" : "s are"} missing locally.`);
+          } else if (retryPendingCount) {
+            SP.toast(`${retryPendingCount} product ad${retryPendingCount === 1 ? "" : "s"} still pending local save; retry available.`);
           } else if (refreshedCount && !savedCount) {
             SP.toast(`Refreshed authoritative state for ${refreshedCount} product ad${refreshedCount === 1 ? "" : "s"}.`);
           } else {

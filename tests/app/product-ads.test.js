@@ -670,10 +670,11 @@ it("keeps retry notice across report reloads/failures, preserves confirmed state
   await vi.waitFor(() => expect(document.querySelector("[data-reconcile-retry]")).not.toBeNull());
   expect(document.querySelector("[data-perf-notices]").textContent).toContain("Non-video or multi-ASIN");
 
-  // 2. Reload fails (HTTP 500): stale coverage notice is cleared while Retry control stays rendered
+  // 2. Reload fails (HTTP 500): wait for status "Report failed", then verify stale coverage notice is gone and Retry control remains
   nextGetResponse = () => new Response(JSON.stringify({ error: "Report failed" }), { status: 500 });
   document.querySelector("[data-apply]").click();
-  await vi.waitFor(() => expect(document.querySelector("[data-perf-notices]").textContent).not.toContain("Non-video or multi-ASIN"));
+  await vi.waitFor(() => expect(document.querySelector("[data-perf-status]").textContent).toBe("Report failed"));
+  expect(document.querySelector("[data-perf-notices]").textContent).not.toContain("Non-video or multi-ASIN");
   expect(document.querySelector("[data-reconcile-retry]")).not.toBeNull();
 
   // 3. Stale report reload (state: "enabled", stateSyncedAt: 00:01 < confirmedAt 00:02) must preserve confirmed "Paused"
@@ -716,4 +717,110 @@ it("keeps retry notice across report reloads/failures, preserves confirmed state
   }), { status: 200 });
   document.querySelector("[data-apply]").click();
   await vi.waitFor(() => expect(gridRows()[0].querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled"));
+});
+
+it("uses per-item confirmedAt overlays, preserves retry on failed missing-ad refresh, and rejects retired in-flight retries after newer report state", async () => {
+  const mkRow = id => ({
+    adProduct: "SP", adId: id, campaignId: "c1", adGroupId: "g1",
+    asin: "B0PINK0000", sku: `SKU-${id}`, title: "Cordless Battle Ropes",
+    image: null, products: [{ asin: "B0PINK0000", title: "Cordless Battle Ropes", image: null }],
+    state: "enabled", stateSyncedAt: "2026-11-30T00:00:00Z", type: "SP Manual", portfolio: null,
+    campaign: "Camp 1", campaignState: "enabled", adGroup: "Group 1", adGroupState: "enabled",
+    impressions: 100, clicks: 5, orders: 0, units: 0, sales: 0,
+    conversion: 0, spend: 5, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -5, breakEvenBid: null, lastDate: "2026-11-29",
+  });
+  let reconcileCount = 0;
+  let resolveSlowRetry;
+  let getOverride = null;
+
+  vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+    const u = String(url);
+    if (init.method === "POST" && u.includes("/api/ads/keywords?view=product-ads")) {
+      const body = JSON.parse(init.body);
+      if (body.action === "reconcile") {
+        reconcileCount++;
+        // Auto-reconcile #1: sp-a missing with FAILED refresh -> must preserve pendingReconcile + Retry button!
+        if (reconcileCount === 1) {
+          return new Response(JSON.stringify({
+            reconciled: [],
+            missing: [{ adProduct: "SP", adId: "sp-a", state: "paused", refreshFailed: true }],
+            superseded: [],
+            refreshed: [],
+            refreshError: "Amazon /list 502",
+          }), { status: 200 });
+        }
+        // Manual retry #2: hangs while a strictly newer report arrives
+        return await new Promise(resolve => {
+          resolveSlowRetry = () => resolve(new Response(JSON.stringify({
+            reconciled: [{ adProduct: "SP", adId: "sp-a", state: "paused" }],
+            missing: [],
+            superseded: [],
+            refreshed: [],
+          }), { status: 200 }));
+        });
+      }
+      // Bulk edit with distinct per-item confirmedAt (sp-a at 00:02:00Z, sp-b at 00:08:00Z)
+      return new Response(JSON.stringify({
+        state: "paused",
+        confirmedAt: "2026-11-30T00:08:00Z",
+        updated: [
+          { adProduct: "SP", adId: "sp-a", state: "paused", confirmedAt: "2026-11-30T00:02:00Z" },
+          { adProduct: "SP", adId: "sp-b", state: "paused", confirmedAt: "2026-11-30T00:08:00Z" },
+        ],
+        failed: [],
+        persistenceFailed: [
+          { adProduct: "SP", adId: "sp-a", state: "paused", operationId: "op-a", confirmedAt: "2026-11-30T00:02:00Z", proof: "pa", error: "missing" },
+        ],
+        superseded: [],
+      }), { status: 200 });
+    }
+    if (u.includes("view=product-ads")) {
+      if (getOverride) return getOverride();
+      return new Response(JSON.stringify({
+        from: "2026-11-01", to: "2026-11-29", rows: [mkRow("sp-a"), mkRow("sp-b")],
+        totals: { impressions: 200, clicks: 10, orders: 0, units: 0, spend: 10, sales: 0, conversion: 0, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -10, breakEvenBid: null },
+        coverage: {}, hasSbCampaigns: false, hasLegacySbCampaigns: false, filterId: "", settings: { sort: "spend", dir: "desc", filters: {}, pageSize: 20 },
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ products: [] }), { status: 200 });
+  }));
+
+  openApp("/Ads/Performance/ProductAds?from=2026-11-01&to=2026-11-29", { env: "production", realData: true });
+  await vi.waitFor(() => expect(gridRows()).toHaveLength(2));
+
+  // Bulk pause both -> auto-reconcile #1 returns failed missing-ad refresh -> Retry button stays available!
+  document.querySelector('[data-grid="perf"] [data-gall]').click();
+  document.querySelector("[data-product-ads-bulk]").click();
+  [...document.querySelectorAll(".popover.bulkmenu button")].find(b => b.textContent.includes("Pause product ads")).click();
+  await vi.waitFor(() => expect(reconcileCount).toBe(1));
+  await vi.waitFor(() => expect(document.querySelector("[data-reconcile-retry]")).not.toBeNull());
+
+  // Launch slow manual retry #2 (`sp-a` = paused, seq retired once newer report loads)
+  document.querySelector("[data-reconcile-retry]").click();
+  await vi.waitFor(() => expect(typeof resolveSlowRetry).toBe("function"));
+
+  // Report GET arrives with stateSyncedAt=00:05:00Z:
+  // - Newer than sp-a's 00:02:00Z -> sp-a accepts "enabled" AND retires sp-a's seq + clears Retry button!
+  // - Older than sp-b's 00:08:00Z -> sp-b preserves confirmed "Paused" (not overwritten by 00:05:00Z "enabled")!
+  getOverride = () => new Response(JSON.stringify({
+    from: "2026-11-01", to: "2026-11-29",
+    rows: [
+      { ...mkRow("sp-a"), state: "enabled", stateSyncedAt: "2026-11-30T00:05:00Z" },
+      { ...mkRow("sp-b"), state: "enabled", stateSyncedAt: "2026-11-30T00:05:00Z" },
+    ],
+    totals: { impressions: 200, clicks: 10, orders: 0, units: 0, spend: 10, sales: 0, conversion: 0, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -10, breakEvenBid: null },
+    coverage: {}, hasSbCampaigns: false, hasLegacySbCampaigns: false, filterId: "", settings: { sort: "spend", dir: "desc", filters: {}, pageSize: 20 },
+  }), { status: 200 });
+  document.querySelector("[data-apply]").click();
+  await vi.waitFor(() => expect(gridRows()[0].querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled"));
+  expect(gridRows()[1].querySelector("[data-product-ad-toggle]").textContent).toBe("Paused");
+  expect(document.querySelector("[data-reconcile-retry]")).toBeNull();
+
+  // Resolving retired in-flight retry (#2 saying sp-a="paused") must be rejected -> sp-a stays "Enabled"
+  let refreshedAfterRetired = 0;
+  document.addEventListener("gridrefresh", () => { refreshedAfterRetired++; });
+  resolveSlowRetry();
+  await vi.waitFor(() => expect(refreshedAfterRetired).toBeGreaterThanOrEqual(1));
+  expect(gridRows()[0].querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled");
+  expect(gridRows()[1].querySelector("[data-product-ad-toggle]").textContent).toBe("Paused");
 });

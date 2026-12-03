@@ -251,7 +251,7 @@ describe("product ads ingestion and sync", () => {
       humanApproved: true,
     });
     expect(upd.failed).toEqual([]);
-    expect(upd.updated).toEqual([{ adProduct: "SB", adId: "sbv-1", state: "paused" }]);
+    expect(upd.updated).toEqual([expect.objectContaining({ adProduct: "SB", adId: "sbv-1", state: "paused", confirmedAt: expect.any(String) })]);
     const dbRow = await db.execute("SELECT state FROM ads_product_ads WHERE ad_product = 'SB' AND ad_id = 'sbv-1'");
     expect(dbRow.rows[0].state).toBe("paused");
   });
@@ -350,7 +350,10 @@ describe("productAdsPerformance", () => {
       humanApproved: true,
     });
     expect(res.failed).toEqual([]);
-    expect(res.updated).toEqual([{ adProduct: "SP", adId: "sp-1", state: "paused" }, { adProduct: "SD", adId: "1002", state: "paused" }]);
+    expect(res.updated).toEqual([
+      expect.objectContaining({ adProduct: "SP", adId: "sp-1", state: "paused", confirmedAt: expect.any(String) }),
+      expect.objectContaining({ adProduct: "SD", adId: "1002", state: "paused", confirmedAt: expect.any(String) }),
+    ]);
     expect(requests).toEqual([
       { method: "PUT", path: "/sp/productAds", body: { productAds: [{ adId: "sp-1", state: "PAUSED" }] }, humanApproved: true },
       { method: "PUT", path: "/sd/productAds", body: [{ adId: 1002, state: "paused" }], humanApproved: true },
@@ -524,7 +527,7 @@ describe("productAdsPerformance", () => {
       state: "paused",
       now: () => Date.parse("2026-11-26T00:05:00Z"),
     });
-    expect(partialRes.updated).toEqual([{ adProduct: "SP", adId: "sp-1", state: "paused" }]);
+    expect(partialRes.updated).toEqual([expect.objectContaining({ adProduct: "SP", adId: "sp-1", state: "paused", confirmedAt: "2026-11-26T00:05:00.000Z" })]);
     expect(partialRes.failed).toEqual([
       { adProduct: "SP", adId: "sp-2", error: expect.stringContaining("missing") },
       { adProduct: "SD", adId: "sd-1", error: "SD product ad update failed: HTTP 500" },
@@ -750,8 +753,8 @@ describe("productAdsPerformance", () => {
       now: () => Date.parse("2026-11-26T00:10:00Z"),
     });
     expect(res.updated).toEqual([
-      { adProduct: "SP", adId: "sp-1", state: "paused" },
-      { adProduct: "SD", adId: "sd-1", state: "paused" },
+      expect.objectContaining({ adProduct: "SP", adId: "sp-1", state: "paused", confirmedAt: "2026-11-26T00:10:00.000Z" }),
+      expect.objectContaining({ adProduct: "SD", adId: "sd-1", state: "paused", confirmedAt: "2026-11-26T00:10:00.000Z" }),
     ]);
     expect(res.failed).toEqual([
       { adProduct: "SP", adId: "sp-2", error: expect.stringContaining("missing") },
@@ -1067,8 +1070,8 @@ describe("productAdsPerformance", () => {
       now: () => Date.parse("2026-11-26T00:05:00Z"),
     });
     expect(spRes.updated).toEqual([
-      { adProduct: "SP", adId: "sp-newer", state: "paused" },
-      { adProduct: "SP", adId: "sp-missing", state: "paused" },
+      expect.objectContaining({ adProduct: "SP", adId: "sp-newer", state: "paused", confirmedAt: "2026-11-26T00:05:00.000Z" }),
+      expect.objectContaining({ adProduct: "SP", adId: "sp-missing", state: "paused", confirmedAt: "2026-11-26T00:05:00.000Z" }),
     ]);
     expect(spRes.superseded).toEqual([
       { adProduct: "SP", adId: "sp-newer", state: "enabled", syncedAt: "2026-11-26T00:06:00Z" },
@@ -1127,5 +1130,101 @@ describe("productAdsPerformance", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("retries non-newer rows visible during classification, isolates read failures to unupdated items, and flags failed missing refreshes", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-ok', 'c1', 'g1', 'B01', 'S1', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-raced', 'c1', 'g1', 'B02', 'S2', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+    ], "write");
+
+    vi.stubEnv("SESSION_SECRET", "secret");
+    // 1. Classification read failure after write batch succeeds marks ONLY unupdated item (sp-missing), not sp-ok
+    const putAds = {
+      async request(method, path) {
+        if (method === "PUT" && path === "/sp/productAds") {
+          return {
+            status: 200,
+            data: {
+              productAds: {
+                success: [
+                  { index: 0, adId: "sp-ok" },
+                  { index: 1, adId: "sp-missing" },
+                ],
+                error: [],
+              },
+            },
+          };
+        }
+        if (method === "POST" && path === "/sp/productAds/list") {
+          return { status: 500, data: {} };
+        }
+        throw new Error(`Unexpected ${method} ${path}`);
+      },
+    };
+    const origExec = db.execute.bind(db);
+    vi.spyOn(db, "execute").mockImplementation(async stmt => {
+      if (typeof stmt === "object" && String(stmt.sql).includes("SELECT ad_product, ad_id, state, synced_at FROM ads_product_ads")) {
+        throw new Error("Classification read timeout");
+      }
+      return origExec(stmt);
+    });
+    const partialClassifyFail = await updateProductAdStates(db, putAds, profileId, {
+      items: [{ adProduct: "SP", adId: "sp-ok" }, { adProduct: "SP", adId: "sp-missing" }],
+      state: "paused",
+      now: () => Date.parse("2026-11-26T00:05:00Z"),
+    });
+    vi.restoreAllMocks();
+    expect(partialClassifyFail.persistenceFailed.map(i => i.adId)).toEqual(["sp-missing"]);
+
+    // Failed missing-ad refresh marks refreshFailed: true instead of authoritativeAbsent: true
+    const failedRefreshRec = await reconcileProductAdStates(db, profileId, {
+      items: partialClassifyFail.persistenceFailed,
+      ads: putAds,
+    });
+    expect(failedRefreshRec.refreshError).toBeTruthy();
+    expect(failedRefreshRec.missing).toEqual([
+      expect.objectContaining({ adProduct: "SP", adId: "sp-missing", refreshFailed: true }),
+    ]);
+
+    // 2. Concurrent non-newer row visible at classification time (00:04 <= 00:05) retries write cleanly instead of marking superseded
+    const origBatch = db.batch.bind(db);
+    let injectedRowOnFirstRead = false;
+    const spRaceAds = {
+      async request() {
+        return {
+          status: 200,
+          data: { productAds: { success: [{ index: 0, adId: "sp-raced" }], error: [] } },
+        };
+      },
+    };
+    // Simulate first UPDATE returning rowsAffected=0 while SELECT finds the row at 00:04:00Z (not newer than 00:05:00Z)
+    let firstWrite = true;
+    vi.spyOn(db, "batch").mockImplementation(async (stmts, mode) => {
+      if (mode === "write" && firstWrite && stmts.some(s => String(s.sql).includes("UPDATE ads_product_ads"))) {
+        firstWrite = false;
+        injectedRowOnFirstRead = true;
+        return stmts.map(() => ({ rowsAffected: 0 }));
+      }
+      return origBatch(stmts, mode);
+    });
+    await db.execute({
+      sql: "UPDATE ads_product_ads SET synced_at = '2026-11-26T00:04:00Z' WHERE profile_id = ? AND ad_product = 'SP' AND ad_id = 'sp-raced'",
+      args: [profileId],
+    });
+    const raceRes = await updateProductAdStates(db, spRaceAds, profileId, {
+      items: [{ adProduct: "SP", adId: "sp-raced" }],
+      state: "paused",
+      now: () => Date.parse("2026-11-26T00:05:00Z"),
+    });
+    expect(injectedRowOnFirstRead).toBe(true);
+    expect(raceRes.superseded).toEqual([]);
+    expect(raceRes.persistenceFailed).toEqual([]);
+    const racedRow = await db.execute({
+      sql: "SELECT state, synced_at FROM ads_product_ads WHERE profile_id = ? AND ad_id = 'sp-raced'",
+      args: [profileId],
+    });
+    expect(racedRow.rows[0]).toMatchObject({ state: "paused", synced_at: "2026-11-26T00:05:00.000Z" });
   });
 });

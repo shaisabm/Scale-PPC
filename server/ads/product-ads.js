@@ -531,32 +531,53 @@ const REFRESH_PRODUCT_ADS = {
   SD: refreshSdProductAds,
 };
 
-const classifyUnupdatedItems = async (db, profileId, unresolved) => {
+const isNewerSnapshot = (syncedAt, bound) => {
+  const s = String(syncedAt || "");
+  return /^\d{4}-/.test(s) && s > String(bound || "");
+};
+
+const classifyUnupdatedItems = async (db, profileId, unresolved, allowRetry = true) => {
   const missing = [];
   const superseded = [];
-  if (!unresolved.length) return { missing, superseded };
+  const recovered = [];
+  if (!unresolved.length) return { missing, superseded, recovered };
   const existingRows = await db.execute({
     sql: "SELECT ad_product, ad_id, state, synced_at FROM ads_product_ads WHERE profile_id = ?",
     args: [profileId],
   });
   const byKey = new Map(existingRows.rows.map(r => [`${r.ad_product}|${r.ad_id}`, r]));
+  const retryable = [];
   for (const item of unresolved) {
     const existing = byKey.get(`${item.adProduct}|${item.adId}`);
-    if (existing) {
+    if (!existing) {
+      missing.push({ ...item, error: "Product ad row is missing locally." });
+    } else if (isNewerSnapshot(existing.synced_at, item.confirmedAt)) {
       superseded.push({
         adProduct: item.adProduct,
         adId: item.adId,
         state: String(existing.state || "unknown").toLowerCase(),
         syncedAt: String(existing.synced_at || ""),
       });
+    } else if (allowRetry) {
+      retryable.push(item);
     } else {
-      missing.push({
-        ...item,
-        error: "Product ad row is missing locally.",
-      });
+      missing.push({ ...item, error: "Product ad row could not be updated locally." });
     }
   }
-  return { missing, superseded };
+  if (retryable.length) {
+    const retryMask = await persistProductAdStateBatch(db, profileId, retryable);
+    const stillUnupdated = [];
+    retryable.forEach((item, i) => {
+      if (retryMask[i]) recovered.push(item);
+      else stillUnupdated.push(item);
+    });
+    if (stillUnupdated.length) {
+      const rechecked = await classifyUnupdatedItems(db, profileId, stillUnupdated, false);
+      missing.push(...rechecked.missing);
+      superseded.push(...rechecked.superseded);
+    }
+  }
+  return { missing, superseded, recovered };
 };
 
 /**
@@ -594,17 +615,23 @@ export async function reconcileProductAdStates(db, profileId, { items, ads, time
     else unresolved.push(item);
   });
 
-  const { missing: rawMissing, superseded } = await classifyUnupdatedItems(db, profileId, unresolved);
-  const missing = rawMissing.map(({ adProduct, adId, state, error }) => ({ adProduct, adId, state, error }));
+  const { missing: rawMissing, superseded, recovered } = await classifyUnupdatedItems(db, profileId, unresolved);
+  for (const item of recovered) {
+    reconciled.push({ adProduct: item.adProduct, adId: item.adId, state: item.state });
+  }
+  const missing = [];
   const refreshed = [];
   let refreshError = null;
+  const failedProducts = new Set();
+  const refreshedByKey = new Map();
 
-  if (missing.length && ads) {
-    const missingProducts = [...new Set(missing.map(m => m.adProduct))];
+  if (rawMissing.length && ads) {
+    const missingProducts = [...new Set(rawMissing.map(m => m.adProduct))];
     for (const adProduct of missingProducts) {
       try {
         await REFRESH_PRODUCT_ADS[adProduct](db, ads, profileId, { now, ...(timeZone ? { timeZone } : {}) });
       } catch (err) {
+        failedProducts.add(adProduct);
         refreshError = err.message;
       }
     }
@@ -613,10 +640,10 @@ export async function reconcileProductAdStates(db, profileId, { items, ads, time
       args: [profileId],
     });
     const reloadedMap = new Map(reloaded.rows.map(r => [`${r.ad_product}|${r.ad_id}`, r]));
-    for (const item of missing) {
+    for (const item of rawMissing) {
       const fresh = reloadedMap.get(`${item.adProduct}|${item.adId}`);
       if (fresh) {
-        refreshed.push({
+        const refreshedItem = {
           adProduct: String(fresh.ad_product),
           adId: String(fresh.ad_id),
           state: String(fresh.state || "unknown").toLowerCase(),
@@ -625,9 +652,22 @@ export async function reconcileProductAdStates(db, profileId, { items, ads, time
           asin: String(fresh.asin || ""),
           sku: String(fresh.sku || ""),
           syncedAt: String(fresh.synced_at || ""),
-        });
+        };
+        refreshedByKey.set(`${item.adProduct}|${item.adId}`, refreshedItem);
+        refreshed.push(refreshedItem);
       }
     }
+  }
+  for (const item of rawMissing) {
+    const hasFresh = refreshedByKey.has(`${item.adProduct}|${item.adId}`);
+    const refreshFailed = Boolean(ads && failedProducts.has(item.adProduct));
+    missing.push({
+      adProduct: item.adProduct,
+      adId: item.adId,
+      state: item.state,
+      error: item.error,
+      ...(refreshFailed ? { refreshFailed: true } : !ads ? { authoritativeAbsent: false } : hasFresh ? {} : { authoritativeAbsent: true }),
+    });
   }
 
   return {
@@ -707,7 +747,6 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
     }
     const { chunkUpdated, chunkFailed } = correlate(chunk, data);
     if (chunkUpdated.length) {
-      updated.push(...chunkUpdated);
       const confirmedAt = new Date(now()).toISOString();
       lastConfirmedAt = confirmedAt;
       const operationId = randomUUID();
@@ -724,17 +763,33 @@ export async function updateProductAdStates(db, ads, profileId, { items, state, 
           confirmedAt,
         }),
       }));
+      updated.push(...confirmedItems.map(({ adProduct: p, adId, state: nextState, confirmedAt: ts }) => ({
+        adProduct: p,
+        adId,
+        state: nextState,
+        confirmedAt: ts,
+      })));
+      let updatedMask;
       try {
-        const updatedMask = await persistProductAdStateBatch(db, profileId, confirmedItems);
-        const unupdated = confirmedItems.filter((_, idx) => !updatedMask[idx]);
-        if (unupdated.length) {
-          const { missing, superseded: blocked } = await classifyUnupdatedItems(db, profileId, unupdated);
-          persistenceFailed.push(...missing);
-          superseded.push(...blocked);
-        }
+        updatedMask = await persistProductAdStateBatch(db, profileId, confirmedItems);
       } catch (err) {
         for (const item of confirmedItems) {
           persistenceFailed.push({ ...item, error: err.message });
+        }
+        updatedMask = null;
+      }
+      if (updatedMask) {
+        const unupdated = confirmedItems.filter((_, idx) => !updatedMask[idx]);
+        if (unupdated.length) {
+          try {
+            const { missing, superseded: blocked } = await classifyUnupdatedItems(db, profileId, unupdated);
+            persistenceFailed.push(...missing);
+            superseded.push(...blocked);
+          } catch (err) {
+            for (const item of unupdated) {
+              persistenceFailed.push({ ...item, error: err.message });
+            }
+          }
         }
       }
     }

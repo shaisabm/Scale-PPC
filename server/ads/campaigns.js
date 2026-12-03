@@ -5,13 +5,14 @@ import { cents, metrics, normalizeProductSet, productList, within } from "./zero
 export const ALL_CAMPAIGNS = { filters: {}, sort: "spend", dir: "desc" };
 const sums = ["impressions", "clicks", "orders", "units", "cost", "sales"];
 
-export async function campaignPerformance(db, { profileId, from, to, productSets, settings = ALL_CAMPAIGNS, page = 0, pageSize, overview = false }) {
+export async function campaignPerformance(db, { profileId, from, to, productSets, settings = ALL_CAMPAIGNS, page = 0, pageSize, overview = false, adProduct = "" }) {
   await migrate(db);
   const args = [profileId, from, to];
   const [report, sp, sb, sd, catalog] = await db.batch([
     { sql: `WITH totals AS (
         SELECT ad_product, campaign_id, ${sums.map(key => `SUM(${key}) AS ${key}`).join(", ")}
         FROM ads_daily WHERE profile_id = ? AND date BETWEEN ? AND ? AND campaign_id <> ''
+          ${adProduct ? "AND ad_product = ?" : ""}
         GROUP BY ad_product, campaign_id
       )
       SELECT t.*, c.state, c.targeting, c.budget, c.details,
@@ -20,7 +21,7 @@ export async function campaignPerformance(db, { profileId, from, to, productSets
             AND a.campaign_id = t.campaign_id AND a.campaign_name <> ''
           ORDER BY a.date DESC, a.ad_group_id, a.target_id LIMIT 1), t.campaign_id) AS campaign
       FROM totals t LEFT JOIN ads_campaigns c ON c.profile_id = ? AND c.ad_product = t.ad_product AND c.campaign_id = t.campaign_id`,
-    args: [...args, profileId, profileId] },
+    args: [...args, ...(adProduct ? [adProduct] : []), profileId, profileId] },
     { sql: "SELECT DISTINCT campaign_id, asin FROM ads_daily WHERE profile_id = ? AND date BETWEEN ? AND ? AND ad_product = 'SP' AND asin <> ''", args },
     { sql: "SELECT DISTINCT campaign_id, asins AS asin FROM ads_search_product_history WHERE profile_id = ? AND valid_to >= ? AND valid_from <= ? AND ad_product = 'SB_SEARCH'", args },
     sdProductsQuery(profileId),

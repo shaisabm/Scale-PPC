@@ -1,5 +1,6 @@
 import { createAdsClient } from "../../server/amazon/ads.js";
 import { adsConfig } from "../../server/config.js";
+import { normalizeAdType } from "../../server/ads/ad-types.js";
 import { refreshCampaignMetadata } from "../../server/ads/campaign-metadata.js";
 import { ALL_CAMPAIGNS, campaignPerformance } from "../../server/ads/campaigns.js";
 import { AD_GROUP_INSIGHT_DEFAULTS, AD_TYPE_INSIGHT_DEFAULTS, CAMPAIGN_ACOS_ID, CAMPAIGN_INSIGHT_DEFAULTS, KEYWORD_INSIGHT_DEFAULTS, MATCH_TYPE_INSIGHT_DEFAULTS, PLACEMENT_INSIGHT_DEFAULTS, SEARCH_INSIGHT_DEFAULTS as INSIGHT_DEFAULTS, WORD_INSIGHT_DEFAULTS, cleanInsightSettings, customFilterId, deleteReportFilter, listReportFilters, loadZeroSettings, reportFilterDeleted, saveReportFilter } from "../../server/ads/insight-settings.js";
@@ -40,6 +41,9 @@ export async function GET(request) {
   let filterId = params.get("filterId") || "";
   if (view === "campaigns" || view === "campaign-insight") {
     const overview = view === "campaign-insight";
+    const rawAdType = view === "campaigns" ? (params.get("adType") || params.get("adProduct") || "").trim() : "";
+    const adProduct = normalizeAdType(rawAdType);
+    if (rawAdType && !adProduct) return json({ error: "Invalid ad type." }, 400);
     if (!query || (overview && filterId !== CAMPAIGN_ACOS_ID) ||
         (filterId && !Object.hasOwn(CAMPAIGN_INSIGHT_DEFAULTS, filterId) && !customFilterId(filterId))) {
       return json({ error: "Invalid campaign filters." }, 400);
@@ -55,11 +59,11 @@ export async function GET(request) {
     let metadataWarning;
     if (!overview && ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(key => process.env[key])) {
       await migrate(db);
-      const errors = await refreshCampaignMetadata(db, createAdsClient(adsConfig()), profileId, ["SP", "SB", "SD"], new Date().toISOString(),
+      const errors = await refreshCampaignMetadata(db, createAdsClient(adsConfig()), profileId, adProduct ? [adProduct] : ["SP", "SB", "SD"], new Date().toISOString(),
         { missingOnly: true, range: query });
       if (errors.length) metadataWarning = "Campaign details could not be refreshed. Showing stored data.";
     }
-    return json({ metadataWarning, ...await campaignPerformance(db, { ...query, profileId, settings: filters[filterId] || ALL_CAMPAIGNS, overview }), filterId });
+    return json({ metadataWarning, ...await campaignPerformance(db, { ...query, profileId, adProduct, settings: filters[filterId] || ALL_CAMPAIGNS, overview }), filterId });
   }
   const words = view === "words" || view === "word-insight"; // catalog handled above
   const defaults = words ? WORD_INSIGHT_DEFAULTS : INSIGHT_DEFAULTS;

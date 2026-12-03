@@ -10,6 +10,25 @@ export const AD_TYPE_LABELS = {
   SD: "Sponsored Display",
 };
 
+const AD_TYPE_ALIASES = {
+  sp: "SP",
+  "sponsored products": "SP",
+  1: "SP",
+  sb: "SB",
+  "sponsored brands": "SB",
+  2: "SB",
+  sd: "SD",
+  "sponsored display": "SD",
+  3: "SD",
+};
+
+/** Normalizes an ad type code or display name (`SP`, `Sponsored Products`, etc.) to `SP` | `SB` | `SD`. */
+export function normalizeAdType(raw) {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (!clean) return "";
+  return AD_TYPE_ALIASES[clean] || null;
+}
+
 const DEFAULT_SETTINGS = { filters: {}, sort: "spend", dir: "desc" };
 const SUMS = ["impressions", "clicks", "cost", "orders", "units", "sales"];
 

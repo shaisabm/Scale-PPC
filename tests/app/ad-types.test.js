@@ -204,3 +204,98 @@ it("shows a sync notice with Sync now when ad reports are not synced yet", async
   await vi.waitFor(() => expect(gridRows()).toHaveLength(1));
   expect(document.querySelector("[data-zero-status]")).toBeNull();
 });
+
+it("links each Ad Type to /Ads/Performance/Campaigns filtered by that ad type and lets the user clear it", async () => {
+  const fetch = stubFetch({});
+  const baseFetch = fetch.getMockImplementation();
+  fetch.mockImplementation((url, init) => {
+    const parsed = new URL(url, location.origin);
+    if (parsed.pathname === "/api/ads/keywords" && parsed.searchParams.get("view") === "ad-types") {
+      return Promise.resolve(Response.json({
+        from: "2026-11-22", to: "2026-11-28",
+        rows: [
+          { adProduct: "SP", adType: "Sponsored Products", spend: 572.22, clicks: 627, impressions: 108425, orders: 13, units: 13, sales: 337.87 },
+          { adProduct: "SB", adType: "Sponsored Brands", spend: 177.74, clicks: 181, impressions: 33487, orders: 5, units: 5, sales: 129.95 },
+          { adProduct: "SD", adType: "Sponsored Display", spend: 8.51, clicks: 21, impressions: 6778, orders: 0, units: 0, sales: 0 },
+        ],
+        totals: { spend: 758.47 },
+        filterId: "",
+        settings: { sort: "spend", dir: "desc", filters: {} },
+      }));
+    }
+    if (parsed.pathname === "/api/ads/search-terms" && parsed.searchParams.get("view") === "campaigns") {
+      const adType = parsed.searchParams.get("adType");
+      const all = [
+        { adProduct: "SP", campaignId: "c1", campaign: "SP | Exact", state: "enabled", targeting: "manual", spend: 40 },
+        { adProduct: "SB", campaignId: "c2", campaign: "SB | Video", state: "enabled", targeting: "manual", spend: 25 },
+        { adProduct: "SD", campaignId: "c3", campaign: "SD | Audience", state: "enabled", targeting: "manual", spend: 10 },
+      ];
+      return Promise.resolve(Response.json({
+        from: "2026-11-22", to: "2026-11-28",
+        rows: adType ? all.filter(r => r.adProduct === adType) : all,
+        totals: {},
+        filterId: "",
+        settings: { sort: "spend", dir: "desc", filters: {}, track: [], order: [] },
+      }));
+    }
+    return baseFetch(url, init);
+  });
+
+  openApp("/Ads/Performance/AdTypes?from=2026-11-22&to=2026-11-28", { env: "production", realData: true });
+  const links = () => [...document.querySelectorAll('[data-grid="perf"] tbody a.ad-type-link')];
+  await vi.waitFor(() => expect(links()).toHaveLength(3));
+  expect(links().map(link => new URL(link.href).pathname + new URL(link.href).search)).toEqual([
+    "/Ads/Performance/Campaigns?from=2026-11-22&to=2026-11-28&adType=Sponsored+Products",
+    "/Ads/Performance/Campaigns?from=2026-11-22&to=2026-11-28&adType=Sponsored+Brands",
+    "/Ads/Performance/Campaigns?from=2026-11-22&to=2026-11-28&adType=Sponsored+Display",
+  ]);
+
+  const target = new URL(links()[0].href);
+  openApp(target.pathname + target.search, { env: "production", realData: true });
+  await vi.waitFor(() => expect(document.querySelector('[data-grid="perf"] tbody').textContent).toContain("SP | Exact"));
+  expect(gridRows()).toHaveLength(1);
+  const banner = document.querySelector("[data-ad-type-filter]");
+  expect(banner.hidden).toBe(false);
+  expect(banner.textContent).toContain("Ad type: Sponsored Products");
+  const campaignCall = fetch.mock.calls.find(([url]) => {
+    const u = new URL(url, location.origin);
+    return u.pathname === "/api/ads/search-terms" && u.searchParams.get("view") === "campaigns";
+  });
+  expect(Object.fromEntries(new URL(campaignCall[0], location.origin).searchParams)).toEqual({
+    view: "campaigns", filterId: "", from: "2026-11-22", to: "2026-11-28", adType: "SP",
+  });
+
+  document.querySelector("[data-ad-type-clear]").click();
+  expect(banner.hidden).toBe(true);
+  expect(new URLSearchParams(location.search).has("adType")).toBe(false);
+  await vi.waitFor(() => expect(gridRows()).toHaveLength(3));
+
+  // Re-opening with adType and switching tabs clears the adType filter from the URL.
+  openApp(target.pathname + target.search, { env: "production", realData: true });
+  await vi.waitFor(() => expect(document.querySelector("[data-ad-type-filter]").hidden).toBe(false));
+  [...document.querySelectorAll("[data-tabs=perf] button")].find(button => button.textContent === "Ad types").click();
+  expect(location.pathname).toBe("/Ads/Performance/AdTypes");
+  expect(new URLSearchParams(location.search).has("adType")).toBe(false);
+  expect(document.querySelector("[data-ad-type-filter]").hidden).toBe(true);
+});
+
+it("filters sample campaigns when opening /Ads/Performance/Campaigns with adType from AdTypes and lets the user clear it", async () => {
+  openApp("/Ads/Performance/AdTypes?from=2026-11-22&to=2026-11-28", { env: "preview", realData: false });
+  const sbLink = () => [...document.querySelectorAll('[data-grid="perf"] tbody a.ad-type-link')].find(a => a.textContent === "Sponsored Brands");
+  await vi.waitFor(() => expect(sbLink()).toBeTruthy());
+  const target = new URL(sbLink().href);
+  expect(target.pathname).toBe("/Ads/Performance/Campaigns");
+  expect(target.searchParams.get("adType")).toBe("Sponsored Brands");
+
+  openApp(target.pathname + target.search, { env: "preview", realData: false });
+  await vi.waitFor(() => expect(gridRows()).toHaveLength(1));
+  const banner = document.querySelector("[data-ad-type-filter]");
+  expect(banner.hidden).toBe(false);
+  expect(banner.textContent).toContain("Ad type: Sponsored Brands");
+  expect(gridRows()[0].textContent).toContain("SB | Jump Rope | Video");
+
+  document.querySelector("[data-ad-type-clear]").click();
+  expect(banner.hidden).toBe(true);
+  expect(new URLSearchParams(location.search).has("adType")).toBe(false);
+  await vi.waitFor(() => expect(gridRows()).toHaveLength(4));
+});

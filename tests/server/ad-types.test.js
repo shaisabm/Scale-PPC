@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { GET as keywordsRoute } from "../../api/ads/keywords.js";
 import { GET as listFilters, PUT as saveFilter, DELETE as deleteFilter } from "../../api/ads/search-terms.js";
 import { GET as trendRoute } from "../../api/ads/trend.js";
-import { adTypePerformance } from "../../server/ads/ad-types.js";
+import { adTypePerformance, normalizeAdType } from "../../server/ads/ad-types.js";
 import { AD_TYPE_INSIGHT_DEFAULTS, cleanInsightSettings } from "../../server/ads/insight-settings.js";
 import { storeWindow } from "../../server/ads/sync.js";
 import { adTypeTrend } from "../../server/ads/trend.js";
@@ -258,6 +258,64 @@ describe("GET /api/ads/trend?view=ad-type and adTypeTrend", () => {
         { adProduct: "SP", date: "2026-11-05", impressions: 1000, clicks: 20, cost: 10, orders: 1, units: 1, sales: 25 },
         { adProduct: "SP", date: "2026-11-06", impressions: 1000, clicks: 20, cost: 15, orders: 1, units: 1, sales: 35 },
       ]);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("GET /api/ads/search-terms?view=campaigns with adType filter", () => {
+  it("normalizes adType aliases and filters campaignPerformance by adProduct", async () => {
+    expect(normalizeAdType("Sponsored Products")).toBe("SP");
+    expect(normalizeAdType("Sponsored Brands")).toBe("SB");
+    expect(normalizeAdType("Sponsored Display")).toBe("SD");
+    expect(normalizeAdType("sp")).toBe("SP");
+    expect(normalizeAdType("unknown")).toBeNull();
+    expect(normalizeAdType("")).toBe("");
+
+    const db = await migrate(createClient({ url: ":memory:" }));
+    try {
+      vi.stubEnv("SESSION_SECRET", "secret");
+      vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", profileId);
+      vi.spyOn(await import("../../server/db.js"), "getDb").mockReturnValue(db);
+
+      await storeWindow(db, {
+        profileId,
+        product: "SP",
+        start: "2026-11-10",
+        end: "2026-11-10",
+        syncedAt: "2026-11-11T12:00:00Z",
+        rows: [spRow("2026-11-10", "c1", "g1", "B0PRODUCTA", { cost: 40, orders: 1, sales: 25 })],
+      });
+      await storeWindow(db, {
+        profileId,
+        product: "SB",
+        start: "2026-11-10",
+        end: "2026-11-10",
+        syncedAt: "2026-11-11T12:00:00Z",
+        rows: [campRow("2026-11-10", "sbc1", { cost: 25, orders: 1, sales: 30 })],
+      });
+      await storeWindow(db, {
+        profileId,
+        product: "SD",
+        start: "2026-11-10",
+        end: "2026-11-10",
+        syncedAt: "2026-11-11T12:00:00Z",
+        rows: [campRow("2026-11-10", "sdc1", { cost: 10, orders: 0, sales: 0 })],
+      });
+
+      expect((await listFilters(signedIn(`https://app.test/api/ads/search-terms?view=campaigns&adType=invalid&from=${from}&to=${to}`))).status).toBe(400);
+
+      const spRes = await listFilters(signedIn(`https://app.test/api/ads/search-terms?view=campaigns&adType=Sponsored+Products&from=${from}&to=${to}`));
+      expect(spRes.status).toBe(200);
+      expect((await spRes.json()).rows.map(r => [r.adProduct, r.campaignId])).toEqual([["SP", "c1"]]);
+
+      const sbRes = await listFilters(signedIn(`https://app.test/api/ads/search-terms?view=campaigns&adType=SB&from=${from}&to=${to}`));
+      expect((await sbRes.json()).rows.map(r => [r.adProduct, r.campaignId])).toEqual([["SB", "sbc1"]]);
+
+      const sdRes = await listFilters(signedIn(`https://app.test/api/ads/search-terms?view=campaigns&adType=Sponsored+Display&from=${from}&to=${to}`));
+      expect((await sdRes.json()).rows.map(r => [r.adProduct, r.campaignId])).toEqual([["SD", "sdc1"]]);
     } finally {
       db.close();
     }

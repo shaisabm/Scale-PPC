@@ -25,7 +25,7 @@ const AD_TYPE_ALIASES = {
 export function normalizeAdType(raw) {
   const clean = String(raw || "").trim().toLowerCase();
   if (!clean) return "";
-  return AD_TYPE_ALIASES[clean] || null;
+  return Object.hasOwn(AD_TYPE_ALIASES, clean) ? AD_TYPE_ALIASES[clean] : null;
 }
 
 const DEFAULT_SETTINGS = { filters: {}, sort: "spend", dir: "desc" };

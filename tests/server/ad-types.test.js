@@ -348,6 +348,8 @@ describe("GET /api/ads/search-terms?view=campaigns with adType filter", () => {
     expect(normalizeAdType("Sponsored Display")).toBe("SD");
     expect(normalizeAdType("sp")).toBe("SP");
     expect(normalizeAdType("unknown")).toBeNull();
+    expect(normalizeAdType("constructor")).toBeNull();
+    expect(normalizeAdType("__proto__")).toBeNull();
     expect(normalizeAdType("")).toBe("");
 
     const db = await migrate(createClient({ url: ":memory:" }));

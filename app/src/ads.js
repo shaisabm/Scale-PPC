@@ -1094,7 +1094,10 @@
     sb: "SB", "sponsored brands": "SB", 2: "SB",
     sd: "SD", "sponsored display": "SD", 3: "SD",
   };
-  const normalizeAdTypeParam = value => AD_TYPE_BY_PARAM[String(value || "").trim().toLowerCase()] || "";
+  const normalizeAdTypeParam = value => {
+    const clean = String(value || "").trim().toLowerCase();
+    return Object.hasOwn(AD_TYPE_BY_PARAM, clean) ? AD_TYPE_BY_PARAM[clean] : "";
+  };
   const loadAdTypePerformance = (filterId, asins, range) => {
     const asin = asins.join("|");
     if (!SP.usesRealData()) {

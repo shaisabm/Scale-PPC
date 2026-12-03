@@ -1,5 +1,6 @@
 import { migrate } from "../db.js";
 import { addDays } from "../http.js";
+import { adTypeDailyQueries, filterAdTypeDailyRows } from "./ad-types.js";
 import { placementAliases } from "./placements.js";
 import { PLACEMENT_PRODUCTS, REPORTS, TARGETING_PRODUCTS } from "./sync.js";
 
@@ -50,6 +51,40 @@ export async function targetingTrend(db, { profileId, adProduct, campaignId, adG
     },
   ], "read");
   return { from, to, days: trendDays(days.rows, Number), synced: syncedRanges(stored.rows) };
+}
+
+/**
+ * Daily totals and sync coverage for one ad type (SP, SB, or SD), optionally narrowed to the
+ * selected product sets.
+ */
+export async function adTypeTrend(db, { profileId, adProduct, from, to, productSets = [], asins = productSets }) {
+  await migrate(db);
+  const dailyQueries = adTypeDailyQueries({ profileId, from, to, adProduct, asins, byDate: true });
+  const batch = await db.batch([
+    ...dailyQueries,
+    {
+      sql: "SELECT ad_product, date, synced_at FROM ads_synced_days WHERE profile_id = ? AND ad_product = ? AND date BETWEEN ? AND ? ORDER BY date",
+      args: [profileId, adProduct, from, to],
+    },
+  ], "read");
+  const [raw, ...rest] = batch;
+  const lookupCount = dailyQueries.length - 1;
+  const lookupResults = rest.slice(0, lookupCount);
+  const stored = rest[lookupCount];
+  const filtered = filterAdTypeDailyRows({ raw, lookupResults, adProduct, asins });
+  const byDate = new Map();
+  for (const r of filtered) {
+    const key = String(r.date);
+    const acc = byDate.get(key) || { ad_product: adProduct, date: key, impressions: 0, clicks: 0, cost: 0, orders: 0, units: 0, sales: 0 };
+    acc.impressions += Number(r.impressions || 0);
+    acc.clicks += Number(r.clicks || 0);
+    acc.cost += Number(r.cost || 0);
+    acc.orders += Number(r.orders || 0);
+    acc.units += Number(r.units || 0);
+    acc.sales += Number(r.sales || 0);
+    byDate.set(key, acc);
+  }
+  return { from, to, days: trendDays([...byDate.values()], Number), synced: syncedRanges(stored.rows) };
 }
 
 /**

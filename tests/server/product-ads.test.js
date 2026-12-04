@@ -1838,10 +1838,13 @@ describe("productAdsPerformance", () => {
     expect((await db.execute("SELECT state, synced_at FROM ads_product_ads WHERE ad_id = 'sp-1'")).rows[0])
       .toEqual({ state: "paused", synced_at: "2026-11-26T00:04:00.000Z" });
 
-    // 1b. Held list response started at 00:02 while updateProductAdStates pauses sp-2 at 00:05 -> late ENABLED response keeps sp-2 paused
+    // 1b. Held list response started at 00:04:30 (> earlier 00:04 listing, < 00:05 PUT) reaches row-level guards;
+    // releasing late ENABLED list applies snapshot yet keeps sp-2 paused!
     let releaseHeldList;
+    let listPromise;
+    const heldSnap = {};
     const heldListStarted = new Promise(resolve => {
-      const listPromise = refreshSpProductAds(db, {
+      listPromise = refreshSpProductAds(db, {
         async request() {
           resolve();
           return new Promise(done => {
@@ -1856,8 +1859,7 @@ describe("productAdsPerformance", () => {
             });
           });
         },
-      }, profileId, { now: () => Date.parse("2026-11-26T00:02:00Z") });
-      void listPromise;
+      }, profileId, { now: () => Date.parse("2026-11-26T00:04:30Z"), snapshot: heldSnap });
     });
     await heldListStarted;
     await updateProductAdStates(db, {
@@ -1867,10 +1869,10 @@ describe("productAdsPerformance", () => {
       },
     }, profileId, { items: [{ adProduct: "SP", adId: "sp-2" }], state: "paused", now: () => Date.parse("2026-11-26T00:05:00Z") });
     releaseHeldList();
-    await vi.waitFor(async () => {
-      const row = (await db.execute("SELECT state, synced_at FROM ads_product_ads WHERE ad_id = 'sp-2'")).rows[0];
-      expect(row).toEqual({ state: "paused", synced_at: "2026-11-26T00:05:00.000Z" });
-    });
+    await listPromise;
+    expect(heldSnap.applied).toBe(true);
+    const sp2Row = (await db.execute("SELECT state, synced_at FROM ads_product_ads WHERE ad_id = 'sp-2'")).rows[0];
+    expect(sp2Row).toEqual({ state: "paused", synced_at: "2026-11-26T00:05:00.000Z" });
 
     // 2. allocateOpSeq failure on chunk 2 preserves chunk 1 updated and puts chunk 2 into notAttempted (never failed)
     const origExec = db.execute.bind(db);
@@ -2059,8 +2061,8 @@ describe("productAdsPerformance", () => {
                 async request() { return { status: 200, data: { ads: [] } }; },
               }, profileId, { now: () => Date.parse("2026-11-26T00:11:00Z") });
             }
-            // Stale 00:10 snapshot lists sb-miss-gen as non-video, but generation guard discards 00:10!
-            return { status: 200, data: { ads: [{ adId: "sb-miss-gen", campaignId: "c2", adGroupId: "g2", state: "PAUSED", creative: { type: "PRODUCT_COLLECTION", asins: ["B02"] } }] } };
+            // Stale 00:10 snapshot omits sb-miss-gen, but generation guard discards 00:10 so sb-miss-gen stays retryable!
+            return { status: 200, data: { ads: [] } };
           }
           return { status: 200, data: {} };
         },
@@ -2145,5 +2147,65 @@ describe("productAdsPerformance", () => {
     }, profileId, ["SB"], "2026-11-26T00:06:00Z", { missingOnly: true });
     expect(metaErrs).toEqual([]);
     expect(metaRefreshedIds).toContain("sb-malformed");
+
+    // 5. Same-timestamp concurrent overwrite of ads_sb_coverage_pending content prevents finalizeSbCoverage from committing or deleting it,
+    // and missing campaign flag on a pending day keeps that day provisional.
+    const samePendDay = "2026-11-21";
+    const missingFlagDay = "2026-11-20";
+    await db.batch([
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-ok-flag', 'OK Flag', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{\"v\":4,\"isMultiAdGroupsEnabled\":false}')", args: [profileId] },
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-no-flag', 'No Flag', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{\"v\":4}')", args: [profileId] },
+      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', ?, 'sb-ok-flag', 'g1', 'B01', 10, 1, 1, 0, 0, 0)", args: [profileId, samePendDay] },
+      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', ?, 'sb-no-flag', 'g1', 'B01', 10, 1, 1, 0, 0, 0)", args: [profileId, missingFlagDay] },
+      { sql: "INSERT INTO ads_sb_coverage_pending VALUES (?, ?, '2026-11-26T00:06:00Z', '[\"sb-ok-flag\"]')", args: [profileId, samePendDay] },
+      { sql: "INSERT INTO ads_sb_coverage_pending VALUES (?, ?, '2026-11-26T00:06:00Z', '[]')", args: [profileId, missingFlagDay] },
+      { sql: "INSERT INTO ads_product_ad_sync VALUES (?, 'SB', '2026-11-26T00:06:00Z') ON CONFLICT (profile_id, ad_product) DO UPDATE SET synced_at = excluded.synced_at", args: [profileId] },
+    ], "write");
+    const origBatch = db.batch.bind(db);
+    let injectedConcurrentContent = false;
+    let sameDayAfterPass1 = null;
+    vi.spyOn(db, "batch").mockImplementation(async (stmts, mode) => {
+      if (!injectedConcurrentContent && mode === "write" && Array.isArray(stmts) && stmts.some(s => String(s?.sql).includes("DELETE FROM ads_sb_coverage_pending"))) {
+        injectedConcurrentContent = true;
+        // Overwrite samePendDay at the EXACT same synced_at with updated campaigns_json before Pass 1 finalizer commits!
+        await origBatch([
+          {
+            sql: "UPDATE ads_sb_coverage_pending SET campaigns_json = '[]' WHERE profile_id = ? AND date = ?",
+            args: [profileId, samePendDay],
+          },
+        ], "write");
+        const res = await origBatch(stmts, mode);
+        sameDayAfterPass1 = (await db.execute({ sql: "SELECT campaigns_json FROM ads_sb_coverage_pending WHERE date = ?", args: [samePendDay] })).rows;
+        return res;
+      }
+      return origBatch(stmts, mode);
+    });
+    await syncAds({
+      db,
+      ads: {
+        async request(_m, path) {
+          if (path === "/sb/v4/ads/list") return { status: 200, data: { ads: [] } };
+          if (path === "/sb/v4/campaigns/list") return { status: 200, data: { campaigns: [] } };
+          if (path === "/portfolios/list") return { status: 200, data: { portfolios: [] } };
+          return { status: 200, data: {} };
+        },
+        async getReport() { return { status: "PENDING" }; },
+        async createReport() { return "rep-noop2"; },
+      },
+      profileId,
+      products: ["SB", "SB_PRODUCT_ADS"],
+      budgetMs: 0,
+      now: () => Date.parse("2026-11-26T00:06:00Z"),
+      sleep: async () => {},
+    });
+    vi.restoreAllMocks();
+    // Pass 1 aborted commit & deletion on samePendDay when content changed at equal synced_at, then Pass 2 finalized '[]' as omitted;
+    // missingFlagDay remained untouched and uncertified throughout!
+    expect(injectedConcurrentContent).toBe(true);
+    expect(sameDayAfterPass1).toEqual([{ campaigns_json: "[]" }]);
+    expect((await db.execute({ sql: "SELECT date FROM ads_sb_coverage_pending WHERE date = ?", args: [missingFlagDay] })).rows)
+      .toEqual([{ date: missingFlagDay }]);
+    expect((await db.execute({ sql: "SELECT * FROM ads_product_ad_days WHERE ad_product = 'SB' AND date IN (?, ?)", args: [samePendDay, missingFlagDay] })).rows)
+      .toEqual([]);
   });
 });

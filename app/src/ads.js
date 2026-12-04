@@ -1894,12 +1894,15 @@
         confirmedAdStates.set(key, { state, seq, order, confirmedAt: confirmedAt || null, opSeq: Number(opSeq || 0) });
       };
       const isNewerAuthState = (candTs, candOpSeq, baseTs, baseOpSeq) => {
+        const cSeq = Number(candOpSeq || 0);
+        const bSeq = Number(baseOpSeq || 0);
         const cTs = candTs ? String(candTs) : "";
         const bTs = baseTs ? String(baseTs) : "";
+        if (cSeq > 0 && bSeq > 0 && cSeq !== bSeq) return cSeq > bSeq;
         if (!cTs) return false;
         if (!bTs || cTs > bTs) return true;
         if (cTs < bTs) return false;
-        return Number(candOpSeq || 0) > Number(baseOpSeq || 0);
+        return cSeq > bSeq;
       };
       const recordReportedStates = (rows, reportOrder) => {
         for (const r of rows || []) {
@@ -1934,24 +1937,29 @@
         for (const r of rows) {
           const key = adEntityKey(r);
           if (activeAdOps.get(key)?.size) r._updating = true;
-          const confirmed = confirmedAdStates.get(key);
-          if (!confirmed) continue;
           const syncedAt = r.stateSyncedAt ? String(r.stateSyncedAt) : "";
           const rowOpSeq = Number(r.stateOpSeq || 0);
-          const confirmedAt = confirmed.confirmedAt ? String(confirmed.confirmedAt) : "";
-          const confOpSeq = Number(confirmed.opSeq || 0);
-          if (isNewerAuthState(syncedAt, rowOpSeq, confirmedAt, confOpSeq)) {
-            confirmedAdStates.delete(key);
-            latestConfirmedSeq.set(key, ++productAdConfirmSeq);
-            if (pendingReconcile.get(key)?.seq === confirmed.seq) pendingReconcile.delete(key);
-            missingReconcile.delete(key);
-            continue;
+          const confirmed = confirmedAdStates.get(key);
+          if (confirmed) {
+            const confirmedAt = confirmed.confirmedAt ? String(confirmed.confirmedAt) : "";
+            const confOpSeq = Number(confirmed.opSeq || 0);
+            if (isNewerAuthState(syncedAt, rowOpSeq, confirmedAt, confOpSeq)) {
+              confirmedAdStates.delete(key);
+              latestConfirmedSeq.set(key, ++productAdConfirmSeq);
+              if (pendingReconcile.get(key)?.seq === confirmed.seq) pendingReconcile.delete(key);
+              missingReconcile.delete(key);
+            } else {
+              const predatesConfirmation = reportOrder < confirmed.order
+                || pendingReconcile.has(key)
+                || missingReconcile.has(key)
+                || (confirmedAt && !isNewerAuthState(syncedAt, rowOpSeq, confirmedAt, confOpSeq));
+              if (predatesConfirmation) { r.state = confirmed.state; continue; }
+            }
           }
-          const predatesConfirmation = reportOrder < confirmed.order
-            || pendingReconcile.has(key)
-            || missingReconcile.has(key)
-            || (confirmedAt && !isNewerAuthState(syncedAt, rowOpSeq, confirmedAt, confOpSeq));
-          if (predatesConfirmation) r.state = confirmed.state;
+          const newest = getNewestObserved(key);
+          if (newest && isNewerAuthState(newest.ts, newest.opSeq, syncedAt, rowOpSeq)) {
+            r.state = newest.state;
+          }
         }
       };
       const paint = (view, reportOrder = productAdOpOrder) => {
@@ -2382,7 +2390,7 @@
               latestConfirmedSeq.set(key, nextSeq);
               pendingReconcile.delete(key);
               missingReconcile.delete(key);
-              recordConfirmedState(key, fresh.state, nextSeq, ++productAdOpOrder, fresh.syncedAt || entry.confirmedAt || null);
+              recordConfirmedState(key, fresh.state, nextSeq, ++productAdOpOrder, fresh.syncedAt || entry.confirmedAt || null, fresh.opSeq || 0);
               setMatchingRows(fresh.state);
               refreshedCount++;
             } else {

@@ -717,38 +717,51 @@ export async function storeWindow(db, { profileId, product, start, end, rows, sy
   await db.batch(stmts, "write");
 }
 
-async function sbOmittedMultiAdGroupDays(db, { profileId, start, end, rows, reportedByDay: givenReported }) {
-  const [sbCamps, sbAds, sbDaily, sbHistory] = await db.batch([
+async function analyzeSbCoverage(db, { profileId, start, end, rows, reportedByDay: givenReported }) {
+  const [sbSyncRow, sbCamps, sbAds, sbDaily, sbProdAdsDaily, sbHistory] = await db.batch([
+    { sql: "SELECT synced_at FROM ads_product_ad_sync WHERE profile_id = ? AND ad_product = 'SB'", args: [profileId] },
     { sql: "SELECT campaign_id, state, details FROM ads_campaigns WHERE profile_id = ? AND ad_product = 'SB'", args: [profileId] },
     { sql: "SELECT ad_id, campaign_id FROM ads_product_ads WHERE profile_id = ? AND ad_product = 'SB'", args: [profileId] },
     { sql: "SELECT date, campaign_id FROM ads_daily WHERE profile_id = ? AND ad_product = 'SB' AND date BETWEEN ? AND ? AND campaign_id <> ''", args: [profileId, start, end] },
+    { sql: "SELECT date, campaign_id FROM ads_product_ads_daily WHERE profile_id = ? AND ad_product = 'SB' AND date BETWEEN ? AND ? AND campaign_id <> ''", args: [profileId, start, end] },
     { sql: "SELECT ad_id, campaign_id, valid_from, valid_to FROM ads_sb_ad_product_history WHERE profile_id = ?", args: [profileId] },
   ], "read");
+  const sbSyncedAt = String(sbSyncRow.rows[0]?.synced_at || "");
+  const campById = new Map();
   const legacyCampaigns = new Map();
+  const validFlagCampaigns = new Set();
   for (const c of sbCamps.rows) {
-    let parsed = {};
+    const cid = String(c.campaign_id);
+    const state = String(c.state || "").toLowerCase();
+    campById.set(cid, c);
+    let parsed = null;
     try { parsed = JSON.parse(c.details || "{}"); } catch { /* ignore malformed details */ }
-    if (parsed.isMultiAdGroupsEnabled === false) {
-      legacyCampaigns.set(String(c.campaign_id), String(c.state || "").toLowerCase());
+    if (state && parsed && typeof parsed.isMultiAdGroupsEnabled === "boolean") {
+      validFlagCampaigns.add(cid);
+      if (parsed.isMultiAdGroupsEnabled === false) legacyCampaigns.set(cid, state);
     }
   }
-  if (!legacyCampaigns.size) return new Set();
   const historyByAdId = new Map();
   const historyByCampaign = new Map();
+  const historyAllByCampaign = new Map();
   for (const h of sbHistory.rows) {
     const adId = String(h.ad_id);
     const cid = String(h.campaign_id);
     const interval = { validFrom: String(h.valid_from || ""), validTo: String(h.valid_to || "") };
     if (!historyByAdId.has(adId)) historyByAdId.set(adId, []);
     historyByAdId.get(adId).push(interval);
+    if (!historyAllByCampaign.has(cid)) historyAllByCampaign.set(cid, []);
+    historyAllByCampaign.get(cid).push(interval);
     if (legacyCampaigns.has(cid)) {
       if (!historyByCampaign.has(cid)) historyByCampaign.set(cid, []);
       historyByCampaign.get(cid).push(interval);
     }
   }
   const affectedAdCampaigns = new Set();
+  let adsHaveMissingMeta = false;
   for (const ad of sbAds.rows) {
     const cid = String(ad.campaign_id);
+    if (cid && !validFlagCampaigns.has(cid)) adsHaveMissingMeta = true;
     if (legacyCampaigns.has(cid) && !historyByAdId.has(String(ad.ad_id))) affectedAdCampaigns.add(cid);
   }
   const reportedByDay = givenReported ? new Map(givenReported) : new Map();
@@ -763,10 +776,37 @@ async function sbOmittedMultiAdGroupDays(db, { profileId, start, end, rows, repo
     if (!dailyByDay.has(d.date)) dailyByDay.set(d.date, new Set());
     dailyByDay.get(d.date).add(String(d.campaign_id));
   }
+  const prodAdsDailyByDay = new Map();
+  for (const p of sbProdAdsDaily.rows) {
+    if (!prodAdsDailyByDay.has(p.date)) prodAdsDailyByDay.set(p.date, new Set());
+    prodAdsDailyByDay.get(p.date).add(String(p.campaign_id));
+  }
   const omitted = new Set();
+  const missingMetaDays = new Set();
   for (let d = start; d <= end; d = addDays(d, 1)) {
-    const reported = reportedByDay.get(d);
     const activeDaily = dailyByDay.get(d);
+    const activeProdAds = prodAdsDailyByDay.get(d);
+    let dayMissingMeta = adsHaveMissingMeta;
+    if (!dayMissingMeta && activeDaily) {
+      for (const cid of activeDaily) {
+        if (!validFlagCampaigns.has(cid)) { dayMissingMeta = true; break; }
+      }
+    }
+    if (!dayMissingMeta && activeProdAds) {
+      for (const cid of activeProdAds) {
+        if (!validFlagCampaigns.has(cid)) { dayMissingMeta = true; break; }
+      }
+    }
+    if (!dayMissingMeta) {
+      for (const [cid, intervals] of historyAllByCampaign) {
+        if (!validFlagCampaigns.has(cid) && intervals.some(h => h.validFrom <= d && d <= h.validTo)) {
+          dayMissingMeta = true;
+          break;
+        }
+      }
+    }
+    if (dayMissingMeta) missingMetaDays.add(d);
+    const reported = reportedByDay.get(d);
     for (const [cid, state] of legacyCampaigns) {
       if (reported?.has(cid)) continue;
       const inVerifiedHistory = historyByCampaign.get(cid)?.some(h => h.validFrom <= d && d <= h.validTo);
@@ -776,7 +816,11 @@ async function sbOmittedMultiAdGroupDays(db, { profileId, start, end, rows, repo
       }
     }
   }
-  return omitted;
+  return { sbSyncedAt, omitted, missingMetaDays };
+}
+
+async function sbOmittedMultiAdGroupDays(db, opts) {
+  return (await analyzeSbCoverage(db, opts)).omitted;
 }
 
 /**
@@ -799,94 +843,82 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
   const listSdProductAds = products.some(p => ["SD_TARGETING", "SD_PRODUCT_ADS"].includes(p));
   const deferSbCoverage = listSbProductAds && typeof ads.request === "function";
 
-  const sbMetadataSyncedAt = async () => {
-    const [sbSyncRow, missingMetaRow] = await db.batch([
-      { sql: "SELECT synced_at FROM ads_product_ad_sync WHERE profile_id = ? AND ad_product = 'SB'", args: [profileId] },
-      {
-        sql: `SELECT 1 FROM (
-                SELECT DISTINCT d.campaign_id
-                FROM ads_daily d
-                JOIN ads_sb_coverage_pending p ON p.profile_id = d.profile_id AND p.date = d.date
-                WHERE d.profile_id = ? AND d.ad_product = 'SB' AND d.campaign_id <> ''
-                UNION SELECT DISTINCT pad.campaign_id
-                FROM ads_product_ads_daily pad
-                JOIN ads_sb_coverage_pending p ON p.profile_id = pad.profile_id AND p.date = pad.date
-                WHERE pad.profile_id = ? AND pad.ad_product = 'SB' AND pad.campaign_id <> ''
-                UNION SELECT DISTINCT h.campaign_id
-                FROM ads_sb_ad_product_history h
-                JOIN ads_sb_coverage_pending p ON p.profile_id = h.profile_id AND p.date BETWEEN h.valid_from AND h.valid_to
-                WHERE h.profile_id = ? AND h.campaign_id <> ''
-                UNION SELECT DISTINCT a.campaign_id
-                FROM ads_product_ads a
-                WHERE a.profile_id = ? AND a.ad_product = 'SB' AND a.campaign_id <> ''
-              ) r
-              LEFT JOIN ads_campaigns c ON c.profile_id = ? AND c.ad_product = 'SB' AND c.campaign_id = r.campaign_id
-              WHERE c.campaign_id IS NULL OR c.details IS NULL OR c.state = ''
-                OR (CASE WHEN json_valid(c.details) THEN COALESCE(json_type(c.details, '$.isMultiAdGroupsEnabled'), '') NOT IN ('true', 'false') ELSE 1 END) = 1
-              LIMIT 1`,
-        args: [profileId, profileId, profileId, profileId, profileId],
-      },
-    ], "read");
-    return missingMetaRow.rows.length === 0 ? String(sbSyncRow.rows[0]?.synced_at || "") : "";
-  };
-
   const finalizeSbCoverage = async () => {
     const pendingRows = (await db.execute({
       sql: "SELECT date, synced_at, campaigns_json FROM ads_sb_coverage_pending WHERE profile_id = ? ORDER BY date",
       args: [profileId],
     })).rows;
     if (!pendingRows.length) return;
-    const sbSyncedAt = await sbMetadataSyncedAt();
-    if (!sbSyncedAt) return;
-    // Keep pending rows provisional until an SB product-ad listing at least as new exists.
-    const readyRows = pendingRows.filter(p => String(p.synced_at || "") <= sbSyncedAt);
-    if (!readyRows.length) return;
-    const minDate = String(readyRows[0].date);
-    const maxDate = String(readyRows[readyRows.length - 1].date);
+    const minDate = String(pendingRows[0].date);
+    const maxDate = String(pendingRows[pendingRows.length - 1].date);
     const reportedByDay = new Map();
-    for (const p of readyRows) {
+    for (const p of pendingRows) {
       let cids = [];
       try { cids = JSON.parse(String(p.campaigns_json || "[]")); } catch { /* ignore */ }
       reportedByDay.set(String(p.date), new Set(cids.map(String)));
     }
-    const omittedDays = await sbOmittedMultiAdGroupDays(db, { profileId, start: minDate, end: maxDate, reportedByDay });
+    // Evaluate listing freshness, campaign flags, and omitted legacy days from one read snapshot.
+    const { sbSyncedAt, omitted: omittedDays, missingMetaDays } = await analyzeSbCoverage(db, {
+      profileId,
+      start: minDate,
+      end: maxDate,
+      reportedByDay,
+    });
+    if (!sbSyncedAt) return;
     const stmts = [];
-    for (const p of readyRows) {
+    for (const p of pendingRows) {
       const d = String(p.date);
       const syncedAt = String(p.synced_at);
+      const campaignsJson = String(p.campaigns_json || "[]");
+      if (syncedAt > sbSyncedAt || missingMetaDays.has(d)) continue;
+      const exactPendingMatch = `EXISTS (
+        SELECT 1 FROM ads_sb_coverage_pending p
+        WHERE p.profile_id = ? AND p.date = ? AND p.synced_at = ? AND p.campaigns_json = ?
+      )`;
       if (omittedDays.has(d)) {
         stmts.push({
           sql: `DELETE FROM ads_product_ad_days
                 WHERE profile_id = ? AND ad_product = 'SB' AND date = ?
                   AND synced_at <= ?
+                  AND EXISTS (
+                    SELECT 1 FROM ads_sb_coverage_pending p
+                    WHERE p.profile_id = ads_product_ad_days.profile_id AND p.date = ads_product_ad_days.date
+                      AND p.synced_at = ? AND p.campaigns_json = ?
+                  )
                   AND NOT EXISTS (
                     SELECT 1 FROM ads_synced_days s
                     WHERE s.profile_id = ads_product_ad_days.profile_id AND s.ad_product = 'SB_PRODUCT_ADS'
                       AND s.date = ads_product_ad_days.date AND s.synced_at > ?
                   )`,
-          args: [profileId, d, syncedAt, syncedAt],
+          args: [profileId, d, syncedAt, syncedAt, campaignsJson, syncedAt],
         });
       } else {
         stmts.push({
           sql: `INSERT INTO ads_product_ad_days (profile_id, ad_product, date, synced_at)
                 SELECT ?, 'SB', ?, ?
-                WHERE NOT EXISTS (
-                  SELECT 1 FROM ads_synced_days s
-                  WHERE s.profile_id = ? AND s.ad_product = 'SB_PRODUCT_ADS' AND s.date = ? AND s.synced_at > ?
-                )
+                WHERE ${exactPendingMatch}
+                  AND NOT EXISTS (
+                    SELECT 1 FROM ads_synced_days s
+                    WHERE s.profile_id = ? AND s.ad_product = 'SB_PRODUCT_ADS' AND s.date = ? AND s.synced_at > ?
+                  )
                 ON CONFLICT (profile_id, ad_product, date) DO UPDATE SET synced_at = excluded.synced_at
                 WHERE ads_product_ad_days.synced_at <= excluded.synced_at
+                  AND EXISTS (
+                    SELECT 1 FROM ads_sb_coverage_pending p
+                    WHERE p.profile_id = ads_product_ad_days.profile_id AND p.date = ads_product_ad_days.date
+                      AND p.synced_at = excluded.synced_at AND p.campaigns_json = ?
+                  )
                   AND NOT EXISTS (
                     SELECT 1 FROM ads_synced_days s
                     WHERE s.profile_id = ads_product_ad_days.profile_id AND s.ad_product = 'SB_PRODUCT_ADS'
                       AND s.date = ads_product_ad_days.date AND s.synced_at > excluded.synced_at
                   )`,
-          args: [profileId, d, syncedAt, profileId, d, syncedAt],
+          args: [profileId, d, syncedAt, profileId, d, syncedAt, campaignsJson, profileId, d, syncedAt, campaignsJson],
         });
       }
       stmts.push({
-        sql: "DELETE FROM ads_sb_coverage_pending WHERE profile_id = ? AND date = ? AND synced_at <= ?",
-        args: [profileId, d, syncedAt],
+        sql: "DELETE FROM ads_sb_coverage_pending WHERE profile_id = ? AND date = ? AND synced_at = ? AND campaigns_json = ?",
+        args: [profileId, d, syncedAt, campaignsJson],
       });
     }
     if (stmts.length) await db.batch(stmts, "write");

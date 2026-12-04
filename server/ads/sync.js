@@ -391,11 +391,17 @@ export function planWindows({ lastDate, synced, now, historyDays, freshDays = FR
 
 const num = v => Number(v) || 0;
 
-// Adds the optional attribution columns a row carries. A value the report left out (or sent as null)
-// is unknown, so it adds nothing; a sum with no known value stays unset and is stored as NULL,
-// which refetchDates reads as a day to fetch again. Zeros are real values and are added.
+// Adds the optional attribution columns a row carries (a report type without them leaves them out).
+// A total is known only when every row adding to it has the value: one row without it (left out or
+// null) makes the total unknown (null), never a partial sum or zero. A stored NULL makes the readers
+// use the 7-day figure for that row instead (COALESCE in stats.js and automation.js), and
+// attributionGaps says so; refetchDates asks again for days where no row has it.
 function addAlt(acc, r) {
-  for (const k of ALT_METRICS) if (r[k] != null) acc[k] = (acc[k] ?? 0) + num(r[k]);
+  for (const k of ALT_METRICS) {
+    if (!(k in r)) continue;
+    if (r[k] == null || acc[k] === null) acc[k] = null;
+    else acc[k] = (acc[k] ?? 0) + num(r[k]);
+  }
 }
 
 // Which column shows a stored row has the extra attribution, per report type that carries it.

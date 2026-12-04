@@ -74,14 +74,16 @@ export async function refreshAfterWrite(ctx, profile, keys) {
 /**
  * Applies `changes` (each { entity, update, log }) to Sponsored Products entities in one batch per
  * call, logs what Amazon accepted, and returns per-item results.
- * kind: campaigns | keywords | targetingClauses | productAds.
+ * kind: campaigns | keywords | targetingClauses | productAds. `onSend(batch)` runs just before each
+ * batch goes out (a change-set records its progress there, and may stop the write by throwing).
  */
-export async function updateSp(ctx, profile, { kind, idField, changes, tool, changeSetId, refreshKey, path = SP_PATHS[kind] || `/sp/${kind}` }) {
+export async function updateSp(ctx, profile, { kind, idField, changes, tool, changeSetId, refreshKey, path = SP_PATHS[kind] || `/sp/${kind}`, onSend }) {
   if (!changes.length) return [];
   const ads = ctx.ads();
   const results = [];
   for (let i = 0; i < changes.length; i += 100) {
     const batch = changes.slice(i, i + 100);
+    if (onSend) await onSend(batch);
     const outcome = await spBatch(ads, profile.amazonId, { method: "PUT", path, key: kind, items: batch.map(c => ({ [idField]: c.entity[idField], ...c.update })), idField });
     const applied = batch.filter((_, j) => outcome[j].ok);
     const saved = await logChanges(ctx, profile, applied.flatMap(c => c.log), { tool, changeSetId });

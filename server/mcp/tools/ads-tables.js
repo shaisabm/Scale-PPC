@@ -300,11 +300,12 @@ export function activeIn(ad, range) {
 
 /**
  * Sponsored Display reports name no product, so a Display ad's numbers are its ad group's (from
- * the targeting report), shared evenly among the group's ads that could have served in the range,
- * so none of it goes to an ad archived before then. When no ad's dates show it served, every ad
- * of the group shares it and `uncertain` lists the group.
+ * the targeting report), shared evenly among the group's ads that could have served in the range.
+ * When none is known to have, the ads whose dates don't say share it and `uncertain` lists the
+ * group; when every ad is known not to have served (or none is listed), nothing gets it and
+ * `unassigned` adds up the spend.
  */
-async function displayAdMetrics(db, pid, range, model, uncertain = new Set()) {
+async function displayAdMetrics(db, pid, range, model, uncertain = new Set(), unassigned = { groups: new Set(), cost: 0 }) {
   const { rows } = await db.execute({
     sql: "SELECT campaign_id, ad_group_id, SUM(impressions) i, SUM(clicks) c, SUM(cost) cost, SUM(orders) o, SUM(units) u, SUM(sales) s FROM ads_targets_daily WHERE profile_id = ? AND ad_product = 'SD_TARGETING' AND date BETWEEN ? AND ? GROUP BY campaign_id, ad_group_id",
     args: [pid, range.start, range.end],
@@ -312,9 +313,14 @@ async function displayAdMetrics(db, pid, range, model, uncertain = new Set()) {
   const out = new Map();
   for (const r of rows) {
     const all = model.productAds.filter(a => a.adProduct === "SD" && a.adGroupId === String(r.ad_group_id)).sort((a, b) => a.adId.localeCompare(b.adId));
-    const served = all.filter(a => activeIn(a, range) === true);
-    if (!served.length && all.length) uncertain.add(String(r.ad_group_id));
-    const ads = served.length ? served : all;
+    const served = all.filter(a => activeIn(a, range) === true), maybe = all.filter(a => activeIn(a, range) === null);
+    const ads = served.length ? served : maybe;
+    if (!served.length && maybe.length) uncertain.add(String(r.ad_group_id));
+    if (!ads.length) {
+      unassigned.groups.add(String(r.ad_group_id));
+      unassigned.cost += Number(r.cost) || 0;
+      continue;
+    }
     const shares = { impressions: split(r.i, ads.length), clicks: split(r.c, ads.length), orders: split(r.o, ads.length), units: split(r.u, ads.length),
       cost: split(Math.round(Number(r.cost) * 100), ads.length).map(c => c / 100), sales: split(Math.round(Number(r.s) * 100), ads.length).map(c => c / 100) };
     ads.forEach((a, i) => out.set(a.adId, Object.fromEntries(Object.entries(shares).map(([k, v]) => [k, v[i]]))));
@@ -326,12 +332,12 @@ async function getProductAds(args, ctx) {
   const { profile, range, comparison, db, pid } = await ctxFor(args, ctx);
   const model = await loadModel(ctx, profile);
   const names = await productNames(db, pid);
-  const uncertain = new Set();
-  const load = async r => {
+  const uncertain = new Set(), unassigned = { groups: new Set(), cost: 0 };
+  const load = async (r, gaps) => {
     const sp = new Map((await advertisedProductMetrics(db, pid, r)).map(s => [keyOf(s.campaignId, s.adGroupId, s.asin), s]));
-    return { sp, sd: await displayAdMetrics(db, pid, r, model, uncertain) };
+    return { sp, sd: await displayAdMetrics(db, pid, r, model, uncertain, gaps) };
   };
-  const now = await load(range), before = comparison ? await load(comparison) : null;
+  const now = await load(range, unassigned), before = comparison ? await load(comparison, { groups: new Set(), cost: 0 }) : null;
   const statFor = (set, a) => (a.adProduct === "SP" ? set.sp.get(keyOf(a.campaignId, a.adGroupId, a.asin)) : set.sd.get(a.adId));
   const search = String(args.search || "").toUpperCase();
   const rows = model.productAds.map(a => {
@@ -348,7 +354,8 @@ async function getProductAds(args, ctx) {
   const answer = tableAnswer(rows, args, { fields, columns, noun: "product ads" });
   const notes = [...await notesFor(db, pid, range, model), ...answer.notes];
   if (model.productAds.some(a => a.adProduct === "SD")) notes.push("Sponsored Display reports name no product: a Display ad's numbers are its ad group's, shared evenly among the group's ads that could have served in the range (made by its end, and enabled or changed since its start).");
-  if (uncertain.size) notes.push(`For ${uncertain.size} Display ad group(s) (${[...uncertain].slice(0, 5).join(", ")}${uncertain.size > 5 ? ", ..." : ""}) no ad's dates show it served in the range, so the group's numbers are shared across all its ads, archived ones included: with archived ads hidden, part of that group's spend isn't in the rows or summary.`);
+  if (uncertain.size) notes.push(`For ${uncertain.size} Display ad group(s) (${[...uncertain].slice(0, 5).join(", ")}${uncertain.size > 5 ? ", ..." : ""}) no ad's dates show it served in the range, so the group's numbers are shared among its ads whose dates don't say: with archived ads hidden, part of that group's spend may not be in the rows or summary.`);
+  if (unassigned.groups.size) notes.push(`$${unassigned.cost.toFixed(2)} of Display spend in the range belongs to ${unassigned.groups.size} ad group(s) (${[...unassigned.groups].slice(0, 5).join(", ")}${unassigned.groups.size > 5 ? ", ..." : ""}) with no product ad that could have served then, so no row carries it.`);
   return envelope(profile, range, comparison, { summary: summaryOf(answer.matched, comparison ? answer.matched : null), columns: answer.columns, rows: answer.rows,
     returned_rows: answer.returned_rows, limit: answer.limit, truncated: answer.truncated, notes });
 }

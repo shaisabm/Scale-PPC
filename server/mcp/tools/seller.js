@@ -24,12 +24,15 @@ function sellerProfile(ctx, input, required) {
   return profile;
 }
 
-/** Which days in the range have stored daily sales (and which don't: unknown, never zero). */
+/**
+ * Which days in the range have stored daily sales (and which don't: unknown, never zero). A day
+ * whose report failed has no sales stored, so it is missing too.
+ */
 async function salesCoverage(db, pid, { start, end }) {
-  const { rows } = await db.execute({ sql: "SELECT start_date, status FROM sp_synced_periods WHERE profile_id = ? AND report_type = ? AND period = 'DAY' AND start_date BETWEEN ? AND ?", args: [pid, SALES_TRAFFIC, start, end] });
+  const { rows } = await db.execute({ sql: "SELECT start_date, status FROM sp_synced_periods WHERE profile_id = ? AND report_type = ? AND period = 'DAY' AND status IN ('done', 'empty') AND start_date BETWEEN ? AND ?", args: [pid, SALES_TRAFFIC, start, end] });
   const have = new Set(rows.map(r => r.start_date));
   const missing = eachDay(start, end).filter(d => !have.has(d));
-  const { rows: bounds } = await db.execute({ sql: "SELECT MIN(start_date) a, MAX(start_date) b FROM sp_synced_periods WHERE profile_id = ? AND report_type = ? AND period = 'DAY'", args: [pid, SALES_TRAFFIC] });
+  const { rows: bounds } = await db.execute({ sql: "SELECT MIN(start_date) a, MAX(start_date) b FROM sp_synced_periods WHERE profile_id = ? AND report_type = ? AND period = 'DAY' AND status IN ('done', 'empty')", args: [pid, SALES_TRAFFIC] });
   return { data_starts: bounds[0]?.a || null, data_through: bounds[0]?.b || null, missing_days: missing };
 }
 
@@ -149,9 +152,14 @@ async function getTotalAcos(args, ctx) {
   };
   // One row per child ASIN (sales are per ASIN), so the ASIN is the join key across periods.
   const key = r => (group === "parent" ? r.parent_asin : r.asin);
-  let rows = (await build(range)).map(finishTacos);
+  // A period with no synced sales day has unknown sales and TACOS in every row and total (ad spend
+  // stays known); they stay null through the sums and the comparison.
+  const noSales = async r => (await salesCoverage(db, pid, r)).missing_days.length === spanDays(r.start, r.end);
+  const salesUnknown = await noSales(range), priorUnknown = comparison ? await noSales(comparison) : false;
+  const unknownSales = (row, unknown) => (unknown ? { ...row, ...Object.fromEntries([...SALES_DEPENDENT].map(m => [m, null])) } : row);
+  let rows = (await build(range)).map(finishTacos).map(r => unknownSales(r, salesUnknown));
   if (comparison) {
-    const before = new Map((await build(comparison)).map(finishTacos).map(r => [key(r), r]));
+    const before = new Map((await build(comparison)).map(finishTacos).map(r => unknownSales(r, priorUnknown)).map(r => [key(r), r]));
     rows = rows.map(r => ({ ...r, ...Object.fromEntries(TACOS_METRICS.map(m => [`p_${m}`, before.get(key(r))?.[m] ?? null])) }));
   }
   const metrics = args.metrics?.length ? args.metrics.filter(m => TACOS_METRICS.includes(m)) : TACOS_METRICS;
@@ -160,7 +168,7 @@ async function getTotalAcos(args, ctx) {
   const ident = group === "parent" ? ["parent_asin", "children", "product_name"] : ["sku", "asin", "parent_asin", "product_name"];
   const columns = [...ident, ...metrics, ...(comparison ? metrics.map(m => `p_${m}`) : [])];
   const answer = tableAnswer(rows, args, { fields, columns, defaultOrder: "total_sales", noun: "products" });
-  const total = finishTacos(sumRows(answer.matched));
+  const total = unknownSales(finishTacos(sumRows(answer.matched)), salesUnknown);
   const summary = Object.fromEntries(metrics.map(m => [m, total[m]]));
   const accountFor = async r => {
     const { rows: s } = await db.execute({ sql: "SELECT SUM(ordered_sales) s FROM sp_sales_traffic_totals WHERE profile_id = ? AND period = 'DAY' AND start_date BETWEEN ? AND ?", args: [pid, r.start, r.end] });
@@ -173,7 +181,7 @@ async function getTotalAcos(args, ctx) {
   const account = await accountFor(range);
   if (comparison) {
     const before = await accountFor(comparison);
-    const pt = finishTacos(sumRows(answer.matched.map(r => Object.fromEntries(Object.entries(r).filter(([k]) => k.startsWith("p_")).map(([k, v]) => [k.slice(2), v || 0])))));
+    const pt = unknownSales(finishTacos(sumRows(answer.matched.map(r => Object.fromEntries(Object.entries(r).filter(([k]) => k.startsWith("p_")).map(([k, v]) => [k.slice(2), v || 0]))))), priorUnknown);
     for (const m of metrics) { summary[`p_${m}`] = pt[m]; summary[`d_${m}`] = summary[m] == null || pt[m] == null ? null : round(summary[m] - pt[m]); summary[`r_${m}`] = pt[m] ? round(((summary[m] - pt[m]) / Math.abs(pt[m])) * 100) : null; }
     for (const m of ["total_sales", "ad_spend", "total_acos"]) { account[`p_${m}`] = before[m]; account[`d_${m}`] = account[m] == null || before[m] == null ? null : round(account[m] - before[m]); account[`r_${m}`] = before[m] ? round(((account[m] - before[m]) / Math.abs(before[m])) * 100) : null; }
   }
@@ -362,12 +370,15 @@ async function getSearchQueryPerformance(args, ctx) {
   const result = { profile_id: profile.profile_id, report_period: period.toLowerCase(), reported_start: newest, summary, columns: answer.columns, rows: answer.rows,
     returned_rows: answer.returned_rows, limit: answer.limit, truncated: answer.truncated, notes: [...answer.notes, "market_* columns are the whole Amazon market for the query (your brand included); brand_* are the row's ASIN. Only the account's top products are requested from Amazon."] };
   if (count > 1) {
-    // A period with rows, or synced with none (a real zero), is observed; any other is missing:
-    // its numbers are null and nothing is compared with it.
-    const { rows: synced } = await db.execute({ sql: "SELECT DISTINCT start_date FROM sp_synced_periods WHERE profile_id = ? AND report_type LIKE 'GET_BRAND_ANALYTICS%' AND period = ? AND status IN ('done', 'empty')", args: [pid, period] });
-    const observed = new Set([...available.map(a => a.start_date), ...synced.map(r => r.start_date)]);
+    // A period is observed for the ASINs asked about when each has rows or was in a report stored for
+    // it (a real zero); otherwise it is missing: its numbers are null and nothing is compared with it.
+    // Each stored report names the ASINs it was requested for.
+    const { rows: synced } = await db.execute({ sql: "SELECT report_type, start_date FROM sp_synced_periods WHERE profile_id = ? AND report_type LIKE 'GET_BRAND_ANALYTICS%' AND period = ? AND status IN ('done', 'empty')", args: [pid, period] });
+    const reported = new Map();
+    for (const r of synced) for (const a of String(r.report_type).split("|")[1]?.split(",").filter(Boolean) || []) reported.set(r.start_date, (reported.get(r.start_date) || new Set()).add(a));
+    const observed = s => (asins ? [...asins].every(a => reported.get(s)?.has(a) || rows.some(r => r.start_date === s && r.asin === a)) : available.some(a => a.start_date === s) || reported.has(s));
     const unknown = Object.fromEntries(Object.keys(summarize([])).map(k => [k, null]));
-    result.series = starts.map(s => (observed.has(s) ? { reported_start: s, status: "complete", ...summarize(pick(s).map(sqpRow)) } : { reported_start: s, status: "missing", ...unknown }));
+    result.series = starts.map(s => (observed(s) ? { reported_start: s, status: "complete", ...summarize(pick(s).map(sqpRow)) } : { reported_start: s, status: "missing", ...unknown }));
     const before = result.series[0];
     for (const k of ["search_query_volume", "brand_click_share", "brand_purchase_share", "brand_cvr", "market_cvr"]) { summary[`p_${k}`] = before[k]; summary[`d_${k}`] = summary[k] == null || before[k] == null ? null : round(summary[k] - before[k]); }
   }
@@ -561,7 +572,7 @@ async function getInventoryData(args, ctx) {
   if (profile.test || !profile.sellingPartner) throw new ToolError(`${profile.name} has no Selling Partner connection, so there is no inventory data.`);
   const { rows: latest } = await db.execute({ sql: "SELECT MAX(date) d FROM sp_inventory WHERE profile_id = ?", args: [pid] });
   const day = latest[0]?.d;
-  if (!day) return { Country: "US", ASINs: [], Note: "No stock snapshot has been stored yet; the Selling Partner sync takes one a day." };
+  if (!day) return { Country: "US", Status: "unavailable", ASINs: [], Note: "No stock snapshot has been stored yet; the Selling Partner sync takes one a day." };
   const { rows: stock } = await db.execute({ sql: "SELECT * FROM sp_inventory WHERE profile_id = ? AND date = ?", args: [pid, day] });
   const sales = await salesBySku(db, pid, range);
   const model = await loadModel(ctx, profile);

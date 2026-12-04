@@ -91,7 +91,11 @@ async function adsPerformance(args, ctx) {
   const byType = typeTotals.map(([t, m]) => ({ AdType: t, Spend: money(m.cost), Sales: money(m.sales), ACOS: pct(ratios(m).acos), ROAS: ratios(m).roas == null ? "n/a" : round(ratios(m).roas).toFixed(2),
     ShareOfSpend: pct(typeSpend ? (m.cost / typeSpend) * 100 : null) }));
   const notes = [];
-  if (unassigned.SB.cost || unassigned.SD.cost) notes.push(`Some Sponsored Brands or Display spend (${money(unassigned.SB.cost + unassigned.SD.cost)}) belongs to ad groups whose products aren't listed, so it is in the ad-type totals but no ASIN row.`);
+  if (unassigned.SB.cost || unassigned.SD.cost) {
+    const amount = money(unassigned.SB.cost + unassigned.SD.cost);
+    notes.push(only ? `Some Sponsored Brands or Display spend (${amount}, account-wide) belongs to ad groups whose products aren't listed, so it can't be tied to the asin_list products: it is in neither their rows nor the ad-type totals.`
+      : `Some Sponsored Brands or Display spend (${amount}) belongs to ad groups whose products aren't listed, so it is in the ad-type totals but no ASIN row.`);
+  }
   if (![...econ.values()].some(e => e.hasCosts)) notes.push("No unit costs are entered, so break-even ACOS and profit are unknown for every product: alerts use general ACOS cutoffs. Enter costs with propose_product_cost_changes.");
   const agg = { TotalASINs: String(rows.length), TotalSpend: money(total.cost), TotalAdSales: money(total.sales), TotalOrders: String(Math.round(total.orders)), OverallACOS: pct(ratios(total).acos),
     OverallROAS: `${ratios(total).roas == null ? "n/a" : round(ratios(total).roas).toFixed(2)}x`, ActiveASINs: String(rows.filter(o => o._m.cost > 0).length), SortBy: args.sort_by || "sales", SortDirection: args.sort_direction || "desc" };
@@ -348,8 +352,10 @@ async function searchTermPerformance(args, ctx) {
  */
 export function hasServingExact(model, exact, query, asins) {
   const wanted = asins instanceof Set ? asins : new Set(asins || []);
-  return (exact.get(String(query).toLowerCase().trim()) || []).some(({ keyword: k, asins: theirs }) => k.adProduct === "SP" && k.state === "enabled"
-    && model.adGroup("SP", k.adGroupId)?.state === "enabled" && model.campaign("SP", k.campaignId)?.state === "enabled" && theirs.some(a => wanted.has(a)));
+  // The ad group must advertise the product now (an enabled product ad), not only have done so once.
+  const advertisesNow = (adGroupId, asin) => model.productAds.some(a => a.adProduct === "SP" && a.adGroupId === adGroupId && a.asin === asin && a.state === "enabled");
+  return (exact.get(String(query).toLowerCase().trim()) || []).some(({ keyword: k }) => k.adProduct === "SP" && k.state === "enabled"
+    && model.adGroup("SP", k.adGroupId)?.state === "enabled" && model.campaign("SP", k.campaignId)?.state === "enabled" && [...wanted].some(a => advertisesNow(k.adGroupId, a)));
 }
 
 /** Exact-match keywords the account bids on now, per ASIN, for harvest and coverage checks. */
@@ -515,8 +521,10 @@ async function exactCoverage(args, ctx) {
   const exact = exactKeywords(model);
   const groups = adGroupAsins(model);
   const econ = await economics(env.db, env.pid, env.range);
-  const only = await expandAsins(env.db, env.pid, args.asin_list);
-  const asinList = only ? [...only].slice(0, 20) : null;
+  // At most 20 products, and only those: one past the limit doesn't pick queries or economics.
+  const expanded = await expandAsins(env.db, env.pid, args.asin_list);
+  const asinList = expanded ? [...expanded].slice(0, 20) : null;
+  const only = asinList ? new Set(asinList) : null;
   // Every product an ad group has advertised, archived ads included: a product's own ad
   // conversion comes only from ad groups that never advertised anything else.
   const advertised = new Map();

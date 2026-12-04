@@ -293,15 +293,17 @@ describe("extra attribution columns", () => {
     expect(await refetchDates(db, PROFILE, "SB")).toEqual([]);
   });
 
-  it("adds only the attribution values a report gave, keeps zeros, and asks again only for days with none", () => {
+  it("keeps an attribution total unknown when any row adding to it lacks the value, and keeps zeros", () => {
     const raw = { date: "2026-11-01", campaignId: 1, adGroupId: 2, advertisedAsin: "B0A", impressions: 1, clicks: 1, cost: 1, purchases7d: 1, unitsSoldClicks7d: 1, sales7d: 10 };
-    const [mixed] = normalizeRows("SP", [{ ...raw, purchases14d: null, unitsSoldClicks14d: null, sales14d: null }, { ...raw, purchases14d: 0, unitsSoldClicks14d: 0, sales14d: 0 }, { ...raw, purchases14d: 2, unitsSoldClicks14d: 2, sales14d: 30 }]);
-    expect(mixed).toMatchObject({ orders: 3, sales: 30, orders14: 2, units14: 2, sales14: 30 });
-    const [zero] = normalizeRows("SP", [{ ...raw, purchases14d: 0, unitsSoldClicks14d: 0, sales14d: 0 }]);
-    expect(zero).toMatchObject({ orders14: 0, sales14: 0 });
-    // Left out of the report: unknown, so it stays unset (stored as NULL), never 0.
-    const [missing] = normalizeRows("SP", [raw]);
-    expect(missing).not.toHaveProperty("sales14");
+    // One of three rows has no 14-day figures: the total is unknown (NULL; readers fall back to 7-day), not a partial sum.
+    const [mixed] = normalizeRows("SP", [{ ...raw, purchases14d: 0, unitsSoldClicks14d: 0, sales14d: 0 }, { ...raw, purchases14d: null, unitsSoldClicks14d: null, sales14d: null }, { ...raw, purchases14d: 2, unitsSoldClicks14d: 2, sales14d: 30 }]);
+    expect(mixed).toMatchObject({ orders: 3, sales: 30, orders14: null, units14: null, sales14: null });
+    const [full] = normalizeRows("SP", [{ ...raw, purchases14d: 0, unitsSoldClicks14d: 0, sales14d: 0 }, { ...raw, purchases14d: 2, unitsSoldClicks14d: 2, sales14d: 30 }]);
+    expect(full).toMatchObject({ orders14: 2, units14: 2, sales14: 30 });
+    // Left out of the report: unknown, never 0.
+    expect(normalizeRows("SP", [raw])[0].sales14).toBeNull();
+    // A report type without the columns doesn't carry them at all.
+    expect(normalizeRows("SB", [{ date: "2026-11-01", campaignId: 1, impressions: 1, clicks: 1, cost: 1, purchases: 1, unitsSold: 1, sales: 10 }])[0]).not.toHaveProperty("sales14");
   });
 
   it("doesn't fetch a day again when only some of its rows lack the extra attribution", async () => {

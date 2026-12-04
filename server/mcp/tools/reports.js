@@ -6,7 +6,7 @@ import { add, empty, money, pct, ratios, round } from "../lib/metrics.js";
 import { dateNotes, pageItems } from "../lib/pages.js";
 import { adGroupAsins, asinAdMetrics, economics, expandAsins } from "../lib/products.js";
 import { clickShiftOf, demandOf, healthOf, weekRange } from "../lib/sqp.js";
-import { bestLag, confidenceOf, correlation, cycles, dailyData, linearTrend, months, pctChange, periodOf } from "../lib/series.js";
+import { bestLag, confidenceOf, cycles, dailyData, linearTrend, months, pctChange, periodOf } from "../lib/series.js";
 import { campaignMetrics, productNames, searchTermMetrics, targetMetrics } from "../lib/stats.js";
 import { exactKeywords, hasServingExact } from "./performance.js";
 import { tools as sellerTools } from "./seller.js";
@@ -172,25 +172,35 @@ async function explainChange(args, ctx) {
     drivers = [{ factor: "paid (ad clicks)", before: paidA, after: paidB, change: move(paidA, paidB) }, { factor: "non-paid", before: (a.sessions ?? 0) - paidA, after: (b.sessions ?? 0) - paidB, change: move((a.sessions ?? 0) - paidA, (b.sessions ?? 0) - paidB) }];
     headline = `Sessions ${a.sessions} -> ${b.sessions} (${move(a.sessions, b.sessions)}%).`;
   } else {
-    // Per period: each product's units at its own unit profit then, less the ad spend on those
-    // same products. Products without unit costs are left out, and coverage says how much that is.
+    // Per period, from what it actually sold: each product's sales less its referral fee (as a share
+    // of those sales), FBA and other fees and unit costs per unit, then less the ad spend on those
+    // same products. Unit costs are the ones entered for the period; Amazon's fees are today's
+    // estimates (the only ones stored), and the answer says so. Products without unit costs or fee
+    // estimates are left out, and a window whose sales aren't synced for every day is unknown.
     const profitOf = async r => {
+      const { rows: synced } = await db.execute({ sql: "SELECT COUNT(DISTINCT start_date) n FROM sp_synced_periods WHERE profile_id = ? AND report_type = 'GET_SALES_AND_TRAFFIC_REPORT' AND period = 'DAY' AND status IN ('done', 'empty') AND start_date BETWEEN ? AND ?", args: [pid, r.start, r.end] });
+      const observed = Number(synced[0]?.n) === spanDays(r.start, r.end);
       const econ = await economics(db, pid, r);
-      const costed = new Set([...econ.values()].filter(e => e.unitProfit != null && (!only || only.has(e.asin))).map(e => e.asin));
-      const { rows: sold } = await db.execute({ sql: "SELECT asin, SUM(units) u FROM sp_sales_traffic WHERE profile_id = ? AND period = 'DAY' AND start_date BETWEEN ? AND ? GROUP BY asin", args: [pid, r.start, r.end] });
-      const list = sold.filter(x => !only || only.has(x.asin)).map(x => ({ asin: x.asin, units: Number(x.u) || 0 }));
+      const costed = new Set([...econ.values()].filter(e => e.unitCost != null && e.amazonFees != null && e.referralRate != null && (!only || only.has(e.asin))).map(e => e.asin));
+      const { rows: sold } = await db.execute({ sql: "SELECT asin, SUM(ordered_sales) s, SUM(units) u FROM sp_sales_traffic WHERE profile_id = ? AND period = 'DAY' AND start_date BETWEEN ? AND ? GROUP BY asin", args: [pid, r.start, r.end] });
+      const list = sold.filter(x => !only || only.has(x.asin)).map(x => ({ asin: x.asin, sales: Number(x.s) || 0, units: Number(x.u) || 0 }));
       const units = list.reduce((s, x) => s + x.units, 0), costedUnits = list.filter(x => costed.has(x.asin)).reduce((s, x) => s + x.units, 0);
-      const gross = list.filter(x => costed.has(x.asin)).reduce((s, x) => s + x.units * econ.get(x.asin).unitProfit, 0);
+      const gross = list.filter(x => costed.has(x.asin)).reduce((s, x) => {
+        const e = econ.get(x.asin);
+        return s + x.sales * (1 - e.referralRate) - x.units * (e.fbaFee + e.otherFees + e.unitCost);
+      }, 0);
       const spend = costed.size ? periodOf(await dailyData(db, pid, r, model, costed), r).adSpend : 0;
-      return { gross, spend, costed: costed.size, unitsWithCostsPercent: units ? round((costedUnits / units) * 100) : null };
+      return { observed, gross: observed ? gross : null, spend, costed: costed.size, unitsWithCostsPercent: observed && units ? round((costedUnits / units) * 100) : null };
     };
     const pa = await profitOf(prior), pb = await profitOf(recent);
     if (!pa.costed && !pb.costed) throw new ToolError("Profit needs unit costs: enter them with propose_product_cost_changes.");
-    drivers = [{ factor: "units x unit profit", before: round(pa.gross), after: round(pb.gross) }, { factor: "ad spend on those products", before: round(pa.spend), after: round(pb.spend) }];
-    headline = `Profit after ads moved from ${money(pa.gross - pa.spend)} to ${money(pb.gross - pb.spend)}.`;
-    profitCoverage = { priorUnitsWithCostsPercent: pa.unitsWithCostsPercent, recentUnitsWithCostsPercent: pb.unitsWithCostsPercent,
-      complete: [pa.unitsWithCostsPercent, pb.unitsWithCostsPercent].every(v => v == null || v === 100),
-      note: "Profit counts only products with unit costs (their units and their ad spend); a share under 100% means some units had no costs and are left out." };
+    const shown = p => (p.gross == null ? "unknown (sales aren't synced for every day)" : money(p.gross - p.spend));
+    drivers = [{ factor: "sales less unit costs and Amazon fees", before: round(pa.gross), after: round(pb.gross) }, { factor: "ad spend on those products", before: round(pa.spend), after: round(pb.spend) }];
+    headline = `Profit after ads moved from ${shown(pa)} to ${shown(pb)}.`;
+    profitCoverage = { priorSalesComplete: pa.observed, recentSalesComplete: pb.observed, priorUnitsWithCostsPercent: pa.unitsWithCostsPercent, recentUnitsWithCostsPercent: pb.unitsWithCostsPercent,
+      complete: pa.observed && pb.observed && [pa.unitsWithCostsPercent, pb.unitsWithCostsPercent].every(v => v == null || v === 100),
+      feeBasis: "today's Amazon fee estimates: the referral fee as a share of each period's sales, FBA and other fees per unit",
+      note: "Profit counts only products with unit costs and fee estimates (their sales, units and ad spend); a share under 100% means some units are left out. Unit costs are the ones entered for each period." };
   }
   const small = Math.abs(move(drivers.length ? 1 : 0, 1) ?? 0) < 5;
   const { changes } = await allChanges(ctx, profile, { start: prior.start, end });
@@ -367,6 +377,8 @@ async function audit(args, ctx) {
     const all = [];
     for (let page = 1; ; page++) {
       const inv = await call(sellerTools, "get_inventory_data")({ ...args, count: 100, page }, ctx);
+      // No stock snapshot yet: the section can't be checked (unlike a checked one with no findings).
+      if (inv.Status === "unavailable") throw new Error(inv.Note || "No stock snapshot has been stored yet.");
       all.push(...(inv.ASINs || []));
       if (!inv.Meta?.has_next_page) break;
     }
@@ -480,8 +492,14 @@ async function nextMove(args, ctx) {
   const waste = mine.filter(k => k.orders === 0 && k.cost >= 5).sort((a, b) => b.cost - a.cost).slice(0, 8);
   const efficient = mine.filter(k => k.orders >= 2 && (e?.breakEvenAcos == null || (k.cost / k.sales) * 100 <= e.breakEvenAcos)).sort((a, b) => b.sales - a.sales).slice(0, 8);
   const exact = exactKeywords(model);
-  // Converting Sponsored Products searches with no serving exact keyword for this product.
-  const harvest = (await searchTermMetrics(db, pid, range30)).filter(s => s.adProduct === "SP" && groups.has(`SP|${s.adGroupId}`) && s.orders >= 1 && !hasServingExact(model, exact, s.searchTerm, asins)).slice(0, 8);
+  // Converting Sponsored Products searches not yet covered by a serving exact keyword for every
+  // product of the family its ad group advertises: one child's keyword doesn't hide another's gap.
+  const groupAsins = adGroupAsins(model);
+  const uncovered = s => {
+    const sources = (groupAsins.get(`SP|${s.adGroupId}`) || []).filter(a => asins.has(a));
+    return !(sources.length ? sources : [...asins]).every(a => hasServingExact(model, exact, s.searchTerm, [a]));
+  };
+  const harvest = (await searchTermMetrics(db, pid, range30)).filter(s => s.adProduct === "SP" && groups.has(`SP|${s.adGroupId}`) && s.orders >= 1 && uncovered(s)).slice(0, 8);
   const stock = await call(sellerTools, "get_inventory_data")({ account_ref: args.account_ref, asin_list: [...asins] }, ctx).then(r => r.ASINs?.[0] || null, () => null);
   const actions = [
     ...waste.map(k => ({ do: "LOWER BID / NEGATE", item: k.target, why: `${money(k.cost)} on ${k.clicks} clicks with 0 orders in 30 days`, evidence: "settled zero-order spend", claimableMonthly: round(k.cost), shortcut: "ppc-negatives" })),
@@ -618,8 +636,8 @@ async function sqpIntelligence(args, ctx) {
   });
   const findings = [];
   if (series.length >= 6) {
-    const r1 = correlation(series.map(s => s.exactCoverageTop20), series.map(s => s.tacos));
-    if (r1 != null) findings.push({ kind: "coverage_effect", correlation: r1, reading: `Exact coverage and TACOS ${r1 < -0.3 ? "moved opposite ways (more coverage, lower TACOS)" : r1 > 0.3 ? "rose together" : "barely moved together"}.`, sampleSize: series.length });
+    // No coverage-effect finding: keyword history isn't kept, so every week's coverage is measured
+    // with today's keywords and can't show how coverage changes moved TACOS.
     const last = series[series.length - 1], first = series[0];
     if (last.impressionShare >= first.impressionShare * 0.9 && last.clickShare < first.clickShare * 0.8) findings.push({ kind: "drop_off_search_results", reading: "Impression share held but click share fell: a price or image problem on the results page, not visibility." });
     if (last.clickShare >= first.clickShare * 0.9 && last.purchaseShare < first.purchaseShare * 0.8) findings.push({ kind: "drop_off_detail_page", reading: "Click share held but purchase share fell: a detail-page problem (price, reviews, content, stock)." });
@@ -628,7 +646,8 @@ async function sqpIntelligence(args, ctx) {
   }
   const paged = pageItems(findings, { mode: args.mode || "summary", page: args.page, count: args.page_size, priority: () => 1, value: () => 0, noun: "findings" });
   return { type: "sqp_intelligence", weeks: series, findings: paged.shown, meta: paged.meta,
-    sqpMeta: { fullWeeksUsed: weeks.length, requestedWeeks: weeksN, latestWeek: weeks[weeks.length - 1] || null, note: weeks.length < 6 ? `Only ${weeks.length} full week(s) stored; findings need at least 6.` : null },
+    sqpMeta: { fullWeeksUsed: weeks.length, requestedWeeks: weeksN, latestWeek: weeks[weeks.length - 1] || null, note: weeks.length < 6 ? `Only ${weeks.length} full week(s) stored; findings need at least 6.` : null,
+      exactCoverageBasis: "todays_keywords", exactCoverageNote: "exactCoverageTop20 is each week's top 20 searches checked against today's serving exact keywords, not the keywords live that week (their history isn't kept)." },
     caveats: ["Amazon reports only each ASIN's top queries, so shares describe that tracked set, not the whole market.", "Correlation is not causation."] };
 }
 
@@ -705,7 +724,7 @@ export const tools = [
   { name: "get_search_query_data", description: "Search Query Performance per query and ASIN over the window's full weeks: impression, click, cart-add and purchase share, your and the market's conversion, estimated monthly revenue, and keyword health (demand growing or declining, click share gained or lost, Sponsored Products clicks vs the rest, exact coverage, a healthy/watch/at_risk label). query reads one search or a family (query_match contains or exact) with weekly volume. With asin_list, CaptureGaps lists searches you out-convert the market on with no exact keyword.",
     inputSchema: { type: "object", properties: { account_ref: accountRef, country, asin_list: asinList, count: { type: "integer" }, days: { type: "integer" }, start_date: { type: ["string", "null"] }, end_date: { type: ["string", "null"] }, include_capture_gaps: { type: "boolean" },
       mode: { type: "string" }, page: { type: "integer" }, query: { type: ["string", "null"] }, query_match: { type: "string" }, sort_by: { type: "string" }, sort_direction: { type: "string" } } }, annotations: READ, handler: searchQueryData },
-  { name: "get_sqp_intelligence", description: "Weekly share-of-search from Search Query Performance (6-26 full Sunday-Saturday weeks): impression, click, cart-add and purchase share of the tracked queries, exact coverage of the top queries, TACOS and organic orders per week, and what they show — coverage effects, where shoppers drop off (results page vs detail page), purchase share leading organic orders. Shares describe Amazon's reported queries, not the whole market. Correlation is not causation.",
+  { name: "get_sqp_intelligence", description: "Weekly share-of-search from Search Query Performance (6-26 full Sunday-Saturday weeks): impression, click, cart-add and purchase share of the tracked queries, exact coverage of the top queries (by today's keywords, which are all that's known), TACOS and organic orders per week, and what they show — where shoppers drop off (results page vs detail page), purchase share leading organic orders. Shares describe Amazon's reported queries, not the whole market. Correlation is not causation.",
     inputSchema: { type: "object", properties: { account_ref: accountRef, country, asin_list: asinList, end_date: { type: ["string", "null"] }, mode: { type: "string" }, page: { type: "integer" }, page_size: { type: "integer" }, weeks: { type: "integer" } } }, annotations: READ, handler: sqpIntelligence },
   { name: "get_organic_upside", description: "Which shopper searches you could realistically rank for organically and what each is worth: Search Query Performance searches scored on the most recent 8 weeks by attainable profit (revenue where unit costs are missing) at a higher purchase share, with click-price guardrails, exact coverage and rank tracking, plus searches to leave alone (and why), tracking actions and a measurement plan. Works without ads or rank tracking; SQP reports visibility, not position.",
     inputSchema: { type: "object", properties: { account_ref: accountRef, country, asin_list: asinList, end_date: { type: ["string", "null"] }, include_bid_options: { type: "boolean" }, mode: { type: "string" }, page: { type: "integer" }, page_size: { type: "integer" }, spec_version: { type: ["string", "null"] }, weeks: { type: "integer" } } }, annotations: READ, handler: organicUpside },

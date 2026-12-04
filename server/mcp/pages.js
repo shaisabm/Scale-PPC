@@ -53,7 +53,7 @@ export async function approvalPage(request, { env = process.env, db, now = Date.
 <p><strong>${escapeHtml(set.kind.replace(/_/g, " "))}</strong> for ${escapeHtml(profile?.name || "an unknown account")}, previewed ${escapeHtml(set.created_at.slice(0, 16).replace("T", " "))} UTC${action === "undo" ? `, applied ${escapeHtml((set.applied_at || "").slice(0, 16).replace("T", " "))} UTC` : ""}.</p>
 <p class="muted">The assistant made this preview through the MCP connector. ${action === "apply" ? "Applying it changes the values below." : "Undoing it puts back the values from before the apply."} Nothing happens until it runs ${action === "apply" ? "apply_change_set" : "undo_change_set"} after you approve.</p>
 <h2>Summary</h2><pre>${escapeHtml(JSON.stringify(JSON.parse(set.summary || "{}"), null, 2))}</pre>
-<h2>${items.length} item(s)${items.length > 50 ? ", the first 50" : ""}</h2><pre>${escapeHtml(JSON.stringify(items.slice(0, 50), null, 2))}</pre>
+<h2>${items.length} item(s)</h2><p class="muted">Every item is listed: approving covers all of them.</p><pre>${escapeHtml(JSON.stringify(items.map(i => Object.fromEntries(Object.entries(i).filter(([k]) => k !== "_i"))), null, 2))}</pre>
 ${approved ? "<p>Already approved.</p>" : `<form method="post" action="/api/approve"><input type="hidden" name="change_set_id" value="${escapeHtml(id)}"><input type="hidden" name="action" value="${action}"><button type="submit">Approve ${action === "apply" ? "applying" : "undoing"}</button></form>`}`);
 }
 

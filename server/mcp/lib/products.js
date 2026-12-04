@@ -64,16 +64,18 @@ export async function economics(db, profileId, { start, end, asOf = end } = {}) 
     // A unit is priced at the listing's current price, as Seller Central and Scale Insights do;
     // the average selling price stands in while the catalog has no price.
     const price = round(c.price != null ? Number(c.price) : asp.get(c.asin) ?? null);
-    // The referral fee is a share of the price; the FBA fee doesn't depend on it. Without Amazon's
-    // estimate the usual 15% stands in.
-    const referralRate = c.fees_price && c.referral_fee != null ? Number(c.referral_fee) / Number(c.fees_price) : 0.15;
-    const fees = price == null ? null : round(price * referralRate + Number(c.fba_fee || 0) + Number(c.other_fees || 0));
+    // The referral fee is a share of the price; the FBA fee doesn't depend on it. Fees come only from
+    // Amazon's estimate: any part it didn't give (referral, FBA or other) leaves the total unknown, so
+    // unit profit and break-even stay unknown rather than resting on a guessed rate. A merchant-
+    // fulfilled listing has a known FBA fee of 0 (the sync stores it so).
+    const referralRate = c.fees_price && c.referral_fee != null ? Number(c.referral_fee) / Number(c.fees_price) : null;
+    const fees = price == null || referralRate == null || c.fba_fee == null || c.other_fees == null ? null : round(price * referralRate + Number(c.fba_fee) + Number(c.other_fees));
     const cost = costOn(recordsOf(c.asin), asOf);
     const unitCost = cost ? Number(cost.production_cost || 0) + Number(cost.freight_cost || 0) : null;
     const unitProfit = price != null && fees != null && unitCost != null ? round(price - fees - unitCost) : null;
     out.set(c.asin, {
-      asin: c.asin, sku: c.sku || "", title: c.title || "", price, averageSellingPrice: round(asp.get(c.asin) ?? null), referralFee: price == null ? null : round(price * referralRate), fbaFee: c.fba_fee == null ? null : Number(c.fba_fee),
-      otherFees: Number(c.other_fees || 0), amazonFees: fees, productionCost: cost ? Number(cost.production_cost || 0) : null, freightCost: cost ? Number(cost.freight_cost || 0) : null,
+      asin: c.asin, sku: c.sku || "", title: c.title || "", price, averageSellingPrice: round(asp.get(c.asin) ?? null), referralFee: price == null || referralRate == null ? null : round(price * referralRate),
+      referralRate, fbaFee: c.fba_fee == null ? null : Number(c.fba_fee), otherFees: c.other_fees == null ? null : Number(c.other_fees), amazonFees: fees, productionCost: cost ? Number(cost.production_cost || 0) : null, freightCost: cost ? Number(cost.freight_cost || 0) : null,
       unitCost, unitProfit, breakEvenAcos: unitProfit != null && price ? round((unitProfit / price) * 100) : null, hasCosts: Boolean(cost),
     });
   }

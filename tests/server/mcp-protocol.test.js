@@ -278,6 +278,18 @@ describe("connector sign-ins", () => {
     expect((await refresh(second.refresh_token)).status).toBe(200);
   });
 
+  it("refuses a code approved with a password that has changed since, without using it up", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const clientId = await registered();
+    const params = new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: "https://client.example/oauth/callback", code_challenge: challenge, code_challenge_method: "S256" });
+    const ok = await authorize(new Request("https://app.test/api/authorize", { method: "POST", body: `${params}&password=open%20sesame` }), env);
+    const code = new URL(ok.headers.get("location")).searchParams.get("code");
+    const exchange = e => token(new Request("https://app.test/api/token", { method: "POST", body: new URLSearchParams({ grant_type: "authorization_code", code, client_id: clientId, redirect_uri: "https://client.example/oauth/callback", code_verifier: verifier }) }), e, { codes: codeStore(db), refreshTokens: refreshStore(db) });
+    const changed = await exchange({ ...env, APP_PASSWORD: "new password" });
+    expect((await changed.json()).error_description).toMatch(/password changed since this sign-in was approved/);
+    expect((await exchange(env)).status).toBe(200);
+  });
+
   it("signs every connector out when the app password changes", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     const grants = refreshStore(db);

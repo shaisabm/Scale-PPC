@@ -157,7 +157,7 @@ export async function authorize(request, env, now = Date.now()) {
   if (!secretMatches(params.get("password"), env.APP_PASSWORD)) return html(authorizePage({ ...view, error: "Wrong password." }), 401);
   const code = sign(env.SESSION_SECRET, "code", {
     cid: params.get("client_id"), ru: redirectUri, cc: params.get("code_challenge"),
-    res: params.get("resource") || null, n: b64(randomBytes(12)), exp: Math.floor(now / 1000) + CODE_TTL,
+    res: params.get("resource") || null, pv: passwordVersion(env), n: b64(randomBytes(12)), exp: Math.floor(now / 1000) + CODE_TTL,
   });
   return redirectWith(redirectUri, { code, state: params.get("state") });
 }
@@ -192,6 +192,8 @@ export async function token(request, env, { codes, refreshTokens, now = Date.now
     if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || b64(createHash("sha256").update(verifier).digest()) !== code.cc) {
       return tokenError("invalid_grant", "PKCE verification failed.");
     }
+    // Approved with a password that has changed since: no tokens, and the code isn't used up.
+    if (code.pv !== passwordVersion(env)) return tokenError("invalid_grant", "The app password changed since this sign-in was approved. Connect again.");
     if (codes && !(await codes.claim(code.n, code.exp))) return tokenError("invalid_grant", "The code was already used.");
     // A new sign-in: its tokens, refreshed ones included, share this family, recorded so it can be revoked.
     const fam = b64(randomBytes(12));

@@ -262,3 +262,46 @@ describe("hard time limit for Seller work", () => {
     expect(await settleBy(Promise.resolve({ stored: 1 }), Date.now() + 1_000, { stopped: "time_limit" })).toEqual({ stored: 1 });
   });
 });
+
+describe("catalog snapshot retries and planning", () => {
+  const item = { summaries: [{ itemName: "Rope" }], salesRanks: [], relationships: [], attributes: {} };
+
+  it("tries a failed catalog product again next run, except one Amazon's catalog doesn't have, and stores nothing half-read", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const asins = ["B0A0000001", "B0A0000002", "B0A0000003", "B0A0000004"];
+    let pricing = 429;
+    const sp = { marketplaceId: "M", async request(method, path) {
+      if (path.includes("B0A0000001") && path.startsWith("/catalog/")) return { status: 404, data: {} };
+      if (path.includes("B0A0000002") && path.startsWith("/catalog/")) return { status: 400, data: {} };
+      if (path.startsWith("/catalog/")) return { status: 200, data: item };
+      if (path.startsWith("/products/pricing")) return { status: pricing, data: { payload: [{ Product: { Offers: [{ BuyingPrice: { ListingPrice: { Amount: 9.99 } }, FulfillmentChannel: "MERCHANT" }] } }] } };
+      return { status: 200, data: { payload: { FeesEstimateResult: { FeesEstimate: { TotalFeesEstimate: { Amount: 1.5 }, FeeDetailList: [{ FeeType: "ReferralFee", FinalFee: { Amount: 1.5 } }] } } } } };
+    } };
+    const first = await refreshCatalog(db, sp, "111", "2026-12-02", asins, "t");
+    // Throttled on B0A0000003's price: stopped there, B0A0000003 and B0A0000004 left for the next run.
+    expect(first.complete).toBe(false);
+    expect(await catalogRemaining(db, "111", "2026-12-02", asins)).toEqual(["B0A0000002", "B0A0000003", "B0A0000004"]);
+    pricing = 200;
+    await refreshCatalog(db, sp, "111", "2026-12-02", await catalogRemaining(db, "111", "2026-12-02", asins), "t");
+    // The 400 is tried again each run; the 404 isn't.
+    expect(await catalogRemaining(db, "111", "2026-12-02", asins)).toEqual(["B0A0000002"]);
+    // A merchant-fulfilled offer has a known FBA fee of 0.
+    const { rows } = await db.execute("SELECT asin, referral_fee, fba_fee, other_fees FROM sp_products ORDER BY asin");
+    expect(rows.map(r => [r.asin, r.referral_fee, r.fba_fee, r.other_fees])).toEqual([["B0A0000003", 1.5, 0, 0], ["B0A0000004", 1.5, 0, 0]]);
+  });
+
+  it("leaves a product cut off by the time limit unmarked", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const sp = { marketplaceId: "M", async request() { const err = new Error("The operation was aborted due to timeout"); err.name = "TimeoutError"; throw err; } };
+    expect((await refreshCatalog(db, sp, "111", "2026-12-02", ["B0A0000001"], "t")).complete).toBe(false);
+    expect(await catalogRemaining(db, "111", "2026-12-02", ["B0A0000001"])).toEqual(["B0A0000001"]);
+  });
+
+  it("refreshes recent stored periods but not failed ones waiting to retry or given up", () => {
+    const today = "2026-12-02", now = Date.UTC(2026, 11, 2, 20);
+    const old = "2026-11-30T00:00:00Z";
+    const synced = new Map([["DAY|2026-12-01", { status: "done", synced_at: old }], ["DAY|2026-11-30", { status: "failed", synced_at: old }]]);
+    const days = planSalesTraffic({ today, synced, now, days: 2, weeks: 0, months: 0 }).map(p => p.start);
+    expect(days).toEqual(["2026-12-01"]);
+  });
+});

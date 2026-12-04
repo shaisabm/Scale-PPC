@@ -370,7 +370,14 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS mcp_change_sets (
     id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, kind TEXT NOT NULL, created_at TEXT NOT NULL,
     params TEXT NOT NULL, items TEXT NOT NULL, summary TEXT NOT NULL, status TEXT NOT NULL,
-    applied_at TEXT, result TEXT, undo_token TEXT, claimed_at TEXT, approved_at TEXT, approved_for TEXT
+    applied_at TEXT, result TEXT, undo_token TEXT, claimed_at TEXT, approved_at TEXT, approved_for TEXT, claim_id TEXT
+  )`,
+  // Each item's progress in an apply or undo (phase), written only while that call holds the set's
+  // claim: "sent" just before its write goes out, then its outcome. A call that finds the set cut
+  // off knows which items were never sent, which were sent without an answer, and which finished.
+  `CREATE TABLE IF NOT EXISTS mcp_change_items (
+    set_id TEXT NOT NULL, phase TEXT NOT NULL, idx INTEGER NOT NULL, status TEXT NOT NULL, detail TEXT, updated_at TEXT NOT NULL,
+    PRIMARY KEY (set_id, phase, idx)
   )`,
   `CREATE TABLE IF NOT EXISTS mcp_usage (
     day TEXT NOT NULL, tool TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 0, units INTEGER NOT NULL DEFAULT 0,
@@ -480,7 +487,7 @@ export async function migrate(db) {
         await tx.execute("ALTER TABLE sp_synced_periods ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
       }
       const sets = await columns("mcp_change_sets");
-      const setColumns = ["claimed_at TEXT", "approved_at TEXT", "approved_for TEXT"].filter(c => !sets.includes(c.split(" ")[0]));
+      const setColumns = ["claimed_at TEXT", "approved_at TEXT", "approved_for TEXT", "claim_id TEXT"].filter(c => !sets.includes(c.split(" ")[0]));
       if (setColumns.length) await tx.batch(setColumns.map(c => `ALTER TABLE mcp_change_sets ADD COLUMN ${c}`));
       await tx.commit();
     } finally {

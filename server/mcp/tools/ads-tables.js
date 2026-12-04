@@ -337,7 +337,8 @@ async function getProductAds(args, ctx) {
     const sp = new Map((await advertisedProductMetrics(db, pid, r)).map(s => [keyOf(s.campaignId, s.adGroupId, s.asin), s]));
     return { sp, sd: await displayAdMetrics(db, pid, r, model, uncertain, gaps) };
   };
-  const now = await load(range, unassigned), before = comparison ? await load(comparison, { groups: new Set(), cost: 0 }) : null;
+  const priorUnassigned = { groups: new Set(), cost: 0 };
+  const now = await load(range, unassigned), before = comparison ? await load(comparison, priorUnassigned) : null;
   const statFor = (set, a) => (a.adProduct === "SP" ? set.sp.get(keyOf(a.campaignId, a.adGroupId, a.asin)) : set.sd.get(a.adId));
   const search = String(args.search || "").toUpperCase();
   const rows = model.productAds.map(a => {
@@ -355,7 +356,10 @@ async function getProductAds(args, ctx) {
   const notes = [...await notesFor(db, pid, range, model), ...answer.notes];
   if (model.productAds.some(a => a.adProduct === "SD")) notes.push("Sponsored Display reports name no product: a Display ad's numbers are its ad group's, shared evenly among the group's ads that could have served in the range (made by its end, and enabled or changed since its start).");
   if (uncertain.size) notes.push(`For ${uncertain.size} Display ad group(s) (${[...uncertain].slice(0, 5).join(", ")}${uncertain.size > 5 ? ", ..." : ""}) no ad's dates show it served in the range, so the group's numbers are shared among its ads whose dates don't say: with archived ads hidden, part of that group's spend may not be in the rows or summary.`);
-  if (unassigned.groups.size) notes.push(`$${unassigned.cost.toFixed(2)} of Display spend in the range belongs to ${unassigned.groups.size} ad group(s) (${[...unassigned.groups].slice(0, 5).join(", ")}${unassigned.groups.size > 5 ? ", ..." : ""}) with no product ad that could have served then, so no row carries it.`);
+  // Each period's spend no row carries, with that period's dates.
+  const gapNote = (gap, r, label) => `$${gap.cost.toFixed(2)} of Display spend ${label} (${r.start} to ${r.end}) belongs to ${gap.groups.size} ad group(s) (${[...gap.groups].slice(0, 5).join(", ")}${gap.groups.size > 5 ? ", ..." : ""}) with no product ad that could have served then, so no row carries it.`;
+  if (unassigned.groups.size) notes.push(gapNote(unassigned, range, "in the range"));
+  if (comparison && priorUnassigned.groups.size) notes.push(gapNote(priorUnassigned, comparison, "in the comparison period"));
   return envelope(profile, range, comparison, { summary: summaryOf(answer.matched, comparison ? answer.matched : null), columns: answer.columns, rows: answer.rows,
     returned_rows: answer.returned_rows, limit: answer.limit, truncated: answer.truncated, notes });
 }

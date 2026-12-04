@@ -170,9 +170,37 @@ export function planPackage(pkg, store, adGroups) {
 }
 
 /** Applies a validated plan to the stored definitions and assignments. */
+/**
+ * What a rule package's preview was built on: each existing rule it updates or deletes (by its
+ * updated_at) and the rules assigned to each slot and ad group it touches. A package applies only
+ * if this is still the same, so it can't overwrite changes made since its preview.
+ */
+export async function ruleBasis(db, profileId, plan) {
+  const existing = plan.definitions.filter(d => d.action !== "create" && d.action !== "copy").map(d => Number(String(d.key).split(":")[1])).filter(Number.isFinite);
+  const rules = {};
+  if (existing.length) {
+    const { rows } = await db.execute({ sql: `SELECT id, updated_at FROM mcp_rules WHERE profile_id = ? AND id IN (${existing.map(() => "?").join(",")})`, args: [profileId, ...existing] });
+    for (const id of existing) rules[id] = rows.find(r => Number(r.id) === id)?.updated_at ?? null;
+  }
+  const { rows: assigned } = await db.execute({ sql: "SELECT slot, ad_product, campaign_id, ad_group_id, rule_id FROM mcp_rule_assignments WHERE profile_id = ?", args: [profileId] });
+  const assignments = {};
+  for (const a of plan.assignments) {
+    for (const s of a.scope) {
+      const key = [a.slot, s.adProduct, s.campaignId, s.adGroupId].join("|");
+      assignments[key] = assigned.filter(r => [r.slot, r.ad_product, r.campaign_id, r.ad_group_id].join("|") === key).map(r => Number(r.rule_id)).sort((x, y) => x - y).join(",");
+    }
+  }
+  return { rules, assignments };
+}
+
 export async function applyRulePackage(ctx, profile, plan) {
   const db = await ctx.db();
   const at = ctx.iso();
+  // Read in the same transaction as the writes: a package whose rules or assignments changed since
+  // its preview is refused whole.
+  if (plan.basis && JSON.stringify(await ruleBasis(db, profile.amazonId, plan)) !== JSON.stringify(plan.basis)) {
+    throw Object.assign(new ToolError("Rules or assignments this package changes were edited since its preview, so nothing was applied. Build the package again from the current setup."), { stale: true });
+  }
   const ids = new Map();
   const results = [];
   const resolve = ref => (ids.has(ref) ? ids.get(ref) : Number(String(ref).split(":")[1]));

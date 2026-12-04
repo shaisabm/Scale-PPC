@@ -290,6 +290,23 @@ describe("connector sign-ins", () => {
     expect((await exchange(env)).status).toBe(200);
   });
 
+  it("lets only one of two simultaneous exchanges of a code through", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const clientId = await registered();
+    const params = new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: "https://client.example/oauth/callback", code_challenge: challenge, code_challenge_method: "S256" });
+    const ok = await authorize(new Request("https://app.test/api/authorize", { method: "POST", body: `${params}&password=open%20sesame` }), env);
+    const code = new URL(ok.headers.get("location")).searchParams.get("code");
+    // Both exchanges reach the claim before either goes on.
+    const real = codeStore(db);
+    let arrived = 0, release;
+    const bothThere = new Promise(resolve => { release = resolve; });
+    const codes = { async claim(...a) { if (++arrived === 2) release(); await bothThere; return real.claim(...a); } };
+    const exchange = () => token(new Request("https://app.test/api/token", { method: "POST", body: new URLSearchParams({ grant_type: "authorization_code", code, client_id: clientId, redirect_uri: "https://client.example/oauth/callback", code_verifier: verifier }) }), env, { codes, refreshTokens: refreshStore(db) });
+    const answers = await Promise.all([exchange(), exchange()]);
+    expect(answers.map(r => r.status).sort()).toEqual([200, 400]);
+    expect((await answers.find(r => r.status === 400).json()).error).toBe("invalid_grant");
+  });
+
   it("signs every connector out when the app password changes", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     const grants = refreshStore(db);

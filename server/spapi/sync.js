@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { migrate } from "../db.js";
 import { addDays, todayIn } from "../http.js";
 import { addMonths, monthEnd, weekStart } from "../mcp/lib/dates.js";
@@ -16,6 +17,7 @@ const SQP_ASIN_CHARS = 200; // Amazon's limit on the space-separated ASIN list o
 const MAX_ATTEMPTS = 3; // A period whose report failed is requested again up to this many times in all,
 const RETRY_AFTER_MS = 6 * 3600 * 1000; // once this long after each failure.
 const STEP_MS = 5_000; // Time kept in hand before starting a step that calls Amazon, under a deadline.
+const RESERVE_MS = 10 * 60_000; // How long a reserved report request blocks another run from sending it.
 
 const num = v => Number(v) || 0;
 // Reports write money as { amount }, the pricing and fees APIs as { Amount }.
@@ -157,13 +159,22 @@ export function parseSqp(text) {
   })).filter(r => r.asin && r.query);
 }
 
-// attempts counts failures in a row: a stored report resets it.
-const markSynced = (profileId, reportType, period, start, end, status, at, error = null) => ({
-  sql: `INSERT INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at, error, attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (profile_id, report_type, period, start_date) DO UPDATE SET end_date = excluded.end_date, status = excluded.status, synced_at = excluded.synced_at,
-        error = excluded.error, attempts = CASE WHEN excluded.status = 'failed' THEN sp_synced_periods.attempts + 1 ELSE 0 END`,
-  args: [profileId, reportType, period, start, end, status, at, error, status === "failed" ? 1 : 0],
-});
+// attempts counts failures in a row: a stored report resets it. A failed refresh of a period already
+// stored keeps it stored (its rows are still there, so coverage stays true to them) and only notes
+// the error; the period is refreshed again on a later run while it is recent.
+const markSynced = (profileId, reportType, period, start, end, status, at, error = null) => {
+  const keep = "(excluded.status = 'failed' AND sp_synced_periods.status IN ('done', 'empty'))";
+  return {
+    sql: `INSERT INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at, error, attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (profile_id, report_type, period, start_date) DO UPDATE SET
+          end_date = CASE WHEN ${keep} THEN sp_synced_periods.end_date ELSE excluded.end_date END,
+          status = CASE WHEN ${keep} THEN sp_synced_periods.status ELSE excluded.status END,
+          synced_at = CASE WHEN ${keep} THEN sp_synced_periods.synced_at ELSE excluded.synced_at END,
+          error = excluded.error,
+          attempts = CASE WHEN ${keep} THEN sp_synced_periods.attempts WHEN excluded.status = 'failed' THEN sp_synced_periods.attempts + 1 ELSE 0 END`,
+    args: [profileId, reportType, period, start, end, status, at, error, status === "failed" ? 1 : 0],
+  };
+};
 
 /**
  * Stored periods that count as synced: reports stored (done or empty), and failed ones that are
@@ -472,14 +483,24 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
   const queue = [...recent, ...wanted.filter(w => !recent.includes(w))];
   for (const w of queue.slice(0, maxRequests)) {
     if (timeUp()) { stop(); break; }
+    // The request is reserved before it goes to Amazon, so an overlapping run doesn't send the same
+    // one; the reservation becomes the request when Amazon gives its id, and is dropped if it fails.
+    // One left by a run cut off mid-request expires after RESERVE_MS.
+    const options = JSON.stringify({ ...w.options, ...(w.asins ? { asins: w.asins } : {}) });
+    const placeholder = `reserved:${randomUUID()}`;
+    const reserved = await db.execute({
+      sql: `INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at)
+            SELECT ?, ?, ?, ?, ?, ?, ?, 'REQUESTING', ?, ? WHERE NOT EXISTS (SELECT 1 FROM sp_report_requests WHERE profile_id = ? AND report_type = ? AND period = ? AND start_date = ? AND options = ?
+              AND (status IN ('IN_QUEUE', 'IN_PROGRESS') OR (status = 'REQUESTING' AND requested_at > ?)))`,
+      args: [placeholder, profileId, w.type, w.period, w.start, w.end, options, iso(), iso(), profileId, w.type, w.period, w.start, options, new Date(now() - RESERVE_MS).toISOString()],
+    });
+    if (!reserved.rowsAffected) continue;
     try {
       const reportId = await sp.createReport({ reportType: w.type, start: w.start, end: w.end, options: w.options });
-      await db.execute({
-        sql: "INSERT OR REPLACE INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'IN_QUEUE', ?, ?)",
-        args: [reportId, profileId, w.type, w.period, w.start, w.end, JSON.stringify({ ...w.options, ...(w.asins ? { asins: w.asins } : {}) }), iso(), iso()],
-      });
+      await db.execute({ sql: "UPDATE sp_report_requests SET report_id = ?, status = 'IN_QUEUE', updated_at = ? WHERE report_id = ?", args: [reportId, iso(), placeholder] });
       summary.requested++;
     } catch (err) {
+      await db.execute({ sql: "DELETE FROM sp_report_requests WHERE report_id = ?", args: [placeholder] }).catch(() => {});
       summary.errors.push(`${w.type.split("|")[0]} ${w.period} ${w.start}: ${err.message}`);
       if (/HTTP 429/.test(err.message)) break;
     }

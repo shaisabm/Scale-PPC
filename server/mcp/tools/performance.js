@@ -71,7 +71,7 @@ async function adsPerformance(args, ctx) {
     if (!m.cost && !m.sales && !m.impressions) continue;
     const e = econ.get(asin);
     const be = e?.breakEvenAcos ?? null;
-    const extra = { ProfitMargin: be == null ? "unknown (no unit costs)" : pct(be), HasConfiguredTargetACOS: "false", BreakEvenACOS: be == null ? "unknown" : pct(be),
+    const extra = { ProfitMargin: be == null ? (e?.hasCosts ? "unknown (price or Amazon fees not known yet)" : "unknown (no unit costs)") : pct(be), HasConfiguredTargetACOS: "false", BreakEvenACOS: be == null ? "unknown" : pct(be),
       TargetACOS: be == null ? "unknown" : pct(be), TargetACOSStatus: "legacy alias of BreakEvenACOS; this is a profitability ceiling, not a seller-configured target",
       UnitProfit: e?.unitProfit == null ? "unknown" : money(e.unitProfit) };
     for (const t of ["SP", "SB", "SD"]) if (b[t].cost || b[t].sales) Object.assign(extra, { [`${t}_Spend`]: money(b[t].cost), ...(b[t].sales ? { [`${t}_Sales`]: money(b[t].sales) } : {}) });
@@ -398,12 +398,13 @@ async function searchTermKeywordAnalysis(args, ctx) {
       if (s.adProduct !== "SP" || s.orders < 1 || !["broad", "phrase"].includes(match) || /^b0[a-z0-9]{8}$/i.test(s.searchTerm)) continue;
       if (args.min_spend && s.cost < Number(args.min_spend)) continue;
       const asins = groups.get(`SP|${s.adGroupId}`) || [];
-      // Covered only when every product of the source ad group has an exact keyword that serves:
-      // enabled, in an enabled ad group of an enabled campaign.
+      // Covered only when every product of the source ad group has an exact keyword that serves it:
+      // enabled, in an enabled ad group of an enabled campaign that advertises it now (an enabled
+      // product ad, not an archived one). With no known source product, any serving one counts.
       const exacts = (exact.get(s.searchTerm.toLowerCase()) || []).filter(e => e.keyword.adProduct === "SP");
       const serving = exacts.filter(e => e.keyword.state === "enabled" && model.campaign("SP", e.keyword.campaignId)?.state === "enabled" && model.adGroup("SP", e.keyword.adGroupId)?.state === "enabled");
       const covered = exacts.filter(e => !asins.length || e.asins.some(a => asins.includes(a)));
-      if (asins.length ? asins.every(a => serving.some(e => e.asins.includes(a))) : serving.length) continue;
+      if (asins.length ? asins.every(a => hasServingExact(model, exact, s.searchTerm, [a])) : serving.length) continue;
       const a = assess(s, { label: `search term "${s.searchTerm}"` });
       const cpc = ratios(s).cpc;
       a.tags = [...new Set(["harvest", ...(s.orders < 2 ? ["test_only"] : []), ...a.tags.filter(t => t !== "high_acos" && t !== "economics_required")])];
@@ -492,7 +493,8 @@ function coverageSignal(primary, stats) {
 
 function adVerdict({ e, be, conv, basis, clickPrice, ceiling }) {
   if (e?.unitProfit != null && e.unitProfit <= 0) return "unprofitable_before_ads";
-  if (be == null) return "costs_not_set";
+  // No break-even: either no unit costs, or costs but no price or Amazon fee estimate to go with them.
+  if (be == null) return e?.hasCosts ? "price_or_fees_unknown" : "costs_not_set";
   if (basis === "your_ads" && conv === 0) return "not_converting";
   if (conv == null) return "not_enough_data";
   if (clickPrice == null) return "ceiling_only";
@@ -506,6 +508,7 @@ function adReading(x) {
   switch (x.Verdict) {
     case "unprofitable_before_ads": return "The product loses money on each sale before any ad spend, so no click price breaks even.";
     case "costs_not_set": return "No unit costs entered, so there is no break-even ACOS and no click ceiling. Enter them with propose_product_cost_changes.";
+    case "price_or_fees_unknown": return "Unit costs are entered, but the product's price or Amazon's fee estimate isn't known yet, so there is no break-even ACOS: the catalog sync fills them in.";
     case "not_converting": return `${x.AdClicks} ad clicks on this search and no orders: no click price pays at this conversion.`;
     case "not_enough_data": return "Too few clicks on this search to read a conversion rate.";
     case "ceiling_only": return `No paid clicks on this search yet: the most a click can cost to break even is ${ceiling}.`;
@@ -548,7 +551,10 @@ async function exactCoverage(args, ctx) {
   const queries = requested.slice(0, 100);
   const { rows: tracked } = await env.db.execute({ sql: "SELECT LOWER(term) t FROM rank_tracked WHERE profile_id = ? AND state = 'active'", args: [env.pid] });
   const trackedSet = new Set(tracked.map(r => r.t));
-  const serving = k => k.state === "enabled" && model.adGroup("SP", k.adGroupId)?.state === "enabled" && model.campaign("SP", k.campaignId)?.state === "enabled";
+  // Serving for the product: the keyword, its ad group and campaign enabled, and an enabled product
+  // ad for it in that ad group (an archived one leaves the keyword shown, but not serving it).
+  const serving = (k, asin) => k.state === "enabled" && model.adGroup("SP", k.adGroupId)?.state === "enabled" && model.campaign("SP", k.campaignId)?.state === "enabled"
+    && (!asin || model.productAds.some(a => a.adProduct === "SP" && a.adGroupId === k.adGroupId && a.asin === asin && a.state === "enabled"));
   const results = queries.map(q => {
     const rows = termRows.get(q) || [];
     const sq = sqp.filter(r => r.q === q && (!only || only.has(r.asin))).sort((a, b) => Number(b.ca) - Number(a.ca));
@@ -558,7 +564,7 @@ async function exactCoverage(args, ctx) {
     const listing = sqp.find(r => r.q === q && r.asin === asin) || null;
     // The exact keyword shown is an enabled one for the product (serving first), else the busiest.
     const candidates = spExact.filter(x => !asin || x.asins.includes(asin))
-      .map(x => ({ keyword: x.keyword, serving: serving(x.keyword), stats: add(empty(), keywordStats.get(x.keyword.keywordId) || empty()) }))
+      .map(x => ({ keyword: x.keyword, serving: serving(x.keyword, asin), stats: add(empty(), keywordStats.get(x.keyword.keywordId) || empty()) }))
       .sort((a, b) => ((b.keyword.state === "enabled") - (a.keyword.state === "enabled")) || (b.serving - a.serving) || (b.stats.clicks - a.stats.clicks) || (b.stats.impressions - a.stats.impressions));
     const primary = candidates[0] || null;
     const st = primary?.stats || empty();
@@ -589,7 +595,7 @@ async function exactCoverage(args, ctx) {
   });
   return { Country: "US", StartDate: env.range.start, EndDate: env.range.end, Days: env.range.days, AsinList: asinList, RequestedQueryCount: requested.length, QueryCount: queries.length, MaxAsins: 20, MaxQueries: 100,
     QueryTruncated: requested.length > queries.length, Results: results,
-    AdEconomicsNote: "BreakEvenCpc is the most a click can cost before the sale it buys earns nothing: Price x ConversionPercent x BreakEvenAcosPercent, at the listing price. ConversionBasis: your_ads (this product's ad clicks on the search, from ad groups that only ever advertised it, when there are 20 or more), your_listing (its clicks on the search from Search Query Performance, 20 or more) or market (every seller's). ClickPrice is what you paid per click on the search in ad groups advertising the product. Verdict: worth_it (at or under 80% of the ceiling), marginal (80-100%), not_worth_it (above), not_converting, ceiling_only (no paid clicks), costs_not_set, unprofitable_before_ads or not_enough_data. Amazon's suggested bids aren't read (the request is a write-shaped call the Amazon guard refuses on Shaisab), so there is no suggested-bid scenario. It does not see competitors' bids; estimates from past data, not a forecast.",
+    AdEconomicsNote: "BreakEvenCpc is the most a click can cost before the sale it buys earns nothing: Price x ConversionPercent x BreakEvenAcosPercent, at the listing price. ConversionBasis: your_ads (this product's ad clicks on the search, from ad groups that only ever advertised it, when there are 20 or more), your_listing (its clicks on the search from Search Query Performance, 20 or more) or market (every seller's). ClickPrice is what you paid per click on the search in ad groups advertising the product. Verdict: worth_it (at or under 80% of the ceiling), marginal (80-100%), not_worth_it (above), not_converting, ceiling_only (no paid clicks), costs_not_set, price_or_fees_unknown (costs entered, but no price or Amazon fee estimate yet), unprofitable_before_ads or not_enough_data. Amazon's suggested bids aren't read (the request is a write-shaped call the Amazon guard refuses on Shaisab), so there is no suggested-bid scenario. It does not see competitors' bids; estimates from past data, not a forecast.",
     PPCSignalNote: "PPCSignal is the shown exact keyword's own result in the window (everything it served, close variants included): converting, not_converting (10+ clicks, no orders), low_traffic (under 10 clicks), zero_impressions, not_serving (enabled, but its ad group or campaign isn't), paused_keyword or no_exact_match.",
     ...(args.query_list?.length ? {} : { Note: "No query_list given: the top Search Query Performance queries by volume are checked." }), ...dateNotes(env.range) };
 }

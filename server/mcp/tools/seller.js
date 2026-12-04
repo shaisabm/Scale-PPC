@@ -182,8 +182,10 @@ async function getTotalAcos(args, ctx) {
   if (comparison) {
     const before = await accountFor(comparison);
     const pt = unknownSales(finishTacos(sumRows(answer.matched.map(r => Object.fromEntries(Object.entries(r).filter(([k]) => k.startsWith("p_")).map(([k, v]) => [k.slice(2), v || 0]))))), priorUnknown);
-    for (const m of metrics) { summary[`p_${m}`] = pt[m]; summary[`d_${m}`] = summary[m] == null || pt[m] == null ? null : round(summary[m] - pt[m]); summary[`r_${m}`] = pt[m] ? round(((summary[m] - pt[m]) / Math.abs(pt[m])) * 100) : null; }
-    for (const m of ["total_sales", "ad_spend", "total_acos"]) { account[`p_${m}`] = before[m]; account[`d_${m}`] = account[m] == null || before[m] == null ? null : round(account[m] - before[m]); account[`r_${m}`] = before[m] ? round(((account[m] - before[m]) / Math.abs(before[m])) * 100) : null; }
+    // A change needs both values known; a known 0 now against a known prior value is -100%.
+    const change = (now, then) => (now == null || then == null || !then ? null : round(((now - then) / Math.abs(then)) * 100));
+    for (const m of metrics) { summary[`p_${m}`] = pt[m]; summary[`d_${m}`] = summary[m] == null || pt[m] == null ? null : round(summary[m] - pt[m]); summary[`r_${m}`] = change(summary[m], pt[m]); }
+    for (const m of ["total_sales", "ad_spend", "total_acos"]) { account[`p_${m}`] = before[m]; account[`d_${m}`] = account[m] == null || before[m] == null ? null : round(account[m] - before[m]); account[`r_${m}`] = change(account[m], before[m]); }
   }
   const coverage = await salesCoverage(db, pid, range);
   const notes = [...answer.notes];
@@ -366,18 +368,20 @@ async function getSearchQueryPerformance(args, ctx) {
       market_clicks: market.clicks, brand_clicks: brand.clicks, brand_click_share: share(brand.clicks, market.clicks), market_purchase: market.purchase, brand_purchase: brand.purchase,
       brand_purchase_share: share(brand.purchase, market.purchase), market_cvr: share(market.purchase, market.clicks), brand_cvr: share(brand.purchase, brand.clicks) };
   };
-  const summary = summarize(answer.matched);
+  // A period is observed for the ASINs asked about when each has rows or was in a report stored for
+  // it (a real zero); otherwise it is missing: its numbers are null and nothing is compared with it.
+  // Each stored report names the ASINs it was requested for. The newest period counts the same way.
+  const { rows: synced } = await db.execute({ sql: "SELECT report_type, start_date FROM sp_synced_periods WHERE profile_id = ? AND report_type LIKE 'GET_BRAND_ANALYTICS%' AND period = ? AND status IN ('done', 'empty')", args: [pid, period] });
+  const reported = new Map();
+  for (const r of synced) for (const a of String(r.report_type).split("|")[1]?.split(",").filter(Boolean) || []) reported.set(r.start_date, (reported.get(r.start_date) || new Set()).add(a));
+  const observed = s => (asins ? [...asins].every(a => reported.get(s)?.has(a) || rows.some(r => r.start_date === s && r.asin === a)) : available.some(a => a.start_date === s) || reported.has(s));
+  const unknown = Object.fromEntries(Object.keys(summarize([])).map(k => [k, null]));
+  const newestObserved = observed(newest);
+  const summary = newestObserved ? summarize(answer.matched) : { ...unknown };
   const result = { profile_id: profile.profile_id, report_period: period.toLowerCase(), reported_start: newest, summary, columns: answer.columns, rows: answer.rows,
     returned_rows: answer.returned_rows, limit: answer.limit, truncated: answer.truncated, notes: [...answer.notes, "market_* columns are the whole Amazon market for the query (your brand included); brand_* are the row's ASIN. Only the account's top products are requested from Amazon."] };
+  if (!newestObserved) result.notes.push(`The ${newest} period isn't covered for every ASIN asked about, so its summary is unknown rather than zero.`);
   if (count > 1) {
-    // A period is observed for the ASINs asked about when each has rows or was in a report stored for
-    // it (a real zero); otherwise it is missing: its numbers are null and nothing is compared with it.
-    // Each stored report names the ASINs it was requested for.
-    const { rows: synced } = await db.execute({ sql: "SELECT report_type, start_date FROM sp_synced_periods WHERE profile_id = ? AND report_type LIKE 'GET_BRAND_ANALYTICS%' AND period = ? AND status IN ('done', 'empty')", args: [pid, period] });
-    const reported = new Map();
-    for (const r of synced) for (const a of String(r.report_type).split("|")[1]?.split(",").filter(Boolean) || []) reported.set(r.start_date, (reported.get(r.start_date) || new Set()).add(a));
-    const observed = s => (asins ? [...asins].every(a => reported.get(s)?.has(a) || rows.some(r => r.start_date === s && r.asin === a)) : available.some(a => a.start_date === s) || reported.has(s));
-    const unknown = Object.fromEntries(Object.keys(summarize([])).map(k => [k, null]));
     result.series = starts.map(s => (observed(s) ? { reported_start: s, status: "complete", ...summarize(pick(s).map(sqpRow)) } : { reported_start: s, status: "missing", ...unknown }));
     const before = result.series[0];
     for (const k of ["search_query_volume", "brand_click_share", "brand_purchase_share", "brand_cvr", "market_cvr"]) { summary[`p_${k}`] = before[k]; summary[`d_${k}`] = summary[k] == null || before[k] == null ? null : round(summary[k] - before[k]); }

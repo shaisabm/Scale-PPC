@@ -305,3 +305,33 @@ describe("catalog snapshot retries and planning", () => {
     expect(days).toEqual(["2026-12-01"]);
   });
 });
+
+describe("report bookkeeping", () => {
+  const NOW = Date.UTC(2026, 11, 2, 20);
+  const opts = { profileId: "111", budgetMs: 0, maxRequests: 3, days: 2, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, now: () => NOW };
+
+  it("keeps a stored day stored when a refresh of it fails, noting the error", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await storeSalesTraffic(db, { profileId: "111", period: "DAY", start: "2026-11-30", end: "2026-11-30", text: ST_DOC, at: "2026-12-01T00:00:00Z" });
+    await db.execute("INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('r1', '111', ?, 'DAY', '2026-11-30', '2026-11-30', '{}', 'IN_QUEUE', '2026-12-02T10:00:00Z', 't')", [SALES_TRAFFIC]);
+    const sp = { marketplaceId: "M", async getReport() { return { processingStatus: "FATAL" }; }, async createReport() { return "x"; }, async request() { return { status: 404, data: {} }; } };
+    await syncSellingPartner({ db, sp, ...opts, maxRequests: 0 });
+    const { rows } = await db.execute("SELECT status, attempts, error FROM sp_synced_periods WHERE start_date = '2026-11-30'");
+    expect(rows[0]).toMatchObject({ status: "done", attempts: 0, error: "Amazon could not produce the report" });
+    expect((await db.execute("SELECT COUNT(*) n FROM sp_sales_traffic WHERE start_date = '2026-11-30'")).rows[0].n).toBe(1);
+  });
+
+  it("reserves a report request before sending it, so an overlapping run doesn't send it too, and drops the reservation when the request fails", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const options = JSON.stringify({ dateGranularity: "DAY", asinGranularity: "CHILD" });
+    // Another run is sending 2026-12-01 right now.
+    await db.execute({ sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('reserved:other', '111', ?, 'DAY', '2026-12-01', '2026-12-01', ?, 'REQUESTING', ?, 't')", args: [SALES_TRAFFIC, options, new Date(NOW - 60_000).toISOString()] });
+    const sent = [];
+    const sp = { marketplaceId: "M", async getReport() { return {}; }, async createReport(spec) { sent.push(spec.start); if (spec.start === "2026-11-30") throw new Error("Report request failed: HTTP 400"); return "id1"; }, async request() { return { status: 404, data: {} }; } };
+    const summary = await syncSellingPartner({ db, sp, ...opts });
+    expect(sent).toEqual(["2026-11-30"]);
+    expect(summary.requested).toBe(0);
+    const { rows } = await db.execute("SELECT report_id, start_date, status FROM sp_report_requests ORDER BY start_date");
+    expect(rows.map(r => [r.start_date, r.status])).toEqual([["2026-12-01", "REQUESTING"]]);
+  });
+});

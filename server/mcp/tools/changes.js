@@ -471,7 +471,11 @@ async function proposeCosts(args, ctx) {
     const prev = existing.find(r => r.asin === asin && r.start_date === start) || null;
     const old = { production_cost: prev?.production_cost ?? null, freight_cost: prev?.freight_cost ?? null, end_date: prev?.end_date || "" };
     // Costs are kept in cents, so what is previewed, stored and later compared is the same number.
-    const cents = v => Math.round(Number(v) * 100) / 100;
+    // Rounded on the decimal value, so 1.005 is 1.01 (binary floating point would give 1.00).
+    const cents = v => {
+      const n = Number(v), r = Math.round(Number(`${n}e2`));
+      return Number.isFinite(r) ? Number(`${r}e-2`) : Math.round(n * 100) / 100;
+    };
     const next = { production_cost: ch.production_cost != null ? cents(ch.production_cost) : old.production_cost, freight_cost: ch.freight_cost != null ? cents(ch.freight_cost) : old.freight_cost, end_date: ch.end_date ?? old.end_date };
     if (old.production_cost === next.production_cost && old.freight_cost === next.freight_cost && old.end_date === next.end_date) { skipped.push({ ...ch, reason: "Nothing would change." }); continue; }
     const e = econ.get(asin) || {};
@@ -536,8 +540,11 @@ function costWrite(profileId, i, at) {
  * when another one has taken the change-set over; cost writes commit with their outcome record.
  */
 async function applyItems(ctx, profile, kind, items, { changeSetId, tool, track }) {
+  if (!items.length) return [];
   const out = [];
   const onSend = track ? batch => track.sent(batch.map(c => c.item)) : undefined;
+  // Each batch's outcome is recorded as soon as Amazon answers, before the next batch goes out.
+  const onResult = track ? (batch, outcome) => track.done(batch.map((c, j) => ({ ...c.item, status: outcome[j].ok ? "applied" : outcome[j].unknown ? "unconfirmed" : "failed", reason: outcome[j].error || null }))) : undefined;
   if (kind === "product_costs") {
     const db = await ctx.db();
     for (const i of items) {
@@ -572,7 +579,7 @@ async function applyItems(ctx, profile, kind, items, { changeSetId, tool, track 
       else out.push({ ...i, status: "failed", reason: `${i.adProduct} bid changes aren't supported by apply yet.` });
     }
     for (const [what, list2] of Object.entries(sp)) {
-      for (const r of await updateSp(ctx, profile, { kind: what === "keyword" ? "keywords" : "targetingClauses", idField: what === "keyword" ? "keywordId" : "targetId", changes: list2, tool, changeSetId, onSend, refreshKey: what === "keyword" ? "SP:keyword" : "SP:target" })) {
+      for (const r of await updateSp(ctx, profile, { kind: what === "keyword" ? "keywords" : "targetingClauses", idField: what === "keyword" ? "keywordId" : "targetId", changes: list2, tool, changeSetId, onSend, onResult, refreshKey: what === "keyword" ? "SP:keyword" : "SP:target" })) {
         const s = statusOf(r);
         out.push({ ...r.change.item, status: outcomeOf(s), reason: r.error || null });
       }
@@ -589,7 +596,7 @@ async function applyItems(ctx, profile, kind, items, { changeSetId, tool, track 
       if (Math.abs((c.budget ?? -1) - i.old) >= 0.005) { out.push({ ...i, status: "skipped", reason: `The budget changed since the preview (${money(i.old)} then, ${money(c.budget)} now).` }); continue; }
       changes.push({ entity: c, item: i, update: { budget: { budget: i.new, budgetType: "DAILY" } }, log: [{ adProduct: "SP", entityType: "campaign", entityId: i.campaignId, entityName: i.name, campaignId: i.campaignId, field: "budget", old: i.old, new: i.new }] });
     }
-    for (const r of await updateSp(ctx, profile, { kind: "campaigns", idField: "campaignId", changes, tool, changeSetId, onSend, refreshKey: "SP:campaign" })) {
+    for (const r of await updateSp(ctx, profile, { kind: "campaigns", idField: "campaignId", changes, tool, changeSetId, onSend, onResult, refreshKey: "SP:campaign" })) {
       const s = statusOf(r);
       out.push({ ...r.change.item, status: outcomeOf(s), reason: r.error || null });
     }
@@ -605,7 +612,7 @@ async function applyItems(ctx, profile, kind, items, { changeSetId, tool, track 
       by[i.entityType].push({ entity: e, item: i, update: { state: i.new.toUpperCase() }, log: [{ adProduct: "SP", entityType: i.entityType, entityId: i.id, entityName: i.name, campaignId: i.campaignId, adGroupId: i.adGroupId, field: "state", old: i.old, new: i.new }] });
     }
     for (const [what, list2] of Object.entries(by)) {
-      for (const r of await updateSp(ctx, profile, { kind: what === "keyword" ? "keywords" : "targetingClauses", idField: what === "keyword" ? "keywordId" : "targetId", changes: list2, tool, changeSetId, onSend, refreshKey: what === "keyword" ? "SP:keyword" : "SP:target" })) {
+      for (const r of await updateSp(ctx, profile, { kind: what === "keyword" ? "keywords" : "targetingClauses", idField: what === "keyword" ? "keywordId" : "targetId", changes: list2, tool, changeSetId, onSend, onResult, refreshKey: what === "keyword" ? "SP:keyword" : "SP:target" })) {
         const s = statusOf(r);
         out.push({ ...r.change.item, status: outcomeOf(s), reason: r.error || null });
       }
@@ -625,8 +632,10 @@ async function applyItems(ctx, profile, kind, items, { changeSetId, tool, track 
         const ok = (res.data?.portfolios?.success || []).length > 0;
         // Failed only on an explicit refusal; no answer for the item (even with HTTP 200) is unconfirmed.
         const refused = res.status >= 400 || (res.data?.portfolios?.error || []).length > 0;
+        const result = { ...i, status: ok ? "applied" : refused ? "failed" : "unconfirmed", reason: ok ? null : JSON.stringify(res.data).slice(0, 200) };
+        if (track) await track.done([result]);
         if (ok) await logChanges(ctx, profile, [{ entityType: "portfolio", entityId: i.portfolioId, entityName: i.new.name, field: "name", old: i.old.name, new: i.new.name }], { tool, changeSetId });
-        out.push({ ...i, status: ok ? "applied" : refused ? "failed" : "unconfirmed", reason: ok ? null : JSON.stringify(res.data).slice(0, 200) });
+        out.push(result);
         continue;
       }
       const c = list.find(x => x.campaignId === i.campaignId);
@@ -640,7 +649,7 @@ async function applyItems(ctx, profile, kind, items, { changeSetId, tool, track 
       }
       changes.push({ entity: c, item: i, update, log: i.changed.map(k => ({ adProduct: "SP", entityType: "campaign", entityId: i.campaignId, entityName: i.name, campaignId: i.campaignId, field: ["top_of_search", "rest_of_search", "product_page"].includes(k) ? `placement_${k}` : k, old: i.old[k], new: i.new[k] })) });
     }
-    for (const r of await updateSp(ctx, profile, { kind: "campaigns", idField: "campaignId", changes, tool, changeSetId, onSend, refreshKey: "SP:campaign" })) {
+    for (const r of await updateSp(ctx, profile, { kind: "campaigns", idField: "campaignId", changes, tool, changeSetId, onSend, onResult, refreshKey: "SP:campaign" })) {
       const s = statusOf(r);
       out.push({ ...r.change.item, status: outcomeOf(s), reason: r.error || null });
     }
@@ -657,6 +666,8 @@ async function applyItems(ctx, profile, kind, items, { changeSetId, tool, track 
     }
     const ads = ctx.ads();
     const record = async (batch, outcomes, entityType) => {
+      // The ids Amazon gave are recorded first: undo needs them, and a cut-off apply keeps them.
+      if (track) await track.done(batch.map((i, j) => ({ ...i, status: outcomes[j].ok ? "applied" : outcomes[j].unknown ? "unconfirmed" : "failed", negative_id: outcomes[j].id || null, reason: outcomes[j].error || null })));
       const applied = batch.filter((_, j) => outcomes[j].ok);
       await logChanges(ctx, profile, applied.map(i => ({ adProduct: "SP", entityType, entityId: outcomes[batch.indexOf(i)].id, entityName: i.term, campaignId: i.campaignId, adGroupId: i.adGroupId, field: "created", new: { text: i.term } })), { tool, changeSetId });
       batch.forEach((i, j) => out.push({ ...i, status: outcomes[j].ok ? "applied" : outcomes[j].unknown ? "unconfirmed" : "failed", negative_id: outcomes[j].id || null, reason: outcomes[j].error || null }));
@@ -778,7 +789,7 @@ export async function currentStateOf(ctx, profile, kind, items) {
  * settled this way: a negative found by its text isn't known to be this set's, so an unconfirmed
  * create stays unconfirmed (it may still appear later).
  */
-async function confirmUnconfirmed(ctx, profile, kind, results, { done = "applied" } = {}) {
+async function confirmUnconfirmed(ctx, profile, kind, results, { done = "applied", notInPlace = "unconfirmed" } = {}) {
   const open = results.filter(r => r.status === "unconfirmed");
   if (!open.length || kind === "rule_package" || kind === "negatives") return results;
   let states;
@@ -792,7 +803,9 @@ async function confirmUnconfirmed(ctx, profile, kind, results, { done = "applied
     if (j < 0) return r;
     const s = states[j];
     if (s.state === "new") return { ...r, status: done, reason: "Sent without an answer from Amazon, and the change is in place." };
-    if (s.state === "old") return { ...r, status: "failed", reason: "Sent without an answer from Amazon, and the change isn't in place." };
+    // Not in place yet: Amazon may still apply it, so it stays unconfirmed (undo checks it again)
+    // unless the caller knows enough time has passed to call it not applied.
+    if (s.state === "old") return { ...r, status: notInPlace, reason: notInPlace === "unconfirmed" ? "Sent without an answer from Amazon, and the change isn't in place yet." : "Sent without an answer from Amazon, and the change isn't in place." };
     return { ...r, status: "skipped", reason: "Changed by something else." };
   });
 }
@@ -859,6 +872,11 @@ async function applyRulePackageAtOnce(ctx, db, profile, set, items, claimId, ext
   }
   if (!failure) return answer;
   if (failure instanceof ClaimLost) throw failure;
+  // Built on rules that changed since: it can never apply, so the set is closed as stale.
+  if (failure.stale) {
+    await db.execute({ sql: "UPDATE mcp_change_sets SET status = 'stale' WHERE id = ? AND claim_id = ?", args: [set.id, claimId] }).catch(() => {});
+    throw failure;
+  }
   await markInterrupted(db, set.id, claimId);
   if (failure instanceof ToolError) throw failure;
   throw new ToolError(`Saving the rule package failed (${failure.message}). It is saved in one go, so nothing changed unless the save itself went through: run apply_change_set again with this change_set_id, which shows the outcome or applies it (get_automation_setup shows the live rules).`);
@@ -882,7 +900,7 @@ async function finishInterrupted(ctx, db, profile, set) {
   for (const i of items) {
     const p = progress.get(i._i);
     if (!p) pending.push(i);
-    else if (p.status === "sent") sent.push({ ...i, status: "unconfirmed", reason: "Sent before the apply was cut off, with no answer recorded." });
+    else if (p.status === "sent" || p.status === "unconfirmed") sent.push({ ...i, status: "unconfirmed", reason: "Sent before the apply was cut off, with no answer from Amazon." });
     else results.push({ ...i, status: p.status, reason: p.reason ?? null, ...(p.negative_id ? { negative_id: p.negative_id } : {}) });
   }
   const track = progressTracker(db, set, "apply", claimId, ctx.iso);
@@ -984,6 +1002,12 @@ async function undoChangeSet(args, ctx) {
   if (!set || set.profile_id !== profile.amazonId) throw new ToolError("No applied change-set with this undo_token for this account.");
   const cutOff = set.status === "undoing" && ctx.now() - Date.parse(set.claimed_at || set.applied_at || set.created_at) > STALE_CLAIM_MS;
   if (set.status === "undoing" && !cutOff) throw new ToolError("This change-set is being undone right now. Check again in a couple of minutes.");
+  // Undone already (say the answer was lost): its recorded outcome again, nothing re-sent.
+  if (set.status === "undone") {
+    const done = JSON.parse(set.result || "[]");
+    return { status: "already_undone", change_set_id: set.id, reversed: clean(done.filter(r => r.status === "reversed")), skipped: clean(done.filter(r => r.status === "undo_skipped")),
+      not_applied: clean(done.filter(r => r.status === "not_applied")), needs_review: clean(done.filter(r => r.status === "needs_review")), still_to_reverse: 0, note: "This change-set was undone earlier; this is its recorded outcome." };
+  }
   if (set.status !== "applied" && !cutOff) throw new ToolError(`This change-set is ${set.status}, so there's nothing to undo.`);
   if (AMAZON_KINDS.has(set.kind) && writeBlocked(profile)) return { status: "refused", message: writeBlocked(profile) };
   const gate = approvalNeeded(ctx, profile, set, "undo");
@@ -1008,11 +1032,13 @@ async function undoChangeSet(args, ctx) {
     // Applies Amazon never confirmed: a negative has no id to undo by (left for a person to check);
     // other kinds are settled from the current values first.
     const checked = [];
-    for (const r of await confirmUnconfirmed(ctx, profile, set.kind, todo)) {
+    for (const r of await confirmUnconfirmed(ctx, profile, set.kind, todo, { notInPlace: "failed" })) {
       if (r.status === "applied") checked.push(r);
       else if (r.status === "failed") settled.push({ ...r, status: "not_applied" });
       else if (r.status === "skipped") settled.push({ ...r, status: "undo_skipped" });
-      else settled.push({ ...r, status: "needs_review", reason: "Amazon didn't confirm this create and gave no id, so it can't be undone safely: check get-negatives and archive it by hand if it's there." });
+      // A negative Amazon never confirmed has no id to undo by, so a person checks it; any other
+      // item whose value couldn't be read stays open for the same undo_token to try again.
+      else if (set.kind === "negatives") settled.push({ ...r, status: "needs_review", reason: "Amazon didn't confirm this create and gave no id, so it can't be undone safely: check get-negatives and archive it by hand if it's there." });
     }
     // Reversals sent before an earlier undo was cut off: the current value shows whether they took.
     if (sentBefore.length && set.kind !== "negatives") {

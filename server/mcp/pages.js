@@ -49,11 +49,19 @@ export async function approvalPage(request, { env = process.env, db, now = Date.
   }
   const approved = set.approved_at && set.approved_for === action;
   const items = JSON.parse(action === "undo" ? set.result || "[]" : set.items);
+  const json = v => escapeHtml(JSON.stringify(v, null, 2));
+  const withoutIndex = list => list.map(i => Object.fromEntries(Object.entries(i).filter(([k]) => k !== "_i")));
+  // A rule package's items are its plan: every definition and every assignment, each listed in full.
+  const listed = Array.isArray(items)
+    ? `<h2>${items.length} item(s)</h2><p class="muted">Every item is listed: approving covers all of them.</p><pre>${json(withoutIndex(items))}</pre>`
+    : `<p class="muted">Every change in the package is listed: approving covers all of it.</p>
+<h2>${(items.definitions || []).length} definition(s)</h2><pre>${json(items.definitions || [])}</pre>
+<h2>${(items.assignments || []).length} assignment(s)</h2><pre>${json(items.assignments || [])}</pre>`;
   return page(action === "apply" ? "Approve this change-set?" : "Approve undoing this change-set?", `
 <p><strong>${escapeHtml(set.kind.replace(/_/g, " "))}</strong> for ${escapeHtml(profile?.name || "an unknown account")}, previewed ${escapeHtml(set.created_at.slice(0, 16).replace("T", " "))} UTC${action === "undo" ? `, applied ${escapeHtml((set.applied_at || "").slice(0, 16).replace("T", " "))} UTC` : ""}.</p>
 <p class="muted">The assistant made this preview through the MCP connector. ${action === "apply" ? "Applying it changes the values below." : "Undoing it puts back the values from before the apply."} Nothing happens until it runs ${action === "apply" ? "apply_change_set" : "undo_change_set"} after you approve.</p>
 <h2>Summary</h2><pre>${escapeHtml(JSON.stringify(JSON.parse(set.summary || "{}"), null, 2))}</pre>
-<h2>${items.length} item(s)</h2><p class="muted">Every item is listed: approving covers all of them.</p><pre>${escapeHtml(JSON.stringify(items.map(i => Object.fromEntries(Object.entries(i).filter(([k]) => k !== "_i"))), null, 2))}</pre>
+${listed}
 ${approved ? "<p>Already approved.</p>" : `<form method="post" action="/api/approve"><input type="hidden" name="change_set_id" value="${escapeHtml(id)}"><input type="hidden" name="action" value="${action}"><button type="submit">Approve ${action === "apply" ? "applying" : "undoing"}</button></form>`}`);
 }
 

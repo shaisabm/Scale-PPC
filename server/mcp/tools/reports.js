@@ -4,7 +4,7 @@ import { loadModel } from "../lib/entities.js";
 import { allChanges } from "../lib/history.js";
 import { add, empty, money, pct, ratios, round } from "../lib/metrics.js";
 import { dateNotes, pageItems } from "../lib/pages.js";
-import { adGroupAsins, asinAdMetrics, economics, expandAsins } from "../lib/products.js";
+import { adGroupAsins, asinAdMetrics, costOn, economics, expandAsins } from "../lib/products.js";
 import { clickShiftOf, demandOf, healthOf, weekRange } from "../lib/sqp.js";
 import { bestLag, confidenceOf, cycles, dailyData, linearTrend, months, pctChange, periodOf } from "../lib/series.js";
 import { campaignMetrics, productNames, searchTermMetrics, targetMetrics } from "../lib/stats.js";
@@ -172,25 +172,35 @@ async function explainChange(args, ctx) {
     drivers = [{ factor: "paid (ad clicks)", before: paidA, after: paidB, change: move(paidA, paidB) }, { factor: "non-paid", before: (a.sessions ?? 0) - paidA, after: (b.sessions ?? 0) - paidB, change: move((a.sessions ?? 0) - paidA, (b.sessions ?? 0) - paidB) }];
     headline = `Sessions ${a.sessions} -> ${b.sessions} (${move(a.sessions, b.sessions)}%).`;
   } else {
-    // Per period, from what it actually sold: each product's sales less its referral fee (as a share
-    // of those sales), FBA and other fees and unit costs per unit, then less the ad spend on those
-    // same products. Unit costs are the ones entered for the period; Amazon's fees are today's
-    // estimates (the only ones stored), and the answer says so. Products without unit costs or fee
-    // estimates are left out, and a window whose sales aren't synced for every day is unknown.
+    // Per period, from what it actually sold, day by day: each product's sales less its referral fee
+    // (as a share of those sales), FBA and other fees per unit and the unit cost in force on the sale
+    // day, then less the ad spend on those same products. Amazon's fees are today's estimates (the
+    // only ones stored), and the answer says so. A product-day without a cost record or fee estimate
+    // is left out (unit coverage), ad spend on products without them is reported and makes the
+    // result incomplete, and a window whose sales aren't synced for every day is unknown.
+    const { rows: costRows } = await db.execute({ sql: "SELECT * FROM product_costs WHERE profile_id = ?", args: [pid] });
     const profitOf = async r => {
       const { rows: synced } = await db.execute({ sql: "SELECT COUNT(DISTINCT start_date) n FROM sp_synced_periods WHERE profile_id = ? AND report_type = 'GET_SALES_AND_TRAFFIC_REPORT' AND period = 'DAY' AND status IN ('done', 'empty') AND start_date BETWEEN ? AND ?", args: [pid, r.start, r.end] });
       const observed = Number(synced[0]?.n) === spanDays(r.start, r.end);
       const econ = await economics(db, pid, r);
-      const costed = new Set([...econ.values()].filter(e => e.unitCost != null && e.amazonFees != null && e.referralRate != null && (!only || only.has(e.asin))).map(e => e.asin));
-      const { rows: sold } = await db.execute({ sql: "SELECT asin, SUM(ordered_sales) s, SUM(units) u FROM sp_sales_traffic WHERE profile_id = ? AND period = 'DAY' AND start_date BETWEEN ? AND ? GROUP BY asin", args: [pid, r.start, r.end] });
-      const list = sold.filter(x => !only || only.has(x.asin)).map(x => ({ asin: x.asin, sales: Number(x.s) || 0, units: Number(x.u) || 0 }));
-      const units = list.reduce((s, x) => s + x.units, 0), costedUnits = list.filter(x => costed.has(x.asin)).reduce((s, x) => s + x.units, 0);
-      const gross = list.filter(x => costed.has(x.asin)).reduce((s, x) => {
+      const inScope = asin => !only || only.has(asin);
+      const feesKnown = asin => econ.get(asin)?.amazonFees != null && econ.get(asin)?.referralRate != null;
+      const costOnDay = (asin, day) => costOn(costRows.filter(c => c.asin === asin), day);
+      const { rows: sold } = await db.execute({ sql: "SELECT asin, start_date d, SUM(ordered_sales) s, SUM(units) u FROM sp_sales_traffic WHERE profile_id = ? AND period = 'DAY' AND start_date BETWEEN ? AND ? GROUP BY asin, start_date", args: [pid, r.start, r.end] });
+      let gross = 0, units = 0, costedUnits = 0;
+      for (const x of sold.filter(x => inScope(x.asin))) {
+        const u = Number(x.u) || 0, sales = Number(x.s) || 0, cost = costOnDay(x.asin, x.d);
+        units += u;
+        if (!cost || !feesKnown(x.asin)) continue;
         const e = econ.get(x.asin);
-        return s + x.sales * (1 - e.referralRate) - x.units * (e.fbaFee + e.otherFees + e.unitCost);
-      }, 0);
+        costedUnits += u;
+        gross += sales * (1 - e.referralRate) - u * (e.fbaFee + e.otherFees + Number(cost.production_cost || 0) + Number(cost.freight_cost || 0));
+      }
+      // Products with costs and fee estimates for the period; their ad spend is subtracted, the rest's is reported.
+      const costed = new Set([...econ.values()].filter(e => inScope(e.asin) && feesKnown(e.asin) && costRows.some(c => c.asin === e.asin)).map(e => e.asin));
       const spend = costed.size ? periodOf(await dailyData(db, pid, r, model, costed), r).adSpend : 0;
-      return { observed, gross: observed ? gross : null, spend, costed: costed.size, unitsWithCostsPercent: observed && units ? round((costedUnits / units) * 100) : null };
+      const allSpend = periodOf(await dailyData(db, pid, r, model, only), r).adSpend;
+      return { observed, gross: observed ? gross : null, spend, excludedAdSpend: round(Math.max(0, allSpend - spend)), costed: costed.size, unitsWithCostsPercent: observed && units ? round((costedUnits / units) * 100) : null };
     };
     const pa = await profitOf(prior), pb = await profitOf(recent);
     if (!pa.costed && !pb.costed) throw new ToolError("Profit needs unit costs: enter them with propose_product_cost_changes.");
@@ -198,9 +208,10 @@ async function explainChange(args, ctx) {
     drivers = [{ factor: "sales less unit costs and Amazon fees", before: round(pa.gross), after: round(pb.gross) }, { factor: "ad spend on those products", before: round(pa.spend), after: round(pb.spend) }];
     headline = `Profit after ads moved from ${shown(pa)} to ${shown(pb)}.`;
     profitCoverage = { priorSalesComplete: pa.observed, recentSalesComplete: pb.observed, priorUnitsWithCostsPercent: pa.unitsWithCostsPercent, recentUnitsWithCostsPercent: pb.unitsWithCostsPercent,
-      complete: pa.observed && pb.observed && [pa.unitsWithCostsPercent, pb.unitsWithCostsPercent].every(v => v == null || v === 100),
+      priorAdSpendLeftOut: pa.excludedAdSpend, recentAdSpendLeftOut: pb.excludedAdSpend,
+      complete: pa.observed && pb.observed && [pa.unitsWithCostsPercent, pb.unitsWithCostsPercent].every(v => v == null || v === 100) && !pa.excludedAdSpend && !pb.excludedAdSpend,
       feeBasis: "today's Amazon fee estimates: the referral fee as a share of each period's sales, FBA and other fees per unit",
-      note: "Profit counts only products with unit costs and fee estimates (their sales, units and ad spend); a share under 100% means some units are left out. Unit costs are the ones entered for each period." };
+      note: "Profit counts only products with unit costs and fee estimates (their sales, units and ad spend): a unit share under 100% means some units are left out, and AdSpendLeftOut is ad spend on products without them (spend on products that sold nothing included). Unit costs are the ones in force on each sale day." };
   }
   const small = Math.abs(move(drivers.length ? 1 : 0, 1) ?? 0) < 5;
   const { changes } = await allChanges(ctx, profile, { start: prior.start, end });

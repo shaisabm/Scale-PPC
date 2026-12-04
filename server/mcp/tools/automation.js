@@ -507,8 +507,9 @@ async function buildRulePackage(args, ctx) {
   const { plan, problems } = planPackage(pkg, store, groups.map(g => ({ ...g, objective: g.objective })));
   if (problems.length) return { status: "refused", problems, note: "Fix these entries and call again; nothing was saved." };
   const id = `cs_${randomBytes(9).toString("base64url")}`;
-  // What the preview is built on: apply refuses the package if any of it changed since.
-  plan.basis = await ruleBasis(db, profile.amazonId, plan);
+  // What the preview is built on, from the same snapshot as the plan: apply refuses the package if
+  // any of it changed since.
+  plan.basis = ruleBasis(store, plan);
   const summary = { definitions: plan.definitions.map(d => ({ key: d.key, kind: d.kind, action: d.action, name: d.fields?.Name || null, reason: d.reason })),
     assignments: plan.assignments.map(a => ({ slot: a.slot, action: a.action, references: a.references, targets: a.scope.length, skipped: a.skipped, reason: a.reason })) };
   await db.execute({ sql: "INSERT INTO mcp_change_sets (id, profile_id, kind, created_at, params, items, summary, status) VALUES (?, ?, 'rule_package', ?, ?, ?, ?, 'preview')",

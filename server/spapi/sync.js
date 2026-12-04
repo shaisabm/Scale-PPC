@@ -55,9 +55,14 @@ export class DeadlineReached extends Error {
 export function planSalesTraffic({ today, synced, now, days = 90, weeks = 13, months = 12 }) {
   const out = [];
   // A failed period in the map is waiting for its retry or given up: only stored ones are refreshed.
+  // A stored period whose last refresh failed is asked for again on the same terms as any failure:
+  // up to MAX_ATTEMPTS times, RETRY_AFTER_MS after each, whether or not it is still recent.
   const due = (period, start, end, fresh) => {
     const s = synced.get(`${period}|${start}`);
-    return !s || (fresh && s.status !== "failed" && now - Date.parse(s.synced_at) > STALE_MS);
+    if (!s) return true;
+    if (s.status === "failed") return false;
+    if (s.attempts > 0 && s.failed_at) return s.attempts < MAX_ATTEMPTS && now - Date.parse(s.failed_at) > RETRY_AFTER_MS;
+    return fresh && now - Date.parse(s.synced_at) > STALE_MS;
   };
   const yesterday = addDays(today, -1);
   for (let i = 0; i < days; i++) {
@@ -159,20 +164,21 @@ export function parseSqp(text) {
   })).filter(r => r.asin && r.query);
 }
 
-// attempts counts failures in a row: a stored report resets it. A failed refresh of a period already
-// stored keeps it stored (its rows are still there, so coverage stays true to them) and only notes
-// the error; the period is refreshed again on a later run while it is recent.
+// attempts counts failures in a row (failed_at the last one): a stored report resets both. A failed
+// refresh of a period already stored keeps it stored (its rows are still there, so coverage stays
+// true to them) and counts the failure, so planning asks for it again under the retry policy.
 const markSynced = (profileId, reportType, period, start, end, status, at, error = null) => {
   const keep = "(excluded.status = 'failed' AND sp_synced_periods.status IN ('done', 'empty'))";
   return {
-    sql: `INSERT INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at, error, attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    sql: `INSERT INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at, error, attempts, failed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT (profile_id, report_type, period, start_date) DO UPDATE SET
           end_date = CASE WHEN ${keep} THEN sp_synced_periods.end_date ELSE excluded.end_date END,
           status = CASE WHEN ${keep} THEN sp_synced_periods.status ELSE excluded.status END,
           synced_at = CASE WHEN ${keep} THEN sp_synced_periods.synced_at ELSE excluded.synced_at END,
           error = excluded.error,
-          attempts = CASE WHEN ${keep} THEN sp_synced_periods.attempts WHEN excluded.status = 'failed' THEN sp_synced_periods.attempts + 1 ELSE 0 END`,
-    args: [profileId, reportType, period, start, end, status, at, error, status === "failed" ? 1 : 0],
+          failed_at = CASE WHEN excluded.status = 'failed' THEN excluded.synced_at ELSE NULL END,
+          attempts = CASE WHEN excluded.status = 'failed' THEN sp_synced_periods.attempts + 1 ELSE 0 END`,
+    args: [profileId, reportType, period, start, end, status, at, error, status === "failed" ? 1 : 0, status === "failed" ? at : null],
   };
 };
 
@@ -182,7 +188,7 @@ const markSynced = (profileId, reportType, period, start, end, status, at, error
  */
 export async function syncedPeriods(db, profileId, now) {
   const { rows } = await db.execute({
-    sql: `SELECT report_type, period, start_date, end_date, status, synced_at FROM sp_synced_periods WHERE profile_id = ?
+    sql: `SELECT report_type, period, start_date, end_date, status, synced_at, attempts, failed_at FROM sp_synced_periods WHERE profile_id = ?
           AND (status IN ('done', 'empty') OR (status = 'failed' AND (attempts >= ? OR synced_at > ?)))`,
     args: [profileId, MAX_ATTEMPTS, new Date(now - RETRY_AFTER_MS).toISOString()],
   });

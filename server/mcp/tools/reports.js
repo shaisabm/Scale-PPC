@@ -200,7 +200,9 @@ async function explainChange(args, ctx) {
       const costed = new Set([...econ.values()].filter(e => inScope(e.asin) && feesKnown(e.asin) && costRows.some(c => c.asin === e.asin)).map(e => e.asin));
       const spend = costed.size ? periodOf(await dailyData(db, pid, r, model, costed), r).adSpend : 0;
       const allSpend = periodOf(await dailyData(db, pid, r, model, only), r).adSpend;
-      return { observed, gross: observed ? gross : null, spend, excludedAdSpend: round(Math.max(0, allSpend - spend)), costed: costed.size, unitsWithCostsPercent: observed && units ? round((costedUnits / units) * 100) : null };
+      // unitsLeftOut is the exact count; the percentage is rounded for display only.
+      return { observed, gross: observed ? gross : null, spend, excludedAdSpend: round(Math.max(0, allSpend - spend)), costed: costed.size,
+        unitsWithCostsPercent: observed && units ? round((costedUnits / units) * 100) : null, unitsLeftOut: observed ? units - costedUnits : null };
     };
     const pa = await profitOf(prior), pb = await profitOf(recent);
     if (!pa.costed && !pb.costed) throw new ToolError("Profit needs unit costs: enter them with propose_product_cost_changes.");
@@ -208,8 +210,8 @@ async function explainChange(args, ctx) {
     drivers = [{ factor: "sales less unit costs and Amazon fees", before: round(pa.gross), after: round(pb.gross) }, { factor: "ad spend on those products", before: round(pa.spend), after: round(pb.spend) }];
     headline = `Profit after ads moved from ${shown(pa)} to ${shown(pb)}.`;
     profitCoverage = { priorSalesComplete: pa.observed, recentSalesComplete: pb.observed, priorUnitsWithCostsPercent: pa.unitsWithCostsPercent, recentUnitsWithCostsPercent: pb.unitsWithCostsPercent,
-      priorAdSpendLeftOut: pa.excludedAdSpend, recentAdSpendLeftOut: pb.excludedAdSpend,
-      complete: pa.observed && pb.observed && [pa.unitsWithCostsPercent, pb.unitsWithCostsPercent].every(v => v == null || v === 100) && !pa.excludedAdSpend && !pb.excludedAdSpend,
+      priorUnitsLeftOut: pa.unitsLeftOut, recentUnitsLeftOut: pb.unitsLeftOut, priorAdSpendLeftOut: pa.excludedAdSpend, recentAdSpendLeftOut: pb.excludedAdSpend,
+      complete: pa.observed && pb.observed && !pa.unitsLeftOut && !pb.unitsLeftOut && !pa.excludedAdSpend && !pb.excludedAdSpend,
       feeBasis: "today's Amazon fee estimates: the referral fee as a share of each period's sales, FBA and other fees per unit",
       note: "Profit counts only products with unit costs and fee estimates (their sales, units and ad spend): a unit share under 100% means some units are left out, and AdSpendLeftOut is ad spend on products without them (spend on products that sold nothing included). Unit costs are the ones in force on each sale day." };
   }

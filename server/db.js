@@ -293,7 +293,7 @@ const SCHEMA = [
   )`,
   `CREATE TABLE IF NOT EXISTS sp_synced_periods (
     profile_id TEXT NOT NULL, report_type TEXT NOT NULL, period TEXT NOT NULL, start_date TEXT NOT NULL,
-    end_date TEXT NOT NULL, status TEXT NOT NULL, synced_at TEXT NOT NULL, error TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+    end_date TEXT NOT NULL, status TEXT NOT NULL, synced_at TEXT NOT NULL, error TEXT, attempts INTEGER NOT NULL DEFAULT 0, failed_at TEXT,
     PRIMARY KEY (profile_id, report_type, period, start_date)
   )`,
   // Which ASINs today's catalog snapshot has covered, so a run stopped part-way carries on.
@@ -486,6 +486,8 @@ export async function migrate(db) {
       if (!(await columns("sp_synced_periods")).includes("attempts")) {
         await tx.execute("ALTER TABLE sp_synced_periods ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
       }
+      // When a stored period's refresh last failed, so it is tried again after a wait.
+      if (!(await columns("sp_synced_periods")).includes("failed_at")) await tx.execute("ALTER TABLE sp_synced_periods ADD COLUMN failed_at TEXT");
       const sets = await columns("mcp_change_sets");
       const setColumns = ["claimed_at TEXT", "approved_at TEXT", "approved_for TEXT", "claim_id TEXT"].filter(c => !sets.includes(c.split(" ")[0]));
       if (setColumns.length) await tx.batch(setColumns.map(c => `ALTER TABLE mcp_change_sets ADD COLUMN ${c}`));

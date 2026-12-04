@@ -317,7 +317,7 @@ describe("report bookkeeping", () => {
     const sp = { marketplaceId: "M", async getReport() { return { processingStatus: "FATAL" }; }, async createReport() { return "x"; }, async request() { return { status: 404, data: {} }; } };
     await syncSellingPartner({ db, sp, ...opts, maxRequests: 0 });
     const { rows } = await db.execute("SELECT status, attempts, error FROM sp_synced_periods WHERE start_date = '2026-11-30'");
-    expect(rows[0]).toMatchObject({ status: "done", attempts: 0, error: "Amazon could not produce the report" });
+    expect(rows[0]).toMatchObject({ status: "done", attempts: 1, error: "Amazon could not produce the report" });
     expect((await db.execute("SELECT COUNT(*) n FROM sp_sales_traffic WHERE start_date = '2026-11-30'")).rows[0].n).toBe(1);
   });
 
@@ -333,5 +333,21 @@ describe("report bookkeeping", () => {
     expect(summary.requested).toBe(0);
     const { rows } = await db.execute("SELECT report_id, start_date, status FROM sp_report_requests ORDER BY start_date");
     expect(rows.map(r => [r.start_date, r.status])).toEqual([["2026-12-01", "REQUESTING"]]);
+  });
+});
+
+describe("retrying a stored period's failed refresh", () => {
+  it("asks again for a stored period whose refresh failed, after the wait and up to the limit, even once it's no longer recent", () => {
+    const today = "2026-12-02", now = Date.UTC(2026, 11, 2, 20);
+    const ago = h => new Date(now - h * 3600_000).toISOString();
+    const stored = (attempts, failedHoursAgo) => ({ status: "done", synced_at: "2026-11-25T00:00:00Z", attempts, failed_at: failedHoursAgo == null ? null : ago(failedHoursAgo) });
+    const synced = new Map([
+      ["DAY|2026-11-20", stored(1, 7)], // failed once, 7 hours ago: due
+      ["DAY|2026-11-21", stored(1, 1)], // failed an hour ago: waits
+      ["DAY|2026-11-22", stored(3, 30)], // failed three times: given up
+      ["DAY|2026-11-23", stored(0, null)], // stored and old: not refreshed
+    ]);
+    const days = planSalesTraffic({ today, synced, now, days: 13, weeks: 0, months: 0 }).map(p => p.start).filter(d => d >= "2026-11-20" && d <= "2026-11-23");
+    expect(days).toEqual(["2026-11-20"]);
   });
 });

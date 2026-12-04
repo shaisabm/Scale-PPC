@@ -1034,7 +1034,9 @@ async function undoChangeSet(args, ctx) {
     const checked = [];
     for (const r of await confirmUnconfirmed(ctx, profile, set.kind, todo, { notInPlace: "failed" })) {
       if (r.status === "applied") checked.push(r);
-      else if (r.status === "failed") settled.push({ ...r, status: "not_applied" });
+      // Unanswered and still showing the earlier value: one read can't show Amazon won't apply it
+      // later, so a person checks it rather than undo calling it not applied.
+      else if (r.status === "failed") settled.push({ ...r, status: "needs_review", reason: "Amazon never answered for this change and the value still shows the earlier one, but it may still apply: check it before relying on it." });
       else if (r.status === "skipped") settled.push({ ...r, status: "undo_skipped" });
       // A negative Amazon never confirmed has no id to undo by, so a person checks it; any other
       // item whose value couldn't be read stays open for the same undo_token to try again.

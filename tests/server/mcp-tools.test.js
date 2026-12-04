@@ -664,13 +664,14 @@ describe("change-set approval, claims and undo", () => {
     };
     const k1Bid = bid => { a.lists["/sp/keywords/list"] = { keywords: LISTS["/sp/keywords/list"].keywords.map(k => (k.keywordId === "k1" ? { ...k, bid } : k)) }; };
     // No answer for the item, and the bid hasn't moved: not failed, since Amazon may still apply it.
-    // It stays unconfirmed, with an undo token; undo checks it again and closes it as not applied.
+    // It stays unconfirmed, with an undo token; undo finds it still unchanged, which doesn't prove
+    // Amazon won't apply it, so it goes to a person to check rather than being closed as not applied.
     const missed = await tool("apply_change_set")({ account_ref: "test", change_set_id: await setBid(0.9) }, c);
     expect(missed.failed).toEqual([]);
     expect(missed.unconfirmed).toEqual([expect.objectContaining({ id: "k1", reason: "Sent without an answer from Amazon, and the change isn't in place yet." })]);
     const settled = await tool("undo_change_set")({ account_ref: "test", undo_token: missed.undo_token }, c);
-    expect(settled).toMatchObject({ status: "done", still_to_reverse: 0 });
-    expect(settled.not_applied).toEqual([expect.objectContaining({ id: "k1" })]);
+    expect(settled).toMatchObject({ status: "done", still_to_reverse: 0, not_applied: [] });
+    expect(settled.needs_review).toEqual([expect.objectContaining({ id: "k1", reason: expect.stringMatching(/may still apply/) })]);
     expect(a.writes).toHaveLength(1);
     // No answer, but the bid did move: applied, and undo can reverse it.
     const id = await setBid(0.8);
@@ -1036,5 +1037,62 @@ describe("fourth review round", () => {
     await expect(tool("apply_change_set")({ account_ref: "test", change_set_id: update.applyHere.changeSetId }, c)).rejects.toThrow(/edited since its preview/);
     expect((await db.execute("SELECT name FROM mcp_rules")).rows[0].name).toBe("edited");
     expect((await db.execute({ sql: "SELECT status FROM mcp_change_sets WHERE id = ?", args: [update.applyHere.changeSetId] })).rows[0].status).toBe("stale");
+  });
+});
+
+describe("review threads on the rule basis, profit and undo", () => {
+  const pkg = (c, definitions, assignments = []) => tool("build_rule_package")({ account_ref: "test", package: { title: "t", definitions, assignments } }, c);
+
+  it("refuses deleting a rule that was assigned somewhere else since the preview", async () => {
+    let now = NOW;
+    const c = createContext({ env: ENV, db, ads, now: () => now });
+    const made = await pkg(c, [{ action: "Create", key: "Criteria:new-c", fields: { Name: "10 clicks", MinClicks: 10 } }, { action: "Create", key: "Bidding:new-b", fields: { Name: "b", CriteriaProfileId: "Criteria:new-c", TargetACOS: 40 } }]);
+    now += 31_000;
+    await tool("apply_change_set")({ account_ref: "test", change_set_id: made.applyHere.changeSetId }, c);
+    const rule = (await db.execute("SELECT id FROM mcp_rules WHERE kind = 'Bidding'")).rows[0].id;
+    const del = await pkg(c, [{ action: "Delete", key: `Bidding:${rule}` }]);
+    // Another package assigns the rule to an ad group after this preview; the rule itself is untouched.
+    await db.execute({ sql: "INSERT INTO mcp_rule_assignments (profile_id, slot, ad_product, campaign_id, ad_group_id, rule_id, assigned_at) VALUES ('222', 'Bidding', 'SP', 'c1', 'g1', ?, 't')", args: [rule] });
+    now += 31_000;
+    await expect(tool("apply_change_set")({ account_ref: "test", change_set_id: del.applyHere.changeSetId }, c)).rejects.toThrow(/edited since its preview/);
+    expect((await db.execute("SELECT COUNT(*) n FROM mcp_rule_assignments")).rows[0].n).toBe(1);
+  });
+
+  it("takes a package's basis from the same snapshot its plan was built from", async () => {
+    let now = NOW;
+    const c = createContext({ env: ENV, db, ads, now: () => now });
+    const made = await pkg(c, [{ action: "Create", key: "Criteria:new-c", fields: { Name: "a", MinClicks: 10 } }]);
+    now += 31_000;
+    await tool("apply_change_set")({ account_ref: "test", change_set_id: made.applyHere.changeSetId }, c);
+    const id = Number((await db.execute("SELECT id FROM mcp_rules")).rows[0].id);
+    // Someone edits the rule right after the preview reads it, while the preview is still running.
+    let edit = true;
+    const racing = new Proxy(db, { get(target, key) {
+      if (key === "batch") return async (stmts, mode) => {
+        const out = await target.batch(stmts, mode);
+        if (edit && stmts.some(s => String(s.sql ?? s).includes("FROM mcp_rules WHERE profile_id"))) {
+          edit = false;
+          await target.execute({ sql: "UPDATE mcp_rules SET fields = '{\"Name\":\"a\",\"MinClicks\":99}', updated_at = '2026-12-02T20:00:05Z' WHERE id = ?", args: [id] });
+        }
+        return out;
+      };
+      const v = target[key];
+      return typeof v === "function" ? v.bind(target) : v;
+    } });
+    const rc = createContext({ env: ENV, db: racing, ads, now: () => now });
+    const update = await pkg(rc, [{ action: "Update", key: `Criteria:${id}`, fields: { Name: "renamed" } }]);
+    now += 31_000;
+    await expect(tool("apply_change_set")({ account_ref: "test", change_set_id: update.applyHere.changeSetId }, c)).rejects.toThrow(/edited since its preview/);
+    expect(JSON.parse((await db.execute("SELECT fields FROM mcp_rules")).rows[0].fields).MinClicks).toBe(99);
+  });
+
+  it("counts profit incomplete when any unit is left out, however small a share", async () => {
+    await db.batch([
+      "INSERT INTO sp_products (profile_id, asin, sku, price, referral_fee, fba_fee, other_fees, fees_price, updated_at) VALUES ('111', 'B0AAAAAAAA', 'SKU-1', 20, 3, 5, 0, 20, 't')",
+      "INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at) VALUES ('111', 'B0AAAAAAAA', '', '', 2, 0, 't')",
+    ], "write");
+    for (let d = 17; d <= 30; d++) await salesDay(`2026-11-${d}`, d === 27 ? [["B0AAAAAAAA", 200000, 4000000], ["B0DDDDDDDD", 1, 20]] : []);
+    const out = await tool("explain_metric_change")({ metric: "profit", end_date: "2026-11-30", window_days: 7 }, ctx);
+    expect(out.profitCoverage).toMatchObject({ recentUnitsWithCostsPercent: 100, recentUnitsLeftOut: 1, complete: false });
   });
 });

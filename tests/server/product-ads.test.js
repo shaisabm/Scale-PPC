@@ -349,8 +349,8 @@ describe("productAdsPerformance", () => {
       { sql: "INSERT INTO ads_campaigns VALUES (?, 'SP', 'c1', 'Paused camp', 'paused', 'manual', 10, 'now', '{}')", args: [profileId] },
       { sql: "INSERT INTO ads_ad_group_metadata (profile_id, ad_product, campaign_id, ad_group_id, name, state, default_bid, synced_at) VALUES (?, 'SP_TARGETING', 'c1', 'g1', 'Paused group', 'paused', 0.5, 'now')", args: [profileId] },
       { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-1', 'c1', 'g1', 'B0PINK0000', 'SKU-P', 'enabled', 'now')", args: [profileId] },
-      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SD', '1002', 'c2', 'g2', 'B0BLACK000', 'SKU-B', 'paused', 'now')", args: [profileId] },
-      { sql: "INSERT INTO ads_sd_product_ads VALUES (?, '1002', 'c2', 'g2', 'B0BLACK000', 'paused', 'now')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SD', '1002', 'c2', 'g2', 'B0BLACK000', 'SKU-B', 'enabled', 'now')", args: [profileId] },
+      { sql: "INSERT INTO ads_sd_product_ads VALUES (?, '1002', 'c2', 'g2', 'B0BLACK000', 'enabled', 'now')", args: [profileId] },
     ], "write");
 
     const requests = [];
@@ -2203,9 +2203,841 @@ describe("productAdsPerformance", () => {
     // missingFlagDay remained untouched and uncertified throughout!
     expect(injectedConcurrentContent).toBe(true);
     expect(sameDayAfterPass1).toEqual([{ campaigns_json: "[]" }]);
+    expect((await db.execute({ sql: "SELECT * FROM ads_sb_coverage_pending WHERE date = ?", args: [samePendDay] })).rows).toEqual([]);
     expect((await db.execute({ sql: "SELECT date FROM ads_sb_coverage_pending WHERE date = ?", args: [missingFlagDay] })).rows)
       .toEqual([{ date: missingFlagDay }]);
     expect((await db.execute({ sql: "SELECT * FROM ads_product_ad_days WHERE ad_product = 'SB' AND date IN (?, ?)", args: [samePendDay, missingFlagDay] })).rows)
       .toEqual([]);
+  });
+
+  it("reserves polling time, guards finalizer against concurrent evidence changes, keeps non-SB queued reports provisional, retries missing product details, enforces CSRF origin, and treats empty reportable range as unavailable", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const { syncAds } = await import("../../server/ads/sync.js");
+    vi.stubEnv("SESSION_SECRET", "secret");
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", profileId);
+    vi.stubEnv("AMAZON_ADS_CLIENT_ID", "cid");
+    vi.stubEnv("AMAZON_ADS_CLIENT_SECRET", "csec");
+    vi.stubEnv("AMAZON_ADS_REFRESH_TOKEN", "rtok");
+    const dbModule = await import("../../server/db.js");
+    const origGetDb = dbModule.getDb;
+    vi.spyOn(dbModule, "getDb").mockReturnValue(db);
+
+    try {
+      // 1. CSRF check on POST /api/ads/keywords?view=product-ads rejects cross-origin & sibling-origin requests with 403
+      const crossRes = await keywordsPost(new Request("https://app.test/api/ads/keywords?view=product-ads", {
+        method: "POST",
+        headers: { cookie: `${SESSION_COOKIE}=${createSessionToken("secret")}`, origin: "https://sibling.app.test", "content-type": "application/json" },
+        body: JSON.stringify({ items: [{ adProduct: "SP", adId: "x" }], state: "paused" }),
+      }));
+      expect(crossRes.status).toBe(403);
+      const fetchSiteRes = await keywordsPost(new Request("https://app.test/api/ads/keywords?view=product-ads", {
+        method: "POST",
+        headers: { cookie: `${SESSION_COOKIE}=${createSessionToken("secret")}`, "sec-fetch-site": "same-site", "content-type": "application/json" },
+        body: JSON.stringify({ items: [{ adProduct: "SP", adId: "x" }], state: "paused" }),
+      }));
+      expect(fetchSiteRes.status).toBe(403);
+
+      // 2. Empty reportable interval (before availableFrom) marks zero-activity rows metricsUnavailable (null metrics)
+      const emptyRangeDb = await migrate(createClient({ url: ":memory:" }));
+      await emptyRangeDb.batch([
+        { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-zero', 'c1', 'g1', 'B0SP0001', '', 'enabled', '2026-11-20T00:00:00Z')", args: [profileId] },
+        { sql: "INSERT INTO ads_product_ads VALUES (?, 'SB', 'sb-zero', 'c2', 'g2', 'B0SB0001', '', 'enabled', '2026-11-20T00:00:00Z')", args: [profileId] },
+        { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'c2', 'SB Leg', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{\"v\":4,\"isMultiAdGroupsEnabled\":false}')", args: [profileId] },
+      ], "write");
+      const emptyPerf = await productAdsPerformance(emptyRangeDb, {
+        profileId, from: "2025-01-01", to: "2025-01-05", today: "2026-11-27",
+      });
+      expect(emptyPerf.rows.find(r => r.adId === "sp-zero")).toMatchObject({ impressions: null, orders: null, spend: null });
+      expect(emptyPerf.rows.find(r => r.adId === "sb-zero")).toMatchObject({ impressions: null, orders: null, spend: null });
+
+      // 3. Queued SB_PRODUCT_ADS report collected during non-SB sync stays provisional without marking coverage
+      const nonSbDb = await migrate(createClient({ url: ":memory:" }));
+      await nonSbDb.execute({
+        sql: "INSERT INTO ads_report_requests (report_id, profile_id, ad_product, start_date, end_date, status, requested_at, updated_at, time_unit) VALUES ('sb-queued', ?, 'SB_PRODUCT_ADS', '2026-11-25', '2026-11-25', 'PENDING', '2026-11-26T00:00:00Z', '2026-11-26T00:00:00Z', 'DAILY')",
+        args: [profileId],
+      });
+      await syncAds({
+        db: nonSbDb,
+        ads: {
+          async request() { return { status: 500, data: {} }; },
+          async getReport(_p, id) { return id === "sb-queued" ? { status: "COMPLETED", url: "https://s3.test/sb-q" } : { status: "PENDING" }; },
+          async downloadReport() { return [{ date: "2026-11-25", campaignId: "c-sb", adGroupId: "g-sb", adId: "sb-1", impressions: 5, clicks: 1, cost: 1, purchases: 0, unitsSold: 0, sales: 0 }]; },
+          async createReport() { return "sp-req"; },
+        },
+        profileId,
+        products: ["SP"],
+        budgetMs: 0,
+        now: () => Date.parse("2026-11-26T00:01:00Z"),
+        sleep: async () => {},
+      });
+      expect((await nonSbDb.execute("SELECT ad_id FROM ads_product_ads_daily WHERE ad_product = 'SB'")).rows).toEqual([{ ad_id: "sb-1" }]);
+      expect((await nonSbDb.execute("SELECT date FROM ads_synced_days WHERE ad_product = 'SB_PRODUCT_ADS'")).rows).toEqual([{ date: "2026-11-25" }]);
+      expect((await nonSbDb.execute("SELECT * FROM ads_product_ad_days WHERE ad_product = 'SB'")).rows).toEqual([]);
+      expect((await nonSbDb.execute("SELECT date FROM ads_sb_coverage_pending")).rows).toEqual([{ date: "2026-11-25" }]);
+
+      // 4. Concurrent legacy ads_daily insert right before finalizeSbCoverage batch blocks Pass 1 certification and keeps day pending until re-evaluated
+      const evDb = await migrate(createClient({ url: ":memory:" }));
+      const evDay = "2026-11-24";
+      const missingMetaEvDay = "2026-11-23";
+      await evDb.batch([
+        { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-leg-race', 'Leg Race', 'enabled', 'manual', 10, '2026-11-24T00:00:00Z', '{\"v\":4,\"isMultiAdGroupsEnabled\":false}')", args: [profileId] },
+        { sql: "INSERT INTO ads_product_ad_sync VALUES (?, 'SB', '2026-11-26T00:05:00Z')", args: [profileId] },
+        { sql: "INSERT INTO ads_synced_days VALUES (?, 'SB_PRODUCT_ADS', ?, '2026-11-26T00:05:00Z')", args: [profileId, evDay] },
+        { sql: "INSERT INTO ads_synced_days VALUES (?, 'SB_PRODUCT_ADS', ?, '2026-11-26T00:05:00Z')", args: [profileId, missingMetaEvDay] },
+        { sql: "INSERT INTO ads_sb_coverage_pending VALUES (?, ?, '2026-11-26T00:05:00Z', '[]')", args: [profileId, evDay] },
+        { sql: "INSERT INTO ads_sb_coverage_pending VALUES (?, ?, '2026-11-26T00:05:00Z', '[]')", args: [profileId, missingMetaEvDay] },
+      ], "write");
+      const origEvBatch = evDb.batch.bind(evDb);
+      let injectedDaily = false;
+      let pass1Pending = null;
+      let pass1Certified = null;
+      vi.spyOn(evDb, "batch").mockImplementation(async (stmts, mode) => {
+        if (!injectedDaily && mode === "write" && Array.isArray(stmts) && stmts.some(s => String(s?.sql).includes("DELETE FROM ads_sb_coverage_pending"))) {
+          injectedDaily = true;
+          await origEvBatch([
+            { sql: "INSERT INTO ads_daily VALUES (?, 'SB', ?, 'sb-leg-race', 'g1', 'B01', 10, 1, 1, 0, 0, 0)", args: [profileId, evDay] },
+            { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-race-noflag', 'Race NoFlag', 'enabled', 'manual', 10, '2026-11-23T00:00:00Z', '{\"v\":4}')", args: [profileId] },
+            { sql: "INSERT INTO ads_daily VALUES (?, 'SB', ?, 'sb-race-noflag', 'g1', 'B01', 10, 1, 1, 0, 0, 0)", args: [profileId, missingMetaEvDay] },
+          ], "write");
+          const res = await origEvBatch(stmts, mode);
+          pass1Pending = (await evDb.execute("SELECT date FROM ads_sb_coverage_pending ORDER BY date")).rows.map(r => r.date);
+          pass1Certified = (await evDb.execute("SELECT date FROM ads_product_ad_days WHERE ad_product = 'SB' ORDER BY date")).rows;
+          return res;
+        }
+        return origEvBatch(stmts, mode);
+      });
+      await syncAds({
+        db: evDb,
+        ads: {
+          async request(_m, path) {
+            if (path === "/sb/v4/ads/list") return { status: 200, data: { ads: [] } };
+            return { status: 200, data: { campaigns: [], portfolios: [] } };
+          },
+          async getReport() { return { status: "PENDING" }; },
+          async createReport() { return "rep-ev"; },
+        },
+        profileId,
+        products: ["SB", "SB_PRODUCT_ADS"],
+        budgetMs: 0,
+        now: () => Date.parse("2026-11-26T00:05:00Z"),
+        sleep: async () => {},
+      });
+      vi.restoreAllMocks();
+      expect(injectedDaily).toBe(true);
+      expect(pass1Pending).toEqual([missingMetaEvDay, evDay]);
+      expect(pass1Certified).toEqual([]);
+      // After Pass 2 re-evaluation, missingMetaEvDay stays pending (still lacks flag) while evDay finished omission handling without certifying.
+      expect((await evDb.execute("SELECT date FROM ads_sb_coverage_pending")).rows).toEqual([{ date: missingMetaEvDay }]);
+      expect((await evDb.execute({ sql: "SELECT * FROM ads_product_ad_days WHERE ad_product = 'SB' AND date IN (?, ?)", args: [evDay, missingMetaEvDay] })).rows).toEqual([]);
+
+      // 5. syncAds caps slow sequential product-ad listings so SB listing is skipped when budget hits deadline, preserving 10s poll,
+      // while slow ensureSbCampaignMeta runs AFTER polling and SD_TARGETING still runs un-gated after polling.
+      const pollDb = await migrate(createClient({ url: ":memory:" }));
+      let clockMs = Date.parse("2026-11-27T12:00:00Z");
+      const nowClock = () => clockMs;
+      let pollCount = 0;
+      let repSeq = 0;
+      let sbCalled = false;
+      let sdCalled = false;
+      let sbMetaStarted = false;
+      let sbAdsCollectedBeforeMeta = false;
+      const reportTypes = new Map();
+      const pollSync = await syncAds({
+        db: pollDb,
+        ads: {
+          async createReport(_p, spec) {
+            const typeId = spec.configuration.reportTypeId;
+            const id = `${typeId}-${++repSeq}`;
+            reportTypes.set(id, typeId);
+            return id;
+          },
+          async getReport(_p, id) {
+            pollCount++;
+            if (reportTypes.get(id) === "sbAds" && !sbMetaStarted) {
+              sbAdsCollectedBeforeMeta = true;
+            }
+            return pollCount >= 1 ? { status: "COMPLETED", url: `https://s3.test/${id}` } : { status: "PENDING" };
+          },
+          async downloadReport() { return []; },
+          async request(_m, path) {
+            if (path === "/sp/productAds/list") {
+              clockMs += 34_500; // exceeds listingDeadline (34_000), leaving 10_500 > POLL_MS (10_000) for polling
+              return { status: 200, data: { productAds: [] } };
+            }
+            if (path === "/sb/v4/ads/list") {
+              sbCalled = true;
+              clockMs += 20_000;
+              return { status: 200, data: { ads: [] } };
+            }
+            if (path.startsWith("/sd/productAds")) {
+              sdCalled = true;
+              return { status: 200, data: [] };
+            }
+            if (path === "/sb/v4/campaigns/list") {
+              sbMetaStarted = true;
+              clockMs += 8_000; // if this ran before polling, polling would be skipped!
+              return { status: 200, data: { campaigns: [] } };
+            }
+            return { status: 200, data: { campaigns: [], portfolios: [], adGroups: [] } };
+          },
+        },
+        profileId,
+        products: ["SP", "SB", "SB_PRODUCT_ADS", "SD_TARGETING"],
+        budgetMs: 45_000,
+        now: nowClock,
+        sleep: async ms => { clockMs += ms; },
+      });
+      expect(sbCalled).toBe(false);
+      expect(sbAdsCollectedBeforeMeta).toBe(true);
+      expect(sdCalled).toBe(true);
+      expect(pollCount).toBeGreaterThanOrEqual(1);
+      expect(pollSync.stored).toBeGreaterThanOrEqual(1);
+      expect(pollSync.errors.some(e => e.includes("SB product ads: Timed out"))).toBe(true);
+
+      // 6. Missing catalog entries retry refreshProducts independently without re-listing ready SP entities
+      await db.batch([
+        { sql: "INSERT INTO ads_product_ad_sync VALUES (?, 'SP', '2026-11-26T00:00:00Z') ON CONFLICT (profile_id, ad_product) DO UPDATE SET synced_at = excluded.synced_at", args: [profileId] },
+        { sql: "INSERT INTO ads_product_ad_sync VALUES (?, 'SB', '2026-11-26T00:00:00Z') ON CONFLICT (profile_id, ad_product) DO UPDATE SET synced_at = excluded.synced_at", args: [profileId] },
+        { sql: "INSERT INTO ads_product_ad_sync VALUES (?, 'SD', '2026-11-26T00:00:00Z') ON CONFLICT (profile_id, ad_product) DO UPDATE SET synced_at = excluded.synced_at", args: [profileId] },
+        { sql: "INSERT OR IGNORE INTO ads_product_ads VALUES (?, 'SP', 'sp-cat', 'c1', 'g1', 'B0MISSING1', '', 'enabled', '2026-11-26T00:00:00Z')", args: [profileId] },
+      ], "write");
+      const metaOnlyCalls = [];
+      await productAdsPerformance(db, {
+        profileId, from: "2026-11-25", to: "2026-11-25",
+        backfillMetadata: async arg => { metaOnlyCalls.push(arg); return []; },
+      });
+      expect(metaOnlyCalls[0]).toMatchObject({ missingEntities: [], missingProducts: true });
+
+      // 7. storeWindow guards SP and SD_PRODUCT_ADS against older syncedAt workers, classifyUnupdatedItems reports list snapshot opSeq=0,
+      // and includeAllStates=true keeps paused rows in productAdsPerformance when hidePaused=true.
+      const { storeWindow } = await import("../../server/ads/sync.js");
+      const { createHmac } = await import("node:crypto");
+      const staleDb = await migrate(createClient({ url: ":memory:" }));
+      await storeWindow(staleDb, {
+        profileId, product: "SP", start: "2026-11-25", end: "2026-11-25", syncedAt: "2026-11-26T00:10:00Z",
+        rows: [{ date: "2026-11-25", campaignId: "c1", adGroupId: "g1", asin: "B0NEW", impressions: 100, clicks: 5, cost: 5, orders: 1, units: 1, sales: 20 }],
+        productAdRows: [{ date: "2026-11-25", campaignId: "c1", adGroupId: "g1", adId: "sp-n", asin: "B0NEW", sku: "S1", impressions: 100, clicks: 5, cost: 5, orders: 1, units: 1, sales: 20 }],
+      });
+      await storeWindow(staleDb, {
+        profileId, product: "SP", start: "2026-11-25", end: "2026-11-25", syncedAt: "2026-11-26T00:05:00Z",
+        rows: [{ date: "2026-11-25", campaignId: "c1", adGroupId: "g1", asin: "B0OLD", impressions: 1, clicks: 0, cost: 0, orders: 0, units: 0, sales: 0 }],
+        productAdRows: [{ date: "2026-11-25", campaignId: "c1", adGroupId: "g1", adId: "sp-o", asin: "B0OLD", sku: "S0", impressions: 1, clicks: 0, cost: 0, orders: 0, units: 0, sales: 0 }],
+      });
+      await storeWindow(staleDb, {
+        profileId, product: "SD_PRODUCT_ADS", start: "2026-11-25", end: "2026-11-25", syncedAt: "2026-11-26T00:10:00Z",
+        rows: [{ date: "2026-11-25", campaignId: "c2", adGroupId: "g2", adId: "sd-n", asin: "B0SDN", sku: "", impressions: 50, clicks: 2, cost: 2, orders: 0, units: 0, sales: 0 }],
+      });
+      await storeWindow(staleDb, {
+        profileId, product: "SD_PRODUCT_ADS", start: "2026-11-25", end: "2026-11-25", syncedAt: "2026-11-26T00:05:00Z",
+        rows: [{ date: "2026-11-25", campaignId: "c2", adGroupId: "g2", adId: "sd-o", asin: "B0SDO", sku: "", impressions: 1, clicks: 0, cost: 0, orders: 0, units: 0, sales: 0 }],
+      });
+      expect((await staleDb.execute("SELECT asin FROM ads_daily WHERE ad_product = 'SP'")).rows).toEqual([{ asin: "B0NEW" }]);
+      expect((await staleDb.execute("SELECT ad_id FROM ads_product_ads_daily WHERE ad_product = 'SP'")).rows).toEqual([{ ad_id: "sp-n" }]);
+      expect((await staleDb.execute("SELECT ad_id FROM ads_product_ads_daily WHERE ad_product = 'SD'")).rows).toEqual([{ ad_id: "sd-n" }]);
+      expect((await staleDb.execute("SELECT synced_at FROM ads_synced_days WHERE ad_product IN ('SP', 'SD_PRODUCT_ADS') ORDER BY ad_product")).rows)
+        .toEqual([{ synced_at: "2026-11-26T00:10:00Z" }, { synced_at: "2026-11-26T00:10:00Z" }]);
+
+      // classifyUnupdatedItems reports opSeq: 0 when list refresh superseded seq row at newer synced_at
+      await staleDb.batch([
+        { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-list', 'c1', 'g1', 'B0L', '', 'enabled', '2026-11-26T00:08:00Z')", args: [profileId] },
+        { sql: "INSERT INTO ads_product_ads VALUES (?, 'SD', 'sd-list', 'c2', 'g2', 'B0S', '', 'enabled', '2026-11-26T00:03:00Z')", args: [profileId] },
+        { sql: "INSERT INTO ads_sd_product_ads VALUES (?, 'sd-list', 'c2', 'g2', 'B0S', 'paused', '2026-11-26T00:08:00Z')", args: [profileId] },
+        { sql: "INSERT INTO ads_product_ad_state_seq VALUES (?, 'SP', 'sp-list', 10, '2026-11-26T00:05:00Z')", args: [profileId] },
+        { sql: "INSERT INTO ads_product_ad_state_seq VALUES (?, 'SD', 'sd-list', 20, '2026-11-26T00:05:00Z')", args: [profileId] },
+      ], "write");
+      const signProof = (opId, prod, adId, state, at, seq) => createHmac("sha256", "secret")
+        .update(`${profileId}|${opId}|${prod}|${adId}|${state}|${at}|${seq}`)
+        .digest("base64url");
+      const recSeqZero = await reconcileProductAdStates(staleDb, profileId, {
+        items: [
+          { adProduct: "SP", adId: "sp-list", state: "paused", operationId: "op-sp", confirmedAt: "2026-11-26T00:06:00Z", opSeq: 12, proof: signProof("op-sp", "SP", "sp-list", "paused", "2026-11-26T00:06:00Z", 12) },
+          { adProduct: "SD", adId: "sd-list", state: "paused", operationId: "op-sd", confirmedAt: "2026-11-26T00:06:00Z", opSeq: 22, proof: signProof("op-sd", "SD", "sd-list", "paused", "2026-11-26T00:06:00Z", 22) },
+        ],
+      });
+      expect(recSeqZero.superseded).toEqual([
+        { adProduct: "SP", adId: "sp-list", state: "enabled", syncedAt: "2026-11-26T00:08:00Z", opSeq: 0 },
+        { adProduct: "SD", adId: "sd-list", state: "paused", syncedAt: "2026-11-26T00:08:00Z", opSeq: 0 },
+      ]);
+
+      // includeAllStates=true preserves paused primary entity when hidePaused=true so browser merges overrides first
+      await staleDb.execute({ sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'sp-paused', 'c1', 'g1', 'B0P', '', 'paused', '2026-11-26T00:00:00Z')", args: [profileId] });
+      const withHidden = await productAdsPerformance(staleDb, {
+        profileId, from: "2026-11-25", to: "2026-11-25",
+        settings: { ...PRODUCT_AD_INSIGHT_DEFAULTS["zero-orders-product-ads"], filters: {}, hidePaused: true },
+        includeAllStates: true,
+      });
+      expect(withHidden.rows.some(r => r.adId === "sp-paused")).toBe(true);
+
+      // storeWindow guards SP_SEARCH detail rows and ads_search_detail_days against older syncedAt workers
+      await storeWindow(staleDb, {
+        profileId, product: "SP_SEARCH", start: "2026-11-25", end: "2026-11-25", syncedAt: "2026-11-26T00:10:00Z",
+        rows: [{ date: "2026-11-25", campaignId: "c1", adGroupId: "g1", term: "new term", impressions: 10, clicks: 1, cost: 1, orders: 0, units: 0, sales: 0 }],
+        detailRows: [{ date: "2026-11-25", campaignId: "c1", adGroupId: "g1", keywordId: "k1", keyword: "new kw", matchType: "EXACT", campaignName: "C", adGroupName: "G", term: "new term", impressions: 10, clicks: 1, cost: 1, orders: 0, units: 0, sales: 0 }],
+      });
+      await storeWindow(staleDb, {
+        profileId, product: "SP_SEARCH", start: "2026-11-25", end: "2026-11-25", syncedAt: "2026-11-26T00:05:00Z",
+        rows: [{ date: "2026-11-25", campaignId: "c1", adGroupId: "g1", term: "old term", impressions: 1, clicks: 0, cost: 0, orders: 0, units: 0, sales: 0 }],
+        detailRows: [{ date: "2026-11-25", campaignId: "c1", adGroupId: "g1", keywordId: "k1", keyword: "old kw", matchType: "EXACT", campaignName: "C", adGroupName: "G", term: "old term", impressions: 1, clicks: 0, cost: 0, orders: 0, units: 0, sales: 0 }],
+      });
+      expect((await staleDb.execute("SELECT search_term FROM ads_search_term_details_daily")).rows).toEqual([{ search_term: "new term" }]);
+      expect((await staleDb.execute("SELECT synced_at FROM ads_search_detail_days WHERE ad_product = 'SP_SEARCH'")).rows).toEqual([{ synced_at: "2026-11-26T00:10:00Z" }]);
+
+      // syncAds refreshes SB listing evidence after polling collects an SB_PRODUCT_ADS report so coverage finalizes in the same run
+      const polledSbDb = await migrate(createClient({ url: ":memory:" }));
+      let sbListCalls = 0;
+      let polledClock = Date.parse("2026-11-27T12:00:00Z");
+      let sbGetCalls = 0;
+      await syncAds({
+        db: polledSbDb,
+        ads: {
+          async createReport(_p, spec) {
+            return spec.configuration.reportTypeId === "sbAds" ? "rep-sb-polled" : `rep-${spec.configuration.reportTypeId}`;
+          },
+          async getReport(_p, id) {
+            if (id !== "rep-sb-polled") return { status: "COMPLETED", url: `https://s3.test/${id}` };
+            sbGetCalls++;
+            return sbGetCalls >= 1 ? { status: "COMPLETED", url: "https://s3.test/sb-polled" } : { status: "PENDING" };
+          },
+          async downloadReport() { return []; },
+          async request(_m, path) {
+            if (path === "/sb/v4/ads/list") {
+              sbListCalls++;
+              return { status: 200, data: { ads: [{ adId: "sbv-1", campaignId: "c-sb", adGroupId: "g-sb", state: "ENABLED", creative: { type: "VIDEO", asins: ["B01"] } }] } };
+            }
+            if (path === "/sb/v4/campaigns/list") {
+              return { status: 200, data: { campaigns: [{ campaignId: "c-sb", name: "SB", state: "ENABLED", isMultiAdGroupsEnabled: true }] } };
+            }
+            return { status: 200, data: { campaigns: [], portfolios: [], adGroups: [] } };
+          },
+        },
+        profileId,
+        products: ["SB_PRODUCT_ADS"],
+        budgetMs: 45_000,
+        now: () => polledClock,
+        sleep: async ms => { polledClock += ms; },
+      });
+      expect(sbListCalls).toBe(2);
+      expect((await polledSbDb.execute("SELECT * FROM ads_sb_coverage_pending")).rows).toEqual([]);
+      expect((await polledSbDb.execute("SELECT COUNT(*) AS n FROM ads_product_ad_days WHERE ad_product = 'SB'")).rows[0].n).toBeGreaterThan(0);
+    } finally {
+      if (origGetDb) vi.restoreAllMocks();
+    }
+  });
+
+  it("batches >200 reconciliation items, allows partial SB coverage finalization on metadata errors, and orders overlapping syncs by request order", async () => {
+    const { createHmac } = await import("node:crypto");
+    vi.stubEnv("SESSION_SECRET", "secret");
+    const signProof = (opId, prod, adId, state, at, seq) => createHmac("sha256", "secret")
+      .update(`${profileId}|${opId}|${prod}|${adId}|${state}|${at}|${seq}`)
+      .digest("base64url");
+
+    // 7. reconcileProductAdStates processes >200 confirmations in bounded 200-item batches and preserves outcomes across batches
+    const batchDb = await migrate(createClient({ url: ":memory:" }));
+    const bulkSeed = [];
+    const bulkItems = [];
+    for (let i = 0; i < 201; i++) {
+      const adId = `sp-bulk-${i}`;
+      bulkSeed.push({
+        sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', ?, 'c1', 'g1', 'B0BULK', '', 'enabled', '2026-11-26T00:00:00Z')",
+        args: [profileId, adId],
+      });
+      bulkItems.push({
+        adProduct: "SP",
+        adId,
+        state: "paused",
+        operationId: `op-bulk-${i}`,
+        confirmedAt: "2026-11-26T00:05:00Z",
+        opSeq: i + 1,
+        proof: signProof(`op-bulk-${i}`, "SP", adId, "paused", "2026-11-26T00:05:00Z", i + 1),
+      });
+    }
+    await batchDb.batch(bulkSeed, "write");
+    bulkItems.push({
+      adProduct: "SP",
+      adId: "sp-bulk-missing",
+      state: "paused",
+      operationId: "op-bulk-miss",
+      confirmedAt: "2026-11-26T00:05:00Z",
+      opSeq: 202,
+      proof: signProof("op-bulk-miss", "SP", "sp-bulk-missing", "paused", "2026-11-26T00:05:00Z", 202),
+    });
+    const origBatchBulk = batchDb.batch.bind(batchDb);
+    const writeSizes = [];
+    vi.spyOn(batchDb, "batch").mockImplementation((stmts, mode) => {
+      if (mode === "write" && Array.isArray(stmts) && stmts.some(s => String(s.sql).includes("UPDATE ads_product_ads"))) {
+        writeSizes.push(stmts.length);
+      }
+      return origBatchBulk(stmts, mode);
+    });
+    const bulkRec = await reconcileProductAdStates(batchDb, profileId, { items: bulkItems });
+    vi.restoreAllMocks();
+    expect(writeSizes).toEqual([400, 4]); // 2 statements per item: <=200 items per batch (400 <= 600) + remaining 2 items
+    expect(bulkRec.reconciled).toHaveLength(201);
+    expect(bulkRec.missing).toEqual([expect.objectContaining({ adId: "sp-bulk-missing", authoritativeAbsent: false })]);
+
+    // 8. SB metadata error still finalizes complete pending days while keeping incomplete-metadata days pending
+    const partMetaDb = await migrate(createClient({ url: ":memory:" }));
+    await partMetaDb.batch([
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-complete', 'Complete', 'enabled', 'manual', 10, '2026-11-26T00:00:00Z', '{\"v\":4,\"isMultiAdGroupsEnabled\":true}')", args: [profileId] },
+      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', '2026-11-24', 'sb-complete', '', '', 10, 1, 1, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', '2026-11-25', 'sb-missing-meta', '', '', 10, 1, 1, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_synced_days VALUES (?, 'SB_PRODUCT_ADS', '2026-11-24', '2026-11-26T00:05:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_synced_days VALUES (?, 'SB_PRODUCT_ADS', '2026-11-25', '2026-11-26T00:05:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_sb_coverage_pending VALUES (?, '2026-11-24', '2026-11-26T00:05:00Z', '[\"sb-complete\"]')", args: [profileId] },
+      { sql: "INSERT INTO ads_sb_coverage_pending VALUES (?, '2026-11-25', '2026-11-26T00:05:00Z', '[\"sb-missing-meta\"]')", args: [profileId] },
+    ], "write");
+    const partMetaSync = await syncAds({
+      db: partMetaDb,
+      ads: {
+        async createReport() { return "r-unused"; },
+        async getReport() { return { status: "COMPLETED", url: "https://s3.test/none" }; },
+        async downloadReport() { return []; },
+        async request(_m, path) {
+          if (path === "/sb/v4/ads/list") return { status: 200, data: { ads: [] } };
+          if (path === "/sb/v4/campaigns/list") return { status: 500, data: { message: "meta down" } };
+          return { status: 200, data: { campaigns: [], portfolios: [], adGroups: [] } };
+        },
+      },
+      profileId,
+      products: ["SB_PRODUCT_ADS"],
+      now: () => Date.parse("2026-11-27T00:00:00Z"),
+      budgetMs: 0,
+    });
+    expect(partMetaSync.errors.some(e => e.includes("SB") || e.includes("meta") || e.includes("500"))).toBe(true);
+    expect((await partMetaDb.execute("SELECT date FROM ads_product_ad_days WHERE ad_product = 'SB'")).rows).toEqual([{ date: "2026-11-24" }]);
+    expect((await partMetaDb.execute("SELECT date FROM ads_sb_coverage_pending")).rows).toEqual([{ date: "2026-11-25" }]);
+
+    // 9. Overlapping syncAds runs: earlier-dispatched report B loses create race? No: A dispatches first (seq=1), B dispatches second (seq=2)
+    // and Amazon returns B's report ID before A's; B finishes first and A's late download cannot overwrite B!
+    const overlapDb = await migrate(createClient({ url: ":memory:" }));
+    let runEarlyClock = Date.parse("2026-11-27T00:00:00Z");
+    let runLateClock = Date.parse("2026-11-27T00:05:00Z");
+    let releaseEarlyCreate;
+    let releaseLateCreate;
+    let earlyEnteredCreate;
+    let lateEnteredCreate;
+    const earlyEnteredCreateP = new Promise(r => { earlyEnteredCreate = r; });
+    const lateEnteredCreateP = new Promise(r => { lateEnteredCreate = r; });
+    const specsById = new Map();
+    const dayRowsSeed = [];
+    for (let i = 2; i <= 90; i++) {
+      const d = new Date(Date.UTC(2026, 10, 26) - i * 86_400_000).toISOString().slice(0, 10);
+      dayRowsSeed.push({ sql: "INSERT INTO ads_synced_days VALUES (?, 'SP', ?, '2026-11-27T00:04:00Z')", args: [profileId, d] });
+      dayRowsSeed.push({ sql: "INSERT INTO ads_product_ad_days VALUES (?, 'SP', ?, '2026-11-27T00:04:00Z')", args: [profileId, d] });
+    }
+    await overlapDb.batch(dayRowsSeed, "write");
+    const earlyRun = syncAds({
+      db: overlapDb,
+      ads: {
+        async createReport(_p, spec) {
+          specsById.set("early-1", spec);
+          earlyEnteredCreate();
+          await new Promise(r => { releaseEarlyCreate = r; });
+          return "early-1";
+        },
+        async getReport(_p, id) {
+          return id === "early-1" ? { status: "COMPLETED", url: `https://s3.test/${id}` } : { status: "PENDING" };
+        },
+        async downloadReport() {
+          const spec = specsById.get("early-1");
+          return [{
+            date: spec.startDate, campaignId: "c1", adGroupId: "g1", adId: "early-ad",
+            advertisedAsin: "B0EARLY", advertisedSku: "SKU1",
+            impressions: 10, clicks: 1, cost: 1, purchases7d: 1, unitsSoldClicks7d: 1, sales7d: 11,
+          }];
+        },
+      },
+      profileId,
+      products: ["SP"],
+      now: () => runEarlyClock,
+      sleep: async ms => { runEarlyClock += ms; },
+    });
+    await earlyEnteredCreateP;
+    const lateRun = syncAds({
+      db: overlapDb,
+      ads: {
+        async createReport(_p, spec) {
+          specsById.set("late-1", spec);
+          lateEnteredCreate();
+          await new Promise(r => { releaseLateCreate = r; });
+          return "late-1";
+        },
+        async getReport(_p, id) {
+          return id === "late-1" ? { status: "COMPLETED", url: `https://s3.test/${id}` } : { status: "PENDING" };
+        },
+        async downloadReport() {
+          const spec = specsById.get("late-1");
+          return [{
+            date: spec.startDate, campaignId: "c1", adGroupId: "g1", adId: "late-ad",
+            advertisedAsin: "B0LATE", advertisedSku: "SKU1",
+            impressions: 10, clicks: 1, cost: 1, purchases7d: 1, unitsSoldClicks7d: 1, sales7d: 99,
+          }];
+        },
+      },
+      profileId,
+      products: ["SP"],
+      now: () => runLateClock,
+      sleep: async ms => { runLateClock += ms; },
+    });
+    await lateEnteredCreateP;
+    // Release late create FIRST (B gets reportId first while having higher pre-reserved seq=2), finish late run, then release early create!
+    releaseLateCreate();
+    await lateRun;
+    runEarlyClock = Date.parse("2026-11-27T00:10:00Z");
+    releaseEarlyCreate();
+    await earlyRun;
+    const finalSp = await overlapDb.execute("SELECT asin, sales FROM ads_daily WHERE ad_product = 'SP' AND date = '2026-11-25'");
+    expect(finalSp.rows).toEqual([{ asin: "B0LATE", sales: 99 }]);
+    const finalSynced = await overlapDb.execute("SELECT synced_at FROM ads_synced_days WHERE ad_product = 'SP' AND date = '2026-11-25'");
+    expect(finalSynced.rows[0].synced_at).toBe("2026-11-27T00:05:10.000Z");
+
+    // 10. Same-ms SB pending delete does not remove a newer request_seq pending row with identical campaigns_json
+    const pendRaceDb = await migrate(createClient({ url: ":memory:" }));
+    const samePendMs = "2026-11-26T00:05:00.000Z";
+    const raceDay = "2026-11-24";
+    await pendRaceDb.batch([
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-ok', 'OK', 'enabled', 'manual', 10, '2026-11-26T00:00:00Z', '{\"v\":4,\"isMultiAdGroupsEnabled\":true}')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ad_sync VALUES (?, 'SB', ?)", args: [profileId, samePendMs] },
+      { sql: "INSERT INTO ads_synced_days VALUES (?, 'SB_PRODUCT_ADS', ?, ?)", args: [profileId, raceDay, samePendMs] },
+      { sql: "INSERT INTO ads_synced_day_order VALUES (?, 'SB_PRODUCT_ADS', ?, '2026-11-26T00:01:00Z', 1, ?)", args: [profileId, raceDay, samePendMs] },
+      { sql: "INSERT INTO ads_sb_coverage_pending VALUES (?, ?, ?, '[\"sb-ok\"]')", args: [profileId, raceDay, samePendMs] },
+    ], "write");
+    const origPendBatch = pendRaceDb.batch.bind(pendRaceDb);
+    let injectedNewerSeq = false;
+    vi.spyOn(pendRaceDb, "batch").mockImplementation(async (stmts, mode) => {
+      if (!injectedNewerSeq && mode === "write" && Array.isArray(stmts) && stmts.some(s => String(s?.sql).includes("DELETE FROM ads_sb_coverage_pending"))) {
+        injectedNewerSeq = true;
+        // Newer SB_PRODUCT_ADS report arrives in the same ms with identical synced_at & campaigns_json but higher request_seq=2
+        await origPendBatch([
+          { sql: "INSERT OR REPLACE INTO ads_synced_day_order VALUES (?, 'SB_PRODUCT_ADS', ?, '2026-11-26T00:01:00Z', 2, ?)", args: [profileId, raceDay, samePendMs] },
+        ], "write");
+      }
+      return origPendBatch(stmts, mode);
+    });
+    await syncAds({
+      db: pendRaceDb,
+      ads: {
+        async createReport() { return "unused"; },
+        async getReport() { return { status: "PENDING" }; },
+        async downloadReport() { return []; },
+        async request(_m, path) {
+          if (path === "/sb/v4/ads/list") return { status: 200, data: { ads: [] } };
+          return { status: 200, data: { campaigns: [{ campaignId: "sb-ok", name: "OK", state: "ENABLED", isMultiAdGroupsEnabled: true }], portfolios: [], adGroups: [] } };
+        },
+      },
+      profileId,
+      products: ["SB_PRODUCT_ADS"],
+      now: () => Date.parse(samePendMs),
+      budgetMs: 0,
+    });
+    vi.restoreAllMocks();
+    // Pass 2 saw seq=2 and finalized cleanly rather than losing the pending row in Pass 1!
+    expect((await pendRaceDb.execute("SELECT * FROM ads_sb_coverage_pending")).rows).toEqual([]);
+    expect((await pendRaceDb.execute("SELECT date FROM ads_product_ad_days WHERE ad_product = 'SB'")).rows).toEqual([{ date: raceDay }]);
+
+    // 11. Later SB campaign report introducing an omitted legacy campaign invalidates earlier SB product-ad day certification
+    const lateSbDb = await migrate(createClient({ url: ":memory:" }));
+    await lateSbDb.batch([
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-leg-late', 'Leg Late', 'enabled', 'manual', 10, '2026-11-26T00:00:00Z', '{\"v\":4,\"isMultiAdGroupsEnabled\":false}')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ad_days VALUES (?, 'SB', '2026-11-24', '2026-11-26T00:05:00Z')", args: [profileId] },
+    ], "write");
+    await storeWindow(lateSbDb, {
+      profileId,
+      product: "SB",
+      start: "2026-11-24",
+      end: "2026-11-24",
+      syncedAt: "2026-11-26T00:10:00Z",
+      rows: [{ date: "2026-11-24", campaignId: "sb-leg-late", adGroupId: "", asin: "", impressions: 50, clicks: 2, cost: 1, orders: 0, units: 0, sales: 0 }],
+    });
+    expect((await lateSbDb.execute("SELECT * FROM ads_product_ad_days WHERE ad_product = 'SB' AND date = '2026-11-24'")).rows).toEqual([]);
+
+    // 12. updateProductAdStates fails closed (humanApproved defaults to false) when called with real-profile createAdsClient without hitting network
+    const { createAdsClient } = await import("../../server/amazon/ads.js");
+    const guardFetch = vi.fn(async () => {
+      throw new Error("Network should not be called when write guard blocks");
+    });
+    const prodClient = createAdsClient({
+      host: "https://ads.test",
+      clientId: "cid",
+      clientSecret: "csec",
+      refreshToken: "rt",
+      profileId: "111",
+      testProfileId: "999",
+      production: true,
+    }, { fetch: guardFetch });
+    const denyDb = await migrate(createClient({ url: ":memory:" }));
+    await expect(updateProductAdStates(denyDb, prodClient, "111", {
+      items: [{ adProduct: "SP", adId: "sp-deny" }],
+      state: "paused",
+    })).rejects.toThrow(/^Blocked/);
+    expect(guardFetch).not.toHaveBeenCalled();
+
+    // 13. Generation change between reconcile list commit and entity read keeps result retryable (authoritativeAbsent: false)
+    const { refreshSbProductAds } = await import("../../server/ads/products.js");
+    const genDb = await migrate(createClient({ url: ":memory:" }));
+    const origGenBatch = genDb.batch.bind(genDb);
+    let bumpedGen = false;
+    vi.spyOn(genDb, "batch").mockImplementation(async (stmts, mode) => {
+      const res = await origGenBatch(stmts, mode);
+      if (!bumpedGen && mode === "read" && Array.isArray(stmts) && stmts.some(s => String(s?.sql).includes("ads_product_ad_sync_gen"))) {
+        bumpedGen = true;
+      }
+      return res;
+    });
+    // Advance generation right BEFORE PRODUCT_AD_ENTITY_SQL batch by hooking refreshSbProductAds return via a concurrent newer list inside batch?
+    // Even simpler: after SB refresh finishes committing syncGen=1, intercept the entity read batch to first bump active_gen=2 (as a concurrent multi-ASIN list would)!
+    vi.restoreAllMocks();
+    const origGenBatch2 = genDb.batch.bind(genDb);
+    let interceptedRead = false;
+    vi.spyOn(genDb, "batch").mockImplementation(async (stmts, mode) => {
+      if (!interceptedRead && mode === "read" && Array.isArray(stmts) && stmts.some(s => String(s?.sql).includes("ads_product_ad_sync_gen"))) {
+        interceptedRead = true;
+        await origGenBatch2([
+          { sql: "UPDATE ads_product_ad_sync_gen SET active_gen = active_gen + 1 WHERE profile_id = ? AND ad_product = 'SB'", args: [profileId] },
+        ], "write");
+      }
+      return origGenBatch2(stmts, mode);
+    });
+    const genRec = await reconcileProductAdStates(genDb, profileId, {
+      items: [{
+        adProduct: "SB",
+        adId: "sb-multi-later",
+        state: "paused",
+        operationId: "op-gen",
+        confirmedAt: "2026-11-26T00:05:00Z",
+        opSeq: 1,
+        proof: signProof("op-gen", "SB", "sb-multi-later", "paused", "2026-11-26T00:05:00Z", 1),
+      }],
+      ads: {
+        async request(_m, path) {
+          if (path === "/sb/v4/ads/list") return { status: 200, data: { ads: [] } };
+          return { status: 200, data: {} };
+        },
+      },
+    });
+    vi.restoreAllMocks();
+    expect(genRec.missing).toEqual([expect.objectContaining({ adId: "sb-multi-later", authoritativeAbsent: false })]);
+
+    // 14. Edited legacy SB ad (creationDate=Nov 18, lastUpdateDate=Nov 19, valid_from=Nov 20) keeps Nov 18 omitted via ads_sb_ad_observation
+    // AND undated SB creative establishes history from first observation day on next day's scan without attributing earlier days
+    const obsDb = await migrate(createClient({ url: ":memory:" }));
+    await obsDb.batch([
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-leg-edit', 'Leg Edit', 'enabled', 'manual', 10, '2026-11-26T00:00:00Z', '{\"v\":4,\"isMultiAdGroupsEnabled\":false}')", args: [profileId] },
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-undated-c', 'Undated', 'enabled', 'manual', 10, '2026-11-26T00:00:00Z', '{\"v\":4,\"isMultiAdGroupsEnabled\":true}')", args: [profileId] },
+      { sql: "INSERT INTO ads_report_requests (report_id, profile_id, ad_product, start_date, end_date, status, requested_at, updated_at, product_ad_details) VALUES ('sb-obs-rep', ?, 'SB_PRODUCT_ADS', '2026-11-18', '2026-11-25', 'PENDING', '2026-11-25T00:00:00Z', '2026-11-25T00:00:00Z', 0)", args: [profileId] },
+    ], "write");
+    const sbObsAds = day => ({
+      async request(_m, path) {
+        if (path === "/sb/v4/campaigns/list") {
+          return {
+            status: 200,
+            data: {
+              campaigns: [
+                { campaignId: "sb-leg-edit", name: "Leg Edit", state: "ENABLED", isMultiAdGroupsEnabled: false },
+                { campaignId: "sb-undated-c", name: "Undated", state: "ENABLED", isMultiAdGroupsEnabled: true },
+              ],
+            },
+          };
+        }
+        if (path === "/sb/v4/ads/list") {
+          return {
+            status: 200,
+            data: {
+              ads: [
+                {
+                  adId: "sbv-edited",
+                  campaignId: "sb-leg-edit",
+                  adGroupId: "g1",
+                  state: "ENABLED",
+                  creative: { type: "VIDEO", asins: ["B0EDIT1"] },
+                  extendedData: { creationDate: Date.UTC(2026, 10, 18, 12), lastUpdateDate: Date.UTC(2026, 10, 19, 12) },
+                },
+                {
+                  adId: "sbv-nodates",
+                  campaignId: "sb-undated-c",
+                  adGroupId: "g2",
+                  state: "ENABLED",
+                  creative: { type: "VIDEO", asins: ["B0NODATE"] },
+                },
+              ],
+            },
+          };
+        }
+        return { status: 200, data: { campaigns: [], portfolios: [], adGroups: [] } };
+      },
+      async getReport() { return { status: "COMPLETED", url: "https://s3.test/sb-obs-rep" }; },
+      async downloadReport() { return []; },
+      async createReport() { return `rep-${day}`; },
+    });
+    // Scan on Nov 25: sbv-edited existed from Nov 18 (valid_from=Nov 20); sbv-nodates first observed Nov 25 (no history written yet)
+    await syncAds({
+      db: obsDb,
+      ads: sbObsAds("nov25"),
+      profileId,
+      products: ["SB", "SB_PRODUCT_ADS"],
+      budgetMs: 0,
+      now: () => Date.UTC(2026, 10, 25, 16), // 08:00 LA = 2026-11-25
+      sleep: async () => {},
+    });
+    expect((await obsDb.execute("SELECT date FROM ads_product_ad_days WHERE ad_product = 'SB'")).rows).toEqual([]);
+    expect((await obsDb.execute("SELECT valid_from FROM ads_sb_ad_product_history WHERE ad_id = 'sbv-nodates'")).rows).toEqual([]);
+    // Rescan on Nov 26: sbv-nodates now establishes history starting Nov 25 (not before Nov 25!)
+    await refreshSbProductAds(obsDb, sbObsAds("nov26"), profileId, { now: () => Date.UTC(2026, 10, 26, 16), timeZone: "America/Los_Angeles" });
+    expect((await obsDb.execute("SELECT valid_from, valid_to, asins FROM ads_sb_ad_product_history WHERE ad_id = 'sbv-nodates'")).rows)
+      .toEqual([{ valid_from: "2026-11-25", valid_to: "2026-11-25", asins: "B0NODATE" }]);
+
+    // 15. Disappeared historical ad emits completed listing stateSyncedAt from ads_product_ad_sync & SD_TARGETING runs before SB metadata calls
+    const dispDb = await migrate(createClient({ url: ":memory:" }));
+    await dispDb.batch([
+      { sql: "INSERT INTO ads_product_ads_daily VALUES (?, 'SP', '2026-11-24', 'c1', 'g1', 'sp-disappeared', 'B0DISP', 'SKU-D', 100, 5, 2, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ad_sync VALUES (?, 'SP', '2026-11-26T00:08:00Z')", args: [profileId] },
+    ], "write");
+    const dispPerf = await productAdsPerformance(dispDb, { profileId, from: "2026-11-24", to: "2026-11-24" });
+    expect(dispPerf.rows.find(r => r.adId === "sp-disappeared")).toMatchObject({ state: "unknown", stateSyncedAt: "2026-11-26T00:08:00Z" });
+
+    const sdOrderDb = await migrate(createClient({ url: ":memory:" }));
+    const postPollPaths = [];
+    let pollFinished = false;
+    let ordSeq = 0;
+    await syncAds({
+      db: sdOrderDb,
+      ads: {
+        async createReport(_p, spec) { return `r-${spec.configuration.reportTypeId}-${++ordSeq}`; },
+        async getReport(_p, id) {
+          if (id.includes("sbAds")) pollFinished = true;
+          return { status: "COMPLETED", url: `https://s3.test/${id}` };
+        },
+        async downloadReport(url) {
+          if (url.includes("sbAds")) {
+            return [{ date: "2026-11-25", campaignId: "c-sb-miss", adGroupId: "g-sb", adId: "sb-miss", impressions: 10, clicks: 1, cost: 1, purchases: 0, unitsSold: 0, sales: 0 }];
+          }
+          return [];
+        },
+        async request(_m, path) {
+          if (pollFinished) postPollPaths.push(path);
+          if (path === "/sb/v4/ads/list") return { status: 200, data: { ads: [] } };
+          if (path === "/sp/productAds/list") return { status: 200, data: { productAds: [] } };
+          if (path.startsWith("/sd/productAds")) return { status: 200, data: [] };
+          return { status: 200, data: { campaigns: [], portfolios: [], adGroups: [] } };
+        },
+      },
+      profileId,
+      products: ["SB_PRODUCT_ADS", "SD_TARGETING"],
+      now: () => Date.UTC(2026, 10, 26, 16),
+      budgetMs: 45_000,
+      sleep: async () => {},
+    });
+    const sdIdx = postPollPaths.findIndex(p => p.startsWith("/sd/productAds"));
+    const sbMetaIdx = postPollPaths.indexOf("/sb/v4/campaigns/list");
+    expect(sdIdx).toBeGreaterThanOrEqual(0);
+    expect(sbMetaIdx).toBeGreaterThan(sdIdx);
+
+    // 16. Duplicate report_id retains original request_seq/status so earlier report cannot jump ahead of B
+    const dupDb = await migrate(createClient({ url: ":memory:" }));
+    const dupSeed = [];
+    for (let i = 2; i <= 90; i++) {
+      const d = new Date(Date.UTC(2026, 10, 26) - i * 86_400_000).toISOString().slice(0, 10);
+      dupSeed.push({ sql: "INSERT INTO ads_synced_days VALUES (?, 'SP', ?, '2026-11-27T00:04:00Z')", args: [profileId, d] });
+      dupSeed.push({ sql: "INSERT INTO ads_product_ad_days VALUES (?, 'SP', ?, '2026-11-27T00:04:00Z')", args: [profileId, d] });
+    }
+    await dupDb.batch([
+      ...dupSeed,
+      { sql: "INSERT INTO ads_report_request_seq VALUES (?, 1)", args: [profileId] },
+      { sql: "INSERT INTO ads_report_requests (report_id, profile_id, ad_product, start_date, end_date, status, requested_at, updated_at, time_unit, request_seq) VALUES ('dup-a', ?, 'SP', '2026-11-24', '2026-11-24', 'PENDING', '2026-11-27T00:01:00Z', '2026-11-27T00:01:00Z', 'DAILY', 1)", args: [profileId] },
+    ], "write");
+    await storeWindow(dupDb, {
+      profileId,
+      product: "SP",
+      start: "2026-11-25",
+      end: "2026-11-25",
+      syncedAt: "2026-11-27T00:03:00Z",
+      requestedAt: "2026-11-27T00:02:00Z",
+      requestSeq: 2,
+      rows: [{ date: "2026-11-25", campaignId: "c1", adGroupId: "g1", adId: "b", asin: "B0BSEQ", sku: "", impressions: 1, clicks: 1, cost: 1, orders: 0, units: 0, sales: 20 }],
+    });
+    await dupDb.execute("DELETE FROM ads_synced_days WHERE ad_product = 'SP' AND date = '2026-11-25'");
+    // Simulate Amazon returning duplicate 'dup-a' to a new createReport (request_seq=2+) -> original seq=1 must NOT be replaced!
+    await syncAds({
+      db: dupDb,
+      ads: {
+        async createReport() { return "dup-a"; },
+        async getReport() { return { status: "PENDING" }; },
+        async downloadReport() { return []; },
+      },
+      profileId,
+      products: ["SP"],
+      now: () => Date.parse("2026-11-27T00:05:00Z"),
+      budgetMs: 0,
+    });
+    expect((await dupDb.execute("SELECT request_seq FROM ads_report_requests WHERE report_id = 'dup-a'")).rows[0].request_seq).toBe(1);
+
+    // 17. Observation-only SB campaign gets metadata refreshed + certified SB day re-evaluated once isMultiAdGroupsEnabled=false arrives
+    const metaRecheckDb = await migrate(createClient({ url: ":memory:" }));
+    await metaRecheckDb.batch([
+      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', '2026-11-24', 'sb-late-flag', '', '', 50, 2, 1, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ad_days VALUES (?, 'SB', '2026-11-24', '2026-11-26T00:05:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_synced_days VALUES (?, 'SB', '2026-11-24', '2026-11-26T00:05:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_sb_ad_observation VALUES (?, 'obs-only-ad', 'sb-obs-only', 'PRODUCT_COLLECTION', 'B0P', '2026-11-24', '2026-11-25', '2026-11-25', '2026-11-26T00:00:00Z')", args: [profileId] },
+    ], "write");
+    const { refreshCampaignMetadata } = await import("../../server/ads/campaign-metadata.js");
+    const fetchedCampaignIds = [];
+    await refreshCampaignMetadata(metaRecheckDb, {
+      async request(_m, path) {
+        if (path === "/sb/v4/campaigns/list") {
+          return {
+            status: 200,
+            data: {
+              campaigns: [
+                { campaignId: "sb-obs-only", name: "Obs Only", state: "ENABLED", isMultiAdGroupsEnabled: true },
+                { campaignId: "sb-late-flag", name: "Late Flag", state: "ENABLED", isMultiAdGroupsEnabled: false },
+              ],
+            },
+          };
+        }
+        return { status: 200, data: { portfolios: [] } };
+      },
+    }, profileId, ["SB"], "2026-11-26T00:06:00Z", { missingOnly: true });
+    for (const r of (await metaRecheckDb.execute("SELECT campaign_id FROM ads_campaigns WHERE ad_product = 'SB'")).rows) {
+      fetchedCampaignIds.push(r.campaign_id);
+    }
+    expect(fetchedCampaignIds.sort()).toEqual(["sb-late-flag", "sb-obs-only"]);
+
+    await syncAds({
+      db: metaRecheckDb,
+      ads: {
+        async createReport() { return "r-unused"; },
+        async getReport() { return { status: "PENDING" }; },
+        async downloadReport() { return []; },
+        async request(_m, path) {
+          if (path === "/sb/v4/ads/list") return { status: 200, data: { ads: [] } };
+          if (path === "/sb/v4/campaigns/list") {
+            return {
+              status: 200,
+              data: {
+                campaigns: [
+                  { campaignId: "sb-obs-only", name: "Obs Only", state: "ENABLED", isMultiAdGroupsEnabled: true },
+                  { campaignId: "sb-late-flag", name: "Late Flag", state: "ENABLED", isMultiAdGroupsEnabled: false },
+                ],
+              },
+            };
+          }
+          return { status: 200, data: { campaigns: [], portfolios: [], adGroups: [] } };
+        },
+      },
+      profileId,
+      products: ["SB"],
+      now: () => Date.parse("2026-11-27T00:00:00Z"),
+      budgetMs: 0,
+    });
+    expect((await metaRecheckDb.execute("SELECT * FROM ads_product_ad_days WHERE ad_product = 'SB' AND date = '2026-11-24'")).rows).toEqual([]);
+
+    // 18. Unattributed SB row without dated creative history is labeled "SB" instead of "SB Video"
+    const labelDb = await migrate(createClient({ url: ":memory:" }));
+    await labelDb.batch([
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-unv', 'SB Collection', 'enabled', 'manual', 10, 'now', '{}')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads_daily VALUES (?, 'SB', '2026-11-24', 'sb-unv', 'g1', 'sb-unv-ad', '', '', 50, 2, 1.5, 0, 0, 0)", args: [profileId] },
+    ], "write");
+    const labelPerf = await productAdsPerformance(labelDb, { profileId, from: "2026-11-24", to: "2026-11-24" });
+    expect(labelPerf.rows.find(r => r.adId === "sb-unv-ad")).toMatchObject({ type: "SB", asin: "", spend: 1.5 });
   });
 });

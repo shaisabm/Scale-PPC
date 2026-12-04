@@ -1,3 +1,4 @@
+import { migrate } from "../db.js";
 import { addDays, todayIn } from "../http.js";
 import { normalizeProductSet, productList } from "./zero-sales.js";
 
@@ -23,35 +24,88 @@ const normalizeAdState = value => {
  * Titles and image URLs for every ASIN the stored ads data mentions, from the read-only product
  * metadata lookup. Products Amazon doesn't return keep whatever was stored before.
  */
-export async function refreshProducts(db, ads, profileId, at = new Date().toISOString()) {
+export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false } = {}) {
+  await migrate(db);
+  const deadline = signal ?? AbortSignal.timeout(timeoutMs);
   // History rows list an ad group's ASINs comma-separated; a group advertising several needs them all.
-  const known = await db.execute({
-    sql: `SELECT DISTINCT asin FROM ads_daily WHERE profile_id = ? AND asin <> ''
-          UNION SELECT asins FROM ads_search_product_history WHERE profile_id = ?
-          UNION SELECT asin FROM ads_sd_product_ads WHERE profile_id = ?
-          UNION SELECT asin FROM ads_product_ads WHERE profile_id = ? AND asin <> ''
-          UNION SELECT asin FROM ads_product_ads_daily WHERE profile_id = ? AND asin <> ''`,
-    args: [profileId, profileId, profileId, profileId, profileId],
-  });
-  const asins = [...new Set(known.rows.flatMap(r => String(r.asin).split(",")))].sort();
-  const stmts = [];
+  const [known, existingRows, attemptRows] = await db.batch([
+    {
+      sql: `SELECT DISTINCT asin FROM ads_daily WHERE profile_id = ? AND asin <> ''
+            UNION SELECT asins FROM ads_search_product_history WHERE profile_id = ?
+            UNION SELECT asin FROM ads_sd_product_ads WHERE profile_id = ?
+            UNION SELECT asin FROM ads_product_ads WHERE profile_id = ? AND asin <> ''
+            UNION SELECT asin FROM ads_product_ads_daily WHERE profile_id = ? AND asin <> ''
+            UNION SELECT asins AS asin FROM ads_sb_ad_product_history WHERE profile_id = ? AND ad_format = 'video' AND asins <> '' AND instr(asins, ',') = 0`,
+      args: [profileId, profileId, profileId, profileId, profileId, profileId],
+    },
+    { sql: "SELECT asin, updated_at FROM ads_products WHERE profile_id = ?", args: [profileId] },
+    { sql: "SELECT asin, attempted_at FROM ads_product_metadata_attempts WHERE profile_id = ?", args: [profileId] },
+  ], "read");
+  const updatedByAsin = new Map(existingRows.rows.map(r => [String(r.asin), String(r.updated_at || "")]));
+  const attemptedByAsin = new Map(attemptRows.rows.map(r => [String(r.asin), String(r.attempted_at || "")]));
+  const allAsins = [...new Set(known.rows.flatMap(r => String(r.asin).split(",")))].filter(Boolean);
+  const isIso = ts => /^\d{4}-/.test(ts);
+  const byOldestStamp = stampMap => (a, b) => {
+    const ta = stampMap.get(a) || "", tb = stampMap.get(b) || "";
+    if (isIso(ta) !== isIso(tb)) return isIso(ta) ? 1 : -1;
+    return ta.localeCompare(tb) || a.localeCompare(b);
+  };
+  const unattemptedMissing = allAsins.filter(a => !updatedByAsin.has(a) && !attemptedByAsin.has(a)).sort();
+  const attemptedMissing = allAsins.filter(a => !updatedByAsin.has(a) && attemptedByAsin.has(a)).sort(byOldestStamp(attemptedByAsin));
+  const atMs = Date.parse(at);
+  const retryCutoff = Number.isFinite(atMs) ? new Date(atMs - 15 * 60_000).toISOString() : "";
+  const eligibleAttemptedMissing = missingOnly && retryCutoff
+    ? attemptedMissing.filter(a => {
+      const ts = attemptedByAsin.get(a) || "";
+      return !isIso(ts) || ts <= retryCutoff;
+    })
+    : attemptedMissing;
+  const existing = allAsins.filter(a => updatedByAsin.has(a)).sort(byOldestStamp(updatedByAsin));
+  // Prioritize unattempted ASINs, then oldest omitted attempts, then oldest refreshed ASINs so retries always advance.
+  const asins = missingOnly ? [...unattemptedMissing, ...eligibleAttemptedMissing] : [...unattemptedMissing, ...attemptedMissing, ...existing];
+  let updated = 0;
   for (let i = 0; i < asins.length; i += PAGE) {
+    deadline.throwIfAborted();
+    const pageAsins = asins.slice(i, i + PAGE);
     const { status, data } = await ads.request("POST", "/product/metadata", {
       profileId,
-      body: { asins: asins.slice(i, i + PAGE), checkItemDetails: true, pageIndex: 0, pageSize: PAGE },
+      signal: deadline,
+      body: { asins: pageAsins, checkItemDetails: true, pageIndex: 0, pageSize: PAGE },
       contentType: METADATA_REQUEST,
       accept: METADATA_RESPONSE,
     });
     if (status !== 200) throw new Error(`Product metadata failed: HTTP ${status}`);
+    const returned = new Set();
+    const pageStmts = [];
     for (const p of data?.ProductMetadataList || []) {
-      stmts.push({
-        sql: "INSERT OR REPLACE INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, ?, ?, ?, ?)",
-        args: [profileId, String(p.asin), String(p.title || ""), String(p.imageUrl || ""), at],
+      const asin = String(p.asin);
+      returned.add(asin);
+      pageStmts.push({
+        sql: `INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, ?, ?, ?, ?)
+              ON CONFLICT (profile_id, asin) DO UPDATE SET
+                title = excluded.title, image_url = excluded.image_url, updated_at = excluded.updated_at
+              WHERE ${isOlderSnapshot("ads_products.updated_at", "excluded.updated_at")}`,
+        args: [profileId, asin, String(p.title || ""), String(p.imageUrl || ""), at],
+      });
+      pageStmts.push({
+        sql: "DELETE FROM ads_product_metadata_attempts WHERE profile_id = ? AND asin = ?",
+        args: [profileId, asin],
       });
     }
+    const returnedCount = returned.size;
+    for (const asin of pageAsins) {
+      if (returned.has(asin)) continue;
+      pageStmts.push({
+        sql: `INSERT INTO ads_product_metadata_attempts (profile_id, asin, attempted_at) VALUES (?, ?, ?)
+              ON CONFLICT (profile_id, asin) DO UPDATE SET attempted_at = excluded.attempted_at
+              WHERE ${isOlderSnapshot("ads_product_metadata_attempts.attempted_at", "excluded.attempted_at")}`,
+        args: [profileId, asin, at],
+      });
+    }
+    if (pageStmts.length) await db.batch(pageStmts, "write");
+    updated += returnedCount;
   }
-  if (stmts.length) await db.batch(stmts, "write");
-  return stmts.length;
+  return updated;
 }
 
 const SD_PAGE = 100;
@@ -146,10 +200,13 @@ const recordListedIds = (listed, listedAdIds) => {
   }
 };
 
-async function commitProductAdSnapshot(db, stmts, listed, { listedAdIds, snapshot } = {}) {
+async function commitProductAdSnapshot(db, stmts, listed, { listedAdIds, snapshot, syncGen } = {}) {
   const results = await db.batch(stmts, "write");
   const applied = Number(results?.[results.length - 1]?.rowsAffected ?? 0) > 0;
-  if (snapshot) snapshot.applied = applied;
+  if (snapshot) {
+    snapshot.applied = applied;
+    if (applied && syncGen != null) snapshot.syncGen = syncGen;
+  }
   if (applied) recordListedIds(listed, listedAdIds);
   return applied;
 }
@@ -198,7 +255,7 @@ export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, 
     })),
     ...replaceProductAdsStatements(profileId, "SD", valid, startedAt, syncGen),
   ];
-  await commitProductAdSnapshot(db, stmts, listed, { listedAdIds, snapshot });
+  await commitProductAdSnapshot(db, stmts, listed, { listedAdIds, snapshot, syncGen });
   return valid.length;
 }
 
@@ -232,7 +289,7 @@ export async function refreshSpProductAds(db, ads, profileId, { now = Date.now, 
   for (const ad of valid) {
     if (ad.adId == null || ad.campaignId == null || ad.adGroupId == null) throw new Error("Missing ad identity");
   }
-  await commitProductAdSnapshot(db, replaceProductAdsStatements(profileId, "SP", valid, startedAt, syncGen), listed, { listedAdIds, snapshot });
+  await commitProductAdSnapshot(db, replaceProductAdsStatements(profileId, "SP", valid, startedAt, syncGen), listed, { listedAdIds, snapshot, syncGen });
   return valid.length;
 }
 
@@ -270,23 +327,60 @@ export async function refreshSbProductAds(db, ads, profileId, { now = Date.now, 
     if (asins.length !== 1) continue;
     valid.push({ ...ad, asin: asins[0], sku: "" });
   }
-  const existingHistory = await db.execute({
-    sql: "SELECT ad_id, ad_format, asins, valid_from, valid_to, observed_at FROM ads_sb_ad_product_history WHERE profile_id = ? ORDER BY valid_to",
-    args: [profileId],
-  });
+  const [existingHistory, existingObservations] = await db.batch([
+    {
+      sql: "SELECT ad_id, ad_format, asins, valid_from, valid_to, observed_at FROM ads_sb_ad_product_history WHERE profile_id = ? ORDER BY valid_to",
+      args: [profileId],
+    },
+    {
+      sql: "SELECT ad_id, ad_format, asins, existed_from, existed_to, creative_since FROM ads_sb_ad_observation WHERE profile_id = ?",
+      args: [profileId],
+    },
+  ], "read");
   const latestHistory = new Map(existingHistory.rows.map(r => [String(r.ad_id), r]));
+  const prevObservations = new Map(existingObservations.rows.map(r => [String(r.ad_id), r]));
   const startedMs = Date.parse(startedAt), dayOf = ms => todayIn(timeZone, ms);
-  const through = addDays(dayOf(startedMs), -1);
+  const startedDay = dayOf(startedMs);
+  const through = addDays(startedDay, -1);
   const historyStmts = [];
   for (const ad of listed) {
     const adId = String(ad.adId);
+    const campaignId = String(ad.campaignId);
     const format = sbAdFormat(ad);
     const asins = [...new Set((Array.isArray(ad.creative?.asins) ? ad.creative.asins : []).map(a => String(a).trim()).filter(Boolean))].sort().join(",");
+    const adState = String(ad.state || "").toLowerCase();
     const prev = latestHistory.get(adId);
+    const prevObs = prevObservations.get(adId);
     const rawCreated = ad.extendedData?.creationDate, rawUpdated = ad.extendedData?.lastUpdateDate;
     const hasDates = rawCreated != null && rawUpdated != null && Number.isFinite(Number(rawCreated)) && Number.isFinite(Number(rawUpdated));
     const createdMs = hasDates ? Number(rawCreated) : startedMs;
     const updatedMs = hasDates ? Number(rawUpdated) : startedMs;
+    const createdDay = dayOf(createdMs);
+    const changedOn = dayOf(updatedMs);
+    const obsFrom = hasDates ? createdDay : (prevObs ? String(prevObs.existed_from || startedDay) : startedDay);
+    const rawObsTo = hasDates && adState === "archived" ? changedOn : startedDay;
+    const obsTo = rawObsTo < obsFrom ? obsFrom : rawObsTo;
+    const sameCreativeObs = Boolean(prevObs && String(prevObs.ad_format || "") === format && String(prevObs.asins || "") === asins);
+    const undatedStart = sameCreativeObs && prevObs.creative_since ? String(prevObs.creative_since) : startedDay;
+    let start = !hasDates ? undatedStart : changedOn === createdDay ? changedOn : addDays(changedOn, 1);
+    historyStmts.push({
+      sql: `INSERT INTO ads_sb_ad_observation (profile_id, ad_id, campaign_id, ad_format, asins, existed_from, existed_to, creative_since, synced_at)
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${latestProductAdSnapshot}
+            ON CONFLICT (profile_id, ad_id) DO UPDATE SET
+              campaign_id = excluded.campaign_id,
+              ad_format = excluded.ad_format,
+              asins = excluded.asins,
+              existed_from = MIN(ads_sb_ad_observation.existed_from, excluded.existed_from),
+              existed_to = MAX(ads_sb_ad_observation.existed_to, excluded.existed_to),
+              creative_since = CASE
+                WHEN ads_sb_ad_observation.ad_format = excluded.ad_format AND ads_sb_ad_observation.asins = excluded.asins
+                THEN MIN(ads_sb_ad_observation.creative_since, excluded.creative_since)
+                ELSE excluded.creative_since
+              END,
+              synced_at = excluded.synced_at
+            WHERE ${isOlderSnapshot("ads_sb_ad_observation.synced_at", "excluded.synced_at")}`,
+      args: [profileId, adId, campaignId, format, asins, obsFrom, obsTo, start, startedAt, ...latestSnapshotArgs(profileId, "SB", startedAt, syncGen)],
+    });
     if (prev && prev.asins === asins && prev.ad_format === format && updatedMs < Date.parse(prev.observed_at)) {
       if (prev.valid_to <= through) {
         historyStmts.push({
@@ -297,34 +391,50 @@ export async function refreshSbProductAds(db, ads, profileId, { now = Date.now, 
       }
       continue;
     }
-    const changedOn = dayOf(updatedMs);
-    let start = !hasDates ? dayOf(startedMs) : changedOn === dayOf(createdMs) ? changedOn : addDays(changedOn, 1);
     if (prev && start <= prev.valid_to) start = addDays(prev.valid_to, 1);
     if (start > through) continue;
     historyStmts.push({
       sql: `INSERT OR REPLACE INTO ads_sb_ad_product_history (profile_id, ad_id, campaign_id, ad_group_id, ad_format, asins, valid_from, valid_to, observed_at)
             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${latestProductAdSnapshot}`,
-      args: [profileId, adId, String(ad.campaignId), String(ad.adGroupId), format, asins, start, through, startedAt, ...latestSnapshotArgs(profileId, "SB", startedAt, syncGen)],
+      args: [profileId, adId, campaignId, String(ad.adGroupId), format, asins, start, through, startedAt, ...latestSnapshotArgs(profileId, "SB", startedAt, syncGen)],
     });
   }
-  await commitProductAdSnapshot(db, [...historyStmts, ...replaceProductAdsStatements(profileId, "SB", valid, startedAt, syncGen)], listed, { listedAdIds, snapshot });
+  await commitProductAdSnapshot(db, [...historyStmts, ...replaceProductAdsStatements(profileId, "SB", valid, startedAt, syncGen)], listed, { listedAdIds, snapshot, syncGen });
   return valid.length;
 }
 
 /** Refreshes product ad entity lists (SP, SB, and SD), returning any non-fatal errors. */
-export async function refreshProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000, products, timeZone = "America/Los_Angeles" } = {}) {
+export async function refreshProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000, deadline = null, products, timeZone = "America/Los_Angeles" } = {}) {
   const errors = [];
+  const stepBudget = label => {
+    if (deadline == null) return timeoutMs;
+    const rem = deadline - now();
+    if (rem <= 0) {
+      errors.push(`${label}: Timed out`);
+      return 0;
+    }
+    return Math.max(1, Math.min(timeoutMs, rem));
+  };
   if (!products || products.includes("SP")) {
-    try { await refreshSpProductAds(db, ads, profileId, { now, timeoutMs }); }
-    catch (err) { errors.push(`SP product ads: ${err.message}`); }
+    const budget = stepBudget("SP product ads");
+    if (budget > 0) {
+      try { await refreshSpProductAds(db, ads, profileId, { now, timeoutMs: budget }); }
+      catch (err) { errors.push(`SP product ads: ${err.message}`); }
+    }
   }
   if (!products || products.some(p => ["SB", "SB_PRODUCT_ADS"].includes(p))) {
-    try { await refreshSbProductAds(db, ads, profileId, { now, timeoutMs, timeZone }); }
-    catch (err) { errors.push(`SB product ads: ${err.message}`); }
+    const budget = stepBudget("SB product ads");
+    if (budget > 0) {
+      try { await refreshSbProductAds(db, ads, profileId, { now, timeoutMs: budget, timeZone }); }
+      catch (err) { errors.push(`SB product ads: ${err.message}`); }
+    }
   }
   if (!products || products.some(p => ["SD", "SD_TARGETING", "SD_PRODUCT_ADS"].includes(p))) {
-    try { await refreshSdProductAds(db, ads, profileId, { now, timeoutMs }); }
-    catch (err) { errors.push(`SD product ads: ${err.message}`); }
+    const budget = stepBudget("SD product ads");
+    if (budget > 0) {
+      try { await refreshSdProductAds(db, ads, profileId, { now, timeoutMs: budget }); }
+      catch (err) { errors.push(`SD product ads: ${err.message}`); }
+    }
   }
   return errors;
 }
@@ -346,7 +456,7 @@ export async function listAdsProductCatalog(db, profileId, { from, to, individua
   const dated = from && to;
   const skus = new Map();
   if (individual) {
-    const [dailyAds, entityAds, sbHistAds, spDaily, sdAds] = await db.batch([
+    const [dailyAds, entityAds, sbHistAds, sdAds] = await db.batch([
       {
         sql: `SELECT DISTINCT asin, sku FROM ads_product_ads_daily
               WHERE profile_id = ? AND asin <> ''${dated ? " AND date BETWEEN ? AND ?" : ""}`,
@@ -359,11 +469,6 @@ export async function listAdsProductCatalog(db, profileId, { from, to, individua
       {
         sql: `SELECT DISTINCT asins AS asin FROM ads_sb_ad_product_history
               WHERE profile_id = ? AND ad_format = 'video' AND asins <> '' AND instr(asins, ',') = 0${dated ? " AND valid_to >= ? AND valid_from <= ?" : ""}`,
-        args: dated ? [profileId, from, to] : [profileId],
-      },
-      {
-        sql: `SELECT DISTINCT asin FROM ads_daily
-              WHERE profile_id = ? AND ad_product = 'SP' AND asin <> ''${dated ? " AND date BETWEEN ? AND ?" : ""}`,
         args: dated ? [profileId, from, to] : [profileId],
       },
       {
@@ -386,7 +491,6 @@ export async function listAdsProductCatalog(db, profileId, { from, to, individua
     for (const row of dailyAds.rows) addSingle(row.asin, row.sku);
     for (const row of entityAds.rows) addSingle(row.asin, row.sku);
     for (const row of sbHistAds.rows) addSingle(row.asin);
-    for (const row of spDaily.rows) addSingle(row.asin);
     for (const row of sdAds.rows) addSingle(row.asin);
   } else {
     const spGroupBy = dailySp

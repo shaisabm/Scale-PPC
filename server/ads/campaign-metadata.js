@@ -192,6 +192,11 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
             FROM ads_sb_ad_product_history h
             WHERE h.profile_id = ? AND ? = 'SB' AND h.campaign_id <> ''${range ? " AND h.valid_to >= ? AND h.valid_from <= ?" : ""}
             GROUP BY h.campaign_id
+            UNION ALL
+            SELECT o.campaign_id, 0 AS cost
+            FROM ads_sb_ad_observation o
+            WHERE o.profile_id = ? AND ? = 'SB' AND o.campaign_id <> ''${range ? " AND o.existed_to >= ? AND o.existed_from <= ?" : ""}
+            GROUP BY o.campaign_id
           ),
           grouped AS (
             SELECT campaign_id, SUM(cost) AS cost FROM reported GROUP BY campaign_id
@@ -205,6 +210,7 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
       profileId, product, ...rangeArgs,
       profileId, `${product}_PLACEMENT`, ...rangeArgs,
       profileId, product,
+      profileId, product, ...rangeArgs,
       profileId, product, ...rangeArgs,
       profileId, product, ...rangeArgs,
       profileId, product,

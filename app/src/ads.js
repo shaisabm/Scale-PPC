@@ -1745,14 +1745,20 @@
     const data = sampleInsight(all, { ...settings, pageSize: Math.max(1, all.length) }, 0, () => false);
     return { ...data, totals: productAdSum(data.rows), coverage: {}, hasSbCampaigns: false, hasLegacySbCampaigns: false };
   };
-  const loadProductAdPerformance = (filterId, asins, range) => {
+  const loadProductAdPerformance = (filterId, asins, range, { includeAllStates = false } = {}) => {
     if (!SP.usesRealData()) {
       const settings = sampleFilter("product-ads", filterId, productAdFilters, ALL_PRODUCT_ADS);
       return Promise.resolve({ ...sampleProductAds(settings, asins, range),
         filterId: settings === ALL_PRODUCT_ADS ? "" : filterId });
     }
     const individualAsins = asins.flatMap(a => a.split(",")).filter(Boolean);
-    const query = new URLSearchParams({ view: "product-ads", filterId, ...range, ...(individualAsins.length ? { asin: individualAsins.join("|") } : {}) });
+    const query = new URLSearchParams({
+      view: "product-ads",
+      filterId,
+      ...range,
+      ...(individualAsins.length ? { asin: individualAsins.join("|") } : {}),
+      ...(includeAllStates ? { includeAllStates: "1" } : {}),
+    });
     return SP.api.get(`/api/ads/keywords?${query}`);
   };
   const productAdRowKey = row => [row.adProduct || "", row.campaignId || "", row.adGroupId || "", row.adId || "", row.asin || "", row.sku || ""]
@@ -1782,8 +1788,7 @@
     const state = normalizeEntityState(value);
     const label = adGroupStateName(state);
     if (isEditableProductAd({ ...row, state })) {
-      const action = state === "enabled" ? "Pause" : "Enable";
-      return `<button type="button" class="ad-group-state product-ad-toggle ${state}" data-product-ad-toggle="${SP.esc(row._k)}" role="switch" aria-checked="${state === "enabled"}" aria-label="${SP.esc(`${action} product ad ${row.asin || row.adId}`)}" ${row._updating ? "disabled" : ""}><span class="track" aria-hidden="true"></span>${label}</button>`;
+      return `<button type="button" class="ad-group-state product-ad-toggle ${state}" data-product-ad-toggle="${SP.esc(row._k)}" role="switch" aria-checked="${state === "enabled"}" aria-label="${SP.esc(`Product ad status for ${row.asin || row.adId}`)}" ${row._updating ? "disabled" : ""}><span class="track" aria-hidden="true"></span>${label}</button>`;
     }
     return adGroupState(state);
   };
@@ -1821,7 +1826,7 @@
     sortKey: data.settings?.sort || "spend",
     dir: data.settings?.dir === "asc" ? 1 : -1,
   });
-  /** @type {Record<number, { kind: string, spec: any, defaults: Record<string, any>, path: string, gridCols: () => any[], details?: (row: any) => string, load: (id: string, asins: string[], range: { from: string, to: string }, scope?: { campaignId?: string, adGroupId?: string, sponsoredType?: string, adType?: string }) => Promise<any>, view: (data: any, range: { from: string, to: string }, detailStates?: Map<string, any>) => any, loading: string }>} */
+  /** @type {Record<number, { kind: string, spec: any, defaults: Record<string, any>, path: string, gridCols: () => any[], details?: (row: any) => string, load: (id: string, asins: string[], range: { from: string, to: string }, scope?: { campaignId?: string, adGroupId?: string, sponsoredType?: string, adType?: string, includeAllStates?: boolean }) => Promise<any>, view: (data: any, range: { from: string, to: string }, detailStates?: Map<string, any>) => any, loading: string }>} */
   const detailedPerformance = {
     [adTypeTab]: { kind: "ad-types", spec: AD_TYPE_SPEC, defaults: adTypeFilters, path: "/Ads/Performance/AdTypes",
       gridCols: () => [...adTypePerformanceCols, ...performanceMetrics(), adTypeActionCol],
@@ -1832,7 +1837,7 @@
       view: adGroupPerformanceView, loading: "Loading ad groups…" },
     [productAdTab]: { kind: "product-ads", spec: PRODUCT_AD_SPEC, defaults: productAdFilters, path: "/Ads/Performance/ProductAds",
       gridCols: () => [...productAdPerformanceCols, ...performanceMetrics(), ...productAdTrailingCols],
-      load: (id, asins, range) => loadProductAdPerformance(id, asins, range),
+      load: (id, asins, range, { includeAllStates = false } = {}) => loadProductAdPerformance(id, asins, range, { includeAllStates }),
       view: productAdPerformanceView, loading: "Loading product ads…" },
     [campaignTab]: { kind: "campaigns", spec: CAMPAIGN_SPEC, defaults: campaignFilters, path: CAMPAIGN_PATH,
       gridCols: () => [...campaignPerformanceCols, ...performanceMetrics()],
@@ -2019,12 +2024,23 @@
       let productAdConfirmSeq = 0;
       let productAdOpOrder = 0;
       const latestConfirmedSeq = new Map();
+      const maxAcceptedOpSeq = new Map();
       const confirmedAdStates = new Map();
       const latestReportedStates = new Map();
       const pendingReconcile = new Map();
       const missingReconcile = new Map();
       let reconcileBusy = false;
+      let productAdsSyncing = false;
+      const acceptOpSeq = (key, opSeq) => {
+        const seq = Number(opSeq || 0);
+        if (seq > (maxAcceptedOpSeq.get(key) || 0)) maxAcceptedOpSeq.set(key, seq);
+      };
       const recordConfirmedState = (key, state, seq, order, confirmedAt, opSeq = 0) => {
+        acceptOpSeq(key, opSeq);
+        const rep = latestReportedStates.get(key);
+        if (rep && isNewerAuthState(confirmedAt, opSeq, rep.syncedAt, rep.opSeq)) {
+          latestReportedStates.delete(key);
+        }
         confirmedAdStates.set(key, { state, seq, order, confirmedAt: confirmedAt || null, opSeq: Number(opSeq || 0) });
       };
       const isNewerAuthState = (candTs, candOpSeq, baseTs, baseOpSeq) => {
@@ -2041,13 +2057,18 @@
       const recordReportedStates = (rows, reportOrder) => {
         for (const r of rows || []) {
           const key = adEntityKey(r);
+          const missingEntry = missingReconcile.get(key);
+          if (missingEntry && reportOrder <= missingEntry.order) continue;
           const syncedAt = r.stateSyncedAt ? String(r.stateSyncedAt) : "";
           const opSeq = Number(r.stateOpSeq || 0);
+          const maxSeq = maxAcceptedOpSeq.get(key) || 0;
+          if (opSeq > 0 && opSeq < maxSeq) continue;
           const prev = latestReportedStates.get(key);
           const newer = !prev
             || isNewerAuthState(syncedAt, opSeq, prev.syncedAt, prev.opSeq)
             || (syncedAt === (prev.syncedAt || "") && opSeq === Number(prev.opSeq || 0) && reportOrder >= prev.order);
           if (newer) {
+            acceptOpSeq(key, opSeq);
             latestReportedStates.set(key, { state: r.state, syncedAt, opSeq, order: reportOrder });
           }
         }
@@ -2073,11 +2094,24 @@
           if (activeAdOps.get(key)?.size) r._updating = true;
           const syncedAt = r.stateSyncedAt ? String(r.stateSyncedAt) : "";
           const rowOpSeq = Number(r.stateOpSeq || 0);
+          const missingEntry = missingReconcile.get(key);
+          if (missingEntry) {
+            if (reportOrder > missingEntry.order && ["enabled", "paused"].includes(r.state)) {
+              missingReconcile.delete(key);
+            } else {
+              r.state = "unknown";
+              continue;
+            }
+          }
           const confirmed = confirmedAdStates.get(key);
           if (confirmed) {
             const confirmedAt = confirmed.confirmedAt ? String(confirmed.confirmedAt) : "";
             const confOpSeq = Number(confirmed.opSeq || 0);
             if (isNewerAuthState(syncedAt, rowOpSeq, confirmedAt, confOpSeq)) {
+              const rep = latestReportedStates.get(key);
+              if (rep && isNewerAuthState(confirmedAt, confOpSeq, rep.syncedAt, rep.opSeq)) {
+                latestReportedStates.delete(key);
+              }
               confirmedAdStates.delete(key);
               latestConfirmedSeq.set(key, ++productAdConfirmSeq);
               if (pendingReconcile.get(key)?.seq === confirmed.seq) pendingReconcile.delete(key);
@@ -2091,18 +2125,38 @@
             }
           }
           const newest = getNewestObserved(key);
-          if (newest && isNewerAuthState(newest.ts, newest.opSeq, syncedAt, rowOpSeq)) {
+          const maxSeq = maxAcceptedOpSeq.get(key) || 0;
+          const staleSequencedRow = rowOpSeq > 0 && rowOpSeq < maxSeq;
+          if (newest && (staleSequencedRow || isNewerAuthState(newest.ts, newest.opSeq, syncedAt, rowOpSeq))) {
             r.state = newest.state;
           }
         }
+      };
+      let liveProductAdRows = [];
+      const refilterLiveProductAds = () => {
+        if (!SP.usesRealData() || activeTab !== productAdTab) return;
+        const settings = lastProductAdData?.settings;
+        if (!settings?.hidePaused && !settings?.hideEnabled) return;
+        const nextRows = liveProductAdRows.filter(r =>
+          !(settings.hidePaused && r.state === "paused")
+          && !(settings.hideEnabled && r.state === "enabled")
+        );
+        const keptKeys = new Set(nextRows.map(r => r._k));
+        for (const k of [...grid.checked]) if (!keptKeys.has(k)) grid.checked.delete(k);
+        grid.rows = nextRows;
+        grid.sum = rows => rows.length === (lastProductAdData?.rows || []).length && lastProductAdData?.totals
+          ? lastProductAdData.totals
+          : productAdSum(rows);
       };
       const paint = (view, reportOrder = productAdOpOrder) => {
         grid.open.clear();
         grid.checked = new Set();
         if (activeTab === productAdTab && Array.isArray(view?.rows)) {
           mergeConfirmedRows(view.rows, reportOrder);
+          liveProductAdRows = view.rows;
         }
         Object.assign(SP._grids.perf, { sum: sumPerf }, view, { page: 0 });
+        refilterLiveProductAds();
         SP.refreshGrid("perf");
       };
       const paintProductAdNotices = (data = lastProductAdData) => {
@@ -2127,6 +2181,12 @@
           parts.push(`<div class="zero-status">${missingReconcile.size} confirmed product ad${missingReconcile.size === 1 ? " is" : "s are"} missing from local storage and could not be reconciled.</div>`);
         }
         notices.innerHTML = parts.join("");
+        if (productAdsSyncing) {
+          for (const b of $$("[data-zero-sync]", notices)) {
+            b.disabled = true;
+            b.textContent = "Syncing with Amazon Ads…";
+          }
+        }
       };
       const update = async () => {
         const request = ++latest, requestOrder = ++productAdOpOrder, asins = [...product._applied], range = { ...product._catalogRange };
@@ -2148,7 +2208,8 @@
         try {
           const asked = filterId;
           const activeType = activeTab === keywordTab && kwType >= 0 ? KEYWORD_CATEGORIES[kwType].id : sponsoredType;
-          const data = await detail.load(asked, asins, range, { campaignId, adGroupId, sponsoredType: activeType, adType });
+          const includeAllStates = activeTab === productAdTab && SP.usesRealData() && (confirmedAdStates.size > 0 || pendingReconcile.size > 0 || activeAdOps.size > 0);
+          const data = await detail.load(asked, asins, range, { campaignId, adGroupId, sponsoredType: activeType, adType, includeAllStates });
           if (request !== latest || !root.isConnected) return;
           acceptFilter(asked, data.filterId, data.settings);
           if (filterId !== data.filterId) { filterId = data.filterId; writeQuery(); }
@@ -2161,7 +2222,10 @@
             paintAdGroupFilter();
           }
           reportRange = { from: data.from || range.from, to: data.to || range.to };
-          if (activeTab === productAdTab) recordReportedStates(data.rows, requestOrder);
+          if (activeTab === productAdTab) {
+            recordReportedStates(data.rows, requestOrder);
+            lastProductAdData = data;
+          }
           paint(detail.view(data, range, keywordDetailStates), requestOrder);
           paintProductAdNotices(data);
           status.hidden = !data.metadataWarning;
@@ -2297,11 +2361,52 @@
             : skipped ? `Skipped ${skipped} non-editable product ad${skipped > 1 ? "s" : ""}; none can be updated.` : "Selected product ads cannot be updated.");
           return;
         }
+        const gridEl = SP.$('[data-grid="perf"]', root);
+        const activeSwitch = document.activeElement?.closest?.("[data-product-ad-toggle]");
+        const focusedRowKey = activeSwitch && gridEl?.contains(activeSwitch) && targetRows.some(r => r._k === activeSwitch.dataset.productAdToggle)
+          ? activeSwitch.dataset.productAdToggle
+          : null;
+        const focusedRowIndex = focusedRowKey ? (grid.rows || []).findIndex(r => r._k === focusedRowKey) : -1;
+        let lastRestoredEl = null;
+        const canRestoreSwitchFocus = () => {
+          if (!focusedRowKey) return false;
+          const cur = document.activeElement;
+          return !cur || cur === document.body || cur === document.documentElement || cur === lastRestoredEl || cur === activeSwitch;
+        };
+        const restoreSwitchFocus = () => {
+          if (!focusedRowKey || !root.isConnected || activeTab !== productAdTab) return;
+          const currentGrid = SP.$('[data-grid="perf"]', root);
+          if (!currentGrid) return;
+          const replacement = [...currentGrid.querySelectorAll("[data-product-ad-toggle]")]
+            .find(b => b.dataset.productAdToggle === focusedRowKey && !b.disabled);
+          if (replacement) {
+            lastRestoredEl = replacement;
+            replacement.focus();
+            return;
+          }
+          const rows = [...currentGrid.querySelectorAll("tbody tr[data-k]")];
+          let nextFocus = null;
+          if (rows.length && focusedRowIndex >= 0) {
+            const candidate = rows[Math.min(focusedRowIndex, rows.length - 1)];
+            nextFocus = candidate?.querySelector("[data-product-ad-toggle]:not(:disabled)")
+              || candidate?.querySelector("[data-gchk]:not(:disabled)")
+              || candidate?.querySelector("a[href]")
+              || null;
+          }
+          if (!nextFocus) {
+            nextFocus = currentGrid.querySelector("[data-gall]:not(:disabled), [data-gfilter]:not(:disabled), [data-gsort]:not(:disabled)")
+              || SP.$('[data-gfoot="perf"] button:not(:disabled), [data-gfoot="perf"] select:not(:disabled)', root);
+          }
+          if (nextFocus) {
+            lastRestoredEl = nextFocus;
+            nextFocus.focus();
+          }
+        };
         const originatingChecked = clearChecked ? grid.checked : null;
         const actionableKeys = new Set(actionable.map(adEntityKey));
         const clearSubmittedSelection = entityKeys => {
           if (!originatingChecked || !entityKeys?.size) return;
-          for (const r of [...actionableAll, ...(grid.rows || [])]) {
+          for (const r of [...actionableAll, ...liveProductAdRows, ...(grid.rows || [])]) {
             if (entityKeys.has(adEntityKey(r)) && r._k != null) originatingChecked.delete(r._k);
           }
         };
@@ -2313,7 +2418,17 @@
             sampleProductAdStates.set(key, targetState);
           }
           clearSubmittedSelection(actionableKeys);
-          if (root.isConnected && activeTab === productAdTab) SP.refreshGrid("perf");
+          if (root.isConnected && activeTab === productAdTab) {
+            const focusFree = canRestoreSwitchFocus();
+            const sampleSettings = sampleFilter("product-ads", filterId, productAdFilters, ALL_PRODUCT_ADS);
+            const sampleData = sampleProductAds(sampleSettings, [...product._applied], reportRange);
+            const nextView = productAdPerformanceView(sampleData, reportRange);
+            const keptKeys = new Set(nextView.rows.map(r => r._k));
+            for (const k of [...grid.checked]) if (!keptKeys.has(k)) grid.checked.delete(k);
+            Object.assign(grid, { rows: nextView.rows, sum: nextView.sum });
+            SP.refreshGrid("perf");
+            if (focusFree) restoreSwitchFocus();
+          }
           const skippedNote = skipped ? ` (${skipped} non-editable skipped)` : "";
           SP.toast(`${targetState === "enabled" ? "Enabled" : "Paused"} ${actionable.length} product ad${actionable.length > 1 ? "s" : ""}.${skippedNote}`);
           return;
@@ -2329,7 +2444,7 @@
           }
           chunkPlans.push({ chunk, chunkOpId, chunkKeys });
         }
-        for (const r of [...targetRows, ...(grid.rows || [])]) {
+        for (const r of [...targetRows, ...liveProductAdRows, ...(grid.rows || [])]) {
           if (activeAdOps.get(adEntityKey(r))?.size) r._updating = true;
         }
         SP.refreshGrid("perf");
@@ -2338,7 +2453,6 @@
         const persistenceFailed = [];
         const superseded = [];
         const notAttempted = [];
-        const resolvedEntityKeys = new Set();
         const batchErrors = [];
         const releaseChunkOps = (chunkKeys, chunkOpId) => {
           for (const k of chunkKeys) {
@@ -2369,6 +2483,7 @@
             const persistenceByKey = new Map((res.persistenceFailed || []).map(item => [adEntityKey(item), item]));
             const updatedMap = new Map();
             const retiredStaleKeys = new Set();
+            const chunkResolvedKeys = new Set();
             const updatedThisChunk = [];
             const supersededByKey = new Map((res.superseded || []).map(s => [adEntityKey(s), s]));
             const seenOutcomeKeys = new Set();
@@ -2384,7 +2499,7 @@
                 if (isNewerAuthState(newest?.ts, newest?.opSeq, supTs, supOpSeq)) {
                   updatedMap.set(key, newest.state);
                   retiredStaleKeys.add(key);
-                  resolvedEntityKeys.add(key);
+                  chunkResolvedKeys.add(key);
                   superseded.push(sup);
                   return;
                 }
@@ -2393,7 +2508,7 @@
                 recordConfirmedState(key, sup.state, confirmSeq, confirmOrder, supTs, supOpSeq);
                 pendingReconcile.delete(key);
                 missingReconcile.delete(key);
-                resolvedEntityKeys.add(key);
+                chunkResolvedKeys.add(key);
                 retiredStaleKeys.add(key);
                 superseded.push(sup);
                 return;
@@ -2403,7 +2518,7 @@
               if (isNewerAuthState(newest?.ts, newest?.opSeq, itemConfirmedAt, itemOpSeq)) {
                 updatedMap.set(key, newest.state);
                 retiredStaleKeys.add(key);
-                resolvedEntityKeys.add(key);
+                chunkResolvedKeys.add(key);
                 superseded.push(u);
                 return;
               }
@@ -2411,7 +2526,7 @@
               latestConfirmedSeq.set(key, confirmSeq);
               recordConfirmedState(key, u.state, confirmSeq, confirmOrder, itemConfirmedAt, itemOpSeq);
               missingReconcile.delete(key);
-              resolvedEntityKeys.add(key);
+              chunkResolvedKeys.add(key);
               updatedThisChunk.push(u);
             };
             for (const u of res.updated || []) {
@@ -2433,21 +2548,34 @@
             }
             releaseChunkOps(chunkKeys, chunkOpId);
             applyChunkToRows(targetRows, chunkKeys, updatedMap, confirmSeq);
-            if (activeTab === productAdTab) applyChunkToRows(grid.rows, chunkKeys, updatedMap, confirmSeq);
+            if (activeTab === productAdTab) {
+              applyChunkToRows(liveProductAdRows, chunkKeys, updatedMap, confirmSeq);
+              applyChunkToRows(grid.rows, chunkKeys, updatedMap, confirmSeq);
+            }
             updated.push(...updatedThisChunk);
             failed.push(...(res.failed || []));
             if (res.notAttempted?.length) notAttempted.push(...res.notAttempted);
             if (keptPersistenceFailed.length) persistenceFailed.push(...keptPersistenceFailed);
+            clearSubmittedSelection(chunkResolvedKeys);
           } catch (err) {
             releaseChunkOps(chunkKeys, chunkOpId);
             const emptyMap = new Map();
             applyChunkToRows(targetRows, chunkKeys, emptyMap, 0);
-            if (activeTab === productAdTab) applyChunkToRows(grid.rows, chunkKeys, emptyMap, 0);
+            if (activeTab === productAdTab) {
+              applyChunkToRows(liveProductAdRows, chunkKeys, emptyMap, 0);
+              applyChunkToRows(grid.rows, chunkKeys, emptyMap, 0);
+            }
             batchErrors.push(err.message);
           }
-          if (root.isConnected && activeTab === productAdTab) SP.refreshGrid("perf");
+          if (root.isConnected && activeTab === productAdTab) {
+            const focusFree = canRestoreSwitchFocus();
+            refilterLiveProductAds();
+            SP.refreshGrid("perf");
+            if (focusFree) restoreSwitchFocus();
+          }
         }
         let unpersistedCount = persistenceFailed.length;
+        let retainedByReconcile = new Map();
         if (persistenceFailed.length) {
           const batchToReconcile = persistenceFailed
             .map(item => pendingReconcile.get(adEntityKey(item)))
@@ -2460,25 +2588,35 @@
                   adProduct, adId, state, operationId, confirmedAt, ...(opSeq != null ? { opSeq } : {}), proof,
                 })),
               });
-              applyReconcileResult(recRes, batchToReconcile);
+              retainedByReconcile = applyReconcileResult(recRes, batchToReconcile).retainedStates;
               unpersistedCount = batchToReconcile.filter(e => pendingReconcile.has(adEntityKey(e)) || missingReconcile.has(adEntityKey(e))).length;
             } catch {
               // Confirmed states remain applied in the UI and retained for local-only retry.
             }
           }
         }
-        clearSubmittedSelection(resolvedEntityKeys);
         if (root.isConnected && activeTab === productAdTab) {
+          const focusFree = canRestoreSwitchFocus();
           paintProductAdNotices();
+          refilterLiveProductAds();
           SP.refreshGrid("perf");
+          if (focusFree) restoreSwitchFocus();
         }
+        const completedUpdated = updated.filter(u => !retainedByReconcile.has(adEntityKey(u)));
         const parts = [];
-        if (updated.length || (!failed.length && !batchErrors.length && !unpersistedCount && !notAttempted.length && !superseded.length)) {
-          parts.push(`${targetState === "enabled" ? "Enabled" : "Paused"} ${updated.length} product ad${updated.length === 1 ? "" : "s"}`);
+        if (completedUpdated.length || (!failed.length && !batchErrors.length && !unpersistedCount && !notAttempted.length && !superseded.length && !retainedByReconcile.size)) {
+          parts.push(`${targetState === "enabled" ? "Enabled" : "Paused"} ${completedUpdated.length} product ad${completedUpdated.length === 1 ? "" : "s"}`);
         }
         if (failed.length) parts.push(`${failed.length} failed: ${failed[0].error || "error"}`);
         if (notAttempted.length) parts.push(`${notAttempted.length} not attempted`);
         if (superseded.length) parts.push(`${superseded.length} kept newer local state`);
+        if (retainedByReconcile.size) {
+          const retainedStates = new Set(retainedByReconcile.values());
+          const label = retainedStates.size === 1
+            ? `${retainedByReconcile.size} kept ${adGroupStateName([...retainedStates][0])} after reconciliation`
+            : `${retainedByReconcile.size} kept newer state after reconciliation`;
+          parts.push(label);
+        }
         if (batchErrors.length) parts.push(`${batchErrors.length} batch error${batchErrors.length > 1 ? "s" : ""}: ${batchErrors[0]}`);
         if (unpersistedCount) parts.push(`${unpersistedCount} confirmed on Amazon but failed to save locally`);
         if (busySkipped) parts.push(`${busySkipped} already updating`);
@@ -2495,9 +2633,12 @@
         let refreshedCount = 0;
         let missingCount = 0;
         let retryPendingCount = 0;
+        let supersededCount = 0;
+        const retainedStates = new Map();
         for (const entry of sentItems) {
           const key = adEntityKey(entry);
           const sup = supersededMap.get(key);
+          const fresh = refreshedMap.get(key);
           const newest = getNewestObserved(key);
           const entryTs = entry.confirmedAt ? String(entry.confirmedAt) : "";
           const entryOpSeq = Number(entry.opSeq || 0);
@@ -2505,10 +2646,11 @@
           const baselineTs = newestIsBaseline ? newest.ts : entryTs;
           const baselineOpSeq = newestIsBaseline ? Number(newest.opSeq || 0) : entryOpSeq;
           const isNewerSuperseded = Boolean(sup && isNewerAuthState(sup.syncedAt, sup.opSeq, baselineTs, baselineOpSeq));
+          const isNewerRefreshed = Boolean(fresh && isNewerAuthState(fresh.syncedAt, fresh.opSeq, baselineTs, baselineOpSeq));
           const seqMatches = entry.seq === latestConfirmedSeq.get(key);
-          if (!seqMatches && !isNewerSuperseded) continue;
+          if (!seqMatches && !isNewerSuperseded && !isNewerRefreshed) continue;
           const setMatchingRows = nextState => {
-            for (const r of grid.rows || []) {
+            for (const r of [...liveProductAdRows, ...(grid.rows || [])]) {
               if (adEntityKey(r) === key) r.state = nextState;
             }
           };
@@ -2519,7 +2661,9 @@
             missingReconcile.delete(key);
             recordConfirmedState(key, sup.state, nextSeq, ++productAdOpOrder, sup.syncedAt || entry.confirmedAt || null, sup.opSeq || 0);
             setMatchingRows(sup.state);
-          } else if (reconciledSet.has(key)) {
+            retainedStates.set(key, sup.state);
+            supersededCount++;
+          } else if (seqMatches && reconciledSet.has(key)) {
             const nextSeq = ++productAdConfirmSeq;
             latestConfirmedSeq.set(key, nextSeq);
             pendingReconcile.delete(key);
@@ -2530,15 +2674,16 @@
           } else if (missingMap.has(key)) {
             const missingInfo = missingMap.get(key);
             const fresh = refreshedMap.get(key);
-            if (fresh) {
+            if (fresh && (seqMatches || isNewerRefreshed)) {
               const nextSeq = ++productAdConfirmSeq;
               latestConfirmedSeq.set(key, nextSeq);
               pendingReconcile.delete(key);
               missingReconcile.delete(key);
               recordConfirmedState(key, fresh.state, nextSeq, ++productAdOpOrder, fresh.syncedAt || entry.confirmedAt || null, fresh.opSeq || 0);
               setMatchingRows(fresh.state);
+              if (fresh.state !== entry.state) retainedStates.set(key, fresh.state);
               refreshedCount++;
-            } else {
+            } else if (seqMatches) {
               const refreshFailed = missingInfo?.authoritativeAbsent === true
                 ? false
                 : Boolean(missingInfo?.refreshFailed || missingInfo?.authoritativeAbsent === false || recRes.refreshError);
@@ -2549,17 +2694,20 @@
               } else {
                 latestConfirmedSeq.set(key, ++productAdConfirmSeq);
                 pendingReconcile.delete(key);
-                missingReconcile.set(key, entry);
+                confirmedAdStates.delete(key);
+                latestReportedStates.delete(key);
+                setMatchingRows("unknown");
+                missingReconcile.set(key, { ...entry, order: ++productAdOpOrder });
                 missingCount++;
               }
             }
-          } else if (retryFailedSet.has(key)) {
+          } else if (seqMatches && retryFailedSet.has(key)) {
             pendingReconcile.set(key, entry);
             missingReconcile.delete(key);
             retryPendingCount++;
           }
         }
-        return { savedCount, refreshedCount, missingCount, retryPendingCount };
+        return { savedCount, refreshedCount, missingCount, retryPendingCount, supersededCount, retainedStates };
       };
       const retryProductAdReconcile = async () => {
         if (reconcileBusy || !pendingReconcile.size) return;
@@ -2581,22 +2729,21 @@
               adProduct, adId, state, operationId, confirmedAt, ...(opSeq != null ? { opSeq } : {}), proof,
             })),
           });
-          const { savedCount, refreshedCount, missingCount, retryPendingCount } = applyReconcileResult(recRes, sentItems);
-          if (missingCount) {
-            SP.toast(`${missingCount} product ad${missingCount === 1 ? " is" : "s are"} missing locally.`);
-          } else if (retryPendingCount) {
-            SP.toast(`${retryPendingCount} product ad${retryPendingCount === 1 ? "" : "s"} still pending local save; retry available.`);
-          } else if (refreshedCount && !savedCount) {
-            SP.toast(`Refreshed authoritative state for ${refreshedCount} product ad${refreshedCount === 1 ? "" : "s"}.`);
-          } else {
-            SP.toast(`Saved ${savedCount} pending product ad state${savedCount === 1 ? "" : "s"} locally.`);
-          }
+          const { savedCount, refreshedCount, missingCount, retryPendingCount, supersededCount } = applyReconcileResult(recRes, sentItems);
+          const parts = [];
+          if (savedCount) parts.push(`Saved ${savedCount} pending product ad state${savedCount === 1 ? "" : "s"} locally`);
+          if (supersededCount) parts.push(`${supersededCount} kept newer local state`);
+          if (refreshedCount) parts.push(`Refreshed authoritative state for ${refreshedCount} product ad${refreshedCount === 1 ? "" : "s"}`);
+          if (retryPendingCount) parts.push(`${retryPendingCount} product ad${retryPendingCount === 1 ? "" : "s"} still pending local save; retry available`);
+          if (missingCount) parts.push(`${missingCount} product ad${missingCount === 1 ? " is" : "s are"} missing locally`);
+          SP.toast(parts.length ? `${parts.join("; ")}.` : "No pending product ad updates to save.");
         } catch (err) {
           SP.toast(err.message);
         } finally {
           reconcileBusy = false;
           if (root.isConnected && activeTab === productAdTab) {
             paintProductAdNotices();
+            refilterLiveProductAds();
             SP.refreshGrid("perf");
           }
         }
@@ -2607,14 +2754,26 @@
       root.addEventListener("click", e => {
         const syncBtn = e.target.closest("[data-zero-sync]");
         if (syncBtn) {
+          if (productAdsSyncing) return;
+          productAdsSyncing = true;
+          paintProductAdNotices();
           syncBtn.disabled = true;
           syncBtn.textContent = "Syncing with Amazon Ads…";
           SP.api.post("/api/sync/ads").then(summary => {
+            productAdsSyncing = false;
             SP.toast(syncMessage(summary));
-            if (root.isConnected) update();
+            if (root.isConnected) {
+              paintProductAdNotices();
+              update();
+            }
           }, err => {
+            productAdsSyncing = false;
             SP.toast(err.message);
-            if (root.isConnected) { syncBtn.disabled = false; syncBtn.textContent = "Sync now"; }
+            if (root.isConnected) {
+              paintProductAdNotices();
+              syncBtn.disabled = false;
+              syncBtn.textContent = "Sync now";
+            }
           });
           return;
         }

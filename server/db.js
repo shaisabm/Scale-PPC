@@ -265,6 +265,20 @@ const SCHEMA = [
     observed_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, ad_id, valid_from)
   )`,
+  // Existence span and first observation per SB ad from /sb/v4/ads/list, separating ad existence
+  // from creative ASIN attribution intervals in ads_sb_ad_product_history.
+  `CREATE TABLE IF NOT EXISTS ads_sb_ad_observation (
+    profile_id TEXT NOT NULL,
+    ad_id TEXT NOT NULL,
+    campaign_id TEXT NOT NULL,
+    ad_format TEXT NOT NULL DEFAULT '',
+    asins TEXT NOT NULL DEFAULT '',
+    existed_from TEXT NOT NULL,
+    existed_to TEXT NOT NULL,
+    creative_since TEXT NOT NULL,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_id)
+  )`,
   // Titles and image URLs of advertised products, from the Ads API product metadata lookup.
   `CREATE TABLE IF NOT EXISTS ads_products (
     profile_id TEXT NOT NULL,
@@ -272,6 +286,13 @@ const SCHEMA = [
     title TEXT NOT NULL DEFAULT '',
     image_url TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, asin)
+  )`,
+  // Last metadata attempt timestamp per ASIN so ASINs omitted by Amazon do not stall retries for later pages.
+  `CREATE TABLE IF NOT EXISTS ads_product_metadata_attempts (
+    profile_id TEXT NOT NULL,
+    asin TEXT NOT NULL,
+    attempted_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, asin)
   )`,
   // When that history last finished updating (ready_at) and the last date it confirms
@@ -298,6 +319,22 @@ const SCHEMA = [
     date TEXT NOT NULL,
     synced_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, ad_product, date)
+  )`,
+  // Request order of the latest accepted report per day, so an earlier-requested report finishing late
+  // cannot replace a later-requested report whose download completed sooner.
+  `CREATE TABLE IF NOT EXISTS ads_synced_day_order (
+    profile_id TEXT NOT NULL,
+    ad_product TEXT NOT NULL,
+    date TEXT NOT NULL,
+    requested_at TEXT NOT NULL DEFAULT '',
+    request_seq INTEGER NOT NULL DEFAULT 0,
+    synced_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (profile_id, ad_product, date)
+  )`,
+  // Monotonic per-profile sequence assigned when a report request is recorded.
+  `CREATE TABLE IF NOT EXISTS ads_report_request_seq (
+    profile_id TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL DEFAULT 0
   )`,
   // Ad types Amazon refused for a profile (HTTP 401 or 403 on a report request), so combined
   // totals can leave them out instead of waiting for them. Cleared when a request succeeds.
@@ -399,6 +436,9 @@ export async function migrate(db) {
       }
       if (!(await columns("ads_ad_group_metadata")).includes("name")) {
         await tx.execute("ALTER TABLE ads_ad_group_metadata ADD COLUMN name TEXT NOT NULL DEFAULT ''");
+      }
+      if (!(await columns("ads_report_requests")).includes("request_seq")) {
+        await tx.execute("ALTER TABLE ads_report_requests ADD COLUMN request_seq INTEGER NOT NULL DEFAULT 0");
       }
       await tx.commit();
     } finally {

@@ -90,21 +90,24 @@ export async function GET(request) {
   }
   if (productAds) {
     const backfillMetadata = hasAdsCreds()
-      ? async ({ missingEntities, missingCampaigns, missingGroups }) => {
+      ? async ({ missingEntities, missingCampaigns, missingGroups, missingProducts }) => {
         const cfg = adsConfig();
         const ads = createAdsClient(cfg);
         const errors = [];
         if (missingEntities?.length || missingEntities === true) {
           const products = Array.isArray(missingEntities) ? missingEntities : ["SP", "SB", "SD"];
           errors.push(...await refreshProductAds(db, ads, profileId, { products, timeZone: cfg.timeZone }));
-          try { await refreshProducts(db, ads, profileId); } catch (err) { errors.push(err.message); }
+        }
+        if (missingProducts || missingEntities?.length || missingEntities === true) {
+          try { await refreshProducts(db, ads, profileId, undefined, { timeoutMs: 5000, missingOnly: true }); } catch (err) { errors.push(err.message); }
         }
         if (missingCampaigns) errors.push(...await refreshCampaignMetadata(db, ads, profileId, ["SP", "SB", "SD"], new Date().toISOString(), { missingOnly: true }));
         if (missingGroups.length) errors.push(...await backfillAdGroupMetadata(db, ads, profileId, missingGroups));
         return errors;
       }
       : undefined;
-    return json({ ...await productAdsPerformance(db, { profileId, ...query, settings, backfillMetadata }), filterId });
+    const includeAllStates = params.get("includeAllStates") === "1";
+    return json({ ...await productAdsPerformance(db, { profileId, ...query, settings, backfillMetadata, includeAllStates }), filterId });
   }
   if (placements) {
     let metadataWarning;
@@ -128,8 +131,14 @@ export async function GET(request) {
 export async function POST(request) {
   const denied = requireUser(request);
   if (denied) return denied;
-  const view = new URL(request.url).searchParams.get("view");
+  const reqUrl = new URL(request.url);
+  const view = reqUrl.searchParams.get("view");
   if (view !== "product-ads") return json({ error: "Unsupported action." }, 404);
+  const origin = request.headers.get("origin");
+  const fetchSite = request.headers.get("sec-fetch-site");
+  if ((origin && origin !== reqUrl.origin) || (!origin && fetchSite && fetchSite !== "same-origin" && fetchSite !== "none")) {
+    return json({ error: "Cross-origin requests are forbidden." }, 403);
+  }
   if (!process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Amazon Ads is not configured." }, 500);
   const body = await request.json().catch(() => null);
   if (!body || typeof body !== "object") return json({ error: "Invalid request body." }, 400);

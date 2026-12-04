@@ -452,10 +452,12 @@
     const id = cfg.id || `g${++gid}`;
     grids[id] = { ...cfg, id, q: cfg.q || "", sortKey: cfg.sortKey || null, dir: cfg.dir || -1, hidden: cfg.hidden || new Set(), colWidths: cfg.colWidths || new Map(), page: cfg.page || 0, checked: cfg.checked || new Set(), open: cfg.open || new Set() };
     const g = grids[id];
+    ensureGridRowKeys(g);
     g.page = Math.max(0, Math.min(g.page, Math.ceil(gridRows(g).length / (g.pageSize || 1e9)) - 1));
     const search = cfg.instantSearch === false ? "" : `<label class="instant">${SP.svg(I.search)}<input placeholder="Instant search" data-gsearch="${id}" aria-label="Instant search"${g.q ? ` value="${SP.esc(g.q)}"` : ""}></label>`;
     const tools = cfg.search === false ? "" : `<div class="grid-tools">${cfg.toolsBefore || ""}${search}${cfg.columns ? `<div class="anchor"><button class="plain-btn" data-gcols="${id}">${SP.svg(I.columns)}Columns</button></div>` : ""}${cfg.tools || ""}</div>`;
     const width = gridTableWidth(g);
+    if (cfg.check) queueMicrotask(() => { const t = SP.$(`[data-grid="${id}"]`); if (t && grids[id] === g) syncGridSelectAll(g, t); });
     return `${tools}<div class="grid-wrap ${cfg.cls || ""}"><table class="grid${g.colWidths.size ? " is-resized" : ""}" data-grid="${id}"${width ? ` style="width:${width}"` : ""}>${gridTableMarkup(g)}</table></div><div class="grid-foot" data-gfoot="${id}">${gridFoot(g)}</div>`;
   };
   const visCols = g => g.cols.filter(c => !g.hidden.has(c.key));
@@ -492,11 +494,24 @@
     el.innerHTML = txt;
     return el.value.trim() || c.key;
   };
+  const gridRowKey = (g, r, fallbackIdx) => {
+    if (r && r._k != null) return String(r._k);
+    if (r && typeof r === "object") {
+      if (!g._rowKeys) g._rowKeys = new WeakMap();
+      if (!g._rowKeys.has(r)) g._rowKeys.set(r, String(g._rowKeySeq = (g._rowKeySeq || 0) + 1));
+      return g._rowKeys.get(r);
+    }
+    return String(fallbackIdx);
+  };
+  const ensureGridRowKeys = g => {
+    if (!g?.rows) return;
+    for (let i = 0; i < g.rows.length; i++) gridRowKey(g, g.rows[i], i);
+  };
   const isRowCheckable = (g, r) => !g.rowCheckable || g.rowCheckable(r);
   const gridSelectionState = g => {
     const filtered = g.check ? gridRows(g) : [];
     const selectable = filtered.filter(r => isRowCheckable(g, r));
-    const selectedCount = filtered.filter((r, i) => isRowCheckable(g, r) && g.checked.has(r._k ?? `${i}`)).length;
+    const selectedCount = filtered.filter((r, i) => isRowCheckable(g, r) && g.checked.has(gridRowKey(g, r, i))).length;
     return {
       filtered,
       selectable,
@@ -580,7 +595,7 @@
     }
     if (g.sumTop) h += sumRow;
     h += shown.map((r, i) => {
-      const key = r._k ?? `${start + i}`;
+      const key = gridRowKey(g, r, start + i);
       const open = g.open.has(key);
       const rowCheck = isRowCheckable(g, r);
       const checkCell = g.check
@@ -749,13 +764,17 @@
 
   SP.refreshGrid = id => {
     const g = grids[id], t = SP.$(`[data-grid="${id}"]`); if (!g || !t) return;
+    ensureGridRowKeys(g);
     const filter = SP.$(".grid-filter-pop");
     if (filter && t.contains(filterButtons.get(filter))) SP.closePops();
+    const active = document.activeElement;
+    const focusSelectAll = Boolean(active && t.contains(active) && active.matches("[data-gall]"));
     g.page = Math.max(0, Math.min(g.page, Math.ceil(gridRows(g).length / (g.pageSize || 1e9)) - 1));
     t.classList.toggle("is-resized", Boolean(g.colWidths?.size));
     t.style.width = gridTableWidth(g);
     t.innerHTML = gridTableMarkup(g);
     syncGridSelectAll(g, t);
+    if (focusSelectAll) SP.$("[data-gall]", t)?.focus();
     SP.$(`[data-gfoot="${id}"]`).innerHTML = gridFoot(g);
     t.dispatchEvent(new CustomEvent("gridrefresh", { bubbles: true, detail: { id } }));
   };
@@ -840,6 +859,7 @@
   // ---------- Generic wiring for any page ----------
   SP.wireCommon = root => {
     SP.paintHeat(root);
+    SP.$$("[data-grid]", root).forEach(t => { const g = grids[t.dataset.grid]; if (g) syncGridSelectAll(g, t); });
     root.addEventListener("click", e => {
       const t = e.target;
       if (t.closest?.("[data-gresize]")) return;
@@ -1015,8 +1035,12 @@
       const all = e.target.closest("[data-gall]");
       if (all) {
         const table = all.closest("[data-grid]"), g = grids[table.dataset.grid];
-        const keys = gridRows(g).flatMap((r, i) => (isRowCheckable(g, r) ? [r._k ?? `${i}`] : []));
-        g.checked = all.checked ? new Set(keys) : new Set();
+        const keys = gridRows(g).flatMap((r, i) => (isRowCheckable(g, r) ? [gridRowKey(g, r, i)] : []));
+        if (!g.checked) g.checked = new Set();
+        for (const k of keys) {
+          if (all.checked) g.checked.add(k);
+          else g.checked.delete(k);
+        }
         SP.refreshGrid(g.id);
         return;
       }

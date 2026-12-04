@@ -241,6 +241,174 @@ const SCHEMA = [
     updated_at TEXT NOT NULL,
     error TEXT
   )`,
+  // Daily campaign top-of-search impression share (a percentage), from the campaign reports
+  // grouped by campaign alone: the placement reports can't carry it.
+  `CREATE TABLE IF NOT EXISTS ads_campaign_share_daily (
+    profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, date TEXT NOT NULL, campaign_id TEXT NOT NULL,
+    top_share REAL,
+    PRIMARY KEY (profile_id, ad_product, date, campaign_id)
+  )`,
+  // Selling Partner API Sales and Traffic report rows per SKU: one row per day, week (Sunday to
+  // Saturday) or month, as Amazon publishes each. Counts are as reported; percentages are derived.
+  `CREATE TABLE IF NOT EXISTS sp_sales_traffic (
+    profile_id TEXT NOT NULL, period TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL,
+    sku TEXT NOT NULL, asin TEXT NOT NULL, parent_asin TEXT NOT NULL DEFAULT '',
+    ordered_sales REAL NOT NULL DEFAULT 0, ordered_sales_b2b REAL NOT NULL DEFAULT 0,
+    units INTEGER NOT NULL DEFAULT 0, units_b2b INTEGER NOT NULL DEFAULT 0,
+    order_items INTEGER NOT NULL DEFAULT 0, order_items_b2b INTEGER NOT NULL DEFAULT 0,
+    units_refunded INTEGER NOT NULL DEFAULT 0,
+    sessions INTEGER NOT NULL DEFAULT 0, sessions_b2b INTEGER NOT NULL DEFAULT 0,
+    browser_sessions INTEGER NOT NULL DEFAULT 0, mobile_sessions INTEGER NOT NULL DEFAULT 0,
+    page_views INTEGER NOT NULL DEFAULT 0, page_views_b2b INTEGER NOT NULL DEFAULT 0,
+    browser_page_views INTEGER NOT NULL DEFAULT 0, mobile_page_views INTEGER NOT NULL DEFAULT 0,
+    buy_box_pct REAL,
+    PRIMARY KEY (profile_id, period, start_date, sku, asin)
+  )`,
+  // The same report's whole-account totals per period (salesAndTrafficByDate).
+  `CREATE TABLE IF NOT EXISTS sp_sales_traffic_totals (
+    profile_id TEXT NOT NULL, period TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL,
+    ordered_sales REAL NOT NULL DEFAULT 0, units INTEGER NOT NULL DEFAULT 0, order_items INTEGER NOT NULL DEFAULT 0,
+    units_refunded INTEGER NOT NULL DEFAULT 0, sessions INTEGER NOT NULL DEFAULT 0, page_views INTEGER NOT NULL DEFAULT 0,
+    browser_sessions INTEGER NOT NULL DEFAULT 0, mobile_sessions INTEGER NOT NULL DEFAULT 0, buy_box_pct REAL,
+    PRIMARY KEY (profile_id, period, start_date)
+  )`,
+  // Brand Analytics Search Query Performance, one row per period, ASIN and search query.
+  `CREATE TABLE IF NOT EXISTS sp_sqp (
+    profile_id TEXT NOT NULL, period TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL,
+    asin TEXT NOT NULL, query TEXT NOT NULL, query_score INTEGER, query_volume INTEGER NOT NULL DEFAULT 0,
+    impressions_total INTEGER NOT NULL DEFAULT 0, impressions_asin INTEGER NOT NULL DEFAULT 0,
+    clicks_total INTEGER NOT NULL DEFAULT 0, clicks_asin INTEGER NOT NULL DEFAULT 0,
+    click_price_total REAL, click_price_asin REAL,
+    cart_adds_total INTEGER NOT NULL DEFAULT 0, cart_adds_asin INTEGER NOT NULL DEFAULT 0,
+    purchases_total INTEGER NOT NULL DEFAULT 0, purchases_asin INTEGER NOT NULL DEFAULT 0,
+    purchase_price_total REAL, purchase_price_asin REAL,
+    PRIMARY KEY (profile_id, period, start_date, asin, query)
+  )`,
+  // Selling Partner API report requests and the periods each report type has stored, so a sync
+  // fetches each period once and a failed or missing one is known rather than read as zero.
+  `CREATE TABLE IF NOT EXISTS sp_report_requests (
+    report_id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, report_type TEXT NOT NULL, period TEXT NOT NULL,
+    start_date TEXT NOT NULL, end_date TEXT NOT NULL, options TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL, requested_at TEXT NOT NULL, updated_at TEXT NOT NULL, error TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS sp_synced_periods (
+    profile_id TEXT NOT NULL, report_type TEXT NOT NULL, period TEXT NOT NULL, start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL, status TEXT NOT NULL, synced_at TEXT NOT NULL, error TEXT, attempts INTEGER NOT NULL DEFAULT 0, failed_at TEXT,
+    PRIMARY KEY (profile_id, report_type, period, start_date)
+  )`,
+  // Which ASINs today's catalog snapshot has covered, so a run stopped part-way carries on.
+  `CREATE TABLE IF NOT EXISTS sp_catalog_snapshots (
+    profile_id TEXT NOT NULL, date TEXT NOT NULL, asin TEXT NOT NULL, status TEXT NOT NULL, error TEXT, synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, date, asin)
+  )`,
+  // FBA (and AWD) stock per SKU as listed on a day.
+  `CREATE TABLE IF NOT EXISTS sp_inventory (
+    profile_id TEXT NOT NULL, date TEXT NOT NULL, sku TEXT NOT NULL, asin TEXT NOT NULL, fn_sku TEXT NOT NULL DEFAULT '',
+    product_name TEXT NOT NULL DEFAULT '', fulfillable INTEGER NOT NULL DEFAULT 0, inbound_working INTEGER NOT NULL DEFAULT 0,
+    inbound_shipped INTEGER NOT NULL DEFAULT 0, inbound_receiving INTEGER NOT NULL DEFAULT 0, reserved INTEGER NOT NULL DEFAULT 0,
+    fc_transfer INTEGER NOT NULL DEFAULT 0, researching INTEGER NOT NULL DEFAULT 0, unfulfillable INTEGER NOT NULL DEFAULT 0,
+    awd_on_hand INTEGER NOT NULL DEFAULT 0, awd_inbound INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, date, sku)
+  )`,
+  // Best Seller Rank per ASIN and category, one snapshot per day.
+  `CREATE TABLE IF NOT EXISTS sp_bsr (
+    profile_id TEXT NOT NULL, date TEXT NOT NULL, asin TEXT NOT NULL, kind TEXT NOT NULL, category_id TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT '', rank INTEGER NOT NULL,
+    PRIMARY KEY (profile_id, date, asin, kind, category_id)
+  )`,
+  // Catalog details, current price and Amazon's fee estimate at that price, per ASIN and SKU.
+  `CREATE TABLE IF NOT EXISTS sp_products (
+    profile_id TEXT NOT NULL, asin TEXT NOT NULL, sku TEXT NOT NULL DEFAULT '', parent_asin TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '', brand TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
+    price REAL, currency TEXT NOT NULL DEFAULT 'USD', referral_fee REAL, fba_fee REAL, other_fees REAL, fees_price REAL,
+    package TEXT, updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, asin, sku)
+  )`,
+  // Unit costs people enter: start_date '' is the default cost, other rows apply from start_date
+  // through end_date ('' for open-ended).
+  `CREATE TABLE IF NOT EXISTS product_costs (
+    profile_id TEXT NOT NULL, asin TEXT NOT NULL, start_date TEXT NOT NULL DEFAULT '', end_date TEXT NOT NULL DEFAULT '',
+    production_cost REAL, freight_cost REAL, updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, asin, start_date)
+  )`,
+  // Organic rank checks of tracked search terms, imported from a rank tracker (scripts/import-ranks.mjs).
+  `CREATE TABLE IF NOT EXISTS rank_tracked (
+    profile_id TEXT NOT NULL, term TEXT NOT NULL, asin TEXT NOT NULL, domain TEXT NOT NULL DEFAULT 'com',
+    state TEXT NOT NULL DEFAULT 'active', added_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, term, asin, domain)
+  )`,
+  `CREATE TABLE IF NOT EXISTS rank_checks (
+    profile_id TEXT NOT NULL, term TEXT NOT NULL, asin TEXT NOT NULL, domain TEXT NOT NULL DEFAULT 'com', date TEXT NOT NULL,
+    organic_rank INTEGER, sponsored_rank INTEGER, pages_checked INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL,
+    PRIMARY KEY (profile_id, term, asin, domain, date)
+  )`,
+  // Amazon Ads entity lists (campaigns, ad groups, keywords, targets, product ads, negatives,
+  // portfolios) as last read by the MCP server, one JSON payload per entity.
+  `CREATE TABLE IF NOT EXISTS mcp_entities (
+    profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, kind TEXT NOT NULL, entity_id TEXT NOT NULL,
+    campaign_id TEXT NOT NULL DEFAULT '', ad_group_id TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL, synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_product, kind, entity_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS mcp_entity_sync (
+    profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, kind TEXT NOT NULL, synced_at TEXT NOT NULL, error TEXT,
+    PRIMARY KEY (profile_id, ad_product, kind)
+  )`,
+  // Every change Scale PPC makes to an Amazon Ads entity or to its own settings, newest last.
+  `CREATE TABLE IF NOT EXISTS mcp_change_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, profile_id TEXT NOT NULL, changed_at TEXT NOT NULL,
+    source TEXT NOT NULL, actor TEXT NOT NULL, tool TEXT NOT NULL DEFAULT '', ad_product TEXT NOT NULL DEFAULT '',
+    entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, entity_name TEXT NOT NULL DEFAULT '',
+    campaign_id TEXT NOT NULL DEFAULT '', ad_group_id TEXT NOT NULL DEFAULT '', field TEXT NOT NULL,
+    old_value TEXT, new_value TEXT, details TEXT, change_set_id TEXT
+  )`,
+  // Previews from the propose_* tools, applied (or not) later by apply_change_set.
+  // status: preview, applying (claimed by a running apply), interrupted, applied, undoing, undone.
+  // A change-set for the real profile needs a person's approval in the app (approved_for apply or
+  // undo) before it runs.
+  `CREATE TABLE IF NOT EXISTS mcp_change_sets (
+    id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, kind TEXT NOT NULL, created_at TEXT NOT NULL,
+    params TEXT NOT NULL, items TEXT NOT NULL, summary TEXT NOT NULL, status TEXT NOT NULL,
+    applied_at TEXT, result TEXT, undo_token TEXT, claimed_at TEXT, approved_at TEXT, approved_for TEXT, claim_id TEXT
+  )`,
+  // Each item's progress in an apply or undo (phase), written only while that call holds the set's
+  // claim: "sent" just before its write goes out, then its outcome. A call that finds the set cut
+  // off knows which items were never sent, which were sent without an answer, and which finished.
+  `CREATE TABLE IF NOT EXISTS mcp_change_items (
+    set_id TEXT NOT NULL, phase TEXT NOT NULL, idx INTEGER NOT NULL, status TEXT NOT NULL, detail TEXT, updated_at TEXT NOT NULL,
+    PRIMARY KEY (set_id, phase, idx)
+  )`,
+  `CREATE TABLE IF NOT EXISTS mcp_usage (
+    day TEXT NOT NULL, tool TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 0, units INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, tool)
+  )`,
+  // Automation definitions (criteria profiles, rules, objectives) and where they are assigned.
+  `CREATE TABLE IF NOT EXISTS mcp_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, profile_id TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
+    fields TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS mcp_rule_assignments (
+    profile_id TEXT NOT NULL, slot TEXT NOT NULL, ad_product TEXT NOT NULL, campaign_id TEXT NOT NULL,
+    ad_group_id TEXT NOT NULL DEFAULT '', rule_id INTEGER NOT NULL, assigned_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, slot, ad_product, campaign_id, ad_group_id, rule_id)
+  )`,
+  // OAuth authorization codes already exchanged, so each one works once.
+  `CREATE TABLE IF NOT EXISTS mcp_oauth_codes (
+    nonce TEXT PRIMARY KEY, expires_at INTEGER NOT NULL
+  )`,
+  // Refresh tokens already exchanged (each works once), with the sign-in (family) each belongs to,
+  // and sign-ins revoked because one of their refresh tokens was presented twice.
+  `CREATE TABLE IF NOT EXISTS mcp_oauth_refresh (
+    nonce TEXT PRIMARY KEY, family TEXT NOT NULL, expires_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS mcp_oauth_revoked (
+    family TEXT PRIMARY KEY, expires_at INTEGER NOT NULL
+  )`,
+  // Each connector sign-in (family), so a person can see the connected apps and revoke one.
+  `CREATE TABLE IF NOT EXISTS mcp_oauth_grants (
+    family TEXT PRIMARY KEY, client_name TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+  )`,
 ];
 
 let shared;
@@ -306,6 +474,23 @@ export async function migrate(db) {
         await tx.execute("ALTER TABLE ads_sb_ads_scan ADD COLUMN ad_format TEXT NOT NULL DEFAULT ''");
         await tx.execute("UPDATE ads_product_map_status SET next_token = NULL, scan_started_at = NULL WHERE ad_product = 'SB_SEARCH' AND scan_started_at IS NOT NULL");
       }
+      // Sponsored Products' 14-day and Sponsored Display's click-only attribution. The sync fetches
+      // again any stored day whose rows lack them (see refetchDates in ads/sync.js).
+      for (const table of ["ads_daily", "ads_targets_daily", "ads_placements_daily", "ads_search_term_details_daily"]) {
+        const have = await columns(table);
+        const missing = ["orders14 INTEGER", "units14 INTEGER", "sales14 REAL", "orders_click INTEGER", "units_click INTEGER", "sales_click REAL"]
+          .filter(column => !have.includes(column.split(" ")[0]));
+        if (missing.length) await tx.batch(missing.map(column => `ALTER TABLE ${table} ADD COLUMN ${column}`));
+      }
+      // Failed Selling Partner reports are retried a few times; attempts counts the failures in a row.
+      if (!(await columns("sp_synced_periods")).includes("attempts")) {
+        await tx.execute("ALTER TABLE sp_synced_periods ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
+      }
+      // When a stored period's refresh last failed, so it is tried again after a wait.
+      if (!(await columns("sp_synced_periods")).includes("failed_at")) await tx.execute("ALTER TABLE sp_synced_periods ADD COLUMN failed_at TEXT");
+      const sets = await columns("mcp_change_sets");
+      const setColumns = ["claimed_at TEXT", "approved_at TEXT", "approved_for TEXT", "claim_id TEXT"].filter(c => !sets.includes(c.split(" ")[0]));
+      if (setColumns.length) await tx.batch(setColumns.map(c => `ALTER TABLE mcp_change_sets ADD COLUMN ${c}`));
       await tx.commit();
     } finally {
       tx.close();

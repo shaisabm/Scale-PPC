@@ -9,7 +9,10 @@
   "scripts": {
     "test": "vitest run",
     "lint": "eslint .",
-    "sync:ads": "node --env-file=.env.local scripts/sync-ads.mjs"
+    "sync:ads": "node --env-file=.env.local scripts/sync-ads.mjs",
+    "sync:sp": "node --env-file=.env.local scripts/sync-sp.mjs",
+    "mcp": "node --env-file=.env.local scripts/mcp.mjs",
+    "import:ranks": "node --env-file=.env.local scripts/import-ranks.mjs"
   },
   "dependencies": {
     "@libsql/client": "^0.18.0"

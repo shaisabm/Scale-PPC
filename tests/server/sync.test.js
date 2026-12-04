@@ -1,6 +1,6 @@
 import { createClient } from "@libsql/client";
 import { describe, expect, it } from "vitest";
-import { normalizeRows, planWindows, reportSpec, storeWindow, syncAds } from "../../server/ads/sync.js";
+import { normalizeRows, planWindows, refetchDates, reportSpec, storeWindow, syncAds } from "../../server/ads/sync.js";
 import { migrate } from "../../server/db.js";
 import { addDays } from "../../server/http.js";
 
@@ -34,8 +34,8 @@ function fakeAds({ status = "COMPLETED", sales = 20 } = {}) {
       const sp = spec.configuration.reportTypeId === "spAdvertisedProduct";
       return datesBetween(spec.startDate, spec.endDate).map(date =>
         sp
-          ? { date, campaignId: 1, adGroupId: 2, advertisedAsin: "B0TESTASIN", impressions: 100, clicks: 5, cost: 2.5, purchases7d: 1, unitsSoldClicks7d: 2, sales7d: sales }
-          : { date, campaignId: 7, impressions: 50, clicks: 2, cost: 1, purchases: 0, unitsSold: 0, sales: 0 },
+          ? { date, campaignId: 1, adGroupId: 2, advertisedAsin: "B0TESTASIN", impressions: 100, clicks: 5, cost: 2.5, purchases7d: 1, unitsSoldClicks7d: 2, sales7d: sales, purchases14d: 1, unitsSoldClicks14d: 2, sales14d: sales }
+          : { date, campaignId: 7, impressions: 50, clicks: 2, cost: 1, purchases: 0, unitsSold: 0, sales: 0, purchasesClicks: 0, unitsSoldClicks: 0, salesClicks: 0 },
       );
     },
   };
@@ -101,15 +101,15 @@ describe("reportSpec and normalizeRows", () => {
   });
 
   it("maps Sponsored Products columns and sums duplicate keys", () => {
-    const raw = { date: "2026-11-01", campaignId: 1, adGroupId: 2, advertisedAsin: "B0A", impressions: "10", clicks: 2, cost: 1.25, purchases7d: 1, unitsSoldClicks7d: 3, sales7d: 30 };
+    const raw = { date: "2026-11-01", campaignId: 1, adGroupId: 2, advertisedAsin: "B0A", impressions: "10", clicks: 2, cost: 1.25, purchases7d: 1, unitsSoldClicks7d: 3, sales7d: 30, purchases14d: 2, unitsSoldClicks14d: 4, sales14d: 45 };
     expect(normalizeRows("SP", [raw, raw])).toEqual([
-      { date: "2026-11-01", campaignId: "1", adGroupId: "2", asin: "B0A", impressions: 20, clicks: 4, cost: 2.5, orders: 2, units: 6, sales: 60 },
+      { date: "2026-11-01", campaignId: "1", adGroupId: "2", asin: "B0A", impressions: 20, clicks: 4, cost: 2.5, orders: 2, units: 6, sales: 60, orders14: 4, units14: 8, sales14: 90 },
     ]);
   });
 
   it("maps Sponsored Display columns like Sponsored Brands", () => {
-    expect(normalizeRows("SD", [{ date: "2026-11-01", campaignId: 9, impressions: 40, clicks: 3, cost: 1.2, purchases: 2, unitsSold: 2, sales: 30 }])).toEqual([
-      { date: "2026-11-01", campaignId: "9", adGroupId: "", asin: "", impressions: 40, clicks: 3, cost: 1.2, orders: 2, units: 2, sales: 30 },
+    expect(normalizeRows("SD", [{ date: "2026-11-01", campaignId: 9, impressions: 40, clicks: 3, cost: 1.2, purchases: 2, unitsSold: 2, sales: 30, purchasesClicks: 1, unitsSoldClicks: 1, salesClicks: 15 }])).toEqual([
+      { date: "2026-11-01", campaignId: "9", adGroupId: "", asin: "", impressions: 40, clicks: 3, cost: 1.2, orders: 2, units: 2, sales: 30, ordersClick: 1, unitsClick: 1, salesClick: 15 },
     ]);
   });
 
@@ -278,5 +278,40 @@ describe("syncAds", () => {
     const c = clock();
     await syncAds({ db, ads, profileId: PROFILE, now: c.now, sleep: c.sleep });
     expect(await unsupported(db)).toEqual([]);
+  });
+});
+
+describe("extra attribution columns", () => {
+  it("stores Sponsored Products' 14-day numbers and asks again for days stored without them", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const row = { date: "2026-11-01", campaignId: "1", adGroupId: "2", asin: "B0A", impressions: 1, clicks: 1, cost: 1, orders: 1, units: 1, sales: 10 };
+    await storeWindow(db, { profileId: PROFILE, product: "SP", start: "2026-11-01", end: "2026-11-02", rows: [row, { ...row, date: "2026-11-02", orders14: 2, units14: 2, sales14: 20 }], syncedAt: "t1" });
+    const { rows } = await db.execute("SELECT date, sales, sales14 FROM ads_daily ORDER BY date");
+    expect(rows.map(r => [r.date, r.sales, r.sales14])).toEqual([["2026-11-01", 10, null], ["2026-11-02", 10, 20]]);
+    expect(await refetchDates(db, PROFILE, "SP")).toEqual(["2026-11-01"]);
+    // Sponsored Brands reports are 14-day already, so nothing is asked again for them.
+    expect(await refetchDates(db, PROFILE, "SB")).toEqual([]);
+  });
+
+  it("keeps an attribution total unknown when any row adding to it lacks the value, and keeps zeros", () => {
+    const raw = { date: "2026-11-01", campaignId: 1, adGroupId: 2, advertisedAsin: "B0A", impressions: 1, clicks: 1, cost: 1, purchases7d: 1, unitsSoldClicks7d: 1, sales7d: 10 };
+    // One of three rows has no 14-day figures: the total is unknown (NULL; readers fall back to 7-day), not a partial sum.
+    const [mixed] = normalizeRows("SP", [{ ...raw, purchases14d: 0, unitsSoldClicks14d: 0, sales14d: 0 }, { ...raw, purchases14d: null, unitsSoldClicks14d: null, sales14d: null }, { ...raw, purchases14d: 2, unitsSoldClicks14d: 2, sales14d: 30 }]);
+    expect(mixed).toMatchObject({ orders: 3, sales: 30, orders14: null, units14: null, sales14: null });
+    const [full] = normalizeRows("SP", [{ ...raw, purchases14d: 0, unitsSoldClicks14d: 0, sales14d: 0 }, { ...raw, purchases14d: 2, unitsSoldClicks14d: 2, sales14d: 30 }]);
+    expect(full).toMatchObject({ orders14: 2, units14: 2, sales14: 30 });
+    // Left out of the report: unknown, never 0.
+    expect(normalizeRows("SP", [raw])[0].sales14).toBeNull();
+    // A report type without the columns doesn't carry them at all.
+    expect(normalizeRows("SB", [{ date: "2026-11-01", campaignId: 1, impressions: 1, clicks: 1, cost: 1, purchases: 1, unitsSold: 1, sales: 10 }])[0]).not.toHaveProperty("sales14");
+  });
+
+  it("doesn't fetch a day again when only some of its rows lack the extra attribution", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const row = { campaignId: "1", adGroupId: "2", impressions: 1, clicks: 1, cost: 1, orders: 1, units: 1, sales: 10 };
+    await storeWindow(db, { profileId: PROFILE, product: "SP", start: "2026-11-01", end: "2026-11-02", syncedAt: "t", rows: [
+      { ...row, date: "2026-11-01", asin: "B0A" }, { ...row, date: "2026-11-01", asin: "B0B", orders14: 1, units14: 1, sales14: 10 },
+      { ...row, date: "2026-11-02", asin: "B0A" }, { ...row, date: "2026-11-02", asin: "B0B" }] });
+    expect(await refetchDates(db, PROFILE, "SP")).toEqual(["2026-11-02"]);
   });
 });

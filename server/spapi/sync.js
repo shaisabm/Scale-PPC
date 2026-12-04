@@ -13,10 +13,36 @@ const STALE_MS = 20 * 3600 * 1000;
 const GIVE_UP_MS = 24 * 3600 * 1000;
 const FRESH_DAYS = 3; // Orders this recent can still be cancelled or change, so those days refresh daily.
 const SQP_ASIN_CHARS = 200; // Amazon's limit on the space-separated ASIN list of one SQP request.
+const MAX_ATTEMPTS = 3; // A period whose report failed is requested again up to this many times in all,
+const RETRY_AFTER_MS = 6 * 3600 * 1000; // once this long after each failure.
+const STEP_MS = 5_000; // Time kept in hand before starting a step that calls Amazon, under a deadline.
 
 const num = v => Number(v) || 0;
-const amount = v => (v && typeof v === "object" ? num(v.amount) : num(v));
-const optional = v => (v == null || v === "" || !Number.isFinite(Number(typeof v === "object" ? v.amount : v)) ? null : Number(typeof v === "object" ? v.amount : v));
+// Reports write money as { amount }, the pricing and fees APIs as { Amount }.
+const moneyOf = v => (v && typeof v === "object" ? v.amount ?? v.Amount : v);
+const amount = v => num(moneyOf(v));
+const optional = v => {
+  const x = moneyOf(v);
+  return x == null || x === "" || !Number.isFinite(Number(x)) ? null : Number(x);
+};
+
+/**
+ * `promise`'s value, or `fallback` once `deadline` (ms since the epoch) passes, whichever comes
+ * first, so a caller with a hard time limit answers in time whatever the work is doing.
+ */
+export function settleBy(promise, deadline, fallback, now = Date.now) {
+  let timer;
+  const late = new Promise(resolve => { timer = setTimeout(() => resolve(fallback), Math.max(0, deadline - now())); });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+/** Thrown when a step stops for the caller's deadline; what it stored so far is kept. */
+export class DeadlineReached extends Error {
+  constructor() {
+    super("Stopped before the time limit");
+    this.name = "DeadlineReached";
+  }
+}
 
 /**
  * Sales and Traffic periods to request, newest first: each day of the last `days` (ending
@@ -130,10 +156,26 @@ export function parseSqp(text) {
   })).filter(r => r.asin && r.query);
 }
 
+// attempts counts failures in a row: a stored report resets it.
 const markSynced = (profileId, reportType, period, start, end, status, at, error = null) => ({
-  sql: `INSERT OR REPLACE INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-  args: [profileId, reportType, period, start, end, status, at, error],
+  sql: `INSERT INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at, error, attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (profile_id, report_type, period, start_date) DO UPDATE SET end_date = excluded.end_date, status = excluded.status, synced_at = excluded.synced_at,
+        error = excluded.error, attempts = CASE WHEN excluded.status = 'failed' THEN sp_synced_periods.attempts + 1 ELSE 0 END`,
+  args: [profileId, reportType, period, start, end, status, at, error, status === "failed" ? 1 : 0],
 });
+
+/**
+ * Stored periods that count as synced: reports stored (done or empty), and failed ones that are
+ * either waiting RETRY_AFTER_MS before another try or have failed MAX_ATTEMPTS times (given up).
+ */
+export async function syncedPeriods(db, profileId, now) {
+  const { rows } = await db.execute({
+    sql: `SELECT report_type, period, start_date, end_date, synced_at FROM sp_synced_periods WHERE profile_id = ?
+          AND (status IN ('done', 'empty') OR (status = 'failed' AND (attempts >= ? OR synced_at > ?)))`,
+    args: [profileId, MAX_ATTEMPTS, new Date(now - RETRY_AFTER_MS).toISOString()],
+  });
+  return rows;
+}
 
 export async function storeSalesTraffic(db, { profileId, period, start, end, text, at }) {
   const { rows, totals, hasDates } = parseSalesTraffic(text);
@@ -188,11 +230,15 @@ export async function storeSqp(db, { profileId, period, start, end, asins, repor
   return rows.length;
 }
 
-/** FBA stock per SKU today (plus AWD when the account uses it). */
-export async function refreshInventory(db, sp, profileId, date, at) {
+/**
+ * FBA stock per SKU today (plus AWD when the account uses it). The day's snapshot is written in
+ * one go, so a run that reaches `timeUp` between pages stores nothing and the next run starts over.
+ */
+export async function refreshInventory(db, sp, profileId, date, at, { timeUp = () => false } = {}) {
   const rows = [];
   let nextToken;
   do {
+    if (timeUp()) throw new DeadlineReached();
     const res = await sp.request("GET", "/fba/inventory/v1/summaries", { query: {
       details: "true", granularityType: "Marketplace", granularityId: sp.marketplaceId, marketplaceIds: sp.marketplaceId, ...(nextToken ? { nextToken } : {}),
     } });
@@ -204,6 +250,7 @@ export async function refreshInventory(db, sp, profileId, date, at) {
   try {
     let token;
     do {
+      if (timeUp()) throw new DeadlineReached();
       const res = await sp.request("GET", "/awd/2024-05-09/inventory", { query: { details: "SHOW", ...(token ? { nextToken: token } : {}) } });
       if (res.status !== 200) break;
       for (const item of res.data?.inventory || []) {
@@ -211,7 +258,8 @@ export async function refreshInventory(db, sp, profileId, date, at) {
       }
       token = res.data?.nextToken;
     } while (token);
-  } catch {
+  } catch (err) {
+    if (err instanceof DeadlineReached) throw err;
     // Most accounts don't use AWD; its absence isn't an error.
   }
   const stmts = [{ sql: "DELETE FROM sp_inventory WHERE profile_id = ? AND date = ?", args: [profileId, date] }];
@@ -231,11 +279,25 @@ export async function refreshInventory(db, sp, profileId, date, at) {
   return rows.length;
 }
 
-/** Catalog details, Best Seller Rank, the offer price and Amazon's fee estimate at it, per ASIN. */
-export async function refreshCatalog(db, sp, profileId, date, asins, at) {
-  const stmts = [{ sql: "DELETE FROM sp_bsr WHERE profile_id = ? AND date = ?", args: [profileId, date] }];
+/** The ASINs among `asins` that today's catalog snapshot hasn't covered yet. */
+export async function catalogRemaining(db, profileId, date, asins) {
+  const { rows } = await db.execute({ sql: "SELECT asin FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ?", args: [profileId, date] });
+  const done = new Set(rows.map(r => String(r.asin)));
+  return asins.filter(a => !done.has(a));
+}
+
+/**
+ * Catalog details, Best Seller Rank, the offer price and Amazon's fee estimate at it, per ASIN.
+ * Each ASIN is stored as soon as it's read, with a mark in sp_catalog_snapshots, so a run that
+ * reaches `timeUp` (or is throttled) keeps what it did and the next run carries on from there.
+ * Returns the errors and whether every ASIN was covered.
+ */
+export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeUp = () => false } = {}) {
   const errors = [];
+  await db.execute({ sql: "DELETE FROM sp_catalog_snapshots WHERE profile_id = ? AND date < ?", args: [profileId, addDays(date, -7)] });
   for (const asin of asins) {
+    if (timeUp()) return { errors, complete: false };
+    const stmts = [{ sql: "DELETE FROM sp_bsr WHERE profile_id = ? AND date = ? AND asin = ?", args: [profileId, date, asin] }];
     try {
       const item = await sp.request("GET", `/catalog/2022-04-01/items/${asin}`, { query: { marketplaceIds: sp.marketplaceId, includedData: "summaries,salesRanks,relationships,attributes" } });
       if (item.status !== 200) throw new Error(`catalog HTTP ${item.status}`);
@@ -257,9 +319,14 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at) {
           PriceToEstimateFees: { ListingPrice: { CurrencyCode: "USD", Amount: price } }, Identifier: `scale-ppc-${asin}`,
         } } });
         const list = est.data?.payload?.FeesEstimateResult?.FeesEstimate?.FeeDetailList || [];
-        const fee = type => list.filter(f => f.FeeType === type).reduce((s, f) => s + amount(f.FinalFee), 0);
-        const total = amount(est.data?.payload?.FeesEstimateResult?.FeesEstimate?.TotalFeesEstimate);
-        if (list.length) fees = { referral: fee("ReferralFee"), fba: fee("FBAFees"), other: Math.max(0, total - fee("ReferralFee") - fee("FBAFees")) };
+        // A fee Amazon didn't list, or listed without a usable amount, is unknown (null), not zero.
+        const fee = type => {
+          const parts = list.filter(f => f.FeeType === type).map(f => optional(f.FinalFee));
+          return parts.length && parts.every(v => v != null) ? parts.reduce((s, v) => s + v, 0) : null;
+        };
+        const total = optional(est.data?.payload?.FeesEstimateResult?.FeesEstimate?.TotalFeesEstimate);
+        const referral = fee("ReferralFee"), fba = fee("FBAFees");
+        if (list.length) fees = { referral, fba, other: total == null ? null : Math.max(0, total - (referral || 0) - (fba || 0)) };
       }
       const pkg = item.data.attributes?.item_package_dimensions?.[0] || null;
       const weight = item.data.attributes?.item_package_weight?.[0] || null;
@@ -273,12 +340,16 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at) {
           String(summary.browseClassification?.displayName || ""), price, fees.referral, fees.fba, fees.other, price,
           pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, at],
       });
+      stmts.push({ sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'done', NULL, ?)", args: [profileId, date, asin, at] });
+      await db.batch(stmts, "write");
     } catch (err) {
       errors.push(`${asin}: ${err.message}`);
+      // Throttled: leave this ASIN and the rest for the next run rather than marking them done.
+      if (/HTTP 429/.test(err.message)) return { errors, complete: false };
+      await db.execute({ sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'failed', ?, ?)", args: [profileId, date, asin, err.message, at] });
     }
   }
-  await db.batch(stmts, "write");
-  return errors;
+  return { errors, complete: true };
 }
 
 /** The ASINs the account sells or advertises, for SQP requests and catalog snapshots. */
@@ -295,21 +366,28 @@ export async function knownAsins(db, profileId, adsProfileId = profileId) {
 /**
  * One sync run: collect finished reports, take today's snapshots, request what is missing (up to
  * `maxRequests`, since Amazon allows about one report request a minute), then wait for reports
- * while `budgetMs` allows.
+ * while `budgetMs` allows. `deadline` (ms since the epoch) is when the caller must have stopped,
+ * such as a serverless function's time limit: no step that calls Amazon starts within STEP_MS of
+ * it, and `stopped` in the summary says the run ended there. Without one (the local script) only
+ * `budgetMs` applies.
  */
 export async function syncSellingPartner({ db, sp, profileId, adsProfileId = profileId, timeZone = "America/Los_Angeles", budgetMs = 20_000, maxRequests = 8,
-  days = 90, weeks = 13, months = 12, sqpWeeks = 13, sqpMonths = 3, now = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms)) }) {
+  days = 90, weeks = 13, months = 12, sqpWeeks = 13, sqpMonths = 3, deadline = Infinity, now = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms)) }) {
+  const summary = { requested: 0, stored: 0, empty: 0, failed: 0, pending: 0, errors: [] };
+  const timeUp = (reserve = STEP_MS) => now() + reserve >= deadline;
+  const stop = () => { summary.stopped = "time_limit"; };
+  if (timeUp()) { stop(); return summary; }
   await migrate(db);
   const started = now();
   const iso = () => new Date(now()).toISOString();
   const today = todayIn(timeZone, now());
-  const summary = { requested: 0, stored: 0, empty: 0, failed: 0, pending: 0, errors: [] };
 
   const pending = async () => (await db.execute({ sql: "SELECT * FROM sp_report_requests WHERE profile_id = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS') ORDER BY requested_at", args: [profileId] })).rows;
   const setStatus = (id, status, error = null) => db.execute({ sql: "UPDATE sp_report_requests SET status = ?, updated_at = ?, error = ? WHERE report_id = ?", args: [status, iso(), error, id] });
 
   async function collect() {
     for (const req of await pending()) {
+      if (timeUp()) { stop(); return; }
       const options = JSON.parse(req.options || "{}");
       const expired = now() - Date.parse(req.requested_at) > GIVE_UP_MS;
       try {
@@ -346,20 +424,25 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
 
   await collect();
 
-  // Today's snapshots, once a day.
-  const snapshotDone = async table => (await db.execute({ sql: `SELECT 1 FROM ${table} WHERE profile_id = ? AND date = ? LIMIT 1`, args: [profileId, today] })).rows.length > 0;
-  if (!(await snapshotDone("sp_inventory"))) {
-    try { await refreshInventory(db, sp, profileId, today, iso()); } catch (err) { summary.errors.push(`Inventory: ${err.message}`); }
+  // Today's snapshots, once a day. The catalog carries on from where a stopped run left it.
+  const inventoryDone = (await db.execute({ sql: "SELECT 1 FROM sp_inventory WHERE profile_id = ? AND date = ? LIMIT 1", args: [profileId, today] })).rows.length > 0;
+  if (!inventoryDone && !timeUp()) {
+    try { await refreshInventory(db, sp, profileId, today, iso(), { timeUp }); }
+    catch (err) { if (err instanceof DeadlineReached) stop(); else summary.errors.push(`Inventory: ${err.message}`); }
   }
-  if (!(await snapshotDone("sp_bsr"))) {
-    try { summary.errors.push(...(await refreshCatalog(db, sp, profileId, today, await knownAsins(db, profileId, adsProfileId), iso())).map(e => `Catalog ${e}`)); }
-    catch (err) { summary.errors.push(`Catalog: ${err.message}`); }
+  const catalogDue = await catalogRemaining(db, profileId, today, await knownAsins(db, profileId, adsProfileId));
+  if (catalogDue.length && !timeUp()) {
+    try {
+      const { errors, complete } = await refreshCatalog(db, sp, profileId, today, catalogDue, iso(), { timeUp });
+      summary.errors.push(...errors.map(e => `Catalog ${e}`));
+      if (!complete && timeUp()) stop();
+    } catch (err) { summary.errors.push(`Catalog: ${err.message}`); }
   }
 
   // Request what is missing, newest first, a few per run.
   const open = await pending();
   const isOpen = (type, period, start) => open.some(r => r.report_type === type && r.period === period && r.start_date === start);
-  const { rows: syncedRows } = await db.execute({ sql: "SELECT report_type, period, start_date, end_date, synced_at FROM sp_synced_periods WHERE profile_id = ?", args: [profileId] });
+  const syncedRows = await syncedPeriods(db, profileId, now());
   const syncedFor = type => new Map(syncedRows.filter(r => r.report_type === type).map(r => [`${r.period}|${r.start_date}`, r]));
   const wanted = planSalesTraffic({ today, synced: syncedFor(SALES_TRAFFIC), now: now(), days, weeks, months })
     .filter(p => !isOpen(SALES_TRAFFIC, p.period, p.start))
@@ -377,6 +460,7 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
   const recent = wanted.filter(w => w.period === "DAY").slice(0, Math.ceil(maxRequests / 2));
   const queue = [...recent, ...wanted.filter(w => !recent.includes(w))];
   for (const w of queue.slice(0, maxRequests)) {
+    if (timeUp()) { stop(); break; }
     try {
       const reportId = await sp.createReport({ reportType: w.type, start: w.start, end: w.end, options: w.options });
       await db.execute({
@@ -390,7 +474,7 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
     }
   }
 
-  while ((await pending()).length && now() - started + 15_000 < budgetMs) {
+  while ((await pending()).length && now() - started + 15_000 < budgetMs && !timeUp(15_000 + STEP_MS)) {
     await sleep(15_000);
     await collect();
   }

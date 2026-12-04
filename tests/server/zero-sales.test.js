@@ -44,7 +44,7 @@ describe("search term reports", () => {
     expect(reportSpec("SP_SEARCH", { start: from, end: to }).configuration).toMatchObject({ reportTypeId: "spSearchTerm", groupBy: ["searchTerm"], timeUnit: "DAILY" });
     expect(reportSpec("SB_SEARCH", { start: from, end: to }).configuration).toMatchObject({ reportTypeId: "sbSearchTerm", groupBy: ["searchTerm"] });
     expect(normalizeRows("SP_SEARCH", [{ date: to, campaignId: 1, adGroupId: 2, searchTerm: "jump rope", impressions: 10, clicks: 2, cost: 1.5, purchases7d: 0, sales7d: 0 }])).toEqual([
-      { date: to, campaignId: "1", adGroupId: "2", term: "jump rope", impressions: 10, clicks: 2, cost: 1.5, orders: 0, units: 0, sales: 0, orders14: 0, units14: 0, sales14: 0 },
+      { date: to, campaignId: "1", adGroupId: "2", term: "jump rope", impressions: 10, clicks: 2, cost: 1.5, orders: 0, units: 0, sales: 0 },
     ]);
   });
 

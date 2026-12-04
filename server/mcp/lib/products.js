@@ -64,8 +64,9 @@ export async function economics(db, profileId, { start, end, asOf = end } = {}) 
     // A unit is priced at the listing's current price, as Seller Central and Scale Insights do;
     // the average selling price stands in while the catalog has no price.
     const price = round(c.price != null ? Number(c.price) : asp.get(c.asin) ?? null);
-    // The referral fee is a share of the price; the FBA fee doesn't depend on it.
-    const referralRate = c.fees_price ? Number(c.referral_fee || 0) / Number(c.fees_price) : 0.15;
+    // The referral fee is a share of the price; the FBA fee doesn't depend on it. Without Amazon's
+    // estimate the usual 15% stands in.
+    const referralRate = c.fees_price && c.referral_fee != null ? Number(c.referral_fee) / Number(c.fees_price) : 0.15;
     const fees = price == null ? null : round(price * referralRate + Number(c.fba_fee || 0) + Number(c.other_fees || 0));
     const cost = costOn(recordsOf(c.asin), asOf);
     const unitCost = cost ? Number(cost.production_cost || 0) + Number(cost.freight_cost || 0) : null;

@@ -115,7 +115,8 @@ const NORMALIZE = {
       updatedAt: r.extendedData?.lastUpdateDateTime || fromMs(r.lastUpdatedDate) || null };
   },
   product_ad: r => ({ adId: str(r.adId), campaignId: str(r.campaignId), adGroupId: str(r.adGroupId), asin: str(r.asin), sku: str(r.sku), state: lower(r.state),
-    servingStatus: str(r.extendedData?.servingStatus || r.servingStatus) }),
+    servingStatus: str(r.extendedData?.servingStatus || r.servingStatus), createdAt: r.extendedData?.creationDateTime || fromMs(r.creationDate) || null,
+    updatedAt: r.extendedData?.lastUpdateDateTime || fromMs(r.lastUpdatedDate) || null }),
   ad: r => ({ adId: str(r.adId), campaignId: str(r.campaignId), adGroupId: str(r.adGroupId), name: str(r.name), asins: (r.creative?.asins || []).map(String),
     type: str(r.creative?.type), state: lower(r.state), servingStatus: str(r.extendedData?.servingStatus) }),
   portfolio: r => ({ portfolioId: str(r.portfolioId), name: str(r.name), state: lower(r.state), budget: numOrNull(r.budget?.amount), policy: str(r.budget?.policy || "NO_CAP"),

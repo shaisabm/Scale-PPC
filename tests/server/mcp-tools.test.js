@@ -6,9 +6,20 @@ import { migrate } from "../../server/db.js";
 import { createContext } from "../../server/mcp/context.js";
 import { allTools } from "../../server/mcp/server.js";
 import { updateSp } from "../../server/mcp/lib/writes.js";
+import { hasServingExact, redundancyFix } from "../../server/mcp/tools/performance.js";
+import { activeIn } from "../../server/mcp/tools/ads-tables.js";
+import { storeSalesTraffic } from "../../server/spapi/sync.js";
+import { approvalPage } from "../../server/mcp/pages.js";
+import { createSessionToken } from "../../server/auth.js";
 
 // Tools run against an in-memory database and a fake Amazon Ads client: list endpoints answer
 // with fixtures, writes are recorded. The real profile is 111, the test account 222.
+
+const SECRET = "session-secret";
+// A person signed in to the app approving a change-set on its approval page.
+const approve = async (id, action = "apply") => (await approvalPage(new Request("https://app.test/api/approve", {
+  method: "POST", headers: { cookie: `sp_session=${createSessionToken(SECRET)}`, origin: "https://app.test" }, body: new URLSearchParams({ change_set_id: id, action }) }),
+{ env: { ...ENV, SESSION_SECRET: SECRET }, db })).status;
 
 const NOW = Date.UTC(2026, 11, 2, 20); // 2026-12-02 noon in Los Angeles
 const ENV = { AMAZON_ADS_PROFILE_ID: "111", AMAZON_ADS_TEST_PROFILE_ID: "222", SP_API_PROD_CLIENT_ID: "x", SP_API_PROD_CLIENT_SECRET: "x", SP_API_PROD_REFRESH_TOKEN: "x" };
@@ -31,13 +42,15 @@ const LISTS = {
   "/portfolios/list": { portfolios: [{ portfolioId: "p1", name: "Main", state: "ENABLED", budget: { policy: "NO_CAP" } }] },
 };
 
-function fakeAds() {
+function fakeAds(extra = {}) {
   const writes = [];
+  const lists = { ...LISTS, ...extra };
   return {
     writes,
+    lists,
     async request(method, path, { body } = {}) {
       const p = path.split("?")[0];
-      if (LISTS[p]) return { status: 200, data: LISTS[p] };
+      if (lists[p]) return { status: 200, data: lists[p] };
       if (method === "GET") return { status: 200, data: [] };
       if (p === "/history") return { status: 429, data: {} };
       writes.push({ method, path: p, body });
@@ -291,9 +304,11 @@ describe("change-sets", () => {
     expect(applied.applied).toHaveLength(1);
     expect(ads.writes.at(-1).body).toEqual({ keywords: [{ keywordId: "k1", bid: 0.9 }] });
     await expect(tool("apply_change_set")({ account_ref: "test", change_set_id: test.change_set_id }, c)).rejects.toThrow(/already applied/);
-    // The fake lists still say 1.2, so the undo sees the bid drifted from 0.9 and skips it.
+    // The fake lists still say 1.2, the bid from before the apply, so there is nothing to write back.
     const undone = await tool("undo_change_set")({ account_ref: "test", undo_token: applied.undo_token }, c);
-    expect(undone.skipped).toHaveLength(1);
+    expect(undone).toMatchObject({ status: "done", still_to_reverse: 0 });
+    expect(undone.reversed).toEqual([expect.objectContaining({ id: "k1", reason: "Already back to the earlier value." })]);
+    expect(ads.writes).toHaveLength(1);
   });
 
   it("product costs are previewed with break-even before and after, and applied to Scale PPC's own data", async () => {
@@ -303,6 +318,9 @@ describe("change-sets", () => {
     const p = await tool("propose_product_cost_changes")({ changes: [{ asin: "B0AAAAAAAA", production_cost: 8.5 }] }, c);
     expect(p.change_set[0]).toMatchObject({ break_even_before: null, break_even_after: 21.54 });
     now += 31_000;
+    // Shaisab's own data too: a person approves it in the app first.
+    expect(await tool("apply_change_set")({ change_set_id: p.change_set_id }, c)).toMatchObject({ status: "needs_approval", action: "apply", approve_url: `/api/approve?change_set_id=${p.change_set_id}` });
+    expect(await approve(p.change_set_id)).toBe(200);
     expect((await tool("apply_change_set")({ change_set_id: p.change_set_id }, c)).applied).toHaveLength(1);
     const meta = await tool("get_product_metadata")({ asin_list: ["B0AAAAAAAA"] }, c);
     expect(meta.Products[0]).toMatchObject({ UnitProfit: 5.6, BreakEvenAcosPercent: 21.54, ProductionCost: 8.5 });
@@ -322,11 +340,338 @@ describe("automation", () => {
     assignments: [{ slot: "Bidding", action: "Add", selector: { matchType: "mixed" }, references: ["Bidding:new-b"] }] } }, c);
     expect(ok.review.assignments[0].targets).toBe(1);
     now += 31_000;
-    await tool("apply_change_set")({ change_set_id: ok.applyHere.changeSetId }, c);
+    expect(await approve(ok.applyHere.changeSetId)).toBe(200);
+    expect((await tool("apply_change_set")({ change_set_id: ok.applyHere.changeSetId }, c)).status).toBe("done");
     const setup = await tool("get_automation_setup")({ section: "ad_groups" }, c);
     expect(setup.ad_groups[0].directRules.Bidding).toEqual(["toward 40% (Bidding:2)"]);
     const sim = await tool("simulate_existing_bidding_rules")({ ad_group_ids: ["g1"] }, c);
     // k1: $50 over 20 clicks x 40% = $1.00; k2 sold nothing, so its cut stops at the 30% limit.
     expect(sim.rules[0].adGroups[0].changes).toEqual([expect.objectContaining({ id: "k1", oldBid: 1.2, newBid: 1 }), expect.objectContaining({ id: "k2", oldBid: 0.7, newBid: 0.49 })]);
+  });
+});
+
+// A day of Sales and Traffic for the given [asin, units, sales] rows, stored as the sync stores it.
+const salesDay = (day, list, sessions = 10) => storeSalesTraffic(db, { profileId: "111", period: "DAY", start: day, end: day, at: "t", text: JSON.stringify({
+  salesAndTrafficByDate: [{ date: day, salesByDate: { orderedProductSales: { amount: list.reduce((s, r) => s + r[2], 0) }, unitsOrdered: list.reduce((s, r) => s + r[1], 0) }, trafficByDate: { sessions: sessions * list.length } }],
+  salesAndTrafficByAsin: list.map(([asin, units, sales]) => ({ parentAsin: asin, childAsin: asin, salesByAsin: { unitsOrdered: units, orderedProductSales: { amount: sales }, totalOrderItems: units }, trafficByAsin: { sessions } })),
+}) });
+const asRows = out => out.rows.map(r => Object.fromEntries(out.columns.map((c, i) => [c, r[i]])));
+const spDay = (date, campaignId, asin, cost) => ({ date, campaignId, adGroupId: "g1", asin, impressions: 100, clicks: 5, cost, orders: 0, units: 0, sales: 0, orders14: 0, units14: 0, sales14: 0 });
+
+describe("advertising tool fixes", () => {
+  it("never suggests negating a search term in the winning context's own ad group", async () => {
+    const out = await tool("get_redundant_spend")({ start_date: "2026-11-01", end_date: "2026-11-30" }, ctx);
+    const term = out.terms.find(t => t.SearchTerm === "blue jump rope");
+    expect(term.Fix).toMatch(/^Every source is in Exact: review the bids or targeting of jump rope \(exact\)/);
+    expect(term.Fix).not.toMatch(/negative exact/);
+    const winner = { AdGroupId: "g1", AdGroupName: "Exact", Source: "jump rope", MatchType: "exact" };
+    expect(redundancyFix("rope", winner, [{ AdGroupId: "g2", AdGroupName: "Broad", Source: "rope", MatchType: "broad" }, { AdGroupId: "g2", AdGroupName: "Broad", Source: "ropes", MatchType: "phrase" },
+      { AdGroupId: "g1", AdGroupName: "Exact", Source: "rope", MatchType: "phrase" }]))
+      .toBe('Add "rope" as a negative exact in 1 other ad group(s) (Broad), keeping Exact. In Exact itself: review the bids or targeting of rope (phrase), which also catch "rope" beside jump rope; a negative in that ad group would block the winner too.');
+  });
+
+  it("selects every campaign the criteria matched, not just the ones on the page", async () => {
+    const ids = Array.from({ length: 6 }, (_, i) => `c1${i}`);
+    const c = createContext({ env: ENV, db, ads: fakeAds({ "/sp/campaigns/list": { campaigns: [...LISTS["/sp/campaigns/list"].campaigns, ...ids.map(id => spCampaign(id, `Campaign ${id}`))] } }), now: () => NOW });
+    await storeWindow(db, { profileId: "111", product: "SP", start: "2026-11-15", end: "2026-11-15", syncedAt: "t", rows: ids.map((id, i) => spDay("2026-11-15", id, "B0CCCCCCCC", 1 + i)) });
+    const out = await tool("get_campaign_performance")({ start_date: "2026-11-01", end_date: "2026-11-30", criteria: { all: [{ metric: "spend", operator: ">", value: 0 }] } }, c);
+    expect(out.selection.matched).toBe(7);
+    expect(out.selection.campaigns).toHaveLength(7);
+    expect(out.selection.campaigns[0]).toMatchObject({ CampaignId: "c1", AdType: "SP", spend: 20 });
+  });
+
+  it("counts only a serving Sponsored Products exact keyword for the same product as exact coverage", async () => {
+    const groups = { "SP|g1": "enabled", "SP|g2": "paused" };
+    const model = { adGroup: (t, id) => ({ state: groups[`${t}|${id}`] }), campaign: () => ({ state: "enabled" }) };
+    const kw = (adProduct, adGroupId, state = "enabled") => ({ keyword: { adProduct, adGroupId, campaignId: "c", state }, asins: ["B0A"] });
+    const exact = new Map([["rope", [kw("SB", "g1")]], ["jump rope", [kw("SP", "g2")]], ["band", [kw("SP", "g1", "paused")]], ["mat", [kw("SP", "g1")]]]);
+    expect(["rope", "jump rope", "band", "mat"].map(q => hasServingExact(model, exact, q, ["B0A"]))).toEqual([false, false, false, true]);
+    expect(hasServingExact(model, exact, "mat", ["B0B"])).toBe(false);
+    // A Sponsored Brands exact keyword on the product isn't Sponsored Products coverage.
+    const c = createContext({ env: ENV, db, now: () => NOW, ads: fakeAds({
+      "/sb/v4/campaigns/list": { campaigns: [{ campaignId: "sbc1", name: "SB", state: "ENABLED" }] },
+      "/sb/v4/adGroups/list": { adGroups: [{ adGroupId: "sbg1", campaignId: "sbc1", name: "SB group", state: "ENABLED" }] },
+      "/sb/v4/ads/list": { ads: [{ adId: "sba1", campaignId: "sbc1", adGroupId: "sbg1", state: "ENABLED", creative: { asins: ["B0AAAAAAAA"] } }] },
+      "/sb/keywords": [{ keywordId: "sbk1", campaignId: "sbc1", adGroupId: "sbg1", keywordText: "rope trainer", matchType: "exact", state: "enabled", bid: 1 }],
+    }) });
+    const out = await tool("get_ppc_exact_coverage")({ start_date: "2026-11-01", end_date: "2026-11-30", asin_list: ["B0AAAAAAAA"], query_list: ["rope trainer", "jump rope"] }, c);
+    expect(out.Results.map(r => [r.Query, r.HasExactMatch, r.PPCSignal])).toEqual([["rope trainer", false, "no_exact_match"], ["jump rope", true, "converting"]]);
+  });
+
+  it("shares ad-type spend among the same products the report covers", async () => {
+    await storeWindow(db, { profileId: "111", product: "SP", start: "2026-11-15", end: "2026-11-15", syncedAt: "t", rows: [spDay("2026-11-15", "c1", "B0BBBBBBBB", 30)] });
+    const out = await tool("get_ads_performance")({ start_date: "2026-11-01", end_date: "2026-11-30", asin_list: ["B0AAAAAAAA"] }, ctx);
+    expect(out.adTypeEfficiency.find(t => t.AdType === "SP")).toMatchObject({ Spend: "$20.00", ShareOfSpend: "100.00%" });
+  });
+
+  it("keeps keywords reported only in the comparison period", async () => {
+    await storeWindow(db, { profileId: "111", product: "SP_TARGETING", start: "2026-10-05", end: "2026-10-05", syncedAt: "t", rows: [{ ...spDay("2026-10-05", "c1", "", 3), targetId: "k9",
+      campaignName: "Exact campaign", adGroupName: "Exact", target: "skipping rope", matchType: "exact", kind: "keyword", bid: 0.8, topShare: null }] });
+    const out = await tool("get-keywords")({ profile_id: "shaisab", start_date: "2026-11-01", end_date: "2026-11-30", p_start_date: "2026-10-01", p_end_date: "2026-10-31" }, ctx);
+    expect(asRows(out).find(r => r.keyword === "skipping rope")).toMatchObject({ keyword_id: "k9", match_type: "Exact", cost: 0, p_cost: 3 });
+    expect(out.summary.p_cost).toBe(3);
+  });
+
+  it("shares a Display ad group's numbers only among the ads that could have served then", async () => {
+    const range = { start: "2026-11-01", end: "2026-11-30" };
+    expect(activeIn({ state: "archived", updatedAt: "2026-09-01T00:00:00Z" }, range)).toBe(false);
+    expect(activeIn({ state: "paused", updatedAt: "2026-11-10T00:00:00Z" }, range)).toBe(true);
+    expect(activeIn({ state: "enabled", createdAt: "2026-12-01T00:00:00Z" }, range)).toBe(false);
+    expect(activeIn({ state: "archived" }, range)).toBeNull();
+    const c = createContext({ env: ENV, db, now: () => NOW, ads: fakeAds({ "/sd/productAds/extended": [
+      { adId: "x1", campaignId: "sdc", adGroupId: "sdg", asin: "B0AAAAAAAA", sku: "SKU-1", state: "enabled", creationDate: Date.UTC(2026, 5, 1), lastUpdatedDate: Date.UTC(2026, 5, 1) },
+      { adId: "x2", campaignId: "sdc", adGroupId: "sdg", asin: "B0BBBBBBBB", sku: "SKU-2", state: "archived", creationDate: Date.UTC(2026, 5, 1), lastUpdatedDate: Date.UTC(2026, 8, 1) }] }) });
+    await storeWindow(db, { profileId: "111", product: "SD_TARGETING", start: "2026-11-12", end: "2026-11-12", syncedAt: "t", rows: [{ date: "2026-11-12", campaignId: "sdc", adGroupId: "sdg", targetId: "t1", campaignName: "SD",
+      adGroupName: "SD group", target: "views", matchType: "", kind: "target", bid: null, topShare: null, impressions: 100, clicks: 4, cost: 10, orders: 1, units: 1, sales: 20, ordersClick: 1, unitsClick: 1, salesClick: 20 }] });
+    const rows = asRows(await tool("get-product-ads")({ profile_id: "shaisab", start_date: "2026-11-01", end_date: "2026-11-30", include_archived: true }, c));
+    expect(rows.find(r => r.product_ad_id === "x1")).toMatchObject({ cost: 10, sales: 20 });
+    expect(rows.find(r => r.product_ad_id === "x2")).toMatchObject({ cost: 0 });
+  });
+});
+
+describe("report tool fixes", () => {
+  it("counts each query's market numbers once in the weekly shares", async () => {
+    const add = (asin, clicks) => db.execute({ sql: "INSERT INTO sp_sqp (profile_id, period, start_date, end_date, asin, query, query_volume, impressions_total, impressions_asin, clicks_total, clicks_asin, purchases_total, purchases_asin) VALUES ('111', 'WEEK', '2026-11-22', '2026-11-28', ?, 'jump rope', 500, 1000, 50, 100, ?, 10, 1)", args: [asin, clicks] });
+    await add("B0AAAAAAAA", 5);
+    await add("B0BBBBBBBB", 10);
+    const out = await tool("get_sqp_intelligence")({ end_date: "2026-11-30", weeks: 6 }, ctx);
+    expect(out.weeks).toEqual([expect.objectContaining({ week: "2026-11-22", impressionShare: 10, clickShare: 15, purchaseShare: 20 })]);
+  });
+
+  it("lists a failed audit section as skipped and reads every page of stock", async () => {
+    const asins = Array.from({ length: 101 }, (_, i) => `B0Z${String(i).padStart(7, "0")}`);
+    await db.batch(asins.map(a => ({ sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fn_sku, product_name, fulfillable, inbound_working, inbound_shipped, inbound_receiving, reserved, fc_transfer, researching,
+      unfulfillable, awd_on_hand, awd_inbound, total, synced_at) VALUES ('111', '2026-12-02', ?, ?, '', '', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 't')`, args: [`S-${a}`, a] })), "write");
+    await storeWindow(db, { profileId: "111", product: "SP", start: "2026-11-25", end: "2026-11-25", syncedAt: "t", rows: asins.map(a => spDay("2026-11-25", "c1", a, 1)) });
+    await db.execute("DROP TABLE ads_search_term_details_daily");
+    const out = await tool("run_account_audit")({}, ctx);
+    expect(out.sections_skipped).toEqual(expect.arrayContaining([expect.objectContaining({ section: "redundant_spend" })]));
+    expect(out.sections.redundant_spend).toBeNull();
+    expect(out.sections.stockout_while_spending).toHaveLength(101);
+  });
+
+  it("reads anomalies up to the brief's end date and says which days each dollar figure covers", async () => {
+    const sweep = await tool("get_anomalies")({ end_date: "2026-11-12" }, ctx);
+    expect(sweep.windows.recent.end).toBe("2026-11-12");
+    expect(sweep.keywordsWithZeroOrders.top.map(k => k.keyword)).toEqual(["battle rope"]);
+    const brief = await tool("get_executive_brief")({ end_date: "2026-11-12" }, ctx);
+    expect(brief.actionQueue.find(q => q.group === "stop_the_bleeding")).toMatchObject({ entity: "battle rope", windowDollars: 8, dollarsBasis: "spend from 2026-11-06 to 2026-11-12 (7 days); monthly scales it to 30 days" });
+  });
+
+  it("works out profit from each product's own unit profit and the ad spend on those products", async () => {
+    await db.batch([
+      "INSERT INTO sp_products (profile_id, asin, sku, price, referral_fee, fba_fee, other_fees, fees_price, updated_at) VALUES ('111', 'B0AAAAAAAA', 'SKU-1', 20, 3, 5, 0, 20, 't')",
+      "INSERT INTO sp_products (profile_id, asin, sku, price, referral_fee, fba_fee, other_fees, fees_price, updated_at) VALUES ('111', 'B0BBBBBBBB', 'SKU-2', 10, 1.5, 5, 0, 10, 't')",
+      "INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at) VALUES ('111', 'B0AAAAAAAA', '', '', 2, 0, 't')",
+      "INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at) VALUES ('111', 'B0BBBBBBBB', '', '', 2.5, 0, 't')",
+    ], "write");
+    // Unit profit: $10 for B0AAAAAAAA, $1 for B0BBBBBBBB. The $10 of ads on 2026-11-20 is in the earlier window.
+    await salesDay("2026-11-20", [["B0AAAAAAAA", 1, 20], ["B0BBBBBBBB", 10, 100]]);
+    await salesDay("2026-11-27", [["B0AAAAAAAA", 10, 200], ["B0BBBBBBBB", 1, 10]]);
+    const out = await tool("explain_metric_change")({ metric: "profit", end_date: "2026-11-30", window_days: 7 }, ctx);
+    expect(out.headline).toBe("Profit after ads moved from $10.00 to $101.00.");
+    expect(out.drivers[0]).toMatchObject({ before: 20, after: 101 });
+    expect(out.profitCoverage).toMatchObject({ priorUnitsWithCostsPercent: 100, recentUnitsWithCostsPercent: 100, complete: true });
+  });
+});
+
+describe("seller tool fixes", () => {
+  it("lines a product up across periods with and without sales, and leaves unsynced sales unknown", async () => {
+    await salesDay("2026-11-25", [["B0AAAAAAAA", 2, 50]]);
+    const out = await tool("get-total-acos")({ profile_id: "shaisab", start_date: "2026-11-21", end_date: "2026-11-30", p_start_date: "2026-11-01", p_end_date: "2026-11-20" }, ctx);
+    expect(asRows(out).find(r => r.asin === "B0AAAAAAAA")).toMatchObject({ sku: "SKU-1", total_sales: 50, p_ad_spend: 20 });
+    expect(out.account).toMatchObject({ total_sales: 50, p_total_sales: null, p_ad_spend: 20 });
+    const series = await tool("get-total-acos")({ profile_id: "shaisab", start_date: "2026-11-08", end_date: "2026-11-30", series: "week" }, ctx);
+    expect(series.series[0]).toMatchObject({ period: "2026-11-08", ad_spend: 10, total_sales: null, total_acos: null });
+    const row = series.rows.find(r => r.includes("B0AAAAAAAA"));
+    expect(row.at(-1)[0]).toMatchObject({ period: "2026-11-08", ad_spend: 10, total_sales: null });
+    expect(series.account.series[0]).toMatchObject({ period: "2026-11-08", ad_spend: 10, total_sales: null, total_acos: null });
+  });
+
+  it("gives session growth only when both windows have every day's data", async () => {
+    await salesDay("2026-11-24", [["B0AAAAAAAA", 1, 25]], 10);
+    await salesDay("2026-11-25", [["B0AAAAAAAA", 1, 25]], 30);
+    await salesDay("2026-11-26", [["B0AAAAAAAA", 1, 25]], 30);
+    const partial = await tool("get_sales_data")({ start_date: "2026-11-25", end_date: "2026-11-26" }, ctx);
+    expect(partial.ASINs[0]).toMatchObject({ TotalSessions: 60, SessionGrowthPercent: null });
+    await salesDay("2026-11-23", [["B0AAAAAAAA", 1, 25]], 20);
+    const full = await tool("get_sales_data")({ start_date: "2026-11-25", end_date: "2026-11-26" }, ctx);
+    expect(full.ASINs[0]).toMatchObject({ SessionGrowthPercent: 100 });
+  });
+
+  it("works out stock cover from the days with synced sales", async () => {
+    await salesDay("2026-11-25", [["B0AAAAAAAA", 10, 250]]);
+    await db.execute(`INSERT INTO sp_inventory (profile_id, date, sku, asin, fn_sku, product_name, fulfillable, inbound_working, inbound_shipped, inbound_receiving, reserved, fc_transfer, researching,
+      unfulfillable, awd_on_hand, awd_inbound, total, synced_at) VALUES ('111', '2026-12-02', 'SKU-1', 'B0AAAAAAAA', '', '', 100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 't')`);
+    const inv = await tool("get_inventory_data")({ asin_list: ["B0AAAAAAAA"] }, ctx);
+    expect(inv.ASINs[0]).toMatchObject({ UnitsSoldInPeriod: 10, AvgDailyUnitSales: 10, DaysOfCoverFbaStock: 10, FbaStockRisk: "urgent" });
+    expect(inv.VelocityBasis).toMatch(/on the 1 of \d+ days .* an estimate from those days only/);
+  });
+
+  it("takes the supplier price ceiling from the cost record in force, and the usual referral rate when Amazon's is missing", async () => {
+    await db.batch([
+      "INSERT INTO sp_products (profile_id, asin, sku, price, referral_fee, fba_fee, other_fees, fees_price, updated_at) VALUES ('111', 'B0AAAAAAAA', 'SKU-1', 20, NULL, 5, 0, 20, 't')",
+      "INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at) VALUES ('111', 'B0AAAAAAAA', '', '', 4, 1, 't')",
+      "INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at) VALUES ('111', 'B0AAAAAAAA', '2026-11-01', '2026-11-30', 5, 3, 't')",
+    ], "write");
+    const meta = await tool("get_product_metadata")({ asin_list: ["B0AAAAAAAA"], as_of_date: "2026-11-15" }, ctx);
+    expect(meta.Products[0]).toMatchObject({ ReferralFee: 3, MaxLandedCostToBreakEven: 12, MaxSupplierPriceToBreakEven: 9 });
+  });
+
+  it("counts every product with a known margin in margin coverage, underwater or not", async () => {
+    await db.batch([
+      "INSERT INTO sp_products (profile_id, asin, sku, price, referral_fee, fba_fee, other_fees, fees_price, updated_at) VALUES ('111', 'B0AAAAAAAA', 'SKU-1', 25, 3.75, 5, 0, 25, 't')",
+      "INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at) VALUES ('111', 'B0AAAAAAAA', '', '', 4, 0, 't')",
+    ], "write");
+    const out = await tool("get_underwater_products")({ start_date: "2026-11-01", end_date: "2026-11-30" }, ctx);
+    expect(out.UnderwaterAsins).toEqual([]);
+    expect(out.MarginCoveragePercent).toBe(100);
+  });
+
+  it("leaves a Search Query Performance period with no report unknown, and keeps a synced empty one at zero", async () => {
+    await db.execute("INSERT INTO sp_sqp (profile_id, period, start_date, end_date, asin, query, query_volume, impressions_total, impressions_asin, clicks_total, clicks_asin, purchases_total, purchases_asin) VALUES ('111', 'WEEK', '2026-11-22', '2026-11-28', 'B0AAAAAAAA', 'jump rope', 500, 1000, 50, 100, 5, 10, 1)");
+    await db.execute("INSERT INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at) VALUES ('111', 'GET_BRAND_ANALYTICS_SEARCH_QUERY_PERFORMANCE_REPORT|B0AAAAAAAA', 'WEEK', '2026-11-15', '2026-11-21', 'empty', 't')");
+    const out = await tool("get-search-query-performance")({ profile_id: "shaisab", periods: 3 }, ctx);
+    expect(out.series.map(s => [s.reported_start, s.status, s.search_query_volume])).toEqual([["2026-11-08", "missing", null], ["2026-11-15", "complete", 0], ["2026-11-22", "complete", 500]]);
+    expect(out.summary).toMatchObject({ p_search_query_volume: null, d_search_query_volume: null });
+  });
+});
+
+describe("change-set recovery", () => {
+  it("records an apply whose outcome couldn't be saved from the values now in place, without applying it twice", async () => {
+    let now = NOW;
+    const a = fakeAds();
+    let failSave = true;
+    const flaky = new Proxy(db, { get(target, key) {
+      if (key === "execute") return async stmt => {
+        if (failSave && String(stmt?.sql ?? stmt).includes("SET status = 'applied'")) { failSave = false; throw new Error("connection reset"); }
+        return target.execute(stmt);
+      };
+      const v = target[key];
+      return typeof v === "function" ? v.bind(target) : v;
+    } });
+    const c = createContext({ env: ENV, db: flaky, ads: a, now: () => now });
+    const p = await tool("propose_bid_changes")({ account_ref: "test", action_type: "set_bid", action_value: 0.9, ids: ["k1"], not_changed_in_days: 0, end_date: "2026-11-30" }, c);
+    now += 31_000;
+    await expect(tool("apply_change_set")({ account_ref: "test", change_set_id: p.change_set_id }, c)).rejects.toThrow(/saving the outcome failed/);
+    expect(a.writes).toHaveLength(1);
+    // Amazon has the new bid now.
+    a.lists["/sp/keywords/list"] = { keywords: LISTS["/sp/keywords/list"].keywords.map(k => (k.keywordId === "k1" ? { ...k, bid: 0.9 } : k)) };
+    const done = await tool("apply_change_set")({ account_ref: "test", change_set_id: p.change_set_id }, c);
+    expect(done).toMatchObject({ status: "done", recovered: true });
+    expect(done.applied.map(i => i.id)).toEqual(["k1"]);
+    expect(done.undo_token).toBeTruthy();
+    expect(a.writes).toHaveLength(1);
+    await expect(tool("apply_change_set")({ account_ref: "test", change_set_id: p.change_set_id }, c)).rejects.toThrow(/already applied/);
+  });
+});
+
+describe("change-set approval, claims and undo", () => {
+  const signedIn = { cookie: `sp_session=${createSessionToken(SECRET)}` };
+  const env = { ...ENV, SESSION_SECRET: SECRET };
+
+  it("needs a signed-in person to approve a real-profile change-set in the app, for apply and undo separately", async () => {
+    let now = NOW;
+    const c = createContext({ env: ENV, db, ads, now: () => now, appOrigin: "https://app.test" });
+    const p = await tool("propose_product_cost_changes")({ changes: [{ asin: "B0AAAAAAAA", production_cost: 8 }] }, c);
+    now += 31_000;
+    const gate = await tool("apply_change_set")({ change_set_id: p.change_set_id }, c);
+    expect(gate).toMatchObject({ status: "needs_approval", approve_url: `https://app.test/api/approve?change_set_id=${p.change_set_id}` });
+    const url = `https://app.test/api/approve?change_set_id=${p.change_set_id}`;
+    expect((await approvalPage(new Request(url), { env, db })).status).toBe(401);
+    const shown = await approvalPage(new Request(url, { headers: signedIn }), { env, db });
+    const html = await shown.text();
+    expect(html).toContain("Approve this change-set?");
+    expect(html).toContain("Shaisab");
+    expect(html).not.toContain("111");
+    const post = (headers, action = "apply") => approvalPage(new Request("https://app.test/api/approve", { method: "POST", headers: { ...signedIn, ...headers }, body: new URLSearchParams({ change_set_id: p.change_set_id, action }) }), { env, db });
+    expect((await post({ origin: "https://evil.test" })).status).toBe(403);
+    expect((await post({ origin: "https://app.test" }, "undo")).status).toBe(409);
+    expect((await approvalPage(new Request("https://app.test/api/approve", { method: "POST", headers: { origin: "https://app.test" }, body: new URLSearchParams({ change_set_id: p.change_set_id, action: "apply" }) }), { env, db })).status).toBe(401);
+    expect((await post({ origin: "https://app.test" })).status).toBe(200);
+    const applied = await tool("apply_change_set")({ change_set_id: p.change_set_id }, c);
+    expect(applied.applied).toHaveLength(1);
+    // The apply's approval doesn't cover the undo.
+    expect(await tool("undo_change_set")({ undo_token: applied.undo_token }, c)).toMatchObject({ status: "needs_approval", action: "undo" });
+    expect(await approve(p.change_set_id, "undo")).toBe(200);
+    expect((await tool("undo_change_set")({ undo_token: applied.undo_token }, c)).reversed).toHaveLength(1);
+    expect((await db.execute("SELECT production_cost FROM product_costs WHERE profile_id = '111'")).rows[0].production_cost).toBeNull();
+  });
+
+  it("lets only one call apply or undo a change-set at a time", async () => {
+    let now = NOW;
+    const c = createContext({ env: ENV, db, ads, now: () => now });
+    const p = await tool("propose_bid_changes")({ account_ref: "test", action_type: "set_bid", action_value: 0.9, ids: ["k1"], not_changed_in_days: 0, end_date: "2026-11-30" }, c);
+    now += 31_000;
+    const both = await Promise.allSettled([1, 2].map(() => tool("apply_change_set")({ account_ref: "test", change_set_id: p.change_set_id }, c)));
+    expect(both.map(r => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(both.find(r => r.status === "rejected").reason.message).toMatch(/being applied/);
+    expect(ads.writes).toHaveLength(1);
+    const token = both.find(r => r.status === "fulfilled").value.undo_token;
+    const undos = await Promise.allSettled([1, 2].map(() => tool("undo_change_set")({ account_ref: "test", undo_token: token }, c)));
+    expect(undos.map(r => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(undos.find(r => r.status === "rejected").reason.message).toMatch(/being undone/);
+  });
+
+  it("checks writes Amazon didn't confirm, and keeps an undo that failed open for another try", async () => {
+    let now = NOW;
+    const a = fakeAds();
+    const base = a.request.bind(a);
+    let answer = "silent";
+    a.request = async (method, path, opts) => {
+      if (method !== "PUT") return base(method, path, opts);
+      a.writes.push({ method, path, body: opts.body });
+      if (answer === "silent") return { status: 207, data: { keywords: { success: [], error: [] } } };
+      if (answer === "refuse") return { status: 207, data: { keywords: { success: [], error: [{ index: 0, errors: [{ errorType: "x", message: "busy" }] }] } } };
+      return { status: 207, data: { keywords: { success: [{ index: 0, keywordId: "k1" }], error: [] } } };
+    };
+    const c = createContext({ env: ENV, db, ads: a, now: () => now });
+    const setBid = async bid => {
+      const p = await tool("propose_bid_changes")({ account_ref: "test", action_type: "set_bid", action_value: bid, ids: ["k1"], not_changed_in_days: 0, end_date: "2026-11-30" }, c);
+      now += 31_000;
+      return p.change_set_id;
+    };
+    const k1Bid = bid => { a.lists["/sp/keywords/list"] = { keywords: LISTS["/sp/keywords/list"].keywords.map(k => (k.keywordId === "k1" ? { ...k, bid } : k)) }; };
+    // No answer for the item, and the bid didn't move: failed.
+    const missed = await tool("apply_change_set")({ account_ref: "test", change_set_id: await setBid(0.9) }, c);
+    expect(missed.failed).toEqual([expect.objectContaining({ id: "k1", reason: "Amazon didn't confirm it, and the change isn't in place." })]);
+    // No answer, but the bid did move: applied, and undo can reverse it.
+    const id = await setBid(0.8);
+    a.request = (orig => async (method, path, opts) => { const r = await orig(method, path, opts); if (method === "PUT") k1Bid(0.8); return r; })(a.request);
+    const took = await tool("apply_change_set")({ account_ref: "test", change_set_id: id }, c);
+    expect(took.applied).toEqual([expect.objectContaining({ id: "k1", reason: "Amazon didn't confirm it, but the change is in place." })]);
+    // The undo's write is refused: the set stays applied and the same token tries again.
+    a.request = async (method, path, opts) => {
+      if (method !== "PUT") return base(method, path, opts);
+      a.writes.push({ method, path, body: opts.body });
+      if (answer === "refuse") return { status: 207, data: { keywords: { success: [], error: [{ index: 0, errors: [{ errorType: "x", message: "busy" }] }] } } };
+      k1Bid(opts.body.keywords[0].bid);
+      return { status: 207, data: { keywords: { success: [{ index: 0, keywordId: "k1" }], error: [] } } };
+    };
+    answer = "refuse";
+    const first = await tool("undo_change_set")({ account_ref: "test", undo_token: took.undo_token }, c);
+    expect(first).toMatchObject({ status: "partly_done", still_to_reverse: 1 });
+    expect(first.failed).toHaveLength(1);
+    answer = "accept";
+    const second = await tool("undo_change_set")({ account_ref: "test", undo_token: took.undo_token }, c);
+    expect(second).toMatchObject({ status: "done", still_to_reverse: 0 });
+    expect(second.reversed).toEqual([expect.objectContaining({ id: "k1" })]);
+    expect(a.writes.at(-1).body).toEqual({ keywords: [{ keywordId: "k1", bid: 1.2 }] });
+    await expect(tool("undo_change_set")({ account_ref: "test", undo_token: took.undo_token }, c)).rejects.toThrow(/undone, so there's nothing to undo/);
+  });
+
+  it("won't undo a product cost that changed again since the apply", async () => {
+    let now = NOW;
+    const c = createContext({ env: ENV, db, ads, now: () => now });
+    const set = async cost => {
+      const p = await tool("propose_product_cost_changes")({ account_ref: "test", changes: [{ asin: "B0AAAAAAAA", production_cost: cost }] }, c);
+      now += 31_000;
+      return tool("apply_change_set")({ account_ref: "test", change_set_id: p.change_set_id }, c);
+    };
+    const older = await set(8.5);
+    await set(9);
+    const undone = await tool("undo_change_set")({ account_ref: "test", undo_token: older.undo_token }, c);
+    expect(undone.skipped).toEqual([expect.objectContaining({ asin: "B0AAAAAAAA", reason: "The cost changed since the preview." })]);
+    expect((await db.execute("SELECT production_cost FROM product_costs WHERE profile_id = '222'")).rows[0].production_cost).toBe(9);
   });
 });

@@ -4,7 +4,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ToolError, createMcpServer, validate } from "../../server/mcp/protocol.js";
 import { serveStdio } from "../../server/mcp/stdio.js";
 import { handleMcpRequest } from "../../server/mcp/http.js";
-import { bearer, register, sign, token, verify, authorize, codeStore } from "../../server/mcp/oauth.js";
+import { bearer, register, sign, token, verify, authorize, codeStore, passwordVersion, refreshStore } from "../../server/mcp/oauth.js";
+import { createContext } from "../../server/mcp/context.js";
+import { connectorsPage } from "../../server/mcp/pages.js";
+import { createSessionToken } from "../../server/auth.js";
 import { createClient } from "@libsql/client";
 import { migrate } from "../../server/db.js";
 
@@ -136,8 +139,39 @@ describe("OAuth for the remote server", () => {
     const mcpRequest = t => new Request("https://app.test/api/mcp", { headers: { authorization: `Bearer ${t}` } });
     expect(bearer(mcpRequest(tokens.access_token), env)).toMatchObject({ cid: clientId, aud: "https://app.test/api/mcp" });
     expect(bearer(new Request("https://other.test/api/mcp", { headers: { authorization: `Bearer ${tokens.access_token}` } }), env)).toBeNull();
-    const refreshed = await token(new Request("https://app.test/api/token", { method: "POST", body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tokens.refresh_token }) }), env);
-    expect((await refreshed.json()).access_token).toBeTruthy();
+    const refreshTokens = refreshStore(db);
+    const refresh = t => token(new Request("https://app.test/api/token", { method: "POST", body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: t }) }), env, { refreshTokens });
+    const next = await (await refresh(tokens.refresh_token)).json();
+    expect(next.access_token).toBeTruthy();
+    expect(next.refresh_token).not.toBe(tokens.refresh_token);
+    // The new refresh token works once too.
+    const third = await (await refresh(next.refresh_token)).json();
+    expect(third.refresh_token).toBeTruthy();
+    // An old refresh token presented again is refused, and the sign-in it belongs to is revoked:
+    // the newest refresh token and the access tokens stop working.
+    const reused = await refresh(tokens.refresh_token);
+    expect(reused.status).toBe(400);
+    expect((await reused.json()).error_description).toMatch(/already used/);
+    expect((await (await refresh(third.refresh_token)).json()).error).toBe("invalid_grant");
+    const fam = bearer(mcpRequest(third.access_token), env).fam;
+    expect(await refreshTokens.isRevoked(fam)).toBe(true);
+    const mcpServer = server();
+    const call = t => handleMcpRequest(new Request("https://app.test/api/mcp", { method: "POST", headers: { authorization: `Bearer ${t}`, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) }),
+      { server: mcpServer, env, revoked: family => refreshTokens.isRevoked(family) });
+    expect((await call(third.access_token)).status).toBe(401);
+    // Without the store, a refresh token can't be checked, so none is accepted.
+    expect((await token(new Request("https://app.test/api/token", { method: "POST", body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: next.refresh_token }) }), env)).status).toBe(500);
+  });
+
+  it("keeps a new sign-in working after another one is revoked", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const refreshTokens = refreshStore(db);
+    const mint = fam => sign(SECRET, "refresh", { cid: "c", aud: "https://app.test/api/mcp", fam, pv: passwordVersion(env), n: `${fam}-1`, exp: 2_000_000_000 });
+    const refresh = t => token(new Request("https://app.test/api/token", { method: "POST", body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: t }) }), env, { refreshTokens });
+    expect((await refresh(mint("a"))).status).toBe(200);
+    expect((await refresh(mint("a"))).status).toBe(400);
+    expect((await refresh(mint("b"))).status).toBe(200);
+    expect(await refreshTokens.isRevoked("b")).toBe(false);
   });
 
   it("refuses an unregistered return address and PKCE without S256", async () => {
@@ -150,7 +184,7 @@ describe("OAuth for the remote server", () => {
 });
 
 describe("HTTP transport", () => {
-  const access = sign(SECRET, "access", { cid: "c", aud: "https://app.test/api/mcp", exp: Math.floor(Date.now() / 1000) + 600 });
+  const access = sign(SECRET, "access", { cid: "c", aud: "https://app.test/api/mcp", pv: passwordVersion(env), exp: Math.floor(Date.now() / 1000) + 600 });
   const post = (body, headers = {}) => new Request("https://app.test/api/mcp", { method: "POST", headers: { authorization: `Bearer ${access}`, "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
 
   it("asks for sign-in with the resource metadata address", async () => {
@@ -178,10 +212,80 @@ describe("the shared route", () => {
     const meta = await (await GET(new Request("https://app.test/api/well-known?doc=oauth-authorization-server"))).json();
     expect(meta).toMatchObject({ issuer: "https://app.test", token_endpoint: "https://app.test/api/token", code_challenge_methods_supported: ["S256"] });
     expect((await (await GET(new Request("https://app.test/.well-known/oauth-protected-resource/api/mcp"))).json()).resource).toBe("https://app.test/api/mcp");
-    const access = sign(SECRET, "access", { cid: "c", aud: "https://app.test/api/mcp", exp: Math.floor(Date.now() / 1000) + 600 });
+    const access = sign(SECRET, "access", { cid: "c", aud: "https://app.test/api/mcp", pv: passwordVersion(env), exp: Math.floor(Date.now() / 1000) + 600 });
     const res = await POST(new Request("https://app.test/api/mcp", { method: "POST", headers: { authorization: `Bearer ${access}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }));
     const names = (await res.json()).result.tools.map(t => t.name);
     expect(names).toHaveLength(87);
     expect(names).toEqual(expect.arrayContaining(["list-profiles", "get-campaigns", "pause-campaign", "get_executive_brief", "apply_change_set", "simulate_proposed_bid_rule"]));
+  });
+});
+
+describe("tool calls and the database", () => {
+  it("answers a tool call without a string name with invalid params", async () => {
+    const s = server();
+    for (const name of [5, null, { x: 1 }, undefined]) {
+      const out = await s.handle({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name } });
+      expect(out.error).toMatchObject({ code: -32602, message: "params.name must be the tool's name, a string." });
+    }
+    expect((await s.handle({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "nope" } })).error).toMatchObject({ code: -32602, message: "Unknown tool: nope" });
+  });
+
+  it("tries the database setup again after it fails once", async () => {
+    const real = createClient({ url: ":memory:" });
+    let fail = true;
+    const flaky = new Proxy(real, {
+      get(target, key) {
+        if (key === "batch" && fail) return async () => { fail = false; throw new Error("database busy"); };
+        const v = target[key];
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const ctx = createContext({ env: {}, db: flaky });
+    await expect(ctx.db()).rejects.toThrow("database busy");
+    await expect(ctx.db()).resolves.toBe(flaky);
+    expect(await ctx.db()).toBe(flaky);
+  });
+});
+
+describe("connector sign-ins", () => {
+  // Signs in through the whole flow: register, approve with the password, exchange the code.
+  async function connect(db, refreshTokens) {
+    const clientId = await registered();
+    const params = new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: "https://client.example/oauth/callback", code_challenge: challenge, code_challenge_method: "S256", resource: "https://app.test/api/mcp" });
+    const ok = await authorize(new Request("https://app.test/api/authorize", { method: "POST", body: `${params}&password=open%20sesame` }), env);
+    const code = new URL(ok.headers.get("location")).searchParams.get("code");
+    return (await token(new Request("https://app.test/api/token", { method: "POST", body: new URLSearchParams({ grant_type: "authorization_code", code, client_id: clientId, redirect_uri: "https://client.example/oauth/callback", code_verifier: verifier }) }), env, { codes: codeStore(db), refreshTokens })).json();
+  }
+  const mcpRequest = t => new Request("https://app.test/api/mcp", { headers: { authorization: `Bearer ${t}` } });
+
+  it("lists connected apps for a signed-in person, who can revoke one", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const grants = refreshStore(db);
+    const first = await connect(db, grants), second = await connect(db, grants);
+    const signedIn = { cookie: `sp_session=${createSessionToken(SECRET)}` };
+    expect((await connectorsPage(new Request("https://app.test/api/connectors"), { env, grants })).status).toBe(401);
+    const html = await (await connectorsPage(new Request("https://app.test/api/connectors", { headers: signedIn }), { env, grants })).text();
+    expect(html.match(/Example client/g)).toHaveLength(2);
+    const family = bearer(mcpRequest(first.access_token), env).fam;
+    const revoke = headers => connectorsPage(new Request("https://app.test/api/connectors", { method: "POST", headers: { ...signedIn, ...headers }, body: new URLSearchParams({ family }) }), { env, grants });
+    expect((await revoke({ origin: "https://evil.test" })).status).toBe(403);
+    expect(await (await revoke({ origin: "https://app.test" })).text()).toContain("Revoked.");
+    expect(await grants.isRevoked(family)).toBe(true);
+    expect(await grants.isRevoked(bearer(mcpRequest(second.access_token), env).fam)).toBe(false);
+    expect((await grants.active()).length).toBe(1);
+    const refresh = t => token(new Request("https://app.test/api/token", { method: "POST", body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: t }) }), env, { refreshTokens: grants });
+    expect((await (await refresh(first.refresh_token)).json()).error_description).toMatch(/revoked/);
+    expect((await refresh(second.refresh_token)).status).toBe(200);
+  });
+
+  it("signs every connector out when the app password changes", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const grants = refreshStore(db);
+    const tokens = await connect(db, grants);
+    const changed = { ...env, APP_PASSWORD: "new password" };
+    expect(bearer(mcpRequest(tokens.access_token), env)).not.toBeNull();
+    expect(bearer(mcpRequest(tokens.access_token), changed)).toBeNull();
+    const res = await token(new Request("https://app.test/api/token", { method: "POST", body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tokens.refresh_token }) }), changed, { refreshTokens: grants });
+    expect((await res.json()).error_description).toMatch(/app password changed/);
   });
 });

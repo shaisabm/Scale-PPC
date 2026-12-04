@@ -2,7 +2,7 @@ import { createClient } from "@libsql/client";
 import { describe, expect, it } from "vitest";
 import { migrate } from "../../server/db.js";
 import { assertSpAllowed, createSpClient, redact } from "../../server/spapi/client.js";
-import { SALES_TRAFFIC, parseSalesTraffic, parseSqp, planSalesTraffic, planSqp, sqpChunks, storeSalesTraffic, syncSellingPartner } from "../../server/spapi/sync.js";
+import { SALES_TRAFFIC, catalogRemaining, parseSalesTraffic, parseSqp, planSalesTraffic, planSqp, refreshCatalog, settleBy, sqpChunks, storeSalesTraffic, syncSellingPartner, syncedPeriods } from "../../server/spapi/sync.js";
 import { importRanks, parseCsv } from "../../scripts/import-ranks.mjs";
 import { createContext } from "../../server/mcp/context.js";
 import { allTools } from "../../server/mcp/server.js";
@@ -141,3 +141,124 @@ describe("SQP tools", () => {
   });
 });
 
+
+describe("Selling Partner sync limits and recovery", () => {
+  const NOW = Date.UTC(2026, 11, 2, 20);
+  const item = { summaries: [{ itemName: "Rope" }], salesRanks: [{ displayGroupRanks: [{ websiteDisplayGroup: "sports", title: "Sports", rank: 5 }] }], relationships: [], attributes: {} };
+  const money = Amount => ({ CurrencyCode: "USD", Amount });
+
+  it("reads the capitalized amounts the pricing and fees APIs send, and keeps a fee Amazon didn't give unknown", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const sp = {
+      marketplaceId: "M",
+      async request(method, path) {
+        if (path.startsWith("/catalog/")) return { status: 200, data: item };
+        if (path.startsWith("/products/pricing")) return { status: 200, data: { payload: [{ Product: { Offers: [{ BuyingPrice: { ListingPrice: money(24.99) }, FulfillmentChannel: "AMAZON", SellerSKU: "SKU-1" }] } }] } };
+        const estimate = path.includes("B0AAAAAAAA")
+          ? { TotalFeesEstimate: money(8.95), FeeDetailList: [{ FeeType: "ReferralFee", FinalFee: money(3.75) }, { FeeType: "FBAFees", FinalFee: money(5.2) }] }
+          : { FeeDetailList: [{ FeeType: "ReferralFee", FinalFee: money(3.75) }] };
+        return { status: 200, data: { payload: { FeesEstimateResult: { FeesEstimate: estimate } } } };
+      },
+    };
+    expect(await refreshCatalog(db, sp, "111", "2026-12-02", ["B0AAAAAAAA", "B0BBBBBBBB"], "t")).toEqual({ errors: [], complete: true });
+    const { rows } = await db.execute("SELECT asin, price, referral_fee, fba_fee, other_fees FROM sp_products ORDER BY asin");
+    expect(rows.map(r => [r.asin, r.price, r.referral_fee, r.fba_fee, r.other_fees])).toEqual([["B0AAAAAAAA", 24.99, 3.75, 5.2, 0], ["B0BBBBBBBB", 24.99, 3.75, null, null]]);
+  });
+
+  it("stores each catalog product as it goes, so a run stopped by its time limit or a throttle carries on next time", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const asins = ["B0A0000001", "B0A0000002", "B0A0000003"];
+    let throttled = "";
+    const sp = { marketplaceId: "M", async request(method, path) {
+      if (path.startsWith("/catalog/")) return path.includes(throttled) && throttled ? { status: 429, data: {} } : { status: 200, data: item };
+      return { status: 404, data: {} };
+    } };
+    let checks = 0;
+    const first = await refreshCatalog(db, sp, "111", "2026-12-02", asins, "t", { timeUp: () => checks++ >= 1 });
+    expect(first.complete).toBe(false);
+    expect(await catalogRemaining(db, "111", "2026-12-02", asins)).toEqual(["B0A0000002", "B0A0000003"]);
+    expect((await db.execute("SELECT asin FROM sp_bsr")).rows.map(r => r.asin)).toEqual(["B0A0000001"]);
+    // Throttled on the next product: it isn't marked done, so the next run asks for it again.
+    throttled = "B0A0000002";
+    const second = await refreshCatalog(db, sp, "111", "2026-12-02", await catalogRemaining(db, "111", "2026-12-02", asins), "t");
+    expect(second).toMatchObject({ complete: false, errors: [expect.stringMatching(/B0A0000002: catalog HTTP 429/)] });
+    expect(await catalogRemaining(db, "111", "2026-12-02", asins)).toEqual(["B0A0000002", "B0A0000003"]);
+    throttled = "";
+    await refreshCatalog(db, sp, "111", "2026-12-02", await catalogRemaining(db, "111", "2026-12-02", asins), "t");
+    expect(await catalogRemaining(db, "111", "2026-12-02", asins)).toEqual([]);
+    expect((await db.execute("SELECT COUNT(*) n FROM sp_bsr")).rows[0].n).toBe(3);
+  });
+
+  it("starts nothing that calls Amazon within 5 seconds of the deadline", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.execute("INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('r1', '111', ?, 'DAY', '2026-11-29', '2026-11-29', '{}', 'IN_QUEUE', '2026-12-02T10:00:00Z', 't')", [SALES_TRAFFIC]);
+    let t = NOW;
+    const calls = [];
+    const tick = what => { calls.push(what); t += 3_000; };
+    const sp = {
+      marketplaceId: "M",
+      async getReport(id) { tick(`status ${id}`); return { processingStatus: "DONE", reportDocumentId: "d1" }; },
+      async getDocument() { tick("download"); return ST_DOC; },
+      async createReport() { tick("request"); return "new"; },
+      async request(method, path) { tick(path); return { status: 200, data: { payload: { inventorySummaries: [] } } }; },
+    };
+    const opts = { db, sp, profileId: "111", budgetMs: 60_000, maxRequests: 3, days: 5, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, now: () => t, sleep: async ms => { t += ms; } };
+    // Too close to the deadline to start at all.
+    expect(await syncSellingPartner({ ...opts, deadline: NOW + 4_000 })).toMatchObject({ stopped: "time_limit", requested: 0, stored: 0 });
+    expect(calls).toEqual([]);
+    // Time for the waiting report (6 seconds of calls), then nothing more: no snapshots, no requests.
+    const summary = await syncSellingPartner({ ...opts, deadline: NOW + 7_000 });
+    expect(calls).toEqual(["status r1", "download"]);
+    expect(summary).toMatchObject({ stored: 1, requested: 0, stopped: "time_limit" });
+  });
+
+  it("asks again for a failed period a few times, waiting between tries, then gives up", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const row = (day, status, attempts, hoursAgo) => db.execute({
+      sql: "INSERT INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at, attempts) VALUES ('111', ?, 'DAY', ?, ?, ?, ?, ?)",
+      args: [SALES_TRAFFIC, day, day, status, new Date(NOW - hoursAgo * 3600_000).toISOString(), attempts] });
+    await row("2026-11-20", "failed", 1, 7); // due again
+    await row("2026-11-21", "failed", 2, 1); // failed an hour ago: waits
+    await row("2026-11-22", "failed", 3, 30); // failed three times: given up
+    await row("2026-11-23", "done", 0, 30);
+    expect((await syncedPeriods(db, "111", NOW)).map(r => r.start_date).sort()).toEqual(["2026-11-21", "2026-11-22", "2026-11-23"]);
+    // A report Amazon can't produce counts one more failure; a stored one resets the count.
+    const fatal = { marketplaceId: "M", async getReport() { return { processingStatus: "FATAL" }; }, async createReport() { return "x"; }, async request() { return { status: 404, data: {} }; } };
+    const add = id => db.execute("INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES (?, '111', ?, 'DAY', '2026-11-20', '2026-11-20', '{}', 'IN_QUEUE', '2026-12-02T10:00:00Z', 't')", [id, SALES_TRAFFIC]);
+    await add("f1");
+    await syncSellingPartner({ db, sp: fatal, profileId: "111", budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, now: () => NOW });
+    const attempts = async () => (await db.execute("SELECT status, attempts FROM sp_synced_periods WHERE start_date = '2026-11-20'")).rows[0];
+    expect(await attempts()).toMatchObject({ status: "failed", attempts: 2 });
+    await add("f2");
+    const done = { ...fatal, async getReport() { return { processingStatus: "DONE", reportDocumentId: "d" }; }, async getDocument() { return ST_DOC; } };
+    await syncSellingPartner({ db, sp: done, profileId: "111", budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, now: () => NOW });
+    expect(await attempts()).toMatchObject({ status: "done", attempts: 0 });
+  });
+
+  it("doesn't wait out a throttle past the caller's deadline", async () => {
+    let t = 1_000_000;
+    const slept = [];
+    const fetch = async url => (String(url).includes("auth/o2/token") ? new Response(JSON.stringify({ access_token: "t", expires_in: 3600 })) : new Response("{}", { status: 429 }));
+    const sp = createSpClient({ sandbox: false, host: "https://sp.test", clientId: "c", clientSecret: "s", refreshToken: `r-${Math.random()}`, marketplaceId: "M" },
+      { fetch, sleep: async ms => { slept.push(ms); t += ms; }, now: () => t, deadline: t + 5_000 });
+    expect((await sp.request("GET", "/fba/inventory/v1/summaries")).status).toBe(429);
+    // The 2-second wait fits; the 4-second one would pass the deadline, so the 429 comes back instead.
+    expect(slept).toEqual([2000]);
+  });
+});
+
+describe("hard time limit for Seller work", () => {
+  it("aborts a request still going at the deadline, token exchange included", async () => {
+    const hang = (url, init) => new Promise((resolve, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("aborted at the deadline"))));
+    const sp = createSpClient({ sandbox: false, host: "https://sp.test", clientId: "c", clientSecret: "s", refreshToken: `r-${Math.random()}`, marketplaceId: "M" }, { fetch: hang, deadline: Date.now() + 50 });
+    const started = Date.now();
+    await expect(sp.request("GET", "/fba/inventory/v1/summaries")).rejects.toThrow(/aborted/);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it("answers with the fallback at the deadline when the work is still running", async () => {
+    const never = new Promise(() => {});
+    expect(await settleBy(never, Date.now() + 20, { stopped: "time_limit" })).toEqual({ stopped: "time_limit" });
+    expect(await settleBy(Promise.resolve({ stored: 1 }), Date.now() + 1_000, { stopped: "time_limit" })).toEqual({ stored: 1 });
+  });
+});

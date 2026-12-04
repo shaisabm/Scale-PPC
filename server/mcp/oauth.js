@@ -3,9 +3,14 @@ import { secretMatches } from "../auth.js";
 import { json } from "../http.js";
 
 // OAuth 2.1 for the remote MCP endpoint, so it can be added as a connector. Signing in is the app's
-// one shared password (APP_PASSWORD). Nothing is stored except used authorization codes: client
-// registrations, codes and tokens are HMAC-signed with SESSION_SECRET, each kind under its own
-// label so one can never pass for another, and rotating the secret revokes them all.
+// one shared password (APP_PASSWORD). Client registrations, codes and tokens are HMAC-signed with
+// SESSION_SECRET, each kind under its own label so one can never pass for another, and rotating the
+// secret revokes them all. What is stored: used authorization codes (each works once), used refresh
+// tokens (each works once: a refresh hands back a new one), each sign-in (so a person can revoke one
+// connector at /api/connectors) and revoked sign-ins. Every token of one sign-in carries its family;
+// a refresh token presented a second time revokes that family, its access tokens included, since
+// one of the two callers must have copied it. Tokens also carry a fingerprint of the app password,
+// so changing APP_PASSWORD signs every connector out.
 
 const CODE_TTL = 5 * 60;
 const ACCESS_TTL = 60 * 60;
@@ -15,6 +20,9 @@ export const SCOPE = "mcp";
 
 const b64 = buf => Buffer.from(buf).toString("base64url");
 const mac = (secret, kind, body) => createHmac("sha256", secret).update(`scale-ppc-oauth:${kind}:${body}`).digest("base64url");
+
+/** A fingerprint of the current app password (not the password): tokens from before a change stop working. */
+export const passwordVersion = env => mac(env.SESSION_SECRET || "", "password", String(env.APP_PASSWORD || "")).slice(0, 16);
 
 export function sign(secret, kind, payload) {
   const body = b64(JSON.stringify(payload));
@@ -156,22 +164,23 @@ export async function authorize(request, env, now = Date.now()) {
 
 const tokenError = (error, description, status = 400) => json({ error, error_description: description }, status);
 
-function issueTokens(env, { cid, res }, now) {
-  const at = Math.floor(now / 1000);
+function issueTokens(env, { cid, res, fam }, now) {
+  const at = Math.floor(now / 1000), pv = passwordVersion(env);
   return json({
-    access_token: sign(env.SESSION_SECRET, "access", { cid, aud: res, scope: SCOPE, exp: at + ACCESS_TTL }),
+    access_token: sign(env.SESSION_SECRET, "access", { cid, aud: res, fam, pv, scope: SCOPE, exp: at + ACCESS_TTL }),
     token_type: "Bearer",
     expires_in: ACCESS_TTL,
-    refresh_token: sign(env.SESSION_SECRET, "refresh", { cid, aud: res, n: b64(randomBytes(9)), exp: at + REFRESH_TTL }),
+    refresh_token: sign(env.SESSION_SECRET, "refresh", { cid, aud: res, fam, pv, n: b64(randomBytes(9)), exp: at + REFRESH_TTL }),
     scope: SCOPE,
   });
 }
 
 /**
  * The token endpoint. `codes` remembers exchanged authorization codes (see mcp_oauth_codes):
- * claim(nonce, expiresAt) resolves true the first time a nonce is seen.
+ * claim(nonce, expiresAt) resolves true the first time a nonce is seen. `refreshTokens` (see
+ * refreshStore) consumes each refresh token once and revokes its sign-in when one comes back.
  */
-export async function token(request, env, { codes, now = Date.now() } = {}) {
+export async function token(request, env, { codes, refreshTokens, now = Date.now() } = {}) {
   if (!env.SESSION_SECRET) return tokenError("server_error", "Sign-in is not configured.", 500);
   const params = new URLSearchParams(await request.text());
   const grant = params.get("grant_type");
@@ -184,12 +193,22 @@ export async function token(request, env, { codes, now = Date.now() } = {}) {
       return tokenError("invalid_grant", "PKCE verification failed.");
     }
     if (codes && !(await codes.claim(code.n, code.exp))) return tokenError("invalid_grant", "The code was already used.");
-    return issueTokens(env, { cid: code.cid, res: code.res || params.get("resource") || null }, now);
+    // A new sign-in: its tokens, refreshed ones included, share this family, recorded so it can be revoked.
+    const fam = b64(randomBytes(12));
+    if (refreshTokens) await refreshTokens.start(fam, verify(env.SESSION_SECRET, "client", code.cid)?.n || "");
+    return issueTokens(env, { cid: code.cid, res: code.res || params.get("resource") || null, fam }, now);
   }
   if (grant === "refresh_token") {
     const refresh = verify(env.SESSION_SECRET, "refresh", params.get("refresh_token"), now);
     if (!refresh || (params.get("client_id") && refresh.cid !== params.get("client_id"))) return tokenError("invalid_grant", "The refresh token is invalid or expired.");
-    return issueTokens(env, { cid: refresh.cid, res: refresh.aud }, now);
+    if (refresh.pv !== passwordVersion(env)) return tokenError("invalid_grant", "The app password changed since this sign-in. Connect again.");
+    if (!refreshTokens) return tokenError("server_error", "Refresh tokens can't be checked right now.", 500);
+    // A token issued before families existed starts one of its own.
+    const fam = refresh.fam || refresh.n;
+    const outcome = await refreshTokens.consume(refresh.n, fam, refresh.exp);
+    if (outcome === "reused") return tokenError("invalid_grant", "This refresh token was already used, so the sign-in it belongs to has been revoked. Connect again.");
+    if (outcome !== "ok") return tokenError("invalid_grant", "This sign-in was revoked. Connect again.");
+    return issueTokens(env, { cid: refresh.cid, res: refresh.aud, fam }, now);
   }
   return tokenError("unsupported_grant_type", "Use authorization_code or refresh_token.");
 }
@@ -200,10 +219,62 @@ export function bearer(request, env, now = Date.now()) {
   const match = /^Bearer\s+(\S+)$/i.exec(header);
   if (!match) return null;
   const payload = verify(env.SESSION_SECRET, "access", match[1], now);
-  if (!payload) return null;
+  if (!payload || payload.pv !== passwordVersion(env)) return null;
   // A token minted for another resource (another deployment's address) is refused.
   if (payload.aud && payload.aud !== resourceOf(request)) return null;
   return payload;
+}
+
+/**
+ * Sign-ins in mcp_oauth_grants, used refresh tokens in mcp_oauth_refresh and revoked sign-ins in
+ * mcp_oauth_revoked, forgetting expired rows as it goes. consume(nonce, family, expiresAt) resolves
+ * "ok" the first time a refresh token is exchanged, "revoked" when its sign-in was revoked, and
+ * "reused" when it was exchanged before, which revokes the sign-in for as long as any of its tokens
+ * could still be valid. start, active and revoke record, list and revoke sign-ins.
+ */
+export function refreshStore(db, now = Date.now) {
+  const nowS = () => Math.floor(now() / 1000);
+  const revokeFamily = family => db.execute({ sql: "INSERT OR REPLACE INTO mcp_oauth_revoked (family, expires_at) VALUES (?, ?)", args: [family, nowS() + REFRESH_TTL] });
+  return {
+    async start(family, clientName) {
+      const t = nowS();
+      await db.execute({ sql: "INSERT OR REPLACE INTO mcp_oauth_grants (family, client_name, created_at, last_used_at, expires_at) VALUES (?, ?, ?, ?, ?)", args: [family, String(clientName || "").slice(0, 100), t, t, t + REFRESH_TTL] });
+    },
+    async consume(nonce, family, expiresAt) {
+      const t = nowS();
+      const [, , , revoked, claimed] = await db.batch([
+        { sql: "DELETE FROM mcp_oauth_refresh WHERE expires_at < ?", args: [t] },
+        { sql: "DELETE FROM mcp_oauth_revoked WHERE expires_at < ?", args: [t] },
+        { sql: "DELETE FROM mcp_oauth_grants WHERE expires_at < ?", args: [t] },
+        { sql: "SELECT 1 FROM mcp_oauth_revoked WHERE family = ?", args: [family] },
+        { sql: "INSERT OR IGNORE INTO mcp_oauth_refresh (nonce, family, expires_at) VALUES (?, ?, ?)", args: [nonce, family, expiresAt] },
+      ], "write");
+      if (revoked.rows.length) return "revoked";
+      if (claimed.rowsAffected > 0) {
+        await db.execute({ sql: "UPDATE mcp_oauth_grants SET last_used_at = ?, expires_at = ? WHERE family = ?", args: [t, t + REFRESH_TTL, family] });
+        return "ok";
+      }
+      await revokeFamily(family);
+      return "reused";
+    },
+    /** Sign-ins that can still be used, newest first. */
+    async active() {
+      const { rows } = await db.execute({ sql: "SELECT * FROM mcp_oauth_grants WHERE expires_at >= ? AND family NOT IN (SELECT family FROM mcp_oauth_revoked) ORDER BY created_at DESC", args: [nowS()] });
+      return rows;
+    },
+    /** Revokes an active sign-in; false when there is none with that family. */
+    async revoke(family) {
+      const { rows } = await db.execute({ sql: "SELECT 1 FROM mcp_oauth_grants WHERE family = ? AND expires_at >= ?", args: [String(family), nowS()] });
+      if (!rows.length) return false;
+      await revokeFamily(String(family));
+      return true;
+    },
+    async isRevoked(family) {
+      if (!family) return false;
+      const { rows } = await db.execute({ sql: "SELECT 1 FROM mcp_oauth_revoked WHERE family = ? AND expires_at >= ?", args: [family, Math.floor(now() / 1000)] });
+      return rows.length > 0;
+    },
+  };
 }
 
 /** Remembers exchanged codes in mcp_oauth_codes, and forgets expired ones as it goes. */

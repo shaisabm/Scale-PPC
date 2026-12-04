@@ -29,16 +29,22 @@ export function profilesFrom(env) {
 /** The public view of a profile: no Amazon IDs. */
 export const publicProfile = profile => Object.fromEntries(Object.entries(profile).filter(([k]) => k !== "amazonId"));
 
-export function createContext({ env = process.env, db, ads, sp, fetch, now = Date.now, actor = "Scale PPC MCP" } = {}) {
+/** `appOrigin` is the Scale PPC app's address, for links a person opens (such as change-set approval). */
+export function createContext({ env = process.env, db, ads, sp, fetch, now = Date.now, actor = "Scale PPC MCP", appOrigin = env.APP_URL || null } = {}) {
   const profiles = profilesFrom(env);
   let database, adsClient, spClient;
   const ctx = {
     env,
     now,
     actor,
+    appOrigin,
     profiles,
     async db() {
-      database ??= migrate(db || getDb(env));
+      // Calls share one pending migration; a failed one is forgotten so the next call tries again.
+      database ??= migrate(db || getDb(env)).catch(err => {
+        database = undefined;
+        throw err;
+      });
       return database;
     },
     ads() {

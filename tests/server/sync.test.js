@@ -34,8 +34,8 @@ function fakeAds({ status = "COMPLETED", sales = 20 } = {}) {
       const sp = spec.configuration.reportTypeId === "spAdvertisedProduct";
       return datesBetween(spec.startDate, spec.endDate).map(date =>
         sp
-          ? { date, campaignId: 1, adGroupId: 2, advertisedAsin: "B0TESTASIN", impressions: 100, clicks: 5, cost: 2.5, purchases7d: 1, unitsSoldClicks7d: 2, sales7d: sales }
-          : { date, campaignId: 7, impressions: 50, clicks: 2, cost: 1, purchases: 0, unitsSold: 0, sales: 0 },
+          ? { date, campaignId: 1, adGroupId: 2, advertisedAsin: "B0TESTASIN", impressions: 100, clicks: 5, cost: 2.5, purchases7d: 1, unitsSoldClicks7d: 2, sales7d: sales, purchases14d: 1, unitsSoldClicks14d: 2, sales14d: sales }
+          : { date, campaignId: 7, impressions: 50, clicks: 2, cost: 1, purchases: 0, unitsSold: 0, sales: 0, purchasesClicks: 0, unitsSoldClicks: 0, salesClicks: 0 },
       );
     },
   };
@@ -291,5 +291,25 @@ describe("extra attribution columns", () => {
     expect(await refetchDates(db, PROFILE, "SP")).toEqual(["2026-11-01"]);
     // Sponsored Brands reports are 14-day already, so nothing is asked again for them.
     expect(await refetchDates(db, PROFILE, "SB")).toEqual([]);
+  });
+
+  it("adds only the attribution values a report gave, keeps zeros, and asks again only for days with none", () => {
+    const raw = { date: "2026-11-01", campaignId: 1, adGroupId: 2, advertisedAsin: "B0A", impressions: 1, clicks: 1, cost: 1, purchases7d: 1, unitsSoldClicks7d: 1, sales7d: 10 };
+    const [mixed] = normalizeRows("SP", [{ ...raw, purchases14d: null, unitsSoldClicks14d: null, sales14d: null }, { ...raw, purchases14d: 0, unitsSoldClicks14d: 0, sales14d: 0 }, { ...raw, purchases14d: 2, unitsSoldClicks14d: 2, sales14d: 30 }]);
+    expect(mixed).toMatchObject({ orders: 3, sales: 30, orders14: 2, units14: 2, sales14: 30 });
+    const [zero] = normalizeRows("SP", [{ ...raw, purchases14d: 0, unitsSoldClicks14d: 0, sales14d: 0 }]);
+    expect(zero).toMatchObject({ orders14: 0, sales14: 0 });
+    // Left out of the report: unknown, so it stays unset (stored as NULL), never 0.
+    const [missing] = normalizeRows("SP", [raw]);
+    expect(missing).not.toHaveProperty("sales14");
+  });
+
+  it("doesn't fetch a day again when only some of its rows lack the extra attribution", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const row = { campaignId: "1", adGroupId: "2", impressions: 1, clicks: 1, cost: 1, orders: 1, units: 1, sales: 10 };
+    await storeWindow(db, { profileId: PROFILE, product: "SP", start: "2026-11-01", end: "2026-11-02", syncedAt: "t", rows: [
+      { ...row, date: "2026-11-01", asin: "B0A" }, { ...row, date: "2026-11-01", asin: "B0B", orders14: 1, units14: 1, sales14: 10 },
+      { ...row, date: "2026-11-02", asin: "B0A" }, { ...row, date: "2026-11-02", asin: "B0B" }] });
+    expect(await refetchDates(db, PROFILE, "SP")).toEqual(["2026-11-02"]);
   });
 });

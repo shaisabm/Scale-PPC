@@ -63,8 +63,9 @@ export function createMcpServer({ name, version, instructions, tools, onCall = (
   }));
 
   async function callTool(params, ctx) {
-    const tool = byName.get(params?.name);
-    if (!tool) return { error: [-32602, `Unknown tool: ${params?.name}`] };
+    if (typeof params?.name !== "string") return { error: [-32602, "params.name must be the tool's name, a string."] };
+    const tool = byName.get(params.name);
+    if (!tool) return { error: [-32602, `Unknown tool: ${params.name}`] };
     const args = params.arguments ?? {};
     const problems = typeOf(args) === "object" ? validate(tool.inputSchema, args) : ["arguments must be an object"];
     if (problems.length) return { result: { isError: true, content: asContent(`Invalid arguments: ${problems.join("; ")}`) } };

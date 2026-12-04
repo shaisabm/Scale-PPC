@@ -3,13 +3,15 @@ import { getDb, migrate } from "../server/db.js";
 import { json } from "../server/http.js";
 import { createContext } from "../server/mcp/context.js";
 import { handleMcpRequest } from "../server/mcp/http.js";
-import { authorizationServerMetadata, authorize, codeStore, protectedResourceMetadata, register, token } from "../server/mcp/oauth.js";
+import { authorizationServerMetadata, authorize, codeStore, originOf, protectedResourceMetadata, refreshStore, register, token } from "../server/mcp/oauth.js";
+import { approvalPage, connectorsPage } from "../server/mcp/pages.js";
 import { buildServer } from "../server/mcp/server.js";
 
 // One function for the single-segment routes, so the app stays within the Hobby plan's 12
 // functions: sign-in (/api/login, /api/logout, /api/session), the remote MCP server (/api/mcp)
 // and its OAuth endpoints (/api/authorize, /api/token, /api/register, and the
-// /.well-known documents, rewritten here as /api/well-known).
+// /.well-known documents, rewritten here as /api/well-known), and the pages a signed-in person uses
+// beside it: change-set approval (/api/approve) and connected apps (/api/connectors).
 
 const routeOf = request => {
   const url = new URL(request.url);
@@ -36,8 +38,14 @@ function wellKnown(request) {
 let server;
 const mcp = request => {
   server ??= buildServer({ usageDb: async () => ({ db: await migrate(getDb()), day: new Date().toISOString().slice(0, 10) }) });
-  return handleMcpRequest(request, { server, context: () => createContext({ actor: "Scale PPC MCP (remote)" }) });
+  return handleMcpRequest(request, { server, context: ({ request: r }) => createContext({ actor: "Scale PPC MCP (remote)", appOrigin: process.env.APP_URL || originOf(r) }),
+    revoked: async family => refreshStore(await migrate(getDb())).isRevoked(family) });
 };
+
+async function issueToken(request) {
+  const db = await migrate(getDb());
+  return token(request, process.env, { codes: codeStore(db), refreshTokens: refreshStore(db) });
+}
 
 const ROUTES = {
   login: { POST: login },
@@ -45,8 +53,13 @@ const ROUTES = {
   session: { GET: request => json({ signedIn: Boolean(process.env.SESSION_SECRET) && isSignedIn(request, process.env.SESSION_SECRET) }) },
   mcp: { POST: mcp, GET: mcp, DELETE: mcp, OPTIONS: mcp },
   authorize: { GET: request => authorize(request, process.env), POST: request => authorize(request, process.env) },
-  token: { POST: async request => token(request, process.env, { codes: codeStore(await migrate(getDb())) }) },
+  token: { POST: issueToken },
   register: { POST: request => register(request, process.env) },
+  approve: { GET: async request => approvalPage(request, { db: await migrate(getDb()) }), POST: async request => approvalPage(request, { db: await migrate(getDb()) }) },
+  connectors: {
+    GET: async request => connectorsPage(request, { grants: refreshStore(await migrate(getDb())) }),
+    POST: async request => connectorsPage(request, { grants: refreshStore(await migrate(getDb())) }),
+  },
   "well-known": { GET: wellKnown },
 };
 

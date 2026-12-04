@@ -62,7 +62,17 @@ export function redact(value) {
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-export function createSpClient(cfg, { fetch = globalThis.fetch, sleep = wait, retries = 3 } = {}) {
+/**
+ * `deadline` (ms since the epoch) is when the caller must stop: a throttled request isn't retried
+ * when the wait would run past it (the 429 goes back to the caller instead), and any request still
+ * going at the deadline, a report download or token exchange included, is aborted.
+ */
+export function createSpClient(cfg, { fetch: rawFetch = globalThis.fetch, sleep = wait, retries = 3, deadline = Infinity, now = Date.now } = {}) {
+  const fetch = (url, init = {}) => {
+    if (!Number.isFinite(deadline)) return rawFetch(url, init);
+    const limit = AbortSignal.timeout(Math.max(1, deadline - now()));
+    return rawFetch(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, limit]) : limit });
+  };
   async function request(method, path, { query, body, signal } = {}) {
     assertSpAllowed({ method, path, sandbox: cfg.sandbox });
     const url = new URL(cfg.host + path);
@@ -76,8 +86,9 @@ export function createSpClient(cfg, { fetch = globalThis.fetch, sleep = wait, re
         body: body === undefined ? undefined : JSON.stringify(body),
       });
       // Throttled: wait and try again, a few times, before giving the 429 to the caller.
-      if (res.status === 429 && attempt < retries) {
-        await sleep(Math.min(2000 * 2 ** attempt, 15_000));
+      const pause = Math.min(2000 * 2 ** attempt, 15_000);
+      if (res.status === 429 && attempt < retries && now() + pause < deadline) {
+        await sleep(pause);
         continue;
       }
       const text = await res.text();

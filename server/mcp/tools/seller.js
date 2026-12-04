@@ -46,6 +46,18 @@ async function skuOf(db, pid) {
   return out;
 }
 
+/** Each child ASIN's parent from any stored sales day, else the catalog, whatever the period asked for. */
+async function parentOf(db, pid) {
+  const { rows } = await db.execute({
+    sql: `SELECT asin, MAX(parent_asin) p, 1 pri FROM sp_sales_traffic WHERE profile_id = ? AND parent_asin <> '' GROUP BY asin
+          UNION ALL SELECT asin, parent_asin, 2 FROM sp_products WHERE profile_id = ? AND parent_asin <> '' ORDER BY pri`,
+    args: [pid, pid],
+  });
+  const out = new Map();
+  for (const r of rows) if (!out.has(r.asin)) out.set(r.asin, r.p);
+  return out;
+}
+
 /** Daily sales per child ASIN in a range, summed (sales are reported per ASIN, not per offer). */
 async function salesBySku(db, pid, { start, end }) {
   const { rows } = await db.execute({
@@ -60,27 +72,33 @@ async function salesBySku(db, pid, { start, end }) {
 // --- Total ACOS ---
 const TACOS_METRICS = ["total_sales", "units", "organic_sales", "ad_spend", "ad_sales", "ad_orders", "impressions", "clicks", "acos", "total_acos"];
 
+// A product row's SKU and parent don't depend on whether it sold in the period, so the same child
+// ASIN lines up across periods (comparison and series) with or without sales rows.
 async function totalAcosRows(ctx, profile, db, range, model) {
   const pid = profile.amazonId;
   const sales = await salesBySku(db, pid, range);
   const { byAsin } = await asinAdMetrics(db, pid, range, model);
   const names = await productNames(db, pid);
+  const [skus, parents] = await Promise.all([skuOf(db, pid), parentOf(db, pid)]);
   // Ads are counted once per ASIN, on its SKU with the most sales (the SKU its product ads use, normally).
   const lead = new Map();
   for (const s of sales) if (!lead.has(s.asin) || s.sales > lead.get(s.asin).sales) lead.set(s.asin, s);
   const rows = sales.map(s => {
     const ads = lead.get(s.asin) === s ? byAsin.get(s.asin) : null;
     const m = ads ? { cost: ads.SP.cost + ads.SD.cost, sales: ads.SP.sales + ads.SD.sales, orders: ads.SP.orders + ads.SD.orders, impressions: ads.SP.impressions + ads.SD.impressions, clicks: ads.SP.clicks + ads.SD.clicks } : { cost: 0, sales: 0, orders: 0, impressions: 0, clicks: 0 };
-    return { sku: s.sku, asin: s.asin, parent_asin: s.parent, product_name: names.get(s.asin)?.title || null, total_sales: s.sales, units: s.units, ad_spend: m.cost, ad_sales: m.sales, ad_orders: m.orders, impressions: m.impressions, clicks: m.clicks };
+    return { sku: s.sku, asin: s.asin, parent_asin: parents.get(s.asin) || s.parent, product_name: names.get(s.asin)?.title || null, total_sales: s.sales, units: s.units, ad_spend: m.cost, ad_sales: m.sales, ad_orders: m.orders, impressions: m.impressions, clicks: m.clicks };
   });
   // Products advertised with no sales row still spent.
   for (const [asin, b] of byAsin) {
     if (lead.has(asin)) continue;
     const m = { cost: b.SP.cost + b.SD.cost, sales: b.SP.sales + b.SD.sales, orders: b.SP.orders + b.SD.orders, impressions: b.SP.impressions + b.SD.impressions, clicks: b.SP.clicks + b.SD.clicks };
-    if (m.cost) rows.push({ sku: "", asin, parent_asin: asin, product_name: names.get(asin)?.title || null, total_sales: 0, units: 0, ad_spend: m.cost, ad_sales: m.sales, ad_orders: m.orders, impressions: m.impressions, clicks: m.clicks });
+    if (m.cost) rows.push({ sku: skus.get(asin) || "", asin, parent_asin: parents.get(asin) || asin, product_name: names.get(asin)?.title || null, total_sales: 0, units: 0, ad_spend: m.cost, ad_sales: m.sales, ad_orders: m.orders, impressions: m.impressions, clicks: m.clicks });
   }
   return rows;
 }
+
+// Values that need the period's sales data: unknown (null) when none of its days are synced.
+const SALES_DEPENDENT = new Set(["total_sales", "units", "organic_sales", "total_acos"]);
 
 function finishTacos(r) {
   const out = { ...r, organic_sales: Math.max(0, r.total_sales - r.ad_sales) };
@@ -129,7 +147,8 @@ async function getTotalAcos(args, ctx) {
     if (args.search) { const q = String(args.search).toLowerCase(); rows = rows.filter(x => [x.sku, x.asin, x.parent_asin, x.product_name].some(v => String(v || "").toLowerCase().includes(q))); }
     return group === "parent" ? rollUp(rows) : rows;
   };
-  const key = r => (group === "parent" ? r.parent_asin : `${r.sku}|${r.asin}`);
+  // One row per child ASIN (sales are per ASIN), so the ASIN is the join key across periods.
+  const key = r => (group === "parent" ? r.parent_asin : r.asin);
   let rows = (await build(range)).map(finishTacos);
   if (comparison) {
     const before = new Map((await build(comparison)).map(finishTacos).map(r => [key(r), r]));
@@ -146,6 +165,8 @@ async function getTotalAcos(args, ctx) {
   const accountFor = async r => {
     const { rows: s } = await db.execute({ sql: "SELECT SUM(ordered_sales) s FROM sp_sales_traffic_totals WHERE profile_id = ? AND period = 'DAY' AND start_date BETWEEN ? AND ?", args: [pid, r.start, r.end] });
     const spend = (await campaignMetrics(db, pid, r)).reduce((t, c) => t + c.cost, 0);
+    // With no synced sales day in the period, sales (and so TACOS) are unknown; the ad spend is still known.
+    if ((await salesCoverage(db, pid, r)).missing_days.length === spanDays(r.start, r.end)) return { total_sales: null, ad_spend: round(spend), total_acos: null };
     const sales = Number(s[0]?.s) || 0;
     return { total_sales: round(sales), ad_spend: round(spend), total_acos: sales ? round((spend / sales) * 100) : null };
   };
@@ -172,15 +193,18 @@ async function getTotalAcos(args, ctx) {
       const all = (await build(b)).map(finishTacos);
       const t = finishTacos(sumRows(all.filter(r => answer.matched.some(m => key(m) === key(r)))));
       const cov = await salesCoverage(db, pid, b);
-      points.push({ period: b.period, days: spanDays(b.start, b.end), days_with_sales_data: spanDays(b.start, b.end) - cov.missing_days.length, ...Object.fromEntries(seriesMetrics.map(m => [m, cov.missing_days.length === spanDays(b.start, b.end) && /sales|acos/.test(m) ? null : t[m]])) });
+      // A bucket with no synced sales day has unknown sales and TACOS (never zero); ad figures stay.
+      const noSales = cov.missing_days.length === spanDays(b.start, b.end);
+      const value = (m, v) => (noSales && SALES_DEPENDENT.has(m) ? null : v);
+      points.push({ period: b.period, days: spanDays(b.start, b.end), days_with_sales_data: spanDays(b.start, b.end) - cov.missing_days.length, ...Object.fromEntries(seriesMetrics.map(m => [m, value(m, t[m])])) });
       accountPoints.push({ period: b.period, ...(await accountFor(b)) });
-      for (const r of all) rowPoints.set(key(r), [...(rowPoints.get(key(r)) || []), { period: b.period, ...Object.fromEntries(seriesMetrics.map(m => [m, r[m]])) }]);
+      for (const r of all) rowPoints.set(key(r), [...(rowPoints.get(key(r)) || []), { period: b.period, ...Object.fromEntries(seriesMetrics.map(m => [m, value(m, r[m])])) }]);
     }
     result.series = points;
     result.account.series = accountPoints;
     result.columns = [...result.columns, "series"];
-    const keyIndex = group === "parent" ? [result.columns.indexOf("parent_asin")] : [result.columns.indexOf("sku"), result.columns.indexOf("asin")];
-    result.rows = result.rows.map(row => [...row, rowPoints.get(keyIndex.map(i => row[i]).join("|")) || []]);
+    const keyIndex = result.columns.indexOf(group === "parent" ? "parent_asin" : "asin");
+    result.rows = result.rows.map(row => [...row, rowPoints.get(row[keyIndex]) || []]);
   }
   return result;
 }
@@ -338,7 +362,12 @@ async function getSearchQueryPerformance(args, ctx) {
   const result = { profile_id: profile.profile_id, report_period: period.toLowerCase(), reported_start: newest, summary, columns: answer.columns, rows: answer.rows,
     returned_rows: answer.returned_rows, limit: answer.limit, truncated: answer.truncated, notes: [...answer.notes, "market_* columns are the whole Amazon market for the query (your brand included); brand_* are the row's ASIN. Only the account's top products are requested from Amazon."] };
   if (count > 1) {
-    result.series = starts.map(s => ({ reported_start: s, status: available.some(a => a.start_date === s) ? "complete" : "missing", ...summarize(pick(s).map(sqpRow)) }));
+    // A period with rows, or synced with none (a real zero), is observed; any other is missing:
+    // its numbers are null and nothing is compared with it.
+    const { rows: synced } = await db.execute({ sql: "SELECT DISTINCT start_date FROM sp_synced_periods WHERE profile_id = ? AND report_type LIKE 'GET_BRAND_ANALYTICS%' AND period = ? AND status IN ('done', 'empty')", args: [pid, period] });
+    const observed = new Set([...available.map(a => a.start_date), ...synced.map(r => r.start_date)]);
+    const unknown = Object.fromEntries(Object.keys(summarize([])).map(k => [k, null]));
+    result.series = starts.map(s => (observed.has(s) ? { reported_start: s, status: "complete", ...summarize(pick(s).map(sqpRow)) } : { reported_start: s, status: "missing", ...unknown }));
     const before = result.series[0];
     for (const k of ["search_query_volume", "brand_click_share", "brand_purchase_share", "brand_cvr", "market_cvr"]) { summary[`p_${k}`] = before[k]; summary[`d_${k}`] = summary[k] == null || before[k] == null ? null : round(summary[k] - before[k]); }
   }
@@ -439,6 +468,8 @@ async function getSalesData(args, ctx) {
   };
   const now = await per(range), before = args.include_growth === false ? null : await per(prior);
   const coverage = await salesCoverage(db, pid, range);
+  // Session growth needs every day of both windows, as TotalSessions needs every day of this one.
+  const sessionsComparable = !coverage.missing_days.length && Boolean(before) && !(await salesCoverage(db, pid, prior)).missing_days.length;
   const rows = [...now.values()].map(a => {
     const e = econ.get(a.asin);
     const ppc = a.ppcCost || 0;
@@ -450,7 +481,7 @@ async function getSalesData(args, ctx) {
       TotalSales: round(a.sales), TotalUnits: a.units, TotalOrders: a.orders, TotalPPCCost: round(ppc), TotalPPCSales: round(a.ppcSales || 0), TotalRefundUnits: a.refunds,
       TotalProfits: profit, AverageSellingPrice: a.units ? round(a.sales / a.units) : null, TotalSessions: coverage.missing_days.length ? null : a.sessions,
       SessionDaysAvailable: range.days - coverage.missing_days.length, ConversionRate: !coverage.missing_days.length && a.sessions ? round((a.orders / a.sessions) * 100) : null,
-      SalesGrowthPercent: p?.sales ? round(((a.sales - p.sales) / p.sales) * 100) : null, SessionGrowthPercent: p?.sessions ? round(((a.sessions - p.sessions) / p.sessions) * 100) : null,
+      SalesGrowthPercent: p?.sales ? round(((a.sales - p.sales) / p.sales) * 100) : null, SessionGrowthPercent: sessionsComparable && p?.sessions ? round(((a.sessions - p.sessions) / p.sessions) * 100) : null,
       SellingPrice: e?.price ?? null, ProductionCost: e?.productionCost ?? null, FreightCost: e?.freightCost ?? null, FulfillmentFee: e?.fbaFee ?? null, ReferralFee: e?.referralFee ?? null,
       EstimatedUnitCost: unitCost == null ? null : round(unitCost), EstimatedUnitProfit: e?.unitProfit ?? null, ProfitMarginPercent: e?.breakEvenAcos ?? null, BreakevenAcos: e?.breakEvenAcos ?? null,
       CostDataNote: e?.hasCosts ? null : "No unit costs entered: profit and break-even are unknown.", Tacos: a.sales ? round((ppc / a.sales) * 100) : null,
@@ -521,7 +552,9 @@ async function getBsrData(args, ctx) {
 // --- Inventory ---
 const COVER_RISK = d => (d == null ? null : d < 14 ? "urgent" : d < 30 ? "watch" : "healthy");
 const RISK_MEANING = { urgent: "Under two weeks of stock at the current sales rate.", watch: "Two to four weeks of stock at the current sales rate.", healthy: "Over a month of stock at the current sales rate.",
-  out_of_stock: "No stock and no sales this window - the product is dormant.", no_sales: "Stock but no sales in this window, so days of cover can't be computed." };
+  out_of_stock: "No stock and no sales this window - the product is dormant.", no_sales: "Stock but no sales in this window, so days of cover can't be computed.",
+  sales_unknown: "Stock on hand, but no sales data is synced for this window yet, so days of cover can't be computed.",
+  no_stock_sales_unknown: "No stock on hand; no sales data is synced for this window yet, so whether it was selling isn't known." };
 
 async function getInventoryData(args, ctx) {
   const { profile, pid, db, range } = await setup(args, ctx);
@@ -535,6 +568,9 @@ async function getInventoryData(args, ctx) {
   const { byAsin } = await asinAdMetrics(db, pid, range, model);
   const names = await productNames(db, pid);
   const only = await expandAsins(db, pid, args.asin_list);
+  // The sales rate is units over the days with synced sales: a day not synced yet is unknown, not a day without sales.
+  const coverage = await salesCoverage(db, pid, range);
+  const salesDays = range.days - coverage.missing_days.length;
   const by = new Map();
   for (const s of stock) {
     if (only && !only.has(s.asin)) continue;
@@ -547,23 +583,26 @@ async function getInventoryData(args, ctx) {
   }
   const rows = [...by.values()].map(a => {
     const sold = sales.filter(s => s.asin === a.asin).reduce((t, s) => t + s.units, 0);
-    const rate = sold / range.days;
+    const rate = salesDays ? sold / salesDays : null;
     const available = a.fba + a.transfer + a.awd, fbaOnly = a.fba + a.transfer;
     const cover = rate ? round(available / rate, 1) : null, fbaCover = rate ? round(fbaOnly / rate, 1) : null;
-    const risk = !available && !sold ? "out_of_stock" : !rate ? "no_sales" : COVER_RISK(cover);
-    const fbaRisk = !fbaOnly && !sold ? "out_of_stock" : !rate ? "no_sales" : COVER_RISK(fbaCover);
+    // Stock is known from today's snapshot even when the sales rate isn't.
+    const riskOf = (stockUnits, days) => (rate == null ? (stockUnits ? "sales_unknown" : "no_stock_sales_unknown") : !stockUnits && !sold ? "out_of_stock" : !rate ? "no_sales" : COVER_RISK(days));
+    const risk = riskOf(available, cover), fbaRisk = riskOf(fbaOnly, fbaCover);
     const spend = byAsin.get(a.asin)?.total.cost || 0;
     return { ASIN: a.asin, Title: names.get(a.asin)?.title || null, SKU: a.sku, CurrentFBAStock: a.fba, StockInTransfer: a.transfer, AvailableFBAStock: fbaOnly, AvailableStockInAwd: a.awd || null,
       AwdToFba: null, AvailableStock: available, StockInbound: a.inbound, InboundPlannedNotShipped: a.planned || 0, InboundToAwd: a.awdInbound, TotalAvailableStock: available + a.inbound, UnitsSoldInPeriod: sold, AvgDailyUnitSales: round(rate),
       DaysOfCoverCurrentVelocity: cover, DaysOfCoverTotalStock: rate ? round((available + a.inbound) / rate, 1) : null, DaysOfCoverFbaStock: fbaCover,
       DaysOfCoverAt25PctIncrease: rate ? round(available / (rate * 1.25), 1) : null, DaysOfCoverAt50PctIncrease: rate ? round(available / (rate * 1.5), 1) : null, DaysOfCoverAt100PctIncrease: rate ? round(available / (rate * 2), 1) : null,
       StockRisk: risk, StockRiskMeaning: RISK_MEANING[risk], FbaStockRisk: fbaRisk, FbaStockRiskMeaning: RISK_MEANING[fbaRisk], AdSpendInWindow: round(spend),
-      StillSpendingWhileLowStock: spend > 0 && (fbaRisk === "urgent" || fbaRisk === "out_of_stock") };
+      StillSpendingWhileLowStock: spend > 0 && ["urgent", "out_of_stock", "no_stock_sales_unknown"].includes(fbaRisk) };
   });
   const sortKey = { daysofcover: "DaysOfCoverCurrentVelocity", fbadaysofcover: "DaysOfCoverFbaStock", stock: "AvailableStock", unitssold: "UnitsSoldInPeriod" }[String(args.sort_by || "daysOfCover").toLowerCase()] || "DaysOfCoverCurrentVelocity";
   const paged = pageItems(rows, { mode: "raw", page: args.page, count: args.count, sortBy: sortKey, sortDirection: args.sort_direction || "asc", value: (r, f) => r[f], max: 100 });
   return { Country: "US", StartDate: range.start, EndDate: range.end, LookbackDays: range.days, StockAsOf: day,
-    VelocityBasis: `Daily sales rate = units sold from ${range.start} to ${range.end} divided by ${range.days} days.`,
+    VelocityBasis: salesDays === range.days ? `Daily sales rate = units sold from ${range.start} to ${range.end} divided by ${range.days} days.`
+      : salesDays ? `Daily sales rate = units sold on the ${salesDays} of ${range.days} days from ${range.start} to ${range.end} with synced sales data, divided by ${salesDays}: an estimate from those days only (${coverage.missing_days.length} day(s) aren't synced yet).`
+        : `No sales data is synced for ${range.start} to ${range.end} yet, so there is no sales rate and no days of cover.`,
     Meta: { ...paged.meta, mode: args.mode || "summary", totals: { row_count: rows.length, total_fba_stock: rows.reduce((s, r) => s + r.CurrentFBAStock, 0), available_stock: rows.reduce((s, r) => s + r.AvailableStock, 0), total_units_sold: rows.reduce((s, r) => s + r.UnitsSoldInPeriod, 0) } },
     Summary: { TotalASINs: rows.length, TotalFBAStock: rows.reduce((s, r) => s + r.CurrentFBAStock, 0), AvailableStock: rows.reduce((s, r) => s + r.AvailableStock, 0), TotalUnitsSold: rows.reduce((s, r) => s + r.UnitsSoldInPeriod, 0) },
     ASINs: paged.shown, Note: "Restock profiles (lead times and reorder dates) aren't kept in Scale PPC, so there is no reorder-by date." };
@@ -604,7 +643,8 @@ async function getProductMetadata(args, ctx) {
           TotalLandingCost: round(Number(eff.production_cost || 0) + Number(eff.freight_cost || 0)) } : null, MatchingDatedRecords: costs.filter(x => x.asin === asin && x.start_date && x.start_date <= asOf && (!x.end_date || x.end_date >= asOf)).length },
         FulfillmentFee: e.fbaFee ?? null, ReferralFee: e.referralFee ?? null, ReferralPercent: e.price && e.referralFee != null ? round(e.referralFee / e.price, 4) : null,
         UnitCost: e.unitCost != null && e.amazonFees != null ? round(e.unitCost + e.amazonFees) : null, UnitProfit: e.unitProfit ?? null, BreakEvenAcosPercent: e.breakEvenAcos ?? null,
-        MaxLandedCostToBreakEven: maxLanded, MaxSupplierPriceToBreakEven: maxLanded != null && def?.freight_cost != null ? round(maxLanded - Number(def.freight_cost)) : null,
+        // The freight of the cost record in force on the date (the one LandingCost shows), not always the default.
+        MaxLandedCostToBreakEven: maxLanded, MaxSupplierPriceToBreakEven: maxLanded != null && eff?.freight_cost != null ? round(maxLanded - Number(eff.freight_cost)) : null,
         Package: pkg ? { LengthInches: toInches(pkg.dimensions?.length), WidthInches: toInches(pkg.dimensions?.width), HeightInches: toInches(pkg.dimensions?.height), WeightPounds: toPounds(pkg.weight) } : null,
         ...(e.hasCosts ? {} : { CostDataNote: "No unit costs entered: UnitCost, UnitProfit and break-even need production (and freight) cost. Set them with propose_product_cost_changes." }),
       };
@@ -619,22 +659,24 @@ async function getUnderwater(args, ctx) {
   const only = await expandAsins(db, pid, args.asin_list);
   const minSpend = args.min_spend ?? 1;
   const judged = [], unknown = [];
+  let known = 0; // Products with a known margin, underwater or not: margin coverage counts them all.
   for (const [asin, b] of byAsin) {
     if (only && !only.has(asin)) continue;
     const m = b.SP;
     if (m.cost < minSpend) continue;
     const e = econ.get(asin);
     if (e?.breakEvenAcos == null) { unknown.push({ ASIN: asin, SpSpend: round(m.cost), Reason: e?.hasCosts ? "price or fees unknown" : "no unit costs entered" }); continue; }
+    known++;
     const acos = m.sales ? (m.cost / m.sales) * 100 : Infinity;
     const net = round(m.sales * (e.breakEvenAcos / 100) - m.cost);
     if (acos > e.breakEvenAcos) judged.push({ ASIN: asin, AdSpend: round(m.cost), PpcSales: round(m.sales), Acos: Number.isFinite(acos) ? round(acos) : null, BreakEvenAcos: e.breakEvenAcos, EstimatedNetPpcProfit: net, UnprofitableBeforeAds: e.unitProfit != null && e.unitProfit <= 0 });
   }
   judged.sort((a, b) => a.EstimatedNetPpcProfit - b.EstimatedNetPpcProfit);
   const size = Math.min(Math.max(Number(args.count) || 20, 1), 100), page = Math.max(Number(args.page) || 1, 1);
-  const total = judged.length + unknown.length;
+  const total = known + unknown.length;
   return { type: "underwater_products", period: `${range.start} to ${range.end} (${range.days}d)`, UnderwaterAsins: judged.slice((page - 1) * size, page * size),
     Meta: { total_count: judged.length, page, page_size: size, total_pages: Math.max(1, Math.ceil(judged.length / size)), has_next_page: page * size < judged.length },
-    UnknownMarginAsins: unknown, MarginCoveragePercent: total ? round(((total - unknown.length) / total) * 100) : null,
+    UnknownMarginAsins: unknown, MarginCoveragePercent: total ? round((known / total) * 100) : null,
     Note: "Sponsored Products spend only. A product is underwater when its SP ACOS is above its break-even ACOS; EstimatedNetPpcProfit = PPC sales x break-even - spend (negative means each ad-driven sale loses money). Products without unit costs are not judged.", ...dateNotes(range) };
 }
 

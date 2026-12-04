@@ -8,7 +8,7 @@ import { adGroupAsins, asinAdMetrics, economics, expandAsins } from "../lib/prod
 import { clickShiftOf, demandOf, healthOf, weekRange } from "../lib/sqp.js";
 import { bestLag, confidenceOf, correlation, cycles, dailyData, linearTrend, months, pctChange, periodOf } from "../lib/series.js";
 import { campaignMetrics, productNames, searchTermMetrics, targetMetrics } from "../lib/stats.js";
-import { exactKeywords } from "./performance.js";
+import { exactKeywords, hasServingExact } from "./performance.js";
 import { tools as sellerTools } from "./seller.js";
 import { tools as perfTools } from "./performance.js";
 import { ToolError } from "../protocol.js";
@@ -146,7 +146,7 @@ async function explainChange(args, ctx) {
   const only = await expandAsins(db, pid, args.asin_list);
   const days = await dailyData(db, pid, { start: prior.start, end }, model, only);
   const a = periodOf(days, prior), b = periodOf(days, recent);
-  let drivers, headline;
+  let drivers, headline, profitCoverage = null;
   const move = (x, y) => pctChange(y, x);
   if (args.metric === "sales") {
     if (a.sales == null || b.sales == null) throw new ToolError("Sales data is missing for part of these windows.");
@@ -172,13 +172,25 @@ async function explainChange(args, ctx) {
     drivers = [{ factor: "paid (ad clicks)", before: paidA, after: paidB, change: move(paidA, paidB) }, { factor: "non-paid", before: (a.sessions ?? 0) - paidA, after: (b.sessions ?? 0) - paidB, change: move((a.sessions ?? 0) - paidA, (b.sessions ?? 0) - paidB) }];
     headline = `Sessions ${a.sessions} -> ${b.sessions} (${move(a.sessions, b.sessions)}%).`;
   } else {
-    const econ = await economics(db, pid, recent);
-    const known = [...econ.values()].filter(e => e.unitProfit != null);
-    if (!known.length) throw new ToolError("Profit needs unit costs: enter them with propose_product_cost_changes.");
-    const margin = known.reduce((s, e) => s + e.unitProfit, 0) / known.length;
-    const pa = (a.units || 0) * margin - a.adSpend, pb = (b.units || 0) * margin - b.adSpend;
-    drivers = [{ factor: "units x unit profit", before: round((a.units || 0) * margin), after: round((b.units || 0) * margin) }, { factor: "ad spend", before: a.adSpend, after: b.adSpend }];
-    headline = `Profit after ads moved from ${money(pa)} to ${money(pb)}.`;
+    // Per period: each product's units at its own unit profit then, less the ad spend on those
+    // same products. Products without unit costs are left out, and coverage says how much that is.
+    const profitOf = async r => {
+      const econ = await economics(db, pid, r);
+      const costed = new Set([...econ.values()].filter(e => e.unitProfit != null && (!only || only.has(e.asin))).map(e => e.asin));
+      const { rows: sold } = await db.execute({ sql: "SELECT asin, SUM(units) u FROM sp_sales_traffic WHERE profile_id = ? AND period = 'DAY' AND start_date BETWEEN ? AND ? GROUP BY asin", args: [pid, r.start, r.end] });
+      const list = sold.filter(x => !only || only.has(x.asin)).map(x => ({ asin: x.asin, units: Number(x.u) || 0 }));
+      const units = list.reduce((s, x) => s + x.units, 0), costedUnits = list.filter(x => costed.has(x.asin)).reduce((s, x) => s + x.units, 0);
+      const gross = list.filter(x => costed.has(x.asin)).reduce((s, x) => s + x.units * econ.get(x.asin).unitProfit, 0);
+      const spend = costed.size ? periodOf(await dailyData(db, pid, r, model, costed), r).adSpend : 0;
+      return { gross, spend, costed: costed.size, unitsWithCostsPercent: units ? round((costedUnits / units) * 100) : null };
+    };
+    const pa = await profitOf(prior), pb = await profitOf(recent);
+    if (!pa.costed && !pb.costed) throw new ToolError("Profit needs unit costs: enter them with propose_product_cost_changes.");
+    drivers = [{ factor: "units x unit profit", before: round(pa.gross), after: round(pb.gross) }, { factor: "ad spend on those products", before: round(pa.spend), after: round(pb.spend) }];
+    headline = `Profit after ads moved from ${money(pa.gross - pa.spend)} to ${money(pb.gross - pb.spend)}.`;
+    profitCoverage = { priorUnitsWithCostsPercent: pa.unitsWithCostsPercent, recentUnitsWithCostsPercent: pb.unitsWithCostsPercent,
+      complete: [pa.unitsWithCostsPercent, pb.unitsWithCostsPercent].every(v => v == null || v === 100),
+      note: "Profit counts only products with unit costs (their units and their ad spend); a share under 100% means some units had no costs and are left out." };
   }
   const small = Math.abs(move(drivers.length ? 1 : 0, 1) ?? 0) < 5;
   const { changes } = await allChanges(ctx, profile, { start: prior.start, end });
@@ -187,7 +199,7 @@ async function explainChange(args, ctx) {
     bsr: { prior: a.bsr, recent: b.bsr }, topOfSearch: only ? "skipped (account-level only)" : { priorSpendShare: a.tosSpendShare, recentSpendShare: b.tosSpendShare, priorAcos: a.tosAcos, recentAcos: b.tosAcos } };
   const result = { type: "explain_metric_change", metric: args.metric, windows: { prior: [prior.start, prior.end], recent: [recent.start, recent.end] }, headline, drivers,
     contributionNote: small ? "The metric moved under 5%: contribution shares are unstable." : "Shares split the log change of the metric across its factors; they can exceed 100% when factors pull opposite ways.",
-    context, caveats: ["Correlation is not causation.", "Only changes made through Scale PPC are known; console edits aren't recorded."] };
+    context, ...(profitCoverage ? { profitCoverage } : {}), caveats: ["Correlation is not causation.", "Only changes made through Scale PPC are known; console edits aren't recorded."] };
   if (["sales", "sessions"].includes(args.metric)) {
     const daily = [...days.values()].filter(d => d.date >= addDays(end, -55)).sort((x, y) => x.date.localeCompare(y.date));
     let best = null;
@@ -259,7 +271,9 @@ async function diagnose(args, ctx) {
 
 // --- anomalies ---
 async function anomalies(args, ctx) {
-  const { profile, db, pid, yesterday } = await base(args, ctx);
+  const { profile, db, pid, yesterday: latest } = await base(args, ctx);
+  // The last day the sweep reads: yesterday, or end_date (the executive brief passes its own end).
+  const yesterday = args.end_date || latest;
   const recentDays = Math.min(Math.max(Number(args.recent_days) || 3, 1), 7), baseline = Math.min(Math.max(Number(args.baseline_days) || 14, 7), 30);
   const recent = { start: addDays(yesterday, 1 - recentDays), end: yesterday }, base2 = { start: addDays(recent.start, -baseline), end: addDays(recent.start, -1) };
   const model = await loadModel(ctx, profile);
@@ -288,13 +302,18 @@ async function anomalies(args, ctx) {
   const breaches = [];
   const streakDays = Math.min(Math.max(Number(args.breach_streak_days) || 7, 3), 30);
   let skipped = 0;
+  // Each day's per-product numbers are read once and shared by every product's streak.
+  const byDay = new Map();
+  const dayMetrics = d => {
+    if (!byDay.has(d)) byDay.set(d, asinAdMetrics(db, pid, { start: d, end: d }, model).then(r => r.byAsin));
+    return byDay.get(d);
+  };
   for (const [asin, e] of econ) {
     if (e.breakEvenAcos == null) { skipped++; continue; }
     let streak = 0;
     for (let i = 0; i < streakDays; i++) {
       const d = addDays(yesterday, -i);
-      const { byAsin } = await asinAdMetrics(db, pid, { start: d, end: d }, model);
-      const m = byAsin.get(asin)?.SP;
+      const m = (await dayMetrics(d)).get(asin)?.SP;
       if (!m || !m.cost) break;
       if (!m.sales || (m.cost / m.sales) * 100 > e.breakEvenAcos) streak++; else break;
     }
@@ -339,11 +358,19 @@ async function audit(args, ctx) {
   const skipped = [];
   const under = await call(sellerTools, "get_underwater_products")({ ...args, count: 5 }, ctx).catch(err => ({ error: err.message }));
   if (under.error || !under.MarginCoveragePercent) skipped.push({ section: "underwater_products", reason: under.error || "No product has unit costs, so break-even can't be judged." });
-  const redundant = await call(perfTools, "get_redundant_spend")({ ...args, count: 5 }, ctx);
+  // A section that fails is listed as skipped (never shown as a clean result) and the rest goes on.
+  const redundant = await call(perfTools, "get_redundant_spend")({ ...args, count: 5 }, ctx).catch(err => ({ error: err.message }));
+  if (redundant.error) skipped.push({ section: "redundant_spend", reason: redundant.error });
   let stockout = [];
   try {
-    const inv = await call(sellerTools, "get_inventory_data")({ ...args, count: 100 }, ctx);
-    stockout = (inv.ASINs || []).filter(a => a.StillSpendingWhileLowStock).map(a => ({ asin: a.ASIN, daysOfCover: a.DaysOfCoverFbaStock, adSpend: a.AdSpendInWindow }));
+    // Every page of products, so one past the first 100 isn't missed.
+    const all = [];
+    for (let page = 1; ; page++) {
+      const inv = await call(sellerTools, "get_inventory_data")({ ...args, count: 100, page }, ctx);
+      all.push(...(inv.ASINs || []));
+      if (!inv.Meta?.has_next_page) break;
+    }
+    stockout = all.filter(a => a.StillSpendingWhileLowStock).map(a => ({ asin: a.ASIN, daysOfCover: a.DaysOfCoverFbaStock, adSpend: a.AdSpendInWindow }));
   } catch (err) { skipped.push({ section: "stockout_while_spending", reason: err.message }); }
   const findings = [
     ...(under.UnderwaterAsins || []).map(u => ({ section: "underwater_products", severity: "high", entity: u.ASIN, impact: round(-u.EstimatedNetPpcProfit), text: `ACOS ${pct(u.Acos)} above break-even ${pct(u.BreakEvenAcos)}`, followUp: "propose_bid_changes" })),
@@ -351,7 +378,8 @@ async function audit(args, ctx) {
     ...stockout.map(s => ({ section: "stockout_while_spending", severity: "high", entity: s.asin, impact: s.adSpend, text: `${s.daysOfCover} days of FBA stock while ads spend`, followUp: "get_inventory_data" })),
   ].sort((a, b) => b.impact - a.impact);
   return { type: "account_audit", period: `${range.start} to ${range.end}`, headline: findings.length ? `${findings.length} finding(s), worst first; about ${money(findings.reduce((s, f) => s + (f.impact || 0), 0))} at stake in the window.` : "These signals found nothing; that doesn't mean the account is perfect.",
-    findings, sections: { underwater_products: under.UnderwaterAsins ? { top: under.UnderwaterAsins, marginCoverage: under.MarginCoveragePercent } : null, redundant_spend: redundant.Summary, stockout_while_spending: stockout },
+    findings, sections: { underwater_products: under.UnderwaterAsins ? { top: under.UnderwaterAsins, marginCoverage: under.MarginCoveragePercent } : null, redundant_spend: redundant.error ? null : redundant.Summary,
+      stockout_while_spending: skipped.some(s => s.section === "stockout_while_spending") ? null : stockout },
     sections_skipped: skipped, ...dateNotes(range) };
 }
 
@@ -384,11 +412,17 @@ async function brief(args, ctx) {
       action: { Star: "Fund it: it grows efficiently.", "Question mark": "Growing but costly: tighten waste before scaling.", Workhorse: "Efficient but flat: test a small push.", Drain: "Shrinking and costly: cut waste first." }[quadrant] };
   });
   const queue = [];
-  const anomaliesResult = await anomalies({ ...args, recent_days: Math.min(n, 7) }, ctx);
-  for (const k of anomaliesResult.keywordsWithZeroOrders.top) queue.push({ group: "stop_the_bleeding", entity: k.keyword, context: k.campaignName, evidence: `${money(k.spend)} on ${k.clicks} clicks, 0 orders`, windowDollars: k.spend, monthly: round(k.spend * (30 / 7)), prompt: `Pause or lower the bid on "${k.keyword}"`, safety: "preview first" });
-  for (const c of anomaliesResult.budgetCapped) queue.push({ group: "budget", entity: c.campaignName, context: `budget ${money(c.budget)}`, evidence: `${money(c.spendPerDay)}/day, ACOS ${pct(c.acos)}`, windowDollars: c.spendPerDay * n, monthly: null, prompt: c.suggestion, safety: "preview first" });
+  // The sweep ends on the brief's last day; each item says which days its dollars come from.
+  const anomaliesResult = await anomalies({ ...args, end_date: end, recent_days: Math.min(n, 7) }, ctx);
+  const { burner, recent } = anomaliesResult.windows;
+  const burnDays = spanDays(burner.start, burner.end), recentDays = spanDays(recent.start, recent.end);
+  for (const k of anomaliesResult.keywordsWithZeroOrders.top) queue.push({ group: "stop_the_bleeding", entity: k.keyword, context: k.campaignName, evidence: `${money(k.spend)} on ${k.clicks} clicks, 0 orders`, windowDollars: k.spend, monthly: round(k.spend * (30 / burnDays)),
+    dollarsBasis: `spend from ${burner.start} to ${burner.end} (${burnDays} days); monthly scales it to 30 days`, prompt: `Pause or lower the bid on "${k.keyword}"`, safety: "preview first" });
+  for (const c of anomaliesResult.budgetCapped) queue.push({ group: "budget", entity: c.campaignName, context: `budget ${money(c.budget)}`, evidence: `${money(c.spendPerDay)}/day, ACOS ${pct(c.acos)}`, windowDollars: round(c.spendPerDay * n), monthly: null,
+    dollarsBasis: `spend per day from ${recent.start} to ${recent.end} (${recentDays} days) times the brief's ${n} days`, prompt: c.suggestion, safety: "preview first" });
   const red = await call(perfTools, "get_redundant_spend")({ account_ref: args.account_ref, start_date: start, end_date: end, count: 5 }, ctx);
-  for (const t of red.terms || []) queue.push({ group: "self_competition", entity: t.SearchTerm, context: `${t.Contexts} contexts`, evidence: `${money(t.RedundantSpend)} outside the best context`, windowDollars: t.RedundantSpend, monthly: round(t.RedundantSpend * (30 / n)), prompt: t.Fix, safety: "upper bound" });
+  for (const t of red.terms || []) queue.push({ group: "self_competition", entity: t.SearchTerm, context: `${t.Contexts} contexts`, evidence: `${money(t.RedundantSpend)} outside the best context`, windowDollars: t.RedundantSpend, monthly: round(t.RedundantSpend * (30 / n)),
+    dollarsBasis: `spend from ${start} to ${end} (${n} days); monthly scales it to 30 days`, prompt: t.Fix, safety: "upper bound" });
   queue.sort((x, y) => (y.windowDollars || 0) - (x.windowDollars || 0));
   const value = await import("./changes.js").then(m => m.tools.find(t => t.name === "get_value_delivered").handler({ account_ref: args.account_ref, include_measured: false }, ctx)).catch(() => null);
   const traffic = { spendChange: momentum.adSpend.change, sessionsChange: momentum.sessions.change, conversionChange: momentum.conversion.change,
@@ -400,7 +434,7 @@ async function brief(args, ctx) {
     savings: value ? { timeSavedMinutes: value.TimeSaved?.minutes, changesBySource: value.ChangesBySource } : null,
     NextWeek: "Apply this week's queue, then run ppc-analyst again next week and compare with ppc-impact.",
     ExpandWith: { actionQueue: "ppc-waste", portfolioMap: "ppc-diagnose", earlyWarnings: "ppc-anomalies", trafficChain: "ppc-traffic" },
-    Meta: { product_names: Object.fromEntries(portfolio.map(p => [p.asin, p.name])), analysis_windows: { reporting: `${n} days`, anomalies: "3-day recent vs 14-day baseline", redundancy: `${n} days` } },
+    Meta: { product_names: Object.fromEntries(portfolio.map(p => [p.asin, p.name])), analysis_windows: { reporting: `${start} to ${end}`, anomalies: `${recent.start} to ${recent.end} vs the ${anomaliesResult.windows.baseline.start} to ${anomaliesResult.windows.baseline.end} baseline; zero-order keywords ${burner.start} to ${burner.end}`, redundancy: `${start} to ${end}` } },
     caveats: ["Co-movement is observational, never proof that ads caused organic sales or rank.", "A quiet report doesn't mean the account is perfect."] };
 }
 
@@ -446,7 +480,8 @@ async function nextMove(args, ctx) {
   const waste = mine.filter(k => k.orders === 0 && k.cost >= 5).sort((a, b) => b.cost - a.cost).slice(0, 8);
   const efficient = mine.filter(k => k.orders >= 2 && (e?.breakEvenAcos == null || (k.cost / k.sales) * 100 <= e.breakEvenAcos)).sort((a, b) => b.sales - a.sales).slice(0, 8);
   const exact = exactKeywords(model);
-  const harvest = (await searchTermMetrics(db, pid, range30)).filter(s => groups.has(`${s.adProduct}|${s.adGroupId}`) && s.orders >= 1 && !(exact.get(s.searchTerm.toLowerCase()) || []).some(x => x.keyword.state === "enabled")).slice(0, 8);
+  // Converting Sponsored Products searches with no serving exact keyword for this product.
+  const harvest = (await searchTermMetrics(db, pid, range30)).filter(s => s.adProduct === "SP" && groups.has(`SP|${s.adGroupId}`) && s.orders >= 1 && !hasServingExact(model, exact, s.searchTerm, asins)).slice(0, 8);
   const stock = await call(sellerTools, "get_inventory_data")({ account_ref: args.account_ref, asin_list: [...asins] }, ctx).then(r => r.ASINs?.[0] || null, () => null);
   const actions = [
     ...waste.map(k => ({ do: "LOWER BID / NEGATE", item: k.target, why: `${money(k.cost)} on ${k.clicks} clicks with 0 orders in 30 days`, evidence: "settled zero-order spend", claimableMonthly: round(k.cost), shortcut: "ppc-negatives" })),
@@ -538,7 +573,7 @@ async function searchQueryData(args, ctx) {
       // Potential, not current: 7% of the purchases you missed, at your price, per 30 days.
       EstimatedMonthlyRevenue: price ? round(Math.max(0, a.pt - a.pa) * 0.07 * price * (30 / (n * 7))) : null, Demand: demand, ClickShift: shift,
       SponsoredProductsClicks: paid, PaidClicksScope: paidRows.length ? (dedicated ? "dedicated_ad_groups" : "shared_ad_groups") : null,
-      ClicksBesidesSponsoredProducts: dedicated ? Math.max(0, a.ca - paid) : null, ExactCoverage: (exact.get(a.query.toLowerCase()) || []).some(x => x.keyword.state === "enabled"),
+      ClicksBesidesSponsoredProducts: dedicated ? Math.max(0, a.ca - paid) : null, ExactCoverage: hasServingExact(model, exact, a.query, [a.asin]),
       ...healthOf(demand, shift),
       VolumeHistory: q && firstWeek ? { FirstWeekStart: firstWeek, LastWeekStart: anchor, WeeklyVolume: weekRange(anchor, 60).filter(w => w >= firstWeek).map(w => byWeek.get(w)?.volume ?? null) } : undefined };
   });
@@ -566,11 +601,19 @@ async function sqpIntelligence(args, ctx) {
   const dd = await dailyData(db, pid, { start: weeks[0] || start, end }, model, only);
   const series = weeks.map(w => {
     const list = rows.filter(r => r.start_date === w);
-    const t = list.reduce((a, r) => ({ it: a.it + r.impressions_total, ia: a.ia + r.impressions_asin, ct: a.ct + r.clicks_total, ca: a.ca + r.clicks_asin, at: a.at + r.cart_adds_total, aa: a.aa + r.cart_adds_asin, pt: a.pt + r.purchases_total, pa: a.pa + r.purchases_asin }), { it: 0, ia: 0, ct: 0, ca: 0, at: 0, aa: 0, pt: 0, pa: 0 });
+    // The products' numbers add up across rows; the market's are the query's, once per query.
+    const t = { it: 0, ia: 0, ct: 0, ca: 0, at: 0, aa: 0, pt: 0, pa: 0 };
+    const counted = new Set();
+    for (const r of list) {
+      t.ia += Number(r.impressions_asin); t.ca += Number(r.clicks_asin); t.aa += Number(r.cart_adds_asin); t.pa += Number(r.purchases_asin);
+      if (counted.has(r.query)) continue;
+      counted.add(r.query);
+      t.it += Number(r.impressions_total); t.ct += Number(r.clicks_total); t.at += Number(r.cart_adds_total); t.pt += Number(r.purchases_total);
+    }
     const top = [...new Set(list.sort((a, b) => b.query_volume - a.query_volume).map(r => r.query))].slice(0, 20);
     const p = periodOf(dd, { start: w, end: addDays(w, 6) });
     return { week: w, impressionShare: t.it ? round((t.ia / t.it) * 100) : null, clickShare: t.ct ? round((t.ca / t.ct) * 100) : null, cartAddShare: t.at ? round((t.aa / t.at) * 100) : null,
-      purchaseShare: t.pt ? round((t.pa / t.pt) * 100) : null, exactCoverageTop20: top.length ? round((top.filter(q => (exact.get(q.toLowerCase()) || []).some(x => x.keyword.state === "enabled")).length / top.length) * 100) : null,
+      purchaseShare: t.pt ? round((t.pa / t.pt) * 100) : null, exactCoverageTop20: top.length ? round((top.filter(q => hasServingExact(model, exact, q, list.filter(r => r.query === q).map(r => r.asin))).length / top.length) * 100) : null,
       tacos: p.tacos, organicOrders: p.orders != null ? round(p.orders - p.adOrders, 1) : null };
   });
   const findings = [];
@@ -628,7 +671,7 @@ async function organicUpside(args, ctx) {
     cards.push({ query: a.query, asin: a.asin, marketPurchasesPerWeek: round(weeklyPurchases, 1), yourPurchaseShare: round(share * 100), yourCvr: round(myCvr == null ? null : myCvr * 100), marketCvr: round(marketCvr * 100),
       attainableExtraUnitsPerMonth: round(extraUnits, 1), attainableProfitPerMonth: unitProfit != null ? round(extraUnits * unitProfit) : null, attainableRevenuePerMonth: price ? round(extraUnits * price) : null,
       breakEvenClickPrice: price && myCvr != null && e?.breakEvenAcos != null ? round(price * myCvr * (e.breakEvenAcos / 100)) : null, marketMedianClickPrice: a.clickPrice, yourPpcCpc: ppc?.clicks ? round(ppc.cost / ppc.clicks) : null,
-      exactCoverage: (exact.get(a.query.toLowerCase()) || []).some(x => x.keyword.state === "enabled"), rankTracked: tracked.some(t => t.term.toLowerCase() === a.query.toLowerCase() && t.asin === a.asin),
+      exactCoverage: hasServingExact(model, exact, a.query, [a.asin]), rankTracked: tracked.some(t => t.term.toLowerCase() === a.query.toLowerCase() && t.asin === a.asin),
       position: "Search Query Performance reports visibility, not position: no rank is implied." });
   }
   cards.sort((x, y) => (y.attainableProfitPerMonth ?? y.attainableRevenuePerMonth ?? 0) - (x.attainableProfitPerMonth ?? x.attainableRevenuePerMonth ?? 0));
@@ -652,7 +695,7 @@ export const tools = [
   { name: "diagnose_account", description: "The strategic state of every product with sales or spend (rank_acquisition, rank_stabilization, harvesting, diminishing_returns, profitability_recovery, profitable_scaling, mixed, dormant) with its prior state, PPC dependency, ACOS, break-even, sales momentum and a next-week projection, plus state-appropriate guidance and the account's state distribution. Worst first by default. Low-volume states carry a caveat.",
     inputSchema: { type: "object", properties: { account_ref: accountRef, country, asin_list: asinList, end_date: { type: ["string", "null"] }, mode: { type: "string" }, page: { type: "integer" }, page_size: { type: "integer" }, sort_by: { type: "string" }, weeks: { type: "integer" } } }, annotations: READ, handler: diagnose },
   { name: "get_anomalies", description: "Is anything on fire? Sponsored Products: spend spikes (recent spend per day a multiple of the campaign's baseline), ACOS breach streaks (above break-even every day, needs unit costs), keywords spending with 0 orders, and campaigns at 90%+ of budget; plus early warnings (PPC conversion decay per product, yesterday's spend or sales far from the baseline). A clean sweep isn't proof the account is perfect.",
-    inputSchema: { type: "object", properties: { account_ref: accountRef, country, baseline_days: { type: "integer" }, breach_streak_days: { type: "integer" }, burner_min_spend: { type: "number" }, burner_window_days: { type: "integer" }, min_daily_spend: { type: "number" }, recent_days: { type: "integer" }, spike_multiplier: { type: "number" } } }, annotations: READ, handler: anomalies },
+    inputSchema: { type: "object", properties: { account_ref: accountRef, country, end_date: { type: ["string", "null"], description: "Last day the sweep reads (yyyy-MM-dd). Defaults to yesterday." }, baseline_days: { type: "integer" }, breach_streak_days: { type: "integer" }, burner_min_spend: { type: "number" }, burner_window_days: { type: "integer" }, min_daily_spend: { type: "number" }, recent_days: { type: "integer" }, spike_multiplier: { type: "number" } } }, annotations: READ, handler: anomalies },
   { name: "run_account_audit", description: "One-call account audit, worst first: underwater products (SP ACOS above break-even; needs unit costs), redundant spend (the same search term paid for in several places) and stockout-while-spending, each finding with its dollar impact in the window, severity and the follow-up tool. Sections that can't run are listed in sections_skipped. A clean audit means these signals found nothing.",
     inputSchema: { type: "object", properties: { account_ref: accountRef, country, days: { type: "integer" }, start_date: { type: ["string", "null"] }, end_date: { type: ["string", "null"] } } }, annotations: READ, handler: audit },
   { name: "get_executive_brief", description: "The one-call account report: momentum (this period vs the prior equal one), a portfolio map placing every selling product on growth x efficiency (Star, Question mark, Workhorse, Drain), the traffic chain (spend -> sessions -> conversion), a worst-first action queue with dollar impact (zero-order keywords, budget-capped campaigns, self-competing search terms), the cost of doing nothing, early warnings, drill-in prompts, time saved and next week's loop. days 3-31 (default 7). Observational, never proof of cause.",

@@ -21,12 +21,15 @@ export function unauthorized(request) {
     { "WWW-Authenticate": `Bearer realm="Scale PPC", resource_metadata="${metadata}"` });
 }
 
-/** Handles a request to the MCP endpoint with `server`, building each call's context with `context`. */
-export async function handleMcpRequest(request, { server, env = process.env, context = () => ({}) }) {
+/**
+ * Handles a request to the MCP endpoint with `server`, building each call's context with `context`.
+ * `revoked(family)` says whether the access token's sign-in was revoked (see refreshStore).
+ */
+export async function handleMcpRequest(request, { server, env = process.env, context = () => ({}), revoked = async () => false }) {
   if (request.method === "OPTIONS") return reply(204);
   if (request.method !== "POST") return reply(405, { error: "This server answers POST requests only." }, { Allow: "POST, OPTIONS" });
   const token = bearer(request, env);
-  if (!token) return unauthorized(request);
+  if (!token || (token.fam && (await revoked(token.fam)))) return unauthorized(request);
   const version = request.headers.get("mcp-protocol-version");
   if (version && !PROTOCOL_VERSIONS.includes(version)) return reply(400, { error: `Unsupported MCP protocol version ${version}.` });
   let body;

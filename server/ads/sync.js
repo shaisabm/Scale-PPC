@@ -391,9 +391,11 @@ export function planWindows({ lastDate, synced, now, historyDays, freshDays = FR
 
 const num = v => Number(v) || 0;
 
-// Adds the optional attribution columns a row carries; a report without them leaves them out.
+// Adds the optional attribution columns a row carries. A value the report left out (or sent as null)
+// is unknown, so it adds nothing; a sum with no known value stays unset and is stored as NULL,
+// which refetchDates reads as a day to fetch again. Zeros are real values and are added.
 function addAlt(acc, r) {
-  for (const k of ALT_METRICS) if (k in r) acc[k] = (acc[k] ?? 0) + num(r[k]);
+  for (const k of ALT_METRICS) if (r[k] != null) acc[k] = (acc[k] ?? 0) + num(r[k]);
 }
 
 // Which column shows a stored row has the extra attribution, per report type that carries it.
@@ -404,12 +406,14 @@ const ALT_CHECK = {
 
 /**
  * Stored days of `product` whose rows lack its extra attribution columns: stored before the
- * columns existed, or by a sync that doesn't request them. They are fetched again.
+ * columns existed, or by a sync that doesn't request them. They are fetched again. A day counts
+ * only when none of its rows has the column, so a few rows Amazon sent without a value don't
+ * have the day fetched again on every run.
  */
 export async function refetchDates(db, profileId, product) {
   const check = ALT_CHECK[product];
   if (!check) return [];
-  const { rows } = await db.execute({ sql: `SELECT DISTINCT date FROM ${check[0]} WHERE profile_id = ? AND ad_product = ? AND ${check[1]} IS NULL`, args: [profileId, product] });
+  const { rows } = await db.execute({ sql: `SELECT date FROM ${check[0]} WHERE profile_id = ? AND ad_product = ? GROUP BY date HAVING COUNT(${check[1]}) = 0`, args: [profileId, product] });
   return rows.map(r => r.date);
 }
 

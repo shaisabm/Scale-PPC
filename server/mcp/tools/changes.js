@@ -498,12 +498,26 @@ async function currentOf(ctx, profile, keys) {
   return list;
 }
 
+// A write Amazon may have taken without saying so (no answer, or none for this item) is
+// unconfirmed, not failed: confirmUnconfirmed checks it against the current values.
+const outcomeOf = s => (s === "changed" || s === "applied_not_saved" ? "applied" : s === "unknown" ? "unconfirmed" : "failed");
+const sameNumber = (a, b) => (a == null || b == null ? a == null && b == null : Math.abs(Number(a) - Number(b)) < 0.005);
+/** Whether the stored cost for an item's product and start date is `v` (no record when v has no costs). */
+function costIs(rows, i, v) {
+  const r = rows.find(x => x.asin === i.asin && x.start_date === (i.start_date || ""));
+  if (!r) return v.production_cost == null && v.freight_cost == null;
+  return sameNumber(r.production_cost, v.production_cost) && sameNumber(r.freight_cost, v.freight_cost) && (r.end_date || "") === (v.end_date || "");
+}
+
 /** Applies items of one kind and returns per-item outcomes with what undo needs. */
 async function applyItems(ctx, profile, kind, items, { changeSetId, tool }) {
   const out = [];
   if (kind === "product_costs") {
     const db = await ctx.db();
+    const { rows: current } = await db.execute({ sql: "SELECT * FROM product_costs WHERE profile_id = ?", args: [profile.amazonId] });
     for (const i of items) {
+      // Like Amazon's values: only a cost still as the preview saw it (for an undo, as the apply left it).
+      if (!costIs(current, i, i.old)) { out.push({ ...i, status: "skipped", reason: "The cost changed since the preview." }); continue; }
       await db.execute({ sql: `INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT (profile_id, asin, start_date) DO UPDATE SET end_date = excluded.end_date, production_cost = excluded.production_cost, freight_cost = excluded.freight_cost, updated_at = excluded.updated_at`,
         args: [profile.amazonId, i.asin, i.start_date || "", i.new.end_date || "", i.new.production_cost, i.new.freight_cost, ctx.iso()] });
@@ -528,7 +542,7 @@ async function applyItems(ctx, profile, kind, items, { changeSetId, tool }) {
     for (const [what, list2] of Object.entries(sp)) {
       for (const r of await updateSp(ctx, profile, { kind: what === "keyword" ? "keywords" : "targetingClauses", idField: what === "keyword" ? "keywordId" : "targetId", changes: list2, tool, changeSetId, refreshKey: what === "keyword" ? "SP:keyword" : "SP:target" })) {
         const s = statusOf(r);
-        out.push({ ...r.change.item, status: s === "changed" || s === "applied_not_saved" ? "applied" : "failed", reason: r.error || null });
+        out.push({ ...r.change.item, status: outcomeOf(s), reason: r.error || null });
       }
     }
     return out;
@@ -545,7 +559,7 @@ async function applyItems(ctx, profile, kind, items, { changeSetId, tool }) {
     }
     for (const r of await updateSp(ctx, profile, { kind: "campaigns", idField: "campaignId", changes, tool, changeSetId, refreshKey: "SP:campaign" })) {
       const s = statusOf(r);
-      out.push({ ...r.change.item, status: s === "changed" || s === "applied_not_saved" ? "applied" : "failed", reason: r.error || null });
+      out.push({ ...r.change.item, status: outcomeOf(s), reason: r.error || null });
     }
     return out;
   }
@@ -561,7 +575,7 @@ async function applyItems(ctx, profile, kind, items, { changeSetId, tool }) {
     for (const [what, list2] of Object.entries(by)) {
       for (const r of await updateSp(ctx, profile, { kind: what === "keyword" ? "keywords" : "targetingClauses", idField: what === "keyword" ? "keywordId" : "targetId", changes: list2, tool, changeSetId, refreshKey: what === "keyword" ? "SP:keyword" : "SP:target" })) {
         const s = statusOf(r);
-        out.push({ ...r.change.item, status: s === "changed" || s === "applied_not_saved" ? "applied" : "failed", reason: r.error || null });
+        out.push({ ...r.change.item, status: outcomeOf(s), reason: r.error || null });
       }
     }
     return out;
@@ -577,7 +591,7 @@ async function applyItems(ctx, profile, kind, items, { changeSetId, tool }) {
         const res = await ctx.ads().request("PUT", "/portfolios", { profileId: profile.amazonId, contentType: media, accept: media, body: { portfolios: [{ portfolioId: i.portfolioId, name: i.new.name }] } }).catch(err => ({ status: 0, data: err.message }));
         const ok = (res.data?.portfolios?.success || []).length > 0;
         if (ok) await logChanges(ctx, profile, [{ entityType: "portfolio", entityId: i.portfolioId, entityName: i.new.name, field: "name", old: i.old.name, new: i.new.name }], { tool, changeSetId });
-        out.push({ ...i, status: ok ? "applied" : "failed", reason: ok ? null : JSON.stringify(res.data).slice(0, 200) });
+        out.push({ ...i, status: ok ? "applied" : res.status === 0 ? "unconfirmed" : "failed", reason: ok ? null : JSON.stringify(res.data).slice(0, 200) });
         continue;
       }
       const c = list.find(x => x.campaignId === i.campaignId);
@@ -593,7 +607,7 @@ async function applyItems(ctx, profile, kind, items, { changeSetId, tool }) {
     }
     for (const r of await updateSp(ctx, profile, { kind: "campaigns", idField: "campaignId", changes, tool, changeSetId, refreshKey: "SP:campaign" })) {
       const s = statusOf(r);
-      out.push({ ...r.change.item, status: s === "changed" || s === "applied_not_saved" ? "applied" : "failed", reason: r.error || null });
+      out.push({ ...r.change.item, status: outcomeOf(s), reason: r.error || null });
     }
     await refreshAfterWrite(ctx, profile, ["ALL:portfolio"]).catch(() => {});
     return out;
@@ -610,7 +624,7 @@ async function applyItems(ctx, profile, kind, items, { changeSetId, tool }) {
     const record = async (batch, outcomes, entityType) => {
       const applied = batch.filter((_, j) => outcomes[j].ok);
       await logChanges(ctx, profile, applied.map(i => ({ adProduct: "SP", entityType, entityId: outcomes[batch.indexOf(i)].id, entityName: i.term, campaignId: i.campaignId, adGroupId: i.adGroupId, field: "created", new: { text: i.term } })), { tool, changeSetId });
-      batch.forEach((i, j) => out.push({ ...i, status: outcomes[j].ok ? "applied" : "failed", negative_id: outcomes[j].id || null, reason: outcomes[j].error || null }));
+      batch.forEach((i, j) => out.push({ ...i, status: outcomes[j].ok ? "applied" : outcomes[j].unknown ? "unconfirmed" : "failed", negative_id: outcomes[j].id || null, reason: outcomes[j].error || null }));
     };
     if (keywords.length) await record(keywords, await spBatch(ads, profile.amazonId, { method: "POST", path: "/sp/negativeKeywords", key: "negativeKeywords", idField: "negativeKeywordId",
       items: keywords.map(i => ({ campaignId: i.campaignId, adGroupId: i.adGroupId, keywordText: i.term, matchType: "NEGATIVE_EXACT", state: "ENABLED" })) }), "negative_keyword");
@@ -629,6 +643,142 @@ function reverse(kind, applied) {
   return applied.map(i => ({ ...i, old: i.new, new: i.old }));
 }
 
+// An apply or undo runs as one call (60 seconds at most on the server), so one still claimed after
+// this long was cut off.
+const STALE_CLAIM_MS = 2 * 60_000;
+const near = (a, b) => a != null && b != null && Math.abs(Number(a) - Number(b)) < 0.005;
+
+/**
+ * Where each item of a change-set stands now: "new" (its change is in place), "old" (still as in
+ * the preview, so not applied yet) or "other" (changed by something else). Negatives in place
+ * come back with their negative_id, which undo needs.
+ */
+export async function currentStateOf(ctx, profile, kind, items) {
+  const at = (cond, isNew, isOld) => (isNew ? "new" : isOld ? "old" : cond);
+  if (kind === "product_costs") {
+    const { rows } = await (await ctx.db()).execute({ sql: "SELECT * FROM product_costs WHERE profile_id = ?", args: [profile.amazonId] });
+    return items.map(i => ({ state: at("other", costIs(rows, i, i.new), costIs(rows, i, i.old)) }));
+  }
+  if (kind === "bids") {
+    const list = await currentOf(ctx, profile, ["SP:keyword", "SP:target", "SB:keyword", "SD:target", "SP:ad_group", "SB:ad_group", "SD:ad_group"]);
+    const groups = new Map(list.filter(e => e.list === "ad_group").map(g => [`${g.adProduct}|${g.adGroupId}`, g]));
+    return items.map(i => {
+      const e = list.find(x => x.adProduct === i.adProduct && (i.entityType === "keyword" ? x.keywordId === i.id : x.targetId === i.id) && x.list !== "ad_group");
+      const now = e ? e.bid ?? groups.get(`${i.adProduct}|${e.adGroupId}`)?.defaultBid ?? null : null;
+      return { state: at("other", near(now, i.new), near(now, i.old)) };
+    });
+  }
+  if (kind === "budgets") {
+    const list = await currentOf(ctx, profile, ["SP:campaign"]);
+    return items.map(i => { const c = list.find(x => x.campaignId === i.campaignId); return { state: at("other", near(c?.budget, i.new), near(c?.budget, i.old)) }; });
+  }
+  if (kind === "states") {
+    const list = await currentOf(ctx, profile, ["SP:keyword", "SP:target"]);
+    return items.map(i => { const e = list.find(x => (i.entityType === "keyword" ? x.keywordId : x.targetId) === i.id); return { state: at("other", e?.state === i.new, e?.state === i.old) }; });
+  }
+  if (kind === "campaign_settings") {
+    const list = await currentOf(ctx, profile, ["SP:campaign", "ALL:portfolio"]);
+    return items.map(i => {
+      if (i.kind === "portfolio") { const p = list.find(x => x.portfolioId === i.portfolioId); return { state: at("other", p?.name === i.new.name, p?.name === i.old.name) }; }
+      const c = list.find(x => x.campaignId === i.campaignId);
+      const now = c && { name: c.name, state: c.state, top_of_search: c.placement?.top_of_search || 0, rest_of_search: c.placement?.rest_of_search || 0, product_page: c.placement?.product_page || 0, bidding_strategy: c.biddingStrategy };
+      return { state: at("other", Boolean(now) && i.changed.every(k => now[k] === i.new[k]), Boolean(now) && i.changed.every(k => now[k] === i.old[k])) };
+    });
+  }
+  if (kind === "negatives") {
+    const list = await currentOf(ctx, profile, ["SP:negative_keyword", "SP:negative_target"]);
+    return items.map(i => {
+      const n = list.find(x => x.state === "enabled" && x.adGroupId === i.adGroupId && (i.is_target ? x.kind === "target" && x.asin.toLowerCase() === i.term : x.kind === "keyword" && x.text.toLowerCase() === i.term && x.matchType === "negative_exact"));
+      return n ? { state: "new", negative_id: n.negativeId } : { state: "old" };
+    });
+  }
+  throw new ToolError(`Unknown change-set kind ${kind}.`);
+}
+
+/**
+ * Settles items Amazon didn't confirm (unconfirmed) from the current values: the change in place
+ * becomes `done` (applied, or reversed for an undo), the value as before failed, anything else
+ * skipped. When the values can't be read they stay unconfirmed, for undo to check again.
+ */
+async function confirmUnconfirmed(ctx, profile, kind, results, { done = "applied" } = {}) {
+  const open = results.filter(r => r.status === "unconfirmed");
+  if (!open.length || kind === "rule_package") return results;
+  let states;
+  try {
+    states = await currentStateOf(ctx, profile, kind, open);
+  } catch {
+    return results;
+  }
+  return results.map(r => {
+    const j = open.indexOf(r);
+    if (j < 0) return r;
+    const s = states[j];
+    if (s.state === "new") return { ...r, status: done, ...(s.negative_id ? { negative_id: s.negative_id } : {}), reason: "Amazon didn't confirm it, but the change is in place." };
+    if (s.state === "old") return { ...r, status: "failed", reason: "Amazon didn't confirm it, and the change isn't in place." };
+    return { ...r, status: "skipped", reason: "Changed by something else." };
+  });
+}
+
+/**
+ * A change-set for the real profile runs only after a person approves it in the Scale PPC app,
+ * signed in with the app password: the connector that previewed it can't approve it. Apply and
+ * undo are approved separately. The test account needs no approval.
+ */
+function approvalNeeded(ctx, profile, set, action) {
+  if (profile.test || (set.approved_at && set.approved_for === action)) return null;
+  const path = `/api/approve?change_set_id=${encodeURIComponent(set.id)}`;
+  return { status: "needs_approval", change_set_id: set.id, action, approve_url: ctx.appOrigin ? `${ctx.appOrigin}${path}` : path,
+    message: `Changes to ${profile.name} need a person's approval in the Scale PPC app. Give them approve_url: they sign in, review the change-set and approve it there. Then run ${action === "apply" ? "apply_change_set" : "undo_change_set"} again.` };
+}
+
+/** Saves an apply's outcome and the undo token, and answers with it. */
+async function recordApply(ctx, db, set, results, extra = {}) {
+  const applied = results.filter(r => r.status === "applied"), unconfirmed = results.filter(r => r.status === "unconfirmed");
+  const undo = set.kind === "rule_package" ? null : newId("undo");
+  try {
+    await db.execute({ sql: "UPDATE mcp_change_sets SET status = 'applied', applied_at = ?, result = ?, undo_token = ? WHERE id = ?", args: [ctx.iso(), JSON.stringify(results), undo, set.id] });
+  } catch (err) {
+    // The changes are live but unrecorded: the set stays applying (or becomes interrupted), and
+    // the next apply_change_set on it reads the current values and records them.
+    await db.execute({ sql: "UPDATE mcp_change_sets SET status = 'interrupted' WHERE id = ? AND status = 'applying'", args: [set.id] }).catch(() => {});
+    throw new ToolError(`The changes were made, but saving the outcome failed (${err.message}). Run apply_change_set again with this change_set_id: it reads the current values and records what was applied, with an undo token.`,
+      { change_set_id: set.id, applied: applied.length, results });
+  }
+  return { status: "done", change_set_id: set.id, kind: set.kind, applied, unconfirmed, skipped: results.filter(r => r.status === "skipped"), failed: results.filter(r => r.status === "failed"), ...extra,
+    ...(undo && (applied.length || unconfirmed.length) ? { undo_token: undo, undo_note: "undo_change_set reverses what was applied (and checks anything Amazon didn't confirm); anything changed again since is skipped." } : {}),
+    ...(unconfirmed.length ? { unconfirmed_note: "Amazon didn't confirm these and their current values couldn't be read: undo checks them again." } : {}),
+    ...(set.kind === "rule_package" ? { note: "Rule changes have no undo." } : {}) };
+}
+
+/**
+ * Finishes an apply that was cut off: items whose change is in place are recorded as applied,
+ * items still as previewed are applied now, and items changed by something else are skipped.
+ */
+async function finishInterrupted(ctx, db, profile, set) {
+  if (set.kind === "rule_package") {
+    throw new ToolError("Applying this rule package was cut off before its outcome was saved. Check get_automation_setup for what was created, then build the package again for anything missing.");
+  }
+  // Taken over from the cut-off call, so two calls can't both finish it.
+  const claim = await db.execute({ sql: "UPDATE mcp_change_sets SET status = 'applying', claimed_at = ? WHERE id = ? AND status = ? AND COALESCE(claimed_at, '') = ?", args: [ctx.iso(), set.id, set.status, set.claimed_at || ""] });
+  if (!claim.rowsAffected) throw new ToolError("This change-set is already being finished by another call.");
+  const items = JSON.parse(set.items);
+  const results = [], pending = [];
+  try {
+    const states = await currentStateOf(ctx, profile, set.kind, items);
+    items.forEach((i, j) => {
+      const s = states[j];
+      if (s.state === "new") results.push({ ...i, status: "applied", ...(s.negative_id ? { negative_id: s.negative_id } : {}), reason: "Found in place after an interrupted apply." });
+      else if (s.state === "old") pending.push(i);
+      else results.push({ ...i, status: "skipped", reason: "Changed by something else since the preview." });
+    });
+    if (pending.length) results.push(...await confirmUnconfirmed(ctx, profile, set.kind, await applyItems(ctx, profile, set.kind, pending, { changeSetId: set.id, tool: "apply_change_set" })));
+  } catch (err) {
+    await db.execute({ sql: "UPDATE mcp_change_sets SET status = 'interrupted' WHERE id = ? AND status = 'applying'", args: [set.id] }).catch(() => {});
+    throw err;
+  }
+  return recordApply(ctx, db, set, results, { recovered: true, recovery_note: "An earlier apply of this change-set was cut off; its outcome was rebuilt from the current values." });
+}
+
 async function applyChangeSet(args, ctx) {
   const profile = ctx.profile(args.account_ref);
   ctx.country(args.country);
@@ -636,25 +786,60 @@ async function applyChangeSet(args, ctx) {
   const { rows } = await db.execute({ sql: "SELECT * FROM mcp_change_sets WHERE id = ?", args: [String(args.change_set_id)] });
   const set = rows[0];
   if (!set || set.profile_id !== profile.amazonId) throw new ToolError("No change-set with this id for this account. Pass the account_ref used for the preview.");
-  if (set.status !== "preview") throw new ToolError(`This change-set was already ${set.status}.`);
+  const cutOff = set.status === "interrupted" || (set.status === "applying" && ctx.now() - Date.parse(set.claimed_at || set.created_at) > STALE_CLAIM_MS);
+  if (set.status === "applying" && !cutOff) throw new ToolError("This change-set is being applied right now. Check again in a couple of minutes.");
+  if (set.status !== "preview" && !cutOff) throw new ToolError(`This change-set was already ${set.status}.`);
   if (AMAZON_KINDS.has(set.kind) && writeBlocked(profile)) {
     return { status: "refused", change_set_id: set.id, message: writeBlocked(profile), applied: [], skipped: [], failed: [] };
   }
+  const gate = approvalNeeded(ctx, profile, set, "apply");
+  if (gate) return gate;
+  if (cutOff) return finishInterrupted(ctx, db, profile, set);
   if (ctx.now() - Date.parse(set.created_at) < MIN_AGE_MS) {
     return { status: "too_soon", change_set_id: set.id, message: "This change-set is less than 30 seconds old. Show the preview to the person and apply it only after their explicit go-ahead." };
   }
+  // Claimed before anything changes, so two calls can't both apply it, and a cut-off apply is known.
+  const claim = await db.execute({ sql: "UPDATE mcp_change_sets SET status = 'applying', claimed_at = ? WHERE id = ? AND status = 'preview'", args: [ctx.iso(), set.id] });
+  if (!claim.rowsAffected) throw new ToolError("This change-set is already being applied by another call.");
   const items = JSON.parse(set.items);
   let results;
-  if (set.kind === "rule_package") results = await applyRulePackage(ctx, profile, items, { changeSetId: set.id });
-  else results = await applyItems(ctx, profile, set.kind, items, { changeSetId: set.id, tool: "apply_change_set" });
-  const applied = results.filter(r => r.status === "applied");
-  const undo = set.kind === "rule_package" ? null : newId("undo");
-  await db.execute({ sql: "UPDATE mcp_change_sets SET status = 'applied', applied_at = ?, result = ?, undo_token = ? WHERE id = ?", args: [ctx.iso(), JSON.stringify(results), undo, set.id] });
-  return { status: "done", change_set_id: set.id, kind: set.kind, applied, skipped: results.filter(r => r.status === "skipped"), failed: results.filter(r => r.status === "failed"),
-    ...(undo && applied.length ? { undo_token: undo, undo_note: "undo_change_set reverses what was applied; anything changed again since is skipped." } : {}),
-    ...(set.kind === "rule_package" ? { note: "Rule changes have no undo." } : {}) };
+  try {
+    if (set.kind === "rule_package") results = await applyRulePackage(ctx, profile, items, { changeSetId: set.id });
+    else results = await confirmUnconfirmed(ctx, profile, set.kind, await applyItems(ctx, profile, set.kind, items, { changeSetId: set.id, tool: "apply_change_set" }));
+  } catch (err) {
+    // Some items may have gone through: the next apply_change_set reconciles from the current values.
+    await db.execute({ sql: "UPDATE mcp_change_sets SET status = 'interrupted' WHERE id = ? AND status = 'applying'", args: [set.id] }).catch(() => {});
+    throw err;
+  }
+  return recordApply(ctx, db, set, results);
 }
 
+/** Archives negatives an apply created; the ones already gone count as reversed. */
+async function undoNegatives(ctx, profile, set, list) {
+  const out = [];
+  const states = await currentStateOf(ctx, profile, "negatives", list);
+  const live = [];
+  list.forEach((i, j) => (states[j].state === "new" ? live.push({ ...i, negative_id: states[j].negative_id || i.negative_id }) : out.push({ ...i, status: "reversed", reason: "Already gone." })));
+  const ads = ctx.ads();
+  const del = async (path, key, filter, items) => {
+    if (!items.length) return;
+    const media = key === "negativeKeywords" ? "application/vnd.spNegativeKeyword.v3+json" : "application/vnd.spNegativeTargetingClause.v3+json";
+    const res = await ads.request("POST", path, { profileId: profile.amazonId, contentType: media, accept: media, body: { [filter]: { include: items.map(i => i.negative_id) } } }).catch(err => ({ data: { error: err.message } }));
+    const ok = new Set((res.data?.[key]?.success || []).map(s => s.index));
+    items.forEach((i, j) => out.push({ ...i, status: ok.has(j) ? "reversed" : "failed", reason: ok.has(j) ? null : "Amazon didn't confirm the archive." }));
+    await logChanges(ctx, profile, items.filter((_, j) => ok.has(j)).map(i => ({ adProduct: "SP", entityType: key === "negativeKeywords" ? "negative_keyword" : "negative_target", entityId: i.negative_id, entityName: i.term, campaignId: i.campaignId, adGroupId: i.adGroupId, field: "state", old: "enabled", new: "archived" })), { tool: "undo_change_set", changeSetId: set.id });
+  };
+  await del("/sp/negativeKeywords/delete", "negativeKeywords", "negativeKeywordIdFilter", live.filter(i => !i.is_target));
+  await del("/sp/negativeTargets/delete", "negativeTargetingClauses", "negativeTargetIdFilter", live.filter(i => i.is_target));
+  await refreshAfterWrite(ctx, profile, ["SP:negative_keyword", "SP:negative_target"]).catch(() => {});
+  return out;
+}
+
+/**
+ * Reverses what an apply did. The set is claimed first, so overlapping undos can't both run. Items
+ * that fail (or that Amazon doesn't confirm) stay open: the set stays applied and the same
+ * undo_token tries them again; it becomes undone once nothing is left to reverse.
+ */
 async function undoChangeSet(args, ctx) {
   const profile = ctx.profile(args.account_ref);
   ctx.country(args.country);
@@ -662,31 +847,46 @@ async function undoChangeSet(args, ctx) {
   const { rows } = await db.execute({ sql: "SELECT * FROM mcp_change_sets WHERE undo_token = ?", args: [String(args.undo_token)] });
   const set = rows[0];
   if (!set || set.profile_id !== profile.amazonId) throw new ToolError("No applied change-set with this undo_token for this account.");
-  if (set.status !== "applied") throw new ToolError(`This change-set is ${set.status}, so there's nothing to undo.`);
+  const cutOff = set.status === "undoing" && ctx.now() - Date.parse(set.claimed_at || set.applied_at || set.created_at) > STALE_CLAIM_MS;
+  if (set.status === "undoing" && !cutOff) throw new ToolError("This change-set is being undone right now. Check again in a couple of minutes.");
+  if (set.status !== "applied" && !cutOff) throw new ToolError(`This change-set is ${set.status}, so there's nothing to undo.`);
   if (AMAZON_KINDS.has(set.kind) && writeBlocked(profile)) return { status: "refused", message: writeBlocked(profile) };
-  const applied = JSON.parse(set.result || "[]").filter(r => r.status === "applied");
+  const gate = approvalNeeded(ctx, profile, set, "undo");
+  if (gate) return gate;
+  const claim = await db.execute({ sql: "UPDATE mcp_change_sets SET status = 'undoing', claimed_at = ? WHERE id = ? AND status = ? AND COALESCE(claimed_at, '') = ?", args: [ctx.iso(), set.id, set.status, set.claimed_at || ""] });
+  if (!claim.rowsAffected) throw new ToolError("This change-set is already being undone by another call.");
+  const stored = JSON.parse(set.result || "[]").map((r, i) => ({ ...r, _i: i }));
+  const final = new Map(); // _i -> status that closes the item
   let results;
-  if (set.kind === "negatives") {
-    const ads = ctx.ads(), out = [];
-    const kw = applied.filter(i => !i.is_target && i.negative_id), tg = applied.filter(i => i.is_target && i.negative_id);
-    const del = async (path, key, filter, list) => {
-      if (!list.length) return;
-      const media = key === "negativeKeywords" ? "application/vnd.spNegativeKeyword.v3+json" : "application/vnd.spNegativeTargetingClause.v3+json";
-      const res = await ads.request("POST", path, { profileId: profile.amazonId, contentType: media, accept: media, body: { [filter]: { include: list.map(i => i.negative_id) } } }).catch(err => ({ data: { error: err.message } }));
-      const ok = new Set((res.data?.[key]?.success || []).map(s => s.index));
-      list.forEach((i, j) => out.push({ ...i, status: ok.has(j) ? "reversed" : "failed", reason: ok.has(j) ? null : "Amazon refused the archive." }));
-      await logChanges(ctx, profile, list.filter((_, j) => ok.has(j)).map(i => ({ adProduct: "SP", entityType: key === "negativeKeywords" ? "negative_keyword" : "negative_target", entityId: i.negative_id, entityName: i.term, campaignId: i.campaignId, adGroupId: i.adGroupId, field: "state", old: "enabled", new: "archived" })), { tool: "undo_change_set", changeSetId: set.id });
-    };
-    await del("/sp/negativeKeywords/delete", "negativeKeywords", "negativeKeywordIdFilter", kw);
-    await del("/sp/negativeTargets/delete", "negativeTargetingClauses", "negativeTargetIdFilter", tg);
-    await refreshAfterWrite(ctx, profile, ["SP:negative_keyword", "SP:negative_target"]).catch(() => {});
-    results = out;
-  } else {
-    results = (await applyItems(ctx, profile, set.kind, reverse(set.kind, applied), { changeSetId: set.id, tool: "undo_change_set" })).map(r => ({ ...r, status: r.status === "applied" ? "reversed" : r.status }));
+  try {
+    // Items Amazon never confirmed are checked first: one that isn't in place needs no undo.
+    const open = await confirmUnconfirmed(ctx, profile, set.kind, stored.filter(r => r.status === "applied" || r.status === "unconfirmed"));
+    for (const r of open) if (r.status === "failed") final.set(r._i, "not_applied"); else if (r.status === "skipped") final.set(r._i, "undo_skipped");
+    const todo = open.filter(r => r.status === "applied");
+    if (set.kind === "negatives") results = await undoNegatives(ctx, profile, set, todo);
+    else {
+      results = (await applyItems(ctx, profile, set.kind, reverse(set.kind, todo), { changeSetId: set.id, tool: "undo_change_set" })).map(r => ({ ...r, status: r.status === "applied" ? "reversed" : r.status }));
+      results = await confirmUnconfirmed(ctx, profile, set.kind, results, { done: "reversed" });
+      // Skipped because the value is already back (a retry after a cut-off undo) counts as reversed.
+      const skipped = results.filter(r => r.status === "skipped");
+      if (skipped.length) {
+        const states = await currentStateOf(ctx, profile, set.kind, skipped).catch(() => skipped.map(() => ({ state: "other" })));
+        results = results.map(r => (skipped.includes(r) && states[skipped.indexOf(r)].state === "new" ? { ...r, status: "reversed", reason: "Already back to the earlier value." } : r));
+      }
+    }
+  } catch (err) {
+    await db.execute({ sql: "UPDATE mcp_change_sets SET status = 'applied' WHERE id = ? AND status = 'undoing'", args: [set.id] }).catch(() => {});
+    throw err;
   }
-  await db.execute({ sql: "UPDATE mcp_change_sets SET status = 'undone' WHERE id = ?", args: [set.id] });
-  return { status: "done", change_set_id: set.id, reversed: results.filter(r => r.status === "reversed"), skipped: results.filter(r => r.status === "skipped"), failed: results.filter(r => r.status === "failed"),
-    note: "Undo is a best-effort reversal: an item changed again after the apply is skipped." };
+  const clean = list => list.map(r => Object.fromEntries(Object.entries(r).filter(([k]) => k !== "_i")));
+  for (const r of results) if (r.status === "reversed") final.set(r._i, "reversed"); else if (r.status === "skipped") final.set(r._i, "undo_skipped");
+  const merged = clean(stored.map(r => (final.has(r._i) ? { ...r, status: final.get(r._i) } : r)));
+  const left = merged.filter(r => r.status === "applied" || r.status === "unconfirmed").length;
+  await db.execute({ sql: "UPDATE mcp_change_sets SET status = ?, result = ? WHERE id = ?", args: [left ? "applied" : "undone", JSON.stringify(merged), set.id] });
+  return { status: left ? "partly_done" : "done", change_set_id: set.id, reversed: clean(results.filter(r => r.status === "reversed")), skipped: clean(results.filter(r => r.status === "skipped")),
+    failed: clean(results.filter(r => r.status === "failed" || r.status === "unconfirmed")), still_to_reverse: left,
+    note: left ? `${left} item(s) couldn't be reversed or weren't confirmed by Amazon. Run undo_change_set again with the same undo_token to retry them.`
+      : "Undo reverses what was applied; an item changed again after the apply is skipped." };
 }
 
 // --- value delivered ---
@@ -753,9 +953,9 @@ export const tools = [
       max_negatives: { type: "integer" }, min_clicks: { type: "integer" }, min_spend: { type: "number" }, search_terms: { type: ["array", "null"], items: { type: ["string", "null"] } }, sponsored_type: { type: "string" } } }, annotations: PREVIEW, handler: proposeNegatives },
   { name: "propose_product_cost_changes", description: "PREVIEW new unit costs (production cost and freight per unit) for products; changes nothing. Without start_date an entry sets the default cost; with start_date (and optional end_date) a dated cost. Returns each cost now and after with the product's break-even ACOS before and after, warnings (a dated cost covering today, starting in the past, overlapping another, or more than 50% from the saved one), skipped entries and a change_set_id. Costs are Scale PPC's own data.",
     inputSchema: { type: "object", required: ["changes"], properties: { account_ref: accountRef, country, changes: { type: "array", items: { type: "object", properties: { asin: { type: ["string", "null"] }, production_cost: { type: ["number", "null"] }, freight_cost: { type: ["number", "null"] }, start_date: { type: ["string", "null"] }, end_date: { type: ["string", "null"] } } } } } }, annotations: PREVIEW, handler: proposeCosts },
-  { name: "apply_change_set", description: "APPLY a change-set from propose_bid_changes, propose_budget_changes, propose_negative_keywords, propose_keyword_state_changes, propose_campaign_changes, propose_product_cost_changes or build_rule_package. Always show the preview and get the person's explicit go-ahead first; a change-set younger than 30 seconds is refused. Change-sets that touch Amazon apply only on the Ads test account: on Shaisab they are refused. Each item's current value is checked again and items that drifted since the preview are skipped. Returns applied, skipped and failed items and an undo_token.",
+  { name: "apply_change_set", description: "APPLY a change-set from propose_bid_changes, propose_budget_changes, propose_negative_keywords, propose_keyword_state_changes, propose_campaign_changes, propose_product_cost_changes or build_rule_package. Always show the preview and get the person's explicit go-ahead first; a change-set younger than 30 seconds is refused. For Shaisab (product costs, rule packages) a person must also approve the change-set in the Scale PPC app: the first call answers needs_approval with approve_url to give them; run it again once they have approved. Change-sets that touch Amazon apply only on the Ads test account: on Shaisab they are refused. Each item's current value is checked again and items that drifted since the preview are skipped. Returns applied, skipped and failed items and an undo_token.",
     inputSchema: { type: "object", required: ["change_set_id"], properties: { account_ref: accountRef, change_set_id: { type: "string" }, country } }, annotations: WRITE, handler: applyChangeSet },
-  { name: "undo_change_set", description: "UNDO an applied change-set with the undo_token apply_change_set returned: bids, budgets, states and campaign settings go back to their earlier values, added negatives are archived and product costs restored. Items changed again since the apply are skipped; a best-effort reversal, not a guaranteed rollback.",
+  { name: "undo_change_set", description: "UNDO an applied change-set with the undo_token apply_change_set returned: bids, budgets, states and campaign settings go back to their earlier values, added negatives are archived and product costs restored. Items changed again since the apply are skipped. Items that fail stay open: run it again with the same undo_token (status partly_done) to retry them. For Shaisab a person approves the undo in the app first (needs_approval with approve_url). A best-effort reversal, not a guaranteed rollback.",
     inputSchema: { type: "object", required: ["undo_token"], properties: { account_ref: accountRef, country, undo_token: { type: "string" } } }, annotations: WRITE, handler: undoChangeSet },
 ];
 

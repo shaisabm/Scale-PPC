@@ -79,11 +79,17 @@ async function adsPerformance(args, ctx) {
       metrics: { ProductName: names.get(asin)?.title || null, TotalSpend: money(m.cost), TotalAdSales: money(m.sales), TotalOrders: String(Math.round(m.orders)), ACOS: pct(ratios(m).acos), ROAS: ratios(m).roas == null ? "n/a" : round(ratios(m).roas).toFixed(2), ...extra } }));
   }
   const total = rows.reduce((acc, o) => add(acc, o._m), empty());
-  const byType = ["SP", "SB", "SD"].map(t => {
-    const m = [...byAsin.values()].reduce((acc, b) => add(acc, b[t]), empty());
-    add(m, unassigned[t] || empty());
-    return { AdType: t, Spend: money(m.cost), Sales: money(m.sales), ACOS: pct(ratios(m).acos), ROAS: ratios(m).roas == null ? "n/a" : round(ratios(m).roas).toFixed(2), ShareOfSpend: pct(total.cost ? (m.cost / total.cost) * 100 : null) };
+  // Each ad type over the same products (asin_list, else every product plus the spend no product
+  // row carries), its share taken of their spend across all three types, whatever ad_type shows.
+  const scoped = [...byAsin].filter(([asin]) => !only || only.has(asin)).map(([, b]) => b);
+  const typeTotals = ["SP", "SB", "SD"].map(t => {
+    const m = scoped.reduce((acc, b) => add(acc, b[t]), empty());
+    if (!only) add(m, unassigned[t] || empty());
+    return [t, m];
   });
+  const typeSpend = typeTotals.reduce((s, [, m]) => s + m.cost, 0);
+  const byType = typeTotals.map(([t, m]) => ({ AdType: t, Spend: money(m.cost), Sales: money(m.sales), ACOS: pct(ratios(m).acos), ROAS: ratios(m).roas == null ? "n/a" : round(ratios(m).roas).toFixed(2),
+    ShareOfSpend: pct(typeSpend ? (m.cost / typeSpend) * 100 : null) }));
   const notes = [];
   if (unassigned.SB.cost || unassigned.SD.cost) notes.push(`Some Sponsored Brands or Display spend (${money(unassigned.SB.cost + unassigned.SD.cost)}) belongs to ad groups whose products aren't listed, so it is in the ad-type totals but no ASIN row.`);
   if (![...econ.values()].some(e => e.hasCosts)) notes.push("No unit costs are entered, so break-even ACOS and profit are unknown for every product: alerts use general ACOS cutoffs. Enter costs with propose_product_cost_changes.");
@@ -139,8 +145,9 @@ async function campaignPerformance(args, ctx) {
   const answer = insightAnswer({ type: "campaign_performance", range, rows, args: { ...args, sort_by: args.sort_by || (args.mode === "raw" ? "sales" : undefined) }, noun: "rows",
     agg: { TotalCampaigns: String(matched.length), TotalSpend: money(t.cost), TotalAdSales: money(t.sales), TotalOrders: String(t.orders), OverallACOS: pct(ratios(t).acos), OverallROAS: ratios(t).roas == null ? "n/a" : round(ratios(t).roas).toFixed(2) },
     value: (o, f) => metricValue(o._m, f), totals: totalsOf(rows), extra: { data_as_of: await dataAsOf(db, pid) } });
-  if (args.criteria) answer.selection = { criteria: args.criteria, matched: matched.length, campaigns: answer.opps.map(o => ({ CampaignId: o.metrics.CampaignId, CampaignName: o.metrics.CampaignName, AdType: o.metrics.AdType,
-    spend: round(o._m?.cost ?? null) ?? Number(String(o.metrics.Spend).replace(/[$,]/g, "")), acos: o.metrics.ACOS })) };
+  // Every matched campaign, however many the page shows, so the IDs can go to propose_budget_changes.
+  if (args.criteria) answer.selection = { criteria: args.criteria, matched: matched.length, campaigns: [...matched].sort((a, b) => b.m.cost - a.m.cost)
+    .map(r => ({ CampaignId: r.campaignId, CampaignName: r.name, AdType: r.adProduct, spend: round(r.m.cost), acos: pct(ratios(r.m).acos) })) };
   return answer;
 }
 
@@ -333,6 +340,18 @@ async function searchTermPerformance(args, ctx) {
     value: (o, f) => metricValue(o._m, f), totals: totalsOf(rows), notes: ["Counts and waste totals refer to source rows (one per search term per keyword or target that caught it), not unique terms."] });
 }
 
+/**
+ * Whether a search has Sponsored Products exact coverage for a product: an exact keyword for it
+ * that serves (enabled, in an enabled ad group of an enabled campaign) in an ad group advertising
+ * one of `asins`. `exact` is exactKeywords(model). Another product's keyword, a Sponsored Brands
+ * one, or a paused one doesn't count.
+ */
+export function hasServingExact(model, exact, query, asins) {
+  const wanted = asins instanceof Set ? asins : new Set(asins || []);
+  return (exact.get(String(query).toLowerCase().trim()) || []).some(({ keyword: k, asins: theirs }) => k.adProduct === "SP" && k.state === "enabled"
+    && model.adGroup("SP", k.adGroupId)?.state === "enabled" && model.campaign("SP", k.campaignId)?.state === "enabled" && theirs.some(a => wanted.has(a)));
+}
+
 /** Exact-match keywords the account bids on now, per ASIN, for harvest and coverage checks. */
 export function exactKeywords(model) {
   const groups = adGroupAsins(model);
@@ -400,6 +419,23 @@ async function searchTermKeywordAnalysis(args, ctx) {
 }
 
 // --- redundant spend ---
+/**
+ * What to do about a search term several contexts paid for (contexts as `describe` writes them):
+ * a negative exact in each other ad group, never the winner's, since that would block the winner
+ * too; and where other keywords or targets in the winner's own ad group also catch the term, a
+ * review of their bids or targeting instead. The audit and the executive brief show this text.
+ */
+export function redundancyFix(term, winner, others) {
+  const groups = new Map();
+  for (const o of others) if (o.AdGroupId !== winner.AdGroupId) groups.set(o.AdGroupId, o.AdGroupName);
+  const sameGroup = others.filter(o => o.AdGroupId === winner.AdGroupId).map(o => `${o.Source} (${o.MatchType})`);
+  const negate = groups.size ? `Add "${term}" as a negative exact in ${groups.size} other ad group(s) (${[...groups.values()].join(", ")}), keeping ${winner.AdGroupName}.` : "";
+  const review = sameGroup.length
+    ? `${negate ? `In ${winner.AdGroupName} itself` : `Every source is in ${winner.AdGroupName}`}: review the bids or targeting of ${sameGroup.join(", ")}, which also catch "${term}" beside ${winner.Source}; a negative in that ad group would block the winner too.`
+    : "";
+  return [negate, review].filter(Boolean).join(" ");
+}
+
 async function redundantSpend(args, ctx) {
   const env = await setup(args, ctx);
   const minSpend = args.min_context_spend ?? 0.5;
@@ -419,9 +455,10 @@ async function redundantSpend(args, ctx) {
     const redundant = contexts.filter(c => c !== winner).reduce((s, c) => s + c.cost, 0);
     const describe = c => ({ CampaignId: c.campaignId, CampaignName: model.campaign("SP", c.campaignId)?.name || c.campaignName, AdGroupId: c.adGroupId, AdGroupName: model.adGroup("SP", c.adGroupId)?.name || c.adGroupName,
       Source: SOURCE_MATCH(c.matchType) === "product_target" ? reportTargetText(c.keyword) : c.keyword, MatchType: SOURCE_MATCH(c.matchType), Spend: round(c.cost), Sales: round(c.sales), Orders: c.orders, ACOS: round(ratios(c).acos) });
+    const others = contexts.filter(c => c !== winner);
     items.push({ SearchTerm: term, Contexts: contexts.length, TotalSpend: round(contexts.reduce((s, c) => s + c.cost, 0)), RedundantSpend: round(redundant),
-      NoConvertingContext: !winner, Winner: winner ? describe(winner) : null, Others: contexts.filter(c => c !== winner).map(describe),
-      Fix: winner ? `Add "${term}" as a negative exact in the other ${contexts.length - 1} ad group(s), keeping ${describe(winner).AdGroupName}` : `"${term}" converted nowhere: negate it everywhere it spends` });
+      NoConvertingContext: !winner, Winner: winner ? describe(winner) : null, Others: others.map(describe),
+      Fix: winner ? redundancyFix(term, describe(winner), others.map(describe)) : `"${term}" converted nowhere: negate it everywhere it spends` });
   }
   items.sort((a, b) => b.RedundantSpend - a.RedundantSpend);
   const size = Math.min(Math.max(Number(args.count) || 20, 1), 100), page = Math.max(Number(args.page) || 1, 1), pages = Math.max(1, Math.ceil(items.length / size));
@@ -507,10 +544,12 @@ async function exactCoverage(args, ctx) {
   const results = queries.map(q => {
     const rows = termRows.get(q) || [];
     const sq = sqp.filter(r => r.q === q && (!only || only.has(r.asin))).sort((a, b) => Number(b.ca) - Number(a.ca));
-    const asin = sq[0]?.asin || asinList?.[0] || (exact.get(q) || [])[0]?.asins?.[0] || null;
+    // Sponsored Products exact keywords only: a Sponsored Brands one isn't this coverage.
+    const spExact = (exact.get(q) || []).filter(x => x.keyword.adProduct === "SP");
+    const asin = sq[0]?.asin || asinList?.[0] || spExact[0]?.asins?.[0] || null;
     const listing = sqp.find(r => r.q === q && r.asin === asin) || null;
     // The exact keyword shown is an enabled one for the product (serving first), else the busiest.
-    const candidates = (exact.get(q) || []).filter(x => !asin || x.asins.includes(asin))
+    const candidates = spExact.filter(x => !asin || x.asins.includes(asin))
       .map(x => ({ keyword: x.keyword, serving: serving(x.keyword), stats: add(empty(), keywordStats.get(x.keyword.keywordId) || empty()) }))
       .sort((a, b) => ((b.keyword.state === "enabled") - (a.keyword.state === "enabled")) || (b.serving - a.serving) || (b.stats.clicks - a.stats.clicks) || (b.stats.impressions - a.stats.impressions));
     const primary = candidates[0] || null;

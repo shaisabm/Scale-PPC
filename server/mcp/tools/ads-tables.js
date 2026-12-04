@@ -201,8 +201,14 @@ async function targetingRows(kind, args, ctx) {
     seen.add(k);
     rows.push({ entity: e, stat: stats.get(k), pstat: pstats?.get(k) });
   }
-  // Reported ones no longer listed (deleted, or a list that failed) keep their report details.
-  for (const [k, s] of stats) if (!seen.has(k)) rows.push({ entity: null, stat: s, pstat: pstats?.get(k) });
+  // Reported ones no longer listed (deleted, or a list that failed) keep their report details, in
+  // either period: one reported only in the comparison period is named from that report.
+  for (const [k, s] of stats) {
+    if (seen.has(k)) continue;
+    seen.add(k);
+    rows.push({ entity: null, stat: s, pstat: pstats?.get(k) });
+  }
+  for (const [k, s] of pstats || []) if (!seen.has(k)) rows.push({ entity: null, stat: undefined, pstat: s });
   return { profile, range, comparison, db, pid, model, rows };
 }
 
@@ -246,7 +252,7 @@ function byMatchType(rows, label) {
 async function getKeywords(args, ctx) {
   const { profile, range, comparison, db, pid, model, rows: raw } = await targetingRows("keyword", args, ctx);
   const search = String(args.search || "").toLowerCase();
-  const rows = raw.map(({ entity, stat, pstat }) => attach(targetingBase(entity, stat, model, true), stat, pstat, Boolean(comparison)))
+  const rows = raw.map(({ entity, stat, pstat }) => attach(targetingBase(entity, stat || pstat, model, true), stat, pstat, Boolean(comparison)))
     .filter(r => stateVisible(r._state, args) && scopeFilter(args, r) && (!search || r.keyword.toLowerCase().includes(search)));
   const fields = { ...metricFieldsWith(comparison), bid: { type: "money" }, keyword_text: { type: "text", get: r => r.keyword }, campaign_name: { type: "text", get: r => r.campaign },
     ad_group_name: { type: "text", get: r => r.ad_group }, portfolio_name: { type: "text", get: r => r.portfolio },
@@ -262,7 +268,7 @@ async function getKeywords(args, ctx) {
 async function getTargets(args, ctx) {
   const { profile, range, comparison, db, pid, model, rows: raw } = await targetingRows("target", args, ctx);
   const search = String(args.search || "").toLowerCase();
-  const rows = raw.map(({ entity, stat, pstat }) => attach(targetingBase(entity, stat, model, false), stat, pstat, Boolean(comparison)))
+  const rows = raw.map(({ entity, stat, pstat }) => attach(targetingBase(entity, stat || pstat, model, false), stat, pstat, Boolean(comparison)))
     .filter(r => stateVisible(r._state, args) && scopeFilter(args, r) && (!search || r.target.toLowerCase().includes(search)));
   const fields = { ...metricFieldsWith(comparison), bid: { type: "money" }, campaign_name: { type: "text", get: r => r.campaign }, ad_group_name: { type: "text", get: r => r.ad_group },
     portfolio_name: { type: "text", get: r => r.portfolio }, targeting_type: { type: "category", values: ["auto", "manual"], get: r => r._targeting },
@@ -282,17 +288,33 @@ export function split(total, n) {
 }
 
 /**
- * Sponsored Display reports name no product, so a Display ad's numbers are its ad group's (from
- * the targeting report) when the ad group advertises one product, and shared evenly otherwise.
+ * Whether a product ad could have served in the range: made by its end, and either enabled now or
+ * changed (paused or archived) on or after its start. null when its dates don't say.
  */
-async function displayAdMetrics(db, pid, range, model) {
+export function activeIn(ad, range) {
+  const day = iso => (iso ? String(iso).slice(0, 10) : null);
+  if (day(ad.createdAt) && day(ad.createdAt) > range.end) return false;
+  if (ad.state === "enabled") return true;
+  return day(ad.updatedAt) ? day(ad.updatedAt) >= range.start : null;
+}
+
+/**
+ * Sponsored Display reports name no product, so a Display ad's numbers are its ad group's (from
+ * the targeting report), shared evenly among the group's ads that could have served in the range,
+ * so none of it goes to an ad archived before then. When no ad's dates show it served, every ad
+ * of the group shares it and `uncertain` lists the group.
+ */
+async function displayAdMetrics(db, pid, range, model, uncertain = new Set()) {
   const { rows } = await db.execute({
     sql: "SELECT campaign_id, ad_group_id, SUM(impressions) i, SUM(clicks) c, SUM(cost) cost, SUM(orders) o, SUM(units) u, SUM(sales) s FROM ads_targets_daily WHERE profile_id = ? AND ad_product = 'SD_TARGETING' AND date BETWEEN ? AND ? GROUP BY campaign_id, ad_group_id",
     args: [pid, range.start, range.end],
   });
   const out = new Map();
   for (const r of rows) {
-    const ads = model.productAds.filter(a => a.adProduct === "SD" && a.adGroupId === String(r.ad_group_id)).sort((a, b) => a.adId.localeCompare(b.adId));
+    const all = model.productAds.filter(a => a.adProduct === "SD" && a.adGroupId === String(r.ad_group_id)).sort((a, b) => a.adId.localeCompare(b.adId));
+    const served = all.filter(a => activeIn(a, range) === true);
+    if (!served.length && all.length) uncertain.add(String(r.ad_group_id));
+    const ads = served.length ? served : all;
     const shares = { impressions: split(r.i, ads.length), clicks: split(r.c, ads.length), orders: split(r.o, ads.length), units: split(r.u, ads.length),
       cost: split(Math.round(Number(r.cost) * 100), ads.length).map(c => c / 100), sales: split(Math.round(Number(r.s) * 100), ads.length).map(c => c / 100) };
     ads.forEach((a, i) => out.set(a.adId, Object.fromEntries(Object.entries(shares).map(([k, v]) => [k, v[i]]))));
@@ -304,9 +326,10 @@ async function getProductAds(args, ctx) {
   const { profile, range, comparison, db, pid } = await ctxFor(args, ctx);
   const model = await loadModel(ctx, profile);
   const names = await productNames(db, pid);
+  const uncertain = new Set();
   const load = async r => {
     const sp = new Map((await advertisedProductMetrics(db, pid, r)).map(s => [keyOf(s.campaignId, s.adGroupId, s.asin), s]));
-    return { sp, sd: await displayAdMetrics(db, pid, r, model) };
+    return { sp, sd: await displayAdMetrics(db, pid, r, model, uncertain) };
   };
   const now = await load(range), before = comparison ? await load(comparison) : null;
   const statFor = (set, a) => (a.adProduct === "SP" ? set.sp.get(keyOf(a.campaignId, a.adGroupId, a.asin)) : set.sd.get(a.adId));
@@ -324,7 +347,8 @@ async function getProductAds(args, ctx) {
   const columns = ["product_ad_id", "asin", "sku", "product_name", "state", "campaign", "ad_group", "serving_status", "portfolio", ...metricColumns(comparison)];
   const answer = tableAnswer(rows, args, { fields, columns, noun: "product ads" });
   const notes = [...await notesFor(db, pid, range, model), ...answer.notes];
-  if (model.productAds.some(a => a.adProduct === "SD")) notes.push("Sponsored Display reports name no product: a Display ad's numbers are its ad group's, shared evenly when the ad group advertises several products.");
+  if (model.productAds.some(a => a.adProduct === "SD")) notes.push("Sponsored Display reports name no product: a Display ad's numbers are its ad group's, shared evenly among the group's ads that could have served in the range (made by its end, and enabled or changed since its start).");
+  if (uncertain.size) notes.push(`For ${uncertain.size} Display ad group(s) (${[...uncertain].slice(0, 5).join(", ")}${uncertain.size > 5 ? ", ..." : ""}) no ad's dates show it served in the range, so the group's numbers are shared across all its ads, archived ones included: with archived ads hidden, part of that group's spend isn't in the rows or summary.`);
   return envelope(profile, range, comparison, { summary: summaryOf(answer.matched, comparison ? answer.matched : null), columns: answer.columns, rows: answer.rows,
     returned_rows: answer.returned_rows, limit: answer.limit, truncated: answer.truncated, notes });
 }

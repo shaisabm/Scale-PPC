@@ -293,8 +293,13 @@ const SCHEMA = [
   )`,
   `CREATE TABLE IF NOT EXISTS sp_synced_periods (
     profile_id TEXT NOT NULL, report_type TEXT NOT NULL, period TEXT NOT NULL, start_date TEXT NOT NULL,
-    end_date TEXT NOT NULL, status TEXT NOT NULL, synced_at TEXT NOT NULL, error TEXT,
+    end_date TEXT NOT NULL, status TEXT NOT NULL, synced_at TEXT NOT NULL, error TEXT, attempts INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (profile_id, report_type, period, start_date)
+  )`,
+  // Which ASINs today's catalog snapshot has covered, so a run stopped part-way carries on.
+  `CREATE TABLE IF NOT EXISTS sp_catalog_snapshots (
+    profile_id TEXT NOT NULL, date TEXT NOT NULL, asin TEXT NOT NULL, status TEXT NOT NULL, error TEXT, synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, date, asin)
   )`,
   // FBA (and AWD) stock per SKU as listed on a day.
   `CREATE TABLE IF NOT EXISTS sp_inventory (
@@ -359,10 +364,13 @@ const SCHEMA = [
     old_value TEXT, new_value TEXT, details TEXT, change_set_id TEXT
   )`,
   // Previews from the propose_* tools, applied (or not) later by apply_change_set.
+  // status: preview, applying (claimed by a running apply), interrupted, applied, undoing, undone.
+  // A change-set for the real profile needs a person's approval in the app (approved_for apply or
+  // undo) before it runs.
   `CREATE TABLE IF NOT EXISTS mcp_change_sets (
     id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, kind TEXT NOT NULL, created_at TEXT NOT NULL,
     params TEXT NOT NULL, items TEXT NOT NULL, summary TEXT NOT NULL, status TEXT NOT NULL,
-    applied_at TEXT, result TEXT, undo_token TEXT
+    applied_at TEXT, result TEXT, undo_token TEXT, claimed_at TEXT, approved_at TEXT, approved_for TEXT
   )`,
   `CREATE TABLE IF NOT EXISTS mcp_usage (
     day TEXT NOT NULL, tool TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 0, units INTEGER NOT NULL DEFAULT 0,
@@ -381,6 +389,18 @@ const SCHEMA = [
   // OAuth authorization codes already exchanged, so each one works once.
   `CREATE TABLE IF NOT EXISTS mcp_oauth_codes (
     nonce TEXT PRIMARY KEY, expires_at INTEGER NOT NULL
+  )`,
+  // Refresh tokens already exchanged (each works once), with the sign-in (family) each belongs to,
+  // and sign-ins revoked because one of their refresh tokens was presented twice.
+  `CREATE TABLE IF NOT EXISTS mcp_oauth_refresh (
+    nonce TEXT PRIMARY KEY, family TEXT NOT NULL, expires_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS mcp_oauth_revoked (
+    family TEXT PRIMARY KEY, expires_at INTEGER NOT NULL
+  )`,
+  // Each connector sign-in (family), so a person can see the connected apps and revoke one.
+  `CREATE TABLE IF NOT EXISTS mcp_oauth_grants (
+    family TEXT PRIMARY KEY, client_name TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
   )`,
 ];
 
@@ -455,6 +475,13 @@ export async function migrate(db) {
           .filter(column => !have.includes(column.split(" ")[0]));
         if (missing.length) await tx.batch(missing.map(column => `ALTER TABLE ${table} ADD COLUMN ${column}`));
       }
+      // Failed Selling Partner reports are retried a few times; attempts counts the failures in a row.
+      if (!(await columns("sp_synced_periods")).includes("attempts")) {
+        await tx.execute("ALTER TABLE sp_synced_periods ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
+      }
+      const sets = await columns("mcp_change_sets");
+      const setColumns = ["claimed_at TEXT", "approved_at TEXT", "approved_for TEXT"].filter(c => !sets.includes(c.split(" ")[0]));
+      if (setColumns.length) await tx.batch(setColumns.map(c => `ALTER TABLE mcp_change_sets ADD COLUMN ${c}`));
       await tx.commit();
     } finally {
       tx.close();

@@ -5,7 +5,7 @@ import { adGroupAsins, economics } from "../lib/products.js";
 import { placementMetrics, searchTermMetrics, targetMetrics } from "../lib/stats.js";
 import { placementKey } from "../lib/labels.js";
 import { tokens } from "../lib/badger.js";
-import { AD_GROUP_SLOTS, CAMPAIGN_SLOTS, CATALOG, KINDS, loadRules, planPackage, ruleBasis, withDefaults } from "./automation-store.js";
+import { AD_GROUP_SLOTS, CAMPAIGN_SLOTS, CATALOG, KINDS, loadRules, planPackage, removedWithDeletions, ruleBasis, withDefaults } from "./automation-store.js";
 import { exactKeywords } from "./performance.js";
 import { ToolError } from "../protocol.js";
 import { randomBytes } from "node:crypto";
@@ -510,8 +510,11 @@ async function buildRulePackage(args, ctx) {
   // What the preview is built on, from the same snapshot as the plan: apply refuses the package if
   // any of it changed since.
   plan.basis = ruleBasis(store, plan);
+  // Assignments a deleted rule takes with it, in every ad group: listed so the person sees them.
+  plan.removedWithDeletedRules = removedWithDeletions(store, plan);
   const summary = { definitions: plan.definitions.map(d => ({ key: d.key, kind: d.kind, action: d.action, name: d.fields?.Name || null, reason: d.reason })),
-    assignments: plan.assignments.map(a => ({ slot: a.slot, action: a.action, references: a.references, targets: a.scope.length, skipped: a.skipped, reason: a.reason })) };
+    assignments: plan.assignments.map(a => ({ slot: a.slot, action: a.action, references: a.references, targets: a.scope.length, skipped: a.skipped, reason: a.reason })),
+    ...(plan.removedWithDeletedRules.length ? { removedWithDeletedRules: plan.removedWithDeletedRules } : {}) };
   await db.execute({ sql: "INSERT INTO mcp_change_sets (id, profile_id, kind, created_at, params, items, summary, status) VALUES (?, ?, 'rule_package', ?, ?, ?, ?, 'preview')",
     args: [id, profile.amazonId, ctx.iso(), JSON.stringify({ title: plan.title }), JSON.stringify(plan), JSON.stringify(summary)] });
   return { status: "ok", title: plan.title, review: summary, package: pkg, applyHere: { changeSetId: id, note: "Show every change to the person; with their yes (at least 30 seconds later) pass this to apply_change_set. Rule changes have no undo. On the real account the rules are stored and simulated, never run against Amazon." } };

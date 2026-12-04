@@ -1096,3 +1096,71 @@ describe("review threads on the rule basis, profit and undo", () => {
     expect(out.profitCoverage).toMatchObject({ recentUnitsWithCostsPercent: 100, recentUnitsLeftOut: 1, complete: false });
   });
 });
+
+describe("architecture review: rule deletions and unanswered reversals", () => {
+  const pkg = (c, definitions, assignments = []) => tool("build_rule_package")({ account_ref: "test", package: { title: "t", definitions, assignments } }, c);
+  const signedIn = { cookie: `sp_session=${createSessionToken(SECRET)}` };
+  const pageEnv = { ...ENV, SESSION_SECRET: SECRET };
+  const biddingRule = async (c, advance) => {
+    const made = await pkg(c, [{ action: "Create", key: "Criteria:new-c", fields: { Name: "10 clicks", MinClicks: 10 } }, { action: "Create", key: "Bidding:new-b", fields: { Name: "b", CriteriaProfileId: "Criteria:new-c", TargetACOS: 40 } }]);
+    advance();
+    await tool("apply_change_set")({ account_ref: "test", change_set_id: made.applyHere.changeSetId }, c);
+    return Number((await db.execute("SELECT id FROM mcp_rules WHERE kind = 'Bidding'")).rows[0].id);
+  };
+  const assign = (rule, adGroupId) => db.execute({ sql: "INSERT INTO mcp_rule_assignments (profile_id, slot, ad_product, campaign_id, ad_group_id, rule_id, assigned_at) VALUES ('222', 'Bidding', 'SP', 'c1', ?, ?, 't')", args: [adGroupId, rule] });
+
+  it("lists every assignment a deleted rule takes with it, in the preview and on the approval page", async () => {
+    let now = NOW;
+    const c = createContext({ env: ENV, db, ads, now: () => now });
+    const rule = await biddingRule(c, () => { now += 31_000; });
+    await assign(rule, "g1");
+    await assign(rule, "g2");
+    // The package removes the rule from g1 only; deleting it drops its g2 assignment too.
+    const del = await pkg(c, [{ action: "Delete", key: `Bidding:${rule}` }], [{ slot: "Bidding", action: "Remove", adGroupIds: ["g1"], references: [`Bidding:${rule}`] }]);
+    expect(del.status).toBe("ok");
+    expect(del.review.removedWithDeletedRules).toEqual([
+      { rule: `Bidding:${rule}`, slot: "Bidding", adProduct: "SP", campaignId: "c1", adGroupId: "g1" },
+      { rule: `Bidding:${rule}`, slot: "Bidding", adProduct: "SP", campaignId: "c1", adGroupId: "g2" }]);
+    const html = await (await approvalPage(new Request(`https://app.test/api/approve?change_set_id=${del.applyHere.changeSetId}`, { headers: signedIn }), { env: pageEnv, db })).text();
+    expect(html).toContain("2 assignment(s) removed with deleted rules");
+    expect(html).toContain("&quot;adGroupId&quot;: &quot;g2&quot;");
+  });
+
+  it("refuses a package that assigns a rule deleted since its preview", async () => {
+    let now = NOW;
+    const c = createContext({ env: ENV, db, ads, now: () => now });
+    const rule = await biddingRule(c, () => { now += 31_000; });
+    const add = await pkg(c, [], [{ slot: "Bidding", action: "Add", adGroupIds: ["g1"], references: [`Bidding:${rule}`] }]);
+    expect(add.status).toBe("ok");
+    await db.execute({ sql: "DELETE FROM mcp_rules WHERE id = ?", args: [rule] });
+    now += 31_000;
+    await expect(tool("apply_change_set")({ account_ref: "test", change_set_id: add.applyHere.changeSetId }, c)).rejects.toThrow(/edited since its preview/);
+    expect((await db.execute({ sql: "SELECT status FROM mcp_change_sets WHERE id = ?", args: [add.applyHere.changeSetId] })).rows[0].status).toBe("stale");
+    expect((await db.execute("SELECT COUNT(*) n FROM mcp_rule_assignments")).rows[0].n).toBe(0);
+  });
+
+  it("sends a reversal Amazon didn't answer to a person, rather than sending it again", async () => {
+    let now = NOW;
+    const a = fakeAds();
+    const base = a.request.bind(a);
+    const c = createContext({ env: ENV, db, ads: a, now: () => now });
+    const p = await tool("propose_bid_changes")({ account_ref: "test", action_type: "set_bid", action_value: 0.9, ids: ["k1"], not_changed_in_days: 0, end_date: "2026-11-30" }, c);
+    now += 31_000;
+    const applied = await tool("apply_change_set")({ account_ref: "test", change_set_id: p.change_set_id }, c);
+    expect(applied.applied).toHaveLength(1);
+    a.lists["/sp/keywords/list"] = { keywords: LISTS["/sp/keywords/list"].keywords.map(k => (k.keywordId === "k1" ? { ...k, bid: 0.9 } : k)) };
+    // The reversal goes out and Amazon gives no answer for it; the applied bid still shows.
+    a.request = async (method, path, opts) => {
+      if (method !== "PUT") return base(method, path, opts);
+      a.writes.push({ method, path, body: opts.body });
+      return { status: 207, data: { keywords: { success: [], error: [] } } };
+    };
+    const first = await tool("undo_change_set")({ account_ref: "test", undo_token: applied.undo_token }, c);
+    expect(first).toMatchObject({ status: "partly_done", still_to_reverse: 1 });
+    const writes = a.writes.length;
+    const second = await tool("undo_change_set")({ account_ref: "test", undo_token: applied.undo_token }, c);
+    expect(second).toMatchObject({ status: "done", still_to_reverse: 0, reversed: [] });
+    expect(second.needs_review).toEqual([expect.objectContaining({ id: "k1", reason: expect.stringMatching(/may still land/) })]);
+    expect(a.writes).toHaveLength(writes);
+  });
+});

@@ -1042,12 +1042,15 @@ async function undoChangeSet(args, ctx) {
       // item whose value couldn't be read stays open for the same undo_token to try again.
       else if (set.kind === "negatives") settled.push({ ...r, status: "needs_review", reason: "Amazon didn't confirm this create and gave no id, so it can't be undone safely: check get-negatives and archive it by hand if it's there." });
     }
-    // Reversals sent before an earlier undo was cut off: the current value shows whether they took.
+    // Reversals sent before (an earlier undo was cut off, or Amazon didn't answer): the earlier value
+    // in place shows one took. The applied value still showing doesn't show the first reversal won't
+    // still land, so it isn't sent again (two could overwrite a newer edit): a person checks it.
+    // Negatives are archived by their own id, which is safe to repeat.
     if (sentBefore.length && set.kind !== "negatives") {
       const states = await currentStateOf(ctx, profile, set.kind, reverse(set.kind, sentBefore));
       sentBefore.forEach((r, j) => {
         if (states[j].state === "new") settled.push({ ...r, status: "reversed", reason: "Reversed before an earlier undo was cut off." });
-        else if (states[j].state === "old") checked.push(r);
+        else if (states[j].state === "old") settled.push({ ...r, status: "needs_review", reason: "A reversal was sent with no answer from Amazon and the applied value still shows, but it may still land: check it before changing it again." });
         else settled.push({ ...r, status: "undo_skipped", reason: "Changed by something else." });
       });
     } else checked.push(...sentBefore);

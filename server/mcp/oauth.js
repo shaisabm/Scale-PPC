@@ -117,7 +117,8 @@ function authorizePage({ params, clientName, redirectHost, error }) {
 input[type=password]{width:100%;padding:.6rem;font-size:1rem;box-sizing:border-box;margin:.5rem 0 1rem}
 button{padding:.6rem 1.2rem;font-size:1rem}.err{color:#b00020}.muted{color:#666;font-size:.9rem}</style></head>
 <body><h1>Connect to Scale PPC</h1>
-<p>${escapeHtml(clientName || "An app")} wants to read your Scale PPC data through the MCP server.</p>
+<p>${escapeHtml(clientName || "An app")} wants to use Scale PPC through the MCP server: read your data, prepare changes, and apply them to the Amazon Ads test account.</p>
+<p>Changes to your real account take effect only after you approve each one in the Scale PPC app.</p>
 <p class="muted">After signing in you'll return to ${escapeHtml(redirectHost)}.</p>
 ${error ? `<p class="err">${escapeHtml(error)}</p>` : ""}
 <form method="post" action="/api/authorize">${hidden}
@@ -244,20 +245,20 @@ export function refreshStore(db, now = Date.now) {
     },
     async consume(nonce, family, expiresAt) {
       const t = nowS();
-      const [, , , revoked, claimed] = await db.batch([
+      // One transaction: a refresh token seen before revokes its sign-in in the same write that
+      // detects the reuse, so a stop in between can't leave the sign-in active.
+      const [, , , revoked, reused, claimed] = await db.batch([
         { sql: "DELETE FROM mcp_oauth_refresh WHERE expires_at < ?", args: [t] },
         { sql: "DELETE FROM mcp_oauth_revoked WHERE expires_at < ?", args: [t] },
         { sql: "DELETE FROM mcp_oauth_grants WHERE expires_at < ?", args: [t] },
         { sql: "SELECT 1 FROM mcp_oauth_revoked WHERE family = ?", args: [family] },
+        { sql: "INSERT OR REPLACE INTO mcp_oauth_revoked (family, expires_at) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM mcp_oauth_refresh WHERE nonce = ?)", args: [family, t + REFRESH_TTL, nonce] },
         { sql: "INSERT OR IGNORE INTO mcp_oauth_refresh (nonce, family, expires_at) VALUES (?, ?, ?)", args: [nonce, family, expiresAt] },
       ], "write");
       if (revoked.rows.length) return "revoked";
-      if (claimed.rowsAffected > 0) {
-        await db.execute({ sql: "UPDATE mcp_oauth_grants SET last_used_at = ?, expires_at = ? WHERE family = ?", args: [t, t + REFRESH_TTL, family] });
-        return "ok";
-      }
-      await revokeFamily(family);
-      return "reused";
+      if (reused.rowsAffected > 0 || !claimed.rowsAffected) return "reused";
+      await db.execute({ sql: "UPDATE mcp_oauth_grants SET last_used_at = ?, expires_at = ? WHERE family = ?", args: [t, t + REFRESH_TTL, family] });
+      return "ok";
     },
     /** Sign-ins that can still be used, newest first. */
     async active() {

@@ -192,7 +192,29 @@ export function ruleBasis(store, plan) {
   }
   const deletedAssignments = {};
   for (const id of existingIds(a => a === "delete")) deletedAssignments[id] = store.assignments.filter(x => x.ruleId === id).map(where).sort().join(";");
-  return { rules, assignments, deletedAssignments };
+  // Existing rules the assignments point to: one deleted (or changed) since the preview refuses the
+  // package, so it can't assign a rule that no longer exists.
+  const referenced = {};
+  for (const a of plan.assignments) {
+    for (const ref of a.references || []) {
+      const id = Number(String(ref).split(":")[1]);
+      if (Number.isFinite(id)) referenced[id] = byId.get(id)?.updatedAt ?? null;
+    }
+  }
+  return { rules, assignments, deletedAssignments, referenced };
+}
+
+/**
+ * Every assignment that deleting the package's rules removes, wherever it is (deleting a rule drops
+ * all its assignments, not only the ones the package lists), so the preview and approval page show them.
+ */
+export function removedWithDeletions(store, plan) {
+  const out = [];
+  for (const d of plan.definitions.filter(x => String(x.action || "").toLowerCase() === "delete")) {
+    const id = Number(String(d.key).split(":")[1]);
+    for (const a of store.assignments.filter(x => x.ruleId === id)) out.push({ rule: d.key, slot: a.slot, adProduct: a.adProduct, campaignId: a.campaignId, adGroupId: a.adGroupId });
+  }
+  return out;
 }
 
 export async function applyRulePackage(ctx, profile, plan) {

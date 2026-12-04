@@ -42,9 +42,14 @@ const mcp = request => {
     revoked: async family => refreshStore(await migrate(getDb())).isRevoked(family) });
 };
 
+// The database is set up only for a request that has passed its check (a signed-in session, a
+// verified code or token), so requests that are refused never touch it.
+const database = () => migrate(getDb());
+
 async function issueToken(request) {
-  const db = await migrate(getDb());
-  return token(request, process.env, { codes: codeStore(db), refreshTokens: refreshStore(db) });
+  // The stores open the database on first use, which comes only after the code or token checks out.
+  const lazy = { execute: async (...a) => (await database()).execute(...a), batch: async (...a) => (await database()).batch(...a) };
+  return token(request, process.env, { codes: codeStore(lazy), refreshTokens: refreshStore(lazy) });
 }
 
 const ROUTES = {
@@ -55,10 +60,10 @@ const ROUTES = {
   authorize: { GET: request => authorize(request, process.env), POST: request => authorize(request, process.env) },
   token: { POST: issueToken },
   register: { POST: request => register(request, process.env) },
-  approve: { GET: async request => approvalPage(request, { db: await migrate(getDb()) }), POST: async request => approvalPage(request, { db: await migrate(getDb()) }) },
+  approve: { GET: request => approvalPage(request, { db: database }), POST: request => approvalPage(request, { db: database }) },
   connectors: {
-    GET: async request => connectorsPage(request, { grants: refreshStore(await migrate(getDb())) }),
-    POST: async request => connectorsPage(request, { grants: refreshStore(await migrate(getDb())) }),
+    GET: request => connectorsPage(request, { grants: async () => refreshStore(await database()) }),
+    POST: request => connectorsPage(request, { grants: async () => refreshStore(await database()) }),
   },
   "well-known": { GET: wellKnown },
 };

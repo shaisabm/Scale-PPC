@@ -28,10 +28,14 @@ function refuse(request, env) {
 
 const ACTION = { preview: "apply", applied: "undo" };
 
-/** GET shows a change-set and what approving it allows; POST approves it for that action. */
-export async function approvalPage(request, { env = process.env, db, now = Date.now } = {}) {
+/**
+ * GET shows a change-set and what approving it allows; POST approves it for that action. `db` may be
+ * a function giving the database, called only once the request is signed in.
+ */
+export async function approvalPage(request, { env = process.env, db: given, now = Date.now } = {}) {
   const denied = refuse(request, env);
   if (denied) return denied;
+  const db = typeof given === "function" ? await given() : given;
   const params = request.method === "POST" ? new URLSearchParams(await request.text()) : new URL(request.url).searchParams;
   const id = params.get("change_set_id") || "";
   const { rows } = await db.execute({ sql: "SELECT * FROM mcp_change_sets WHERE id = ?", args: [id] });
@@ -56,7 +60,8 @@ export async function approvalPage(request, { env = process.env, db, now = Date.
     ? `<h2>${items.length} item(s)</h2><p class="muted">Every item is listed: approving covers all of them.</p><pre>${json(withoutIndex(items))}</pre>`
     : `<p class="muted">Every change in the package is listed: approving covers all of it.</p>
 <h2>${(items.definitions || []).length} definition(s)</h2><pre>${json(items.definitions || [])}</pre>
-<h2>${(items.assignments || []).length} assignment(s)</h2><pre>${json(items.assignments || [])}</pre>`;
+<h2>${(items.assignments || []).length} assignment(s)</h2><pre>${json(items.assignments || [])}</pre>
+${(items.removedWithDeletedRules || []).length ? `<h2>${items.removedWithDeletedRules.length} assignment(s) removed with deleted rules</h2><p class="muted">Deleting a rule removes every assignment of it, in every ad group, including these not listed above.</p><pre>${json(items.removedWithDeletedRules)}</pre>` : ""}`;
   return page(action === "apply" ? "Approve this change-set?" : "Approve undoing this change-set?", `
 <p><strong>${escapeHtml(set.kind.replace(/_/g, " "))}</strong> for ${escapeHtml(profile?.name || "an unknown account")}, previewed ${escapeHtml(set.created_at.slice(0, 16).replace("T", " "))} UTC${action === "undo" ? `, applied ${escapeHtml((set.applied_at || "").slice(0, 16).replace("T", " "))} UTC` : ""}.</p>
 <p class="muted">The assistant made this preview through the MCP connector. ${action === "apply" ? "Applying it changes the values below." : "Undoing it puts back the values from before the apply."} Nothing happens until it runs ${action === "apply" ? "apply_change_set" : "undo_change_set"} after you approve.</p>
@@ -65,10 +70,11 @@ ${listed}
 ${approved ? "<p>Already approved.</p>" : `<form method="post" action="/api/approve"><input type="hidden" name="change_set_id" value="${escapeHtml(id)}"><input type="hidden" name="action" value="${action}"><button type="submit">Approve ${action === "apply" ? "applying" : "undoing"}</button></form>`}`);
 }
 
-/** GET lists the connector sign-ins still active; POST revokes one. */
-export async function connectorsPage(request, { env = process.env, now = Date.now, grants } = {}) {
+/** GET lists the connector sign-ins still active; POST revokes one. `grants` may be a function, as `db` above. */
+export async function connectorsPage(request, { env = process.env, now = Date.now, grants: given } = {}) {
   const denied = refuse(request, env);
   if (denied) return denied;
+  const grants = typeof given === "function" ? await given() : given;
   let note = "";
   if (request.method === "POST") {
     const family = new URLSearchParams(await request.text()).get("family") || "";

@@ -6,7 +6,7 @@ import { serveStdio } from "../../server/mcp/stdio.js";
 import { handleMcpRequest } from "../../server/mcp/http.js";
 import { bearer, register, sign, token, verify, authorize, codeStore, passwordVersion, refreshStore } from "../../server/mcp/oauth.js";
 import { createContext } from "../../server/mcp/context.js";
-import { connectorsPage } from "../../server/mcp/pages.js";
+import { approvalPage, connectorsPage } from "../../server/mcp/pages.js";
 import { createSessionToken } from "../../server/auth.js";
 import { createClient } from "@libsql/client";
 import { migrate } from "../../server/db.js";
@@ -316,5 +316,62 @@ describe("connector sign-ins", () => {
     expect(bearer(mcpRequest(tokens.access_token), changed)).toBeNull();
     const res = await token(new Request("https://app.test/api/token", { method: "POST", body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tokens.refresh_token }) }), changed, { refreshTokens: grants });
     expect((await res.json()).error_description).toMatch(/app password changed/);
+  });
+});
+
+describe("sign-in containment", () => {
+  it("tells the person on the consent page what the connector can do", async () => {
+    const clientId = await registered();
+    const params = new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: "https://client.example/oauth/callback", code_challenge: challenge, code_challenge_method: "S256" });
+    const html = await (await authorize(new Request(`https://app.test/api/authorize?${params}`), env)).text();
+    expect(html).toContain("prepare changes, and apply them to the Amazon Ads test account");
+    expect(html).toContain("only after you approve each one in the Scale PPC app");
+  });
+
+  it("revokes a sign-in in the same write that detects its refresh token's reuse", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    // A separate revocation write would fail here; the one inside the transaction can't be split off.
+    const strict = new Proxy(db, { get(target, key) {
+      if (key === "execute") return async stmt => {
+        if (String(stmt?.sql ?? stmt).startsWith("INSERT OR REPLACE INTO mcp_oauth_revoked")) throw new Error("connection lost");
+        return target.execute(stmt);
+      };
+      const v = target[key];
+      return typeof v === "function" ? v.bind(target) : v;
+    } });
+    const refreshTokens = refreshStore(strict);
+    const mint = sign(SECRET, "refresh", { cid: "c", aud: "https://app.test/api/mcp", fam: "f1", pv: passwordVersion(env), n: "n1", exp: 2_000_000_000 });
+    const refresh = () => token(new Request("https://app.test/api/token", { method: "POST", body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: mint }) }), env, { refreshTokens });
+    expect((await refresh()).status).toBe(200);
+    expect((await refresh()).status).toBe(400);
+    expect((await db.execute("SELECT family FROM mcp_oauth_revoked")).rows.map(r => r.family)).toEqual(["f1"]);
+  });
+
+  it("touches the database only for a request that passes its check", async () => {
+    let opened = 0;
+    const db = () => { opened++; throw new Error("no database for this request"); };
+    expect((await approvalPage(new Request("https://app.test/api/approve?change_set_id=x"), { env, db })).status).toBe(401);
+    expect((await connectorsPage(new Request("https://app.test/api/connectors"), { env, grants: db })).status).toBe(401);
+    const store = { claim: async () => { opened++; return true; }, start: async () => { opened++; }, consume: async () => { opened++; return "ok"; } };
+    const bad = await token(new Request("https://app.test/api/token", { method: "POST", body: new URLSearchParams({ grant_type: "authorization_code", code: "forged", client_id: "c", redirect_uri: "https://client.example/oauth/callback", code_verifier: verifier }) }), env, { codes: store, refreshTokens: store });
+    expect(bad.status).toBe(400);
+    const badRefresh = await token(new Request("https://app.test/api/token", { method: "POST", body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: "forged" }) }), env, { refreshTokens: store });
+    expect(badRefresh.status).toBe(400);
+    expect(opened).toBe(0);
+  });
+
+  it("answers refused requests on the shared route without opening the database", async () => {
+    // A fresh copy of the route with no database configured: opening it would throw.
+    vi.resetModules();
+    vi.stubEnv("SESSION_SECRET", SECRET);
+    vi.stubEnv("APP_PASSWORD", "open sesame");
+    vi.stubEnv("TURSO_DATABASE_URL", "");
+    const { GET, POST } = await import("../../api/[route].js");
+    expect((await GET(new Request("https://app.test/api/approve?change_set_id=x"))).status).toBe(401);
+    expect((await POST(new Request("https://app.test/api/approve", { method: "POST", body: "change_set_id=x&action=apply" }))).status).toBe(401);
+    expect((await GET(new Request("https://app.test/api/connectors"))).status).toBe(401);
+    const tokenPost = body => POST(new Request("https://app.test/api/token", { method: "POST", body: new URLSearchParams(body) }));
+    expect((await tokenPost({ grant_type: "authorization_code", code: "forged", client_id: "c", redirect_uri: "https://client.example/oauth/callback", code_verifier: verifier })).status).toBe(400);
+    expect((await tokenPost({ grant_type: "refresh_token", refresh_token: "forged" })).status).toBe(400);
   });
 });

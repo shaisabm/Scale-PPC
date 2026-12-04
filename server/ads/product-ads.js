@@ -85,6 +85,13 @@ const parseDetails = raw => {
 const fallbackKey = (adProduct, campaignId, adGroupId, asin, sku) =>
   JSON.stringify([adProduct, String(campaignId), String(adGroupId), String(asin), String(sku)]);
 
+const PRODUCT_AD_ENTITY_SQL = `SELECT a.ad_product, a.ad_id, a.campaign_id, a.ad_group_id, a.asin, a.sku, a.state, a.synced_at,
+  CASE WHEN q.synced_at = a.synced_at THEN q.state_seq ELSE 0 END AS state_op_seq
+  FROM ads_product_ads a
+  LEFT JOIN ads_product_ad_state_seq q
+    ON q.profile_id = a.profile_id AND q.ad_product = a.ad_product AND q.ad_id = a.ad_id
+  WHERE a.profile_id = ?`;
+
 /**
  * Individual product-ad performance rows over `[from, to]`, including paused product ads.
  * Never merges different product ads (`ad_id`) or different campaigns/ad groups.
@@ -101,7 +108,7 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
       args: [profileId, from, to],
     },
     {
-      sql: "SELECT ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at FROM ads_product_ads WHERE profile_id = ?",
+      sql: PRODUCT_AD_ENTITY_SQL,
       args: [profileId],
     },
     {
@@ -205,7 +212,7 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
         const errors = await backfillMetadata({ missingEntities, missingCampaigns, missingGroups });
         if (errors?.length) metadataWarning = "Product ad details could not be refreshed. Showing stored data.";
         const refreshed = await db.batch([
-          { sql: "SELECT ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at FROM ads_product_ads WHERE profile_id = ?", args: [profileId] },
+          { sql: PRODUCT_AD_ENTITY_SQL, args: [profileId] },
           { sql: "SELECT ad_product, campaign_id, name, state, targeting, details FROM ads_campaigns WHERE profile_id = ?", args: [profileId] },
           { sql: "SELECT ad_product, campaign_id, ad_group_id, name, state FROM ads_ad_group_metadata WHERE profile_id = ?", args: [profileId] },
           { sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] },
@@ -354,6 +361,7 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
         sku: adProduct === "SB" ? sku : (entity?.sku || sku),
         state: entity?.state || "unknown",
         stateSyncedAt: entity?.synced_at ? String(entity.synced_at) : null,
+        stateOpSeq: Number(entity?.state_op_seq || 0),
         lastDate: activityDate,
         impressions: 0,
         clicks: 0,
@@ -419,6 +427,7 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
       sku: String(e.sku || ""),
       state,
       stateSyncedAt: e.synced_at ? String(e.synced_at) : null,
+      stateOpSeq: Number(e.state_op_seq || 0),
       lastDate: null,
       metricsUnavailable,
       impressions: metricsUnavailable ? null : 0,
@@ -467,6 +476,7 @@ export async function productAdsPerformance(db, { profileId, from, to, today, se
       products: list,
       state: raw.state,
       stateSyncedAt: raw.stateSyncedAt,
+      stateOpSeq: Number(raw.stateOpSeq || 0),
       portfolio: details.portfolio ?? null,
       campaign: camp?.name || fallback?.campaign_name || raw.campaignId,
       campaignState: camp?.state || "unknown",
@@ -558,6 +568,15 @@ const noNewerStateSeq = (productExpr, idExpr) => `NOT EXISTS (
   WHERE q.profile_id = ? AND q.ad_product = ${productExpr} AND q.ad_id = ${idExpr}
     AND q.state_seq > ?
 )`;
+const canOverwriteConfirmedState = (productExpr, idExpr, col) => `(
+  ${isOlderOrEqualSnapshot(col)}
+  OR EXISTS (
+    SELECT 1 FROM ads_product_ad_state_seq q
+    WHERE q.profile_id = ? AND q.ad_product = ${productExpr} AND q.ad_id = ${idExpr}
+      AND q.state_seq > 0 AND q.state_seq < ?
+      AND q.synced_at = ${col}
+  )
+)`;
 
 const persistProductAdStateBatch = async (db, profileId, items) => {
   if (!items.length) return [];
@@ -571,18 +590,19 @@ const persistProductAdStateBatch = async (db, profileId, items) => {
         sql: `UPDATE ads_product_ads
               SET state = ?, synced_at = ?
               WHERE profile_id = ? AND ad_product = 'SD' AND ad_id = ?
-                AND ${isOlderOrEqualSnapshot("synced_at")}
+                AND ${canOverwriteConfirmedState("'SD'", "ads_product_ads.ad_id", "ads_product_ads.synced_at")}
                 AND ${noNewerStateSeq("'SD'", "ads_product_ads.ad_id")}
                 AND NOT EXISTS (
                   SELECT 1 FROM ads_sd_product_ads sd
                   WHERE sd.profile_id = ads_product_ads.profile_id AND sd.ad_id = ads_product_ads.ad_id
-                    AND sd.synced_at GLOB '[0-9][0-9][0-9][0-9]-*' AND sd.synced_at > ?
+                    AND NOT ${canOverwriteConfirmedState("'SD'", "sd.ad_id", "sd.synced_at")}
                 )`,
         args: [
           item.state, item.confirmedAt,
-          profileId, item.adId, item.confirmedAt,
+          profileId, item.adId,
+          item.confirmedAt, profileId, opSeq,
           profileId, opSeq,
-          item.confirmedAt,
+          item.confirmedAt, profileId, opSeq,
         ],
       });
       stmts.push({
@@ -594,17 +614,17 @@ const persistProductAdStateBatch = async (db, profileId, items) => {
                 AND NOT EXISTS (
                   SELECT 1 FROM ads_sd_product_ads sd
                   WHERE sd.profile_id = ads_product_ads.profile_id AND sd.ad_id = ads_product_ads.ad_id
-                    AND sd.synced_at GLOB '[0-9][0-9][0-9][0-9]-*' AND sd.synced_at > ?
+                    AND NOT ${canOverwriteConfirmedState("'SD'", "sd.ad_id", "sd.synced_at")}
                 )
               ON CONFLICT (profile_id, ad_id) DO UPDATE SET
                 state = excluded.state, synced_at = excluded.synced_at
-              WHERE ${isOlderOrEqualSnapshot("ads_sd_product_ads.synced_at")}`,
+              WHERE ${canOverwriteConfirmedState("'SD'", "ads_sd_product_ads.ad_id", "ads_sd_product_ads.synced_at")}`,
         args: [
           item.state, item.confirmedAt,
           profileId, item.adId, item.confirmedAt,
           profileId, opSeq,
-          item.confirmedAt,
-          item.confirmedAt,
+          item.confirmedAt, profileId, opSeq,
+          item.confirmedAt, profileId, opSeq,
         ],
       });
     } else {
@@ -612,11 +632,12 @@ const persistProductAdStateBatch = async (db, profileId, items) => {
         sql: `UPDATE ads_product_ads
               SET state = ?, synced_at = ?
               WHERE profile_id = ? AND ad_product = ? AND ad_id = ?
-                AND ${isOlderOrEqualSnapshot("synced_at")}
+                AND ${canOverwriteConfirmedState("ads_product_ads.ad_product", "ads_product_ads.ad_id", "ads_product_ads.synced_at")}
                 AND ${noNewerStateSeq("ads_product_ads.ad_product", "ads_product_ads.ad_id")}`,
         args: [
           item.state, item.confirmedAt,
-          profileId, item.adProduct, item.adId, item.confirmedAt,
+          profileId, item.adProduct, item.adId,
+          item.confirmedAt, profileId, opSeq,
           profileId, opSeq,
         ],
       });
@@ -686,10 +707,13 @@ const classifyUnupdatedItems = async (db, profileId, unresolved, allowRetry = tr
     const rowSeq = existing && String(seqRow?.synced_at) === String(existing.synced_at) ? existingSeq : 0;
     const sdExisting = item.adProduct === "SD" ? sdById.get(item.adId) : null;
     const sdSeq = sdExisting && String(seqRow?.synced_at) === String(sdExisting.synced_at) ? existingSeq : 0;
-    const supersededBySeq = existingSeq > Number(item.opSeq || 0);
+    const itemSeq = Number(item.opSeq || 0);
+    const supersededBySeq = existingSeq > itemSeq;
+    const samePrimaryConfirmed = existing && existingSeq > 0 && itemSeq > existingSeq && String(seqRow?.synced_at) === String(existing.synced_at);
+    const sameSdConfirmed = sdExisting && existingSeq > 0 && itemSeq > existingSeq && String(seqRow?.synced_at) === String(sdExisting.synced_at);
     if (!existing) {
       missing.push({ ...item, error: "Product ad row is missing locally." });
-    } else if (supersededBySeq || isNewerSnapshot(existing.synced_at, rowSeq, item.confirmedAt, item.opSeq)) {
+    } else if (supersededBySeq || (!samePrimaryConfirmed && isNewerSnapshot(existing.synced_at, rowSeq, item.confirmedAt, itemSeq))) {
       superseded.push({
         adProduct: item.adProduct,
         adId: item.adId,
@@ -697,7 +721,7 @@ const classifyUnupdatedItems = async (db, profileId, unresolved, allowRetry = tr
         syncedAt: String(existing.synced_at || ""),
         opSeq: existingSeq,
       });
-    } else if (sdExisting && isNewerSnapshot(sdExisting.synced_at, sdSeq, item.confirmedAt, item.opSeq)) {
+    } else if (sdExisting && !sameSdConfirmed && isNewerSnapshot(sdExisting.synced_at, sdSeq, item.confirmedAt, itemSeq)) {
       superseded.push({
         adProduct: item.adProduct,
         adId: item.adId,
@@ -762,7 +786,7 @@ export async function reconcileProductAdStates(db, profileId, { items, ads, time
     }
     const key = `${adProduct}|${adId}`;
     const prev = deduped.get(key);
-    if (!prev || confirmedAt > prev.confirmedAt || (confirmedAt === prev.confirmedAt && opSeq >= prev.opSeq)) {
+    if (!prev || opSeq > prev.opSeq || (opSeq === prev.opSeq && confirmedAt >= prev.confirmedAt)) {
       deduped.set(key, candidate);
     }
   }
@@ -793,6 +817,7 @@ export async function reconcileProductAdStates(db, profileId, { items, ads, time
   const refreshed = [];
   let refreshError = null;
   const failedProducts = new Set();
+  const discardedProducts = new Set();
   const refreshedByKey = new Map();
   const listedKeys = new Set();
 
@@ -800,13 +825,16 @@ export async function reconcileProductAdStates(db, profileId, { items, ads, time
     const missingProducts = [...new Set(rawMissing.map(m => m.adProduct))];
     for (const adProduct of missingProducts) {
       const listedIds = new Set();
+      const snap = { applied: true };
       try {
         await REFRESH_PRODUCT_ADS[adProduct](db, ads, profileId, {
           now,
           listedAdIds: listedIds,
+          snapshot: snap,
           ...(timeZone ? { timeZone } : {}),
         });
-        for (const id of listedIds) listedKeys.add(`${adProduct}|${id}`);
+        if (snap.applied === false) discardedProducts.add(adProduct);
+        else for (const id of listedIds) listedKeys.add(`${adProduct}|${id}`);
       } catch (err) {
         failedProducts.add(adProduct);
         refreshError = err.message;
@@ -814,10 +842,7 @@ export async function reconcileProductAdStates(db, profileId, { items, ads, time
     }
     let reloadedMap = null;
     try {
-      const reloaded = await db.execute({
-        sql: "SELECT ad_product, ad_id, state, campaign_id, ad_group_id, asin, sku, synced_at FROM ads_product_ads WHERE profile_id = ?",
-        args: [profileId],
-      });
+      const reloaded = await db.execute({ sql: PRODUCT_AD_ENTITY_SQL, args: [profileId] });
       reloadedMap = new Map(reloaded.rows.map(r => [`${r.ad_product}|${r.ad_id}`, r]));
     } catch (err) {
       refreshError = refreshError || err.message;
@@ -836,6 +861,7 @@ export async function reconcileProductAdStates(db, profileId, { items, ads, time
             asin: String(fresh.asin || ""),
             sku: String(fresh.sku || ""),
             syncedAt: String(fresh.synced_at || ""),
+            opSeq: Number(fresh.state_op_seq || 0),
           };
           refreshedByKey.set(`${item.adProduct}|${item.adId}`, refreshedItem);
           refreshed.push(refreshedItem);
@@ -847,6 +873,7 @@ export async function reconcileProductAdStates(db, profileId, { items, ads, time
     const key = `${item.adProduct}|${item.adId}`;
     const hasFresh = refreshedByKey.has(key);
     const refreshFailed = Boolean(ads && failedProducts.has(item.adProduct));
+    const snapshotDiscarded = Boolean(ads && !refreshFailed && discardedProducts.has(item.adProduct));
     const listedOutsideSubset = Boolean(ads && !refreshFailed && !hasFresh && listedKeys.has(key));
     missing.push({
       adProduct: item.adProduct,
@@ -855,7 +882,7 @@ export async function reconcileProductAdStates(db, profileId, { items, ads, time
       error: item.error,
       ...(refreshFailed
         ? { refreshFailed: true }
-        : !ads || listedOutsideSubset
+        : !ads || listedOutsideSubset || (snapshotDiscarded && !hasFresh)
           ? { authoritativeAbsent: false }
           : hasFresh
             ? {}

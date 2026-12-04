@@ -166,7 +166,7 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
   const rangeArgs = range ? [range.from, range.to] : [];
   const staleCond = `c.campaign_id IS NULL OR c.details IS NULL OR c.state = ''
             OR (? <> 'SB' AND instr(c.details, ?) = 0)
-            OR (? = 'SB' AND (NOT json_valid(c.details) OR COALESCE(json_type(c.details, '$.isMultiAdGroupsEnabled'), '') NOT IN ('true', 'false')))`;
+            OR (? = 'SB' AND (CASE WHEN json_valid(c.details) THEN COALESCE(json_type(c.details, '$.isMultiAdGroupsEnabled'), '') NOT IN ('true', 'false') ELSE 1 END) = 1)`;
   const { rows } = await db.execute({
     sql: `WITH reported AS (
             SELECT d.campaign_id, SUM(d.cost) AS cost
@@ -187,6 +187,11 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
             FROM ads_product_ads_daily pad
             WHERE pad.profile_id = ? AND pad.ad_product = ? AND pad.campaign_id <> ''${range ? " AND pad.date BETWEEN ? AND ?" : ""}
             GROUP BY pad.campaign_id
+            UNION ALL
+            SELECT h.campaign_id, 0 AS cost
+            FROM ads_sb_ad_product_history h
+            WHERE h.profile_id = ? AND ? = 'SB' AND h.campaign_id <> ''${range ? " AND h.valid_to >= ? AND h.valid_from <= ?" : ""}
+            GROUP BY h.campaign_id
           ),
           grouped AS (
             SELECT campaign_id, SUM(cost) AS cost FROM reported GROUP BY campaign_id
@@ -200,6 +205,7 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
       profileId, product, ...rangeArgs,
       profileId, `${product}_PLACEMENT`, ...rangeArgs,
       profileId, product,
+      profileId, product, ...rangeArgs,
       profileId, product, ...rangeArgs,
       profileId, product,
       missingOnly ? 1 : 0, product, version, product,

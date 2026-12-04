@@ -588,8 +588,24 @@ export async function storeWindow(db, { profileId, product, start, end, rows, sy
   const search = SEARCH_PRODUCTS.includes(product), targeting = TARGETING_PRODUCTS.includes(product), placement = PLACEMENT_PRODUCTS.includes(product);
   const dailyAdProduct = product === "SD_PRODUCT_ADS" ? "SD" : product === "SB_PRODUCT_ADS" ? "SB" : product;
   const table = productAd ? "ads_product_ads_daily" : search ? "ads_search_terms_daily" : targeting ? "ads_targets_daily" : placement ? "ads_placements_daily" : "ads_daily";
-  const stmts = [{ sql: `DELETE FROM ${table} WHERE profile_id = ? AND ad_product = ? AND date BETWEEN ? AND ?`, args: [profileId, dailyAdProduct, start, end] }];
-  const pushProductAd = (adProduct, r) => stmts.push({
+  const sbReport = product === "SB_PRODUCT_ADS";
+  const sbNotStale = dateExpr => `NOT EXISTS (
+    SELECT 1 FROM ads_synced_days s
+    WHERE s.profile_id = ? AND s.ad_product = 'SB_PRODUCT_ADS' AND s.date = ${dateExpr}
+      AND s.synced_at GLOB '[0-9][0-9][0-9][0-9]-*' AND s.synced_at > ?
+  )`;
+  const stmts = [sbReport ? {
+    sql: `DELETE FROM ads_product_ads_daily
+          WHERE profile_id = ? AND ad_product = 'SB' AND date BETWEEN ? AND ?
+            AND ${sbNotStale("ads_product_ads_daily.date")}`,
+    args: [profileId, start, end, profileId, syncedAt],
+  } : { sql: `DELETE FROM ${table} WHERE profile_id = ? AND ad_product = ? AND date BETWEEN ? AND ?`, args: [profileId, dailyAdProduct, start, end] }];
+  const pushProductAd = (adProduct, r) => stmts.push(adProduct === "SB" ? {
+    sql: `INSERT INTO ads_product_ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, ad_id, asin, sku, impressions, clicks, cost, orders, units, sales)
+          SELECT ?, 'SB', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          WHERE ${sbNotStale("?")}`,
+    args: [profileId, r.date, r.campaignId, r.adGroupId, r.adId ?? "", r.asin ?? "", r.sku ?? "", r.impressions, r.clicks, r.cost, r.orders, r.units, r.sales, profileId, r.date, syncedAt],
+  } : {
     sql: `INSERT INTO ads_product_ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, ad_id, asin, sku, impressions, clicks, cost, orders, units, sales)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     args: [profileId, adProduct, r.date, r.campaignId, r.adGroupId, r.adId ?? "", r.asin ?? "", r.sku ?? "", r.impressions, r.clicks, r.cost, r.orders, r.units, r.sales],
@@ -646,24 +662,57 @@ export async function storeWindow(db, { profileId, product, start, end, rows, sy
     if (product === "SB_PRODUCT_ADS" && deferProductAdDays) {
       const cids = [...(reportedByDate.get(d) || [])].sort();
       stmts.push({
-        sql: "DELETE FROM ads_product_ad_days WHERE profile_id = ? AND ad_product = 'SB' AND date = ? AND synced_at <= ?",
-        args: [profileId, d, syncedAt],
+        sql: `DELETE FROM ads_product_ad_days
+              WHERE profile_id = ? AND ad_product = 'SB' AND date = ? AND synced_at <= ?
+                AND ${sbNotStale("?")}`,
+        args: [profileId, d, syncedAt, profileId, d, syncedAt],
       });
       stmts.push({
-        sql: `INSERT INTO ads_sb_coverage_pending (profile_id, date, synced_at, campaigns_json) VALUES (?, ?, ?, ?)
+        sql: `INSERT INTO ads_sb_coverage_pending (profile_id, date, synced_at, campaigns_json)
+              SELECT ?, ?, ?, ? WHERE ${sbNotStale("?")}
               ON CONFLICT (profile_id, date) DO UPDATE SET
                 synced_at = excluded.synced_at, campaigns_json = excluded.campaigns_json
               WHERE excluded.synced_at >= ads_sb_coverage_pending.synced_at`,
-        args: [profileId, d, syncedAt, JSON.stringify(cids)],
+        args: [profileId, d, syncedAt, JSON.stringify(cids), profileId, d, syncedAt],
       });
     } else if (productAd) {
-      if (skipMarkers) stmts.push({ sql: "DELETE FROM ads_product_ad_days WHERE profile_id = ? AND ad_product = ? AND date = ?", args: [profileId, dailyAdProduct, d] });
-      else stmts.push({ sql: "INSERT OR REPLACE INTO ads_product_ad_days VALUES (?, ?, ?, ?)", args: [profileId, dailyAdProduct, d, syncedAt] });
-      if (product === "SB_PRODUCT_ADS") {
-        stmts.push({ sql: "DELETE FROM ads_sb_coverage_pending WHERE profile_id = ? AND date = ? AND synced_at <= ?", args: [profileId, d, syncedAt] });
+      if (sbReport) {
+        if (skipMarkers) {
+          stmts.push({
+            sql: `DELETE FROM ads_product_ad_days
+                  WHERE profile_id = ? AND ad_product = 'SB' AND date = ? AND synced_at <= ?
+                    AND ${sbNotStale("?")}`,
+            args: [profileId, d, syncedAt, profileId, d, syncedAt],
+          });
+        } else {
+          stmts.push({
+            sql: `INSERT INTO ads_product_ad_days (profile_id, ad_product, date, synced_at)
+                  SELECT ?, 'SB', ?, ? WHERE ${sbNotStale("?")}
+                  ON CONFLICT (profile_id, ad_product, date) DO UPDATE SET synced_at = excluded.synced_at
+                  WHERE ads_product_ad_days.synced_at NOT GLOB '[0-9][0-9][0-9][0-9]-*'
+                    OR ads_product_ad_days.synced_at <= excluded.synced_at`,
+            args: [profileId, d, syncedAt, profileId, d, syncedAt],
+          });
+        }
+        stmts.push({
+          sql: `DELETE FROM ads_sb_coverage_pending
+                WHERE profile_id = ? AND date = ? AND synced_at <= ? AND ${sbNotStale("?")}`,
+          args: [profileId, d, syncedAt, profileId, d, syncedAt],
+        });
+      } else {
+        if (skipMarkers) stmts.push({ sql: "DELETE FROM ads_product_ad_days WHERE profile_id = ? AND ad_product = ? AND date = ?", args: [profileId, dailyAdProduct, d] });
+        else stmts.push({ sql: "INSERT OR REPLACE INTO ads_product_ad_days VALUES (?, ?, ?, ?)", args: [profileId, dailyAdProduct, d, syncedAt] });
       }
     }
-    stmts.push({ sql: "INSERT OR REPLACE INTO ads_synced_days (profile_id, ad_product, date, synced_at) VALUES (?, ?, ?, ?)", args: [profileId, product, d, syncedAt] });
+    stmts.push(sbReport ? {
+      sql: `INSERT INTO ads_synced_days (profile_id, ad_product, date, synced_at) VALUES (?, ?, ?, ?)
+            ON CONFLICT (profile_id, ad_product, date) DO UPDATE SET synced_at = excluded.synced_at
+            WHERE ads_synced_days.synced_at NOT GLOB '[0-9][0-9][0-9][0-9]-*' OR ads_synced_days.synced_at <= excluded.synced_at`,
+      args: [profileId, product, d, syncedAt],
+    } : {
+      sql: "INSERT OR REPLACE INTO ads_synced_days (profile_id, ad_product, date, synced_at) VALUES (?, ?, ?, ?)",
+      args: [profileId, product, d, syncedAt],
+    });
   }
   await db.batch(stmts, "write");
 }
@@ -755,16 +804,27 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
       { sql: "SELECT synced_at FROM ads_product_ad_sync WHERE profile_id = ? AND ad_product = 'SB'", args: [profileId] },
       {
         sql: `SELECT 1 FROM (
-                SELECT DISTINCT campaign_id FROM ads_daily WHERE profile_id = ? AND ad_product = 'SB' AND campaign_id <> ''
-                UNION SELECT DISTINCT campaign_id FROM ads_product_ads WHERE profile_id = ? AND ad_product = 'SB' AND campaign_id <> ''
-                UNION SELECT DISTINCT campaign_id FROM ads_product_ads_daily WHERE profile_id = ? AND ad_product = 'SB' AND campaign_id <> ''
+                SELECT DISTINCT d.campaign_id
+                FROM ads_daily d
+                JOIN ads_sb_coverage_pending p ON p.profile_id = d.profile_id AND p.date = d.date
+                WHERE d.profile_id = ? AND d.ad_product = 'SB' AND d.campaign_id <> ''
+                UNION SELECT DISTINCT pad.campaign_id
+                FROM ads_product_ads_daily pad
+                JOIN ads_sb_coverage_pending p ON p.profile_id = pad.profile_id AND p.date = pad.date
+                WHERE pad.profile_id = ? AND pad.ad_product = 'SB' AND pad.campaign_id <> ''
+                UNION SELECT DISTINCT h.campaign_id
+                FROM ads_sb_ad_product_history h
+                JOIN ads_sb_coverage_pending p ON p.profile_id = h.profile_id AND p.date BETWEEN h.valid_from AND h.valid_to
+                WHERE h.profile_id = ? AND h.campaign_id <> ''
+                UNION SELECT DISTINCT a.campaign_id
+                FROM ads_product_ads a
+                WHERE a.profile_id = ? AND a.ad_product = 'SB' AND a.campaign_id <> ''
               ) r
               LEFT JOIN ads_campaigns c ON c.profile_id = ? AND c.ad_product = 'SB' AND c.campaign_id = r.campaign_id
               WHERE c.campaign_id IS NULL OR c.details IS NULL OR c.state = ''
-                OR NOT json_valid(c.details)
-                OR COALESCE(json_type(c.details, '$.isMultiAdGroupsEnabled'), '') NOT IN ('true', 'false')
+                OR (CASE WHEN json_valid(c.details) THEN COALESCE(json_type(c.details, '$.isMultiAdGroupsEnabled'), '') NOT IN ('true', 'false') ELSE 1 END) = 1
               LIMIT 1`,
-        args: [profileId, profileId, profileId, profileId],
+        args: [profileId, profileId, profileId, profileId, profileId],
       },
     ], "read");
     return missingMetaRow.rows.length === 0 ? String(sbSyncRow.rows[0]?.synced_at || "") : "";

@@ -146,11 +146,19 @@ const recordListedIds = (listed, listedAdIds) => {
   }
 };
 
+async function commitProductAdSnapshot(db, stmts, listed, { listedAdIds, snapshot } = {}) {
+  const results = await db.batch(stmts, "write");
+  const applied = Number(results?.[results.length - 1]?.rowsAffected ?? 0) > 0;
+  if (snapshot) snapshot.applied = applied;
+  if (applied) recordListedIds(listed, listedAdIds);
+  return applied;
+}
+
 /**
  * The product each Sponsored Display ad advertises, in every state, from the read-only product ads
  * list. A list that fails partway keeps the one stored before.
  */
-export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000, listedAdIds } = {}) {
+export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000, listedAdIds, snapshot } = {}) {
   const startedAt = new Date(now()).toISOString();
   const syncGen = await allocateSyncGen(db, profileId, "SD");
   const signal = AbortSignal.timeout(timeoutMs);
@@ -162,7 +170,6 @@ export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, 
     listed.push(...data);
     if (data.length < SD_PAGE) break;
   }
-  recordListedIds(listed, listedAdIds);
   // An ad for a landing page rather than a product has no ASIN.
   const valid = listed.filter(a => a.asin);
   for (const ad of valid) {
@@ -191,7 +198,7 @@ export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, 
     })),
     ...replaceProductAdsStatements(profileId, "SD", valid, startedAt, syncGen),
   ];
-  await db.batch(stmts, "write");
+  await commitProductAdSnapshot(db, stmts, listed, { listedAdIds, snapshot });
   return valid.length;
 }
 
@@ -199,7 +206,7 @@ export async function refreshSdProductAds(db, ads, profileId, { now = Date.now, 
  * Current Sponsored Products product ads in every state, from the read-only product ads list.
  * Keeps the previous snapshot if any page fails.
  */
-export async function refreshSpProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000, listedAdIds } = {}) {
+export async function refreshSpProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000, listedAdIds, snapshot } = {}) {
   const startedAt = new Date(now()).toISOString();
   const syncGen = await allocateSyncGen(db, profileId, "SP");
   const signal = AbortSignal.timeout(timeoutMs);
@@ -221,12 +228,11 @@ export async function refreshSpProductAds(db, ads, profileId, { now = Date.now, 
     if (nextToken && seen.has(nextToken)) throw new Error("Repeated pagination token");
     seen.add(nextToken);
   } while (nextToken);
-  recordListedIds(listed, listedAdIds);
   const valid = listed.filter(a => a.asin || a.sku);
   for (const ad of valid) {
     if (ad.adId == null || ad.campaignId == null || ad.adGroupId == null) throw new Error("Missing ad identity");
   }
-  await db.batch(replaceProductAdsStatements(profileId, "SP", valid, startedAt, syncGen), "write");
+  await commitProductAdSnapshot(db, replaceProductAdsStatements(profileId, "SP", valid, startedAt, syncGen), listed, { listedAdIds, snapshot });
   return valid.length;
 }
 
@@ -234,7 +240,7 @@ export async function refreshSpProductAds(db, ads, profileId, { now = Date.now, 
  * Current single-ASIN Sponsored Brands Video ads in every state, from /sb/v4/ads/list.
  * Non-video and multi-ASIN SB ads are omitted because they cannot be attributed to one product.
  */
-export async function refreshSbProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000, timeZone = "America/Los_Angeles", listedAdIds } = {}) {
+export async function refreshSbProductAds(db, ads, profileId, { now = Date.now, timeoutMs = 10000, timeZone = "America/Los_Angeles", listedAdIds, snapshot } = {}) {
   const startedAt = new Date(now()).toISOString();
   const syncGen = await allocateSyncGen(db, profileId, "SB");
   const signal = AbortSignal.timeout(timeoutMs);
@@ -256,7 +262,6 @@ export async function refreshSbProductAds(db, ads, profileId, { now = Date.now, 
     if (nextToken && seen.has(nextToken)) throw new Error("Repeated pagination token");
     seen.add(nextToken);
   } while (nextToken);
-  recordListedIds(listed, listedAdIds);
   const valid = [];
   for (const ad of listed) {
     if (ad.adId == null || ad.campaignId == null || ad.adGroupId == null) throw new Error("Missing ad identity");
@@ -302,7 +307,7 @@ export async function refreshSbProductAds(db, ads, profileId, { now = Date.now, 
       args: [profileId, adId, String(ad.campaignId), String(ad.adGroupId), format, asins, start, through, startedAt, ...latestSnapshotArgs(profileId, "SB", startedAt, syncGen)],
     });
   }
-  await db.batch([...historyStmts, ...replaceProductAdsStatements(profileId, "SB", valid, startedAt, syncGen)], "write");
+  await commitProductAdSnapshot(db, [...historyStmts, ...replaceProductAdsStatements(profileId, "SB", valid, startedAt, syncGen)], listed, { listedAdIds, snapshot });
   return valid.length;
 }
 

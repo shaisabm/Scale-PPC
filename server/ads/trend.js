@@ -1,5 +1,6 @@
 import { migrate } from "../db.js";
 import { addDays } from "../http.js";
+import { adTypeDailyQuery } from "./ad-types.js";
 import { placementAliases } from "./placements.js";
 import { PLACEMENT_PRODUCTS, REPORTS, TARGETING_PRODUCTS } from "./sync.js";
 
@@ -50,6 +51,22 @@ export async function targetingTrend(db, { profileId, adProduct, campaignId, adG
     },
   ], "read");
   return { from, to, days: trendDays(days.rows, Number), synced: syncedRanges(stored.rows) };
+}
+
+/**
+ * Daily totals and sync coverage for one ad type (SP, SB, or SD), optionally narrowed to the
+ * selected product sets.
+ */
+export async function adTypeTrend(db, { profileId, adProduct, from, to, productSets = [], asins = productSets }) {
+  await migrate(db);
+  const [raw, stored] = await db.batch([
+    adTypeDailyQuery({ profileId, from, to, adProduct, asins, byDate: true }),
+    {
+      sql: "SELECT ad_product, date, synced_at FROM ads_synced_days WHERE profile_id = ? AND ad_product = ? AND date BETWEEN ? AND ? ORDER BY date",
+      args: [profileId, adProduct, from, to],
+    },
+  ], "read");
+  return { from, to, days: trendDays(raw.rows, Number), synced: syncedRanges(stored.rows) };
 }
 
 /**

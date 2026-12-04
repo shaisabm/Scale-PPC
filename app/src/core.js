@@ -350,7 +350,10 @@
   SP.productSetSelection = value => [...new Set(String(value || "").split("|").map(SP.productSetKey).filter(Boolean))];
   const catalogQuery = pb => {
     const r = pb._catalogRange;
-    return (r?.from && r?.to ? `&from=${encodeURIComponent(r.from)}&to=${encodeURIComponent(r.to)}` : "") + (pb._individual ? "&individual=1" : "");
+    const range = r?.from && r?.to ? `&from=${encodeURIComponent(r.from)}&to=${encodeURIComponent(r.to)}` : "";
+    const kind = pb.dataset.catalogKind ? `&kind=${encodeURIComponent(pb.dataset.catalogKind)}` : "";
+    const individual = pb._individual ? "&individual=1" : "";
+    return range + kind + individual;
   };
   const loadProductCatalog = pb => {
     if (pb._catalog?.length) return Promise.resolve(pb._catalog);
@@ -380,11 +383,11 @@
     pb._sel ||= new Set(pb._applied || []);
     const pop = document.createElement("div");
     pop.className = "popover multi products-pop";
-    const infoTip = pb._individual
+    const help = pb.dataset.productHelp || (pb._individual
       ? "Each choice is an individual product (ASIN). Selecting a product isolates that product's ad rows and metrics."
-      : "Each choice is an advertised product set (one ASIN or several together). Rows must match a selected set exactly.";
+      : "Each choice is an advertised product set (one ASIN or several together). Rows must match a selected set exactly.");
     pop.innerHTML = `<label class="instant product-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" data-product-search aria-label="Instant search"></label>`
-      + `<p class="product-pick-hd">Select products (up to ${PRODUCT_PICK_LIMIT}): <span class="info-ico" title="${SP.esc(infoTip)}">${SP.svg(I.info)}</span></p>`
+      + `<p class="product-pick-hd">Select products (up to ${PRODUCT_PICK_LIMIT}): <span class="info-ico" title="${SP.esc(help)}">${SP.svg(I.info)}</span></p>`
       + `<button type="button" data-product-clear>Clear product selection</button><div class="product-pick-list"></div>`;
     const host = anchor.parentElement || anchor;
     host.appendChild(pop);

@@ -1,5 +1,6 @@
-import { adsTrend, targetingTrend } from "../../server/ads/trend.js";
+import { adTypeTrend, adsTrend, targetingTrend } from "../../server/ads/trend.js";
 import { CAMPAIGN_PRODUCTS, PLACEMENT_PRODUCTS, TARGETING_PRODUCTS } from "../../server/ads/sync.js";
+import { parseProductSetFilter } from "../../server/ads/zero-sales.js";
 import { requireUser } from "../../server/auth.js";
 import { getDb } from "../../server/db.js";
 import { addDays, isoDate, json, todayIn } from "../../server/http.js";
@@ -10,6 +11,17 @@ export async function GET(request) {
   if (denied) return denied;
   const params = new URL(request.url).searchParams;
   const view = params.get("view");
+  if (view === "ad-type") {
+    const from = isoDate(params.get("from")), to = isoDate(params.get("to"));
+    const adProduct = params.get("adProduct");
+    if (!CAMPAIGN_PRODUCTS.includes(adProduct) || !from || !to || from > to || to > addDays(from, 399)) {
+      return json({ error: "Choose an ad type and a date range of at most 400 days." }, 400);
+    }
+    const profileId = process.env.AMAZON_ADS_PROFILE_ID;
+    if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
+    const productSets = parseProductSetFilter(params.get("asin"));
+    return json(await adTypeTrend(getDb(), { profileId, adProduct, from, to, productSets }));
+  }
   if (view === "campaign" || view === "ad-group" || view === "keyword" || view === "placement") {
     const from = isoDate(params.get("from")), to = isoDate(params.get("to"));
     const adProduct = params.get("adProduct"), campaignId = params.get("campaignId");

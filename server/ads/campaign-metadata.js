@@ -6,7 +6,7 @@ const sources = {
 const PAGE = 100;
 const PORTFOLIO_MEDIA = "application/vnd.spPortfolio.v3+json";
 // Bumping this re-reads stored campaign details once, so earlier rows pick up new fields.
-const DETAILS_VERSION = 3;
+const DETAILS_VERSION = 4;
 // The v4 Sponsored Brands payload marks every audience cohort AUDIENCE_SEGMENT and names no
 // audience, so the console shows "Choose an audience" until one is picked.
 const GENERIC_COHORTS = new Set(["AUDIENCE_SEGMENT"]);
@@ -42,7 +42,8 @@ function campaignDetails(row, portfolios) {
   const segments = list.map(cohort => cohort.shopperCohortType).filter(type => type && !GENERIC_COHORTS.has(type));
   // A zero percentage is Amazon's "no adjustment", which the console shows as "Set".
   const adjustments = list.map(cohort => cohort.percentage).filter(percent => Number.isFinite(percent) && percent !== 0);
-  const portfolioName = portfolios.get(String(row.portfolioId ?? ""));
+  const portfolioId = row.portfolioId != null && row.portfolioId !== "" ? String(row.portfolioId) : null;
+  const portfolioName = portfolioId ? portfolios.get(portfolioId) : undefined;
   const placementBidding = placementBiddingMap(row, bidding);
   return {
     v: DETAILS_VERSION,
@@ -54,30 +55,85 @@ function campaignDetails(row, portfolios) {
     audienceBidAdjustment: typeof row.audienceBidAdjustment === "number" ? row.audienceBidAdjustment
       : adjustments.length > 1 ? adjustments : adjustments[0] ?? null,
     ...(placementBidding ? { placementBidding } : {}),
-    portfolio: portfolioName || row.portfolioName || (row.portfolioId ? String(row.portfolioId) : null),
+    portfolioId,
+    portfolio: portfolioName || row.portfolioName || portfolioId,
   };
 }
 
-async function loadPortfolios(ads, profileId, signal) {
+async function storePortfolios(db, profileId, rows, stamp) {
+  const syncStamp = stamp || new Date().toISOString();
+  await db.batch([
+    { sql: "DELETE FROM ads_portfolios WHERE profile_id = ? AND synced_at <= ?", args: [profileId, syncStamp] },
+    ...rows.map(row => {
+      const policy = String(row.budget?.policy || "NO_CAP").toUpperCase();
+      const rawAmount = row.budget?.amount;
+      const amount = policy !== "NO_CAP" && rawAmount != null && rawAmount !== "" && Number.isFinite(Number(rawAmount))
+        ? Number(rawAmount) : null;
+      return {
+        sql: `INSERT OR REPLACE INTO ads_portfolios
+              (profile_id, portfolio_id, name, state, in_budget, budget_amount, budget_policy, start_date, end_date, serving_status, synced_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        args: [
+          profileId,
+          String(row.portfolioId),
+          String(row.name || ""),
+          String(row.state || "").toLowerCase(),
+          row.inBudget === false ? 0 : 1,
+          amount,
+          policy,
+          isoDate(row.budget?.startDate) || null,
+          isoDate(row.budget?.endDate) || null,
+          String(row.extendedData?.servingStatus || ""),
+          syncStamp,
+        ],
+      };
+    }),
+  ], "write");
+}
+
+async function loadPortfolios(ads, profileId, signal, { db, stamp } = {}) {
   const names = new Map();
+  const rows = new Map();
   let nextToken;
   do {
     const result = await ads.request("POST", "/portfolios/list", { profileId, signal, accept: PORTFOLIO_MEDIA, contentType: PORTFOLIO_MEDIA,
-      body: { maxResults: PAGE, ...(nextToken ? { nextToken } : {}) } });
+      body: { maxResults: PAGE, includeExtendedDataFields: true, ...(nextToken ? { nextToken } : {}) } });
     if (result.status !== 200) throw new Error(`HTTP ${result.status}`);
     const page = result.data?.portfolios;
     if (!Array.isArray(page)) throw new Error("Invalid portfolio list response");
-    for (const row of page) if (row.portfolioId != null) names.set(String(row.portfolioId), String(row.name || ""));
+    for (const row of page) {
+      if (row.portfolioId == null) continue;
+      const id = String(row.portfolioId);
+      names.set(id, String(row.name || ""));
+      rows.set(id, row);
+    }
     nextToken = result.data.nextToken;
   } while (nextToken);
+  if (db) await storePortfolios(db, profileId, [...rows.values()], stamp);
   return names;
 }
 
 // Portfolio names are read once per refresh, and only when there is a campaign to store.
-const portfolioNames = (ads, profileId, signal) => {
+const portfolioNames = (ads, profileId, signal, { db, stamp } = {}) => {
   let pending;
-  return () => (pending ??= loadPortfolios(ads, profileId, signal)).catch(() => new Map());
+  return () => (pending ??= loadPortfolios(ads, profileId, signal, { db, stamp })).catch(() => new Map());
 };
+
+/** Refreshes `ads_portfolios` from `/portfolios/list` unless a snapshot newer than `maxAgeMs` exists. */
+export async function refreshPortfolios(db, ads, profileId, stamp = new Date().toISOString(), { maxAgeMs = 0 } = {}) {
+  if (maxAgeMs > 0) {
+    const { rows } = await db.execute({ sql: "SELECT MAX(synced_at) AS synced_at FROM ads_portfolios WHERE profile_id = ?", args: [profileId] });
+    const latest = rows[0]?.synced_at ? Date.parse(String(rows[0].synced_at)) : NaN;
+    const nowMs = Date.parse(stamp);
+    if (Number.isFinite(latest) && Number.isFinite(nowMs) && nowMs - latest < maxAgeMs) return [];
+  }
+  try {
+    await loadPortfolios(ads, profileId, AbortSignal.timeout(8000), { db, stamp });
+    return [];
+  } catch (err) {
+    return [`Portfolios: ${err.message}`];
+  }
+}
 
 async function storePage(db, profileId, product, page, stamp, portfolios) {
   if (!page.length) return;
@@ -192,7 +248,7 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
 export async function refreshCampaignMetadata(db, ads, profileId, products, stamp, { missingOnly = false, range } = {}) {
   const signal = AbortSignal.timeout(8000);
   const selected = Object.keys(sources).filter(product => products.includes(product) || products.includes(`${product}_PLACEMENT`));
-  const portfolios = portfolioNames(ads, profileId, signal);
+  const portfolios = portfolioNames(ads, profileId, signal, { db, stamp });
   const results = await Promise.allSettled(selected.map(product => product !== "SD" || missingOnly
     ? refreshReportedCampaigns(db, ads, profileId, product, signal, stamp, { missingOnly, range, portfolios })
     : refreshCampaigns(db, ads, profileId, product, signal, stamp, undefined, portfolios)));

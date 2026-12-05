@@ -8,6 +8,14 @@ const SCHEMA = [
     synced_at TEXT NOT NULL, details TEXT,
     PRIMARY KEY (profile_id, ad_product, campaign_id)
   )`,
+  `CREATE TABLE IF NOT EXISTS ads_portfolios (
+    profile_id TEXT NOT NULL, portfolio_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '', in_budget INTEGER NOT NULL DEFAULT 1,
+    budget_amount REAL, budget_policy TEXT NOT NULL DEFAULT 'NO_CAP',
+    start_date TEXT, end_date TEXT, serving_status TEXT NOT NULL DEFAULT '',
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, portfolio_id)
+  )`,
   `CREATE TABLE IF NOT EXISTS ads_campaign_metadata_cursor (
     profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, start_index INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, ad_product)

@@ -455,10 +455,14 @@
     return `<span class="entity-dot ${state}" role="img" aria-label="${label}" title="${SP.esc(`${labelPrefix}: ${label}`)}"></span>`;
   };
   const withStateDot = (state, labelPrefix, html) => `<span class="state-cell">${entityStateDot(state, labelPrefix)}<span class="state-cell-text">${html}</span></span>`;
+  const orderCols = (cols, order = []) => {
+    if (!order?.length) return cols;
+    const rank = c => (order.includes(c.key) ? order.indexOf(c.key) : order.length);
+    return cols.map((c, i) => ({ c, i })).sort((a, b) => rank(a.c) - rank(b.c) || a.i - b.i).map(x => x.c);
+  };
   const insightCols = (s, base, metrics) => {
     const cols = [...base, ...(s.showTracked ? metrics.filter(([k]) => s.track.includes(k)) : []).map(([key, , label, f]) => ({ key, label, align: "r", fmt: v => (v == null || (v === 0 && BLANK_ZERO.has(key)) ? "" : f(v)) }))];
-    const order = s.order || [], rank = c => (order.includes(c.key) ? order.indexOf(c.key) : order.length);
-    return cols.map((c, i) => ({ c, i })).sort((a, b) => rank(a.c) - rank(b.c) || a.i - b.i).map(x => x.c);
+    return orderCols(cols, s.order);
   };
   const zeroCols = (s, showIds = false) => insightCols(s, [{ key: "p", label: "Product", muted: true, fmt: zeroProduct }, { key: "sp", label: "Sponsored" }, { key: "term", label: "Search term", w: 130, fmt: textCell },
     ...(showIds ? [{ key: "campaignId", label: "Campaign ID", w: 130, fmt: textCell }, { key: "adGroupId", label: "Ad group ID", w: 130, fmt: textCell }] : [])], ZERO_METRICS);
@@ -1653,6 +1657,22 @@
       campaignId: "", adGroupId, sponsoredType, adType };
   };
 
+  const PERF_ORDER_KEY = "sp-ads-performance-order";
+  const perfTabKey = tab => (PERF_DIMS[tab] || String(tab)).toLowerCase().replace(/\s+/g, "-");
+  const validOrder = order => (Array.isArray(order) && order.every(k => typeof k === "string") ? order : []);
+  const readPerfOrders = () => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(PERF_ORDER_KEY) || "{}");
+      return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+    } catch {
+      return {};
+    }
+  };
+  const mergeColumnOrder = (cols, hidden, visibleKeys) => {
+    let index = 0;
+    return cols.map(c => (hidden?.has(c.key) ? c.key : visibleKeys[index++])).filter(Boolean);
+  };
+
   // The report opens on the tab its address names (/Ads/Performance/Keywords opens Keywords), and a
   // filterId (as the keyword cards link with) picks the filter.
   const performancePage = tab => ({
@@ -1662,6 +1682,7 @@
       const detail = detailedPerformance[tab];
       const kwType = sponsoredType ? Math.max(0, KEYWORD_CATEGORIES.findIndex(c => c.id === sponsoredType)) : adGroupId ? -1 : 0;
       const view = detail ? { cols: detail.gridCols(), rows: [], ...(detail.details ? { details: detail.details } : {}) } : perfView(tab, filterId, SP.productSetSelection(asin));
+      const orderedView = { ...view, cols: orderCols(view.cols, validOrder(readPerfOrders()[perfTabKey(tab)])) };
       return `${learnFilters()}
         ${SP.panel(`<div class="frow">${ctl.range("", 30)}${ctl.products()}${reportFilterControl()}${ctl.apply("Update")}</div>`)}
         <p class="campaign-filter" data-ad-type-filter hidden></p>
@@ -1671,7 +1692,7 @@
         <div data-kw-subtabs ${tab === keywordTab ? "" : "hidden"}>${SP.tabs("kw-types", KEYWORD_CATEGORIES.map(c => c.label), kwType, "sub")}</div>
         <p data-perf-status role="status" hidden></p>
         <div data-perf-coverage></div>
-        <div data-perf-results>${SP.grid({ id: "perf", ...view, pageSize: detail ? 7 : 50, rowsPager: !!detail, sum: sumPerf, toolsBefore: "", tools: `<div class="anchor"><button class="plain-btn" data-view>${svg(I.columns)}Default view ${SP.caret}</button></div>` })}</div>
+        <div data-perf-results>${SP.grid({ id: "perf", ...orderedView, reorder: true, pageSize: detail ? 7 : 50, rowsPager: !!detail, sum: sumPerf, toolsBefore: "", tools: `<div class="anchor"><button class="plain-btn" data-view>${svg(I.columns)}Default view ${SP.caret}</button></div>` })}</div>
         ${SP.meta("Updated just now")}`;
     },
     wire(root) {
@@ -1733,14 +1754,28 @@
       const grid = SP._grids.perf, viewButton = $("[data-view]", root);
       const keywordSearchCache = new Map(), keywordDetailStates = new Map();
       let reportRange = { ...product._catalogRange }, searchGen = 0;
-      const detailPrefs = Object.fromEntries(Object.keys(detailedPerformance).map(key =>
-        [key, { hidden: new Set(), pageSize: 7, columnFilters: new Map(), colWidths: new Map(), open: new Set(), details: detailedPerformance[key].details || null }]));
-      detailPrefs[keywordTab].details = row => keywordSearchTermGrid(row, `kw-terms-${row._k}`, keywordDetailStates);
-      const otherGridPrefs = { hidden: new Set(), pageSize: 50, columnFilters: null, colWidths: new Map(), open: new Set(), details: null };
-      const gridPrefs = index => detailPrefs[index] || otherGridPrefs;
+      const colOrders = readPerfOrders();
+      const tabOrder = index => validOrder(colOrders[perfTabKey(index)]);
+      const saveTabOrder = (index, order) => {
+        colOrders[perfTabKey(index)] = order;
+        try {
+          localStorage.setItem(PERF_ORDER_KEY, JSON.stringify({ ...readPerfOrders(), [perfTabKey(index)]: order }));
+        } catch {
+          SP.toast("Could not save the column order in this browser, so it won't be remembered after a reload.");
+        }
+      };
+      const tabPrefs = PERF_DIMS.map((_, index) => {
+        const detail = detailedPerformance[index];
+        if (!detail) return { hidden: new Set(), pageSize: 50, columnFilters: null, colWidths: new Map(), open: new Set(), details: null };
+        return {
+          hidden: new Set(), pageSize: 7, columnFilters: new Map(), colWidths: new Map(), open: new Set(),
+          details: index === keywordTab ? row => keywordSearchTermGrid(row, `kw-terms-${row._k}`, keywordDetailStates) : detail.details || null,
+        };
+      });
       const setGridMode = index => {
-        Object.assign(grid, gridPrefs(index), { rowsPager: !!detailPrefs[index] });
-        if (detailPrefs[index]) viewButton.dataset.gcols = "perf";
+        const detail = Boolean(detailedPerformance[index]);
+        Object.assign(grid, tabPrefs[index], { rowsPager: detail });
+        if (detail) viewButton.dataset.gcols = "perf";
         else delete viewButton.dataset.gcols;
       };
       setGridMode(tab);
@@ -1787,7 +1822,8 @@
       let acceptFilter;
       const paint = view => {
         grid.open.clear();
-        Object.assign(SP._grids.perf, { sum: sumPerf }, view, { page: 0 });
+        const cols = orderCols(view.cols, tabOrder(activeTab));
+        Object.assign(SP._grids.perf, { sum: sumPerf }, view, { cols, page: 0 });
         SP.refreshGrid("perf");
       };
       const update = async () => {
@@ -1902,15 +1938,25 @@
         paintCampaignFilter();
         paintAdGroupFilter();
         paintKwSubtabs();
-        if (kind !== reportKind(activeTab)) {
-          gridPrefs(previous).pageSize = grid.pageSize;
+        if (previous !== activeTab) {
+          tabPrefs[previous].pageSize = grid.pageSize;
           setGridMode(activeTab);
+        }
+        if (kind !== reportKind(activeTab)) {
           filtersByKind.set(kind, filterId);
           filterId = filtersByKind.get(reportKind(activeTab)) || "";
           $(".report-filter", root).outerHTML = reportFilterControl();
           wireFilter();
         }
         saveQuery();
+      });
+      root.addEventListener("gridreorder", e => {
+        if (e.detail.id !== "perf") return;
+        const nextOrder = mergeColumnOrder(grid.cols, grid.hidden, e.detail.keys);
+        saveTabOrder(activeTab, nextOrder);
+        grid.cols = orderCols(grid.cols, nextOrder);
+        SP.closePops();
+        SP.refreshGrid("perf");
       });
       root.addEventListener("click", e => {
         if (e.target.closest("[data-ad-type-clear]")) {

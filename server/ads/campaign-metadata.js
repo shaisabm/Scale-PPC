@@ -6,7 +6,7 @@ const sources = {
 const PAGE = 100;
 const PORTFOLIO_MEDIA = "application/vnd.spPortfolio.v3+json";
 // Bumping this re-reads stored campaign details once, so earlier rows pick up new fields.
-const DETAILS_VERSION = 3;
+const DETAILS_VERSION = 4;
 // The v4 Sponsored Brands payload marks every audience cohort AUDIENCE_SEGMENT and names no
 // audience, so the console shows "Choose an audience" until one is picked.
 const GENERIC_COHORTS = new Set(["AUDIENCE_SEGMENT"]);
@@ -55,6 +55,7 @@ function campaignDetails(row, portfolios) {
       : adjustments.length > 1 ? adjustments : adjustments[0] ?? null,
     ...(placementBidding ? { placementBidding } : {}),
     portfolio: portfolioName || row.portfolioName || (row.portfolioId ? String(row.portfolioId) : null),
+    ...(typeof row.isMultiAdGroupsEnabled === "boolean" ? { isMultiAdGroupsEnabled: row.isMultiAdGroupsEnabled } : {}),
   };
 }
 
@@ -163,21 +164,59 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
   // metadata first so repeated short syncs can make progress through a large account.
   const version = `"v":${DETAILS_VERSION}`;
   const rangeArgs = range ? [range.from, range.to] : [];
+  const staleCond = `c.campaign_id IS NULL OR c.details IS NULL OR c.state = ''
+            OR (? <> 'SB' AND instr(c.details, ?) = 0)
+            OR (? = 'SB' AND (CASE WHEN json_valid(c.details) THEN COALESCE(json_type(c.details, '$.isMultiAdGroupsEnabled'), '') NOT IN ('true', 'false') ELSE 1 END) = 1)`;
   const { rows } = await db.execute({
     sql: `WITH reported AS (
-            SELECT profile_id, ad_product, date, campaign_id, cost FROM ads_daily
-            WHERE profile_id = ? AND ad_product = ? AND campaign_id <> '' ${range ? "AND date BETWEEN ? AND ?" : ""}
+            SELECT d.campaign_id, SUM(d.cost) AS cost
+            FROM ads_daily d
+            WHERE d.profile_id = ? AND d.ad_product = ? AND d.campaign_id <> ''${range ? " AND d.date BETWEEN ? AND ?" : ""}
+            GROUP BY d.campaign_id
             UNION ALL
-            SELECT profile_id, REPLACE(ad_product, '_PLACEMENT', '') AS ad_product, date, campaign_id, cost FROM ads_placements_daily
-            WHERE profile_id = ? AND ad_product = ? AND campaign_id <> '' ${range ? "AND date BETWEEN ? AND ?" : ""}
+            SELECT ap.campaign_id, SUM(ap.cost) AS cost
+            FROM ads_placements_daily ap
+            WHERE ap.profile_id = ? AND ap.ad_product = ? AND ap.campaign_id <> ''${range ? " AND ap.date BETWEEN ? AND ?" : ""}
+            GROUP BY ap.campaign_id
+            UNION ALL
+            SELECT p.campaign_id, 0 AS cost
+            FROM ads_product_ads p
+            WHERE p.profile_id = ? AND p.ad_product = ? AND p.campaign_id <> ''
+            UNION ALL
+            SELECT pad.campaign_id, 0 AS cost
+            FROM ads_product_ads_daily pad
+            WHERE pad.profile_id = ? AND pad.ad_product = ? AND pad.campaign_id <> ''${range ? " AND pad.date BETWEEN ? AND ?" : ""}
+            GROUP BY pad.campaign_id
+            UNION ALL
+            SELECT h.campaign_id, 0 AS cost
+            FROM ads_sb_ad_product_history h
+            WHERE h.profile_id = ? AND ? = 'SB' AND h.campaign_id <> ''${range ? " AND h.valid_to >= ? AND h.valid_from <= ?" : ""}
+            GROUP BY h.campaign_id
+            UNION ALL
+            SELECT o.campaign_id, 0 AS cost
+            FROM ads_sb_ad_observation o
+            WHERE o.profile_id = ? AND ? = 'SB' AND o.campaign_id <> ''${range ? " AND o.existed_to >= ? AND o.existed_from <= ?" : ""}
+            GROUP BY o.campaign_id
+          ),
+          grouped AS (
+            SELECT campaign_id, SUM(cost) AS cost FROM reported GROUP BY campaign_id
           )
-          SELECT d.campaign_id FROM reported d
-          LEFT JOIN ads_campaigns c ON c.profile_id = d.profile_id AND c.ad_product = d.ad_product AND c.campaign_id = d.campaign_id
-          WHERE (? = 0 OR c.campaign_id IS NULL OR c.details IS NULL OR c.state = '' OR instr(c.details, ?) = 0)
-          GROUP BY d.campaign_id
-          ORDER BY (c.campaign_id IS NULL OR c.details IS NULL OR c.state = '' OR instr(c.details, ?) = 0) DESC,
-            c.synced_at ASC, SUM(d.cost) DESC, d.campaign_id`,
-    args: [profileId, product, ...rangeArgs, profileId, `${product}_PLACEMENT`, ...rangeArgs, missingOnly ? 1 : 0, version, version],
+          SELECT g.campaign_id FROM grouped g
+          LEFT JOIN ads_campaigns c ON c.profile_id = ? AND c.ad_product = ? AND c.campaign_id = g.campaign_id
+          WHERE (? = 0 OR ${staleCond})
+          ORDER BY (${staleCond}) DESC,
+            c.synced_at ASC, g.cost DESC, g.campaign_id`,
+    args: [
+      profileId, product, ...rangeArgs,
+      profileId, `${product}_PLACEMENT`, ...rangeArgs,
+      profileId, product,
+      profileId, product, ...rangeArgs,
+      profileId, product, ...rangeArgs,
+      profileId, product, ...rangeArgs,
+      profileId, product,
+      missingOnly ? 1 : 0, product, version, product,
+      product, version, product,
+    ],
   });
   const ids = rows.map(row => row.campaign_id);
   // SB v4 allows 100 results per page but only 10 IDs per campaignIdFilter. The Display list
@@ -189,8 +228,8 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
   }
 }
 
-export async function refreshCampaignMetadata(db, ads, profileId, products, stamp, { missingOnly = false, range } = {}) {
-  const signal = AbortSignal.timeout(8000);
+export async function refreshCampaignMetadata(db, ads, profileId, products, stamp, { missingOnly = false, range, timeoutMs = 8000 } = {}) {
+  const signal = AbortSignal.timeout(timeoutMs);
   const selected = Object.keys(sources).filter(product => products.includes(product) || products.includes(`${product}_PLACEMENT`));
   const portfolios = portfolioNames(ads, profileId, signal);
   const results = await Promise.allSettled(selected.map(product => product !== "SD" || missingOnly

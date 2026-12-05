@@ -386,10 +386,11 @@ describe("search term reports", () => {
         if (path === "/sp/targets/list") return { status: 200, data: { targetingClauses: [] } };
         if (path.startsWith("/sb/keywords?")) return { status: 200, data: [] };
         if (path !== "/sb/v4/ads/list") return { status: 200, data: { ProductMetadataList: [] } };
-        // Six pages that take ten seconds each.
+        // Six pages that take eight seconds each: three fit in half the budget, leaving a poll and the
+        // work after it.
         events.push("list");
         tokens.push(body.nextToken ?? null);
-        clock += 10_000;
+        clock += 8_000;
         const page = Number(body.nextToken || 0);
         return { status: 200, data: { ads: [sbAd(`g${page}`, ["B0PRODUCTA"])], ...(page < 5 ? { nextToken: String(page + 1) } : {}) } };
       },

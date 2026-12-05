@@ -3,7 +3,7 @@ import { adsConfig } from "../../server/config.js";
 import { normalizeAdType } from "../../server/ads/ad-types.js";
 import { refreshCampaignMetadata } from "../../server/ads/campaign-metadata.js";
 import { ALL_CAMPAIGNS, campaignPerformance } from "../../server/ads/campaigns.js";
-import { AD_GROUP_INSIGHT_DEFAULTS, AD_TYPE_INSIGHT_DEFAULTS, CAMPAIGN_ACOS_ID, CAMPAIGN_INSIGHT_DEFAULTS, KEYWORD_INSIGHT_DEFAULTS, MATCH_TYPE_INSIGHT_DEFAULTS, PLACEMENT_INSIGHT_DEFAULTS, SEARCH_INSIGHT_DEFAULTS as INSIGHT_DEFAULTS, WORD_INSIGHT_DEFAULTS, cleanInsightSettings, customFilterId, deleteReportFilter, listReportFilters, loadZeroSettings, reportFilterDeleted, saveReportFilter } from "../../server/ads/insight-settings.js";
+import { AD_GROUP_INSIGHT_DEFAULTS, AD_TYPE_INSIGHT_DEFAULTS, CAMPAIGN_ACOS_ID, CAMPAIGN_INSIGHT_DEFAULTS, KEYWORD_INSIGHT_DEFAULTS, MATCH_TYPE_INSIGHT_DEFAULTS, PLACEMENT_INSIGHT_DEFAULTS, PRODUCT_AD_INSIGHT_DEFAULTS, SEARCH_INSIGHT_DEFAULTS as INSIGHT_DEFAULTS, WORD_INSIGHT_DEFAULTS, cleanInsightSettings, customFilterId, deleteReportFilter, listReportFilters, loadZeroSettings, reportFilterDeleted, saveReportFilter } from "../../server/ads/insight-settings.js";
 import { listAdsProductCatalog } from "../../server/ads/products.js";
 import { searchTerms, ALL_TERMS } from "../../server/ads/search-terms.js";
 import { ALL_WORDS, mainWords, wordInsight } from "../../server/ads/words.js";
@@ -27,7 +27,10 @@ export async function GET(request) {
     if (!process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Amazon Ads is not configured." }, 500);
     const query = insightQuery(params);
     const range = query ? { from: query.from, to: query.to } : {};
-    return json({ products: await listAdsProductCatalog(getDb(), process.env.AMAZON_ADS_PROFILE_ID, { ...range, dailySp: params.get("kind") === "ad-types" }) });
+    const individual = params.get("individual") === "1";
+    const db = getDb();
+    await migrate(db);
+    return json({ products: await listAdsProductCatalog(db, process.env.AMAZON_ADS_PROFILE_ID, { ...range, individual, dailySp: params.get("kind") === "ad-types" }) });
   }
   if (view === "filters") {
     const kind = params.get("kind");
@@ -90,7 +93,8 @@ const reportDefaults = kind => kind === "search" ? INSIGHT_DEFAULTS
   : kind === "ad-types" ? AD_TYPE_INSIGHT_DEFAULTS
   : kind === "keywords" ? KEYWORD_INSIGHT_DEFAULTS
   : kind === "match-types" ? MATCH_TYPE_INSIGHT_DEFAULTS
-  : kind === "placements" ? PLACEMENT_INSIGHT_DEFAULTS : null;
+  : kind === "placements" ? PLACEMENT_INSIGHT_DEFAULTS
+  : kind === "product-ads" ? PRODUCT_AD_INSIGHT_DEFAULTS : null;
 
 export async function PUT(request) {
   const denied = requireUser(request);

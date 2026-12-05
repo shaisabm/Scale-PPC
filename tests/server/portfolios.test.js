@@ -141,6 +141,8 @@ describe("ads_portfolios metadata sync and refreshPortfolios", () => {
 
       const cols = (await db.execute("PRAGMA table_info(ads_portfolios)")).rows;
       expect(cols.find(c => c.name === "in_budget")?.notnull).toBe(0);
+      const migrated = (await db.execute({ sql: "SELECT portfolio_id, name, in_budget FROM ads_portfolios WHERE profile_id = ?", args: [profileId] })).rows;
+      expect(migrated.map(r => [r.portfolio_id, r.name, r.in_budget])).toEqual([["p1", "Legacy Name", 1]]);
 
       const ads = {
         request: vi.fn(async () => ({
@@ -671,6 +673,72 @@ describe("ads_portfolios metadata sync and refreshPortfolios", () => {
       db.close();
     }
   });
+
+  it("retries a write that missed only because a lease was claimed meanwhile, and gives up after three misses", async () => {
+    const setup = async () => {
+      const db = await migrate(createClient({ url: ":memory:" }));
+      await storeWindow(db, {
+        profileId, product: "SP", start: "2026-11-20", end: "2026-11-20", syncedAt: "2026-11-21T12:00:00Z",
+        rows: [spRow("2026-11-20", "c1", "g1", "B0PRODUCTA")],
+      });
+      await db.batch([
+        { sql: "INSERT INTO ads_portfolio_sync (profile_id, synced_at, generation) VALUES (?, '2026-11-21T12:00:00Z', 1)", args: [profileId] },
+        { sql: "INSERT INTO ads_portfolios (profile_id, portfolio_id, name, synced_at) VALUES (?, 'p-old', 'Old', '2026-11-21T12:00:00Z')", args: [profileId] },
+      ], "write");
+      return db;
+    };
+    const ads = {
+      request: vi.fn(async (_method, path) => path === "/portfolios/list"
+        ? { status: 200, data: { portfolios: [{ portfolioId: "p-new", name: "New" }] } }
+        : { status: 200, data: { campaigns: [{ campaignId: "c1", name: "SP 1", state: "ENABLED", portfolioId: "p-new" }] } }),
+    };
+    // A refresh claims the lease just before each of the first `times` portfolio writes.
+    const claimBeforeWrites = (db, times) => {
+      const realBatch = db.batch.bind(db);
+      let calls = 0;
+      vi.spyOn(db, "batch").mockImplementation(async (stmts, mode) => {
+        if (calls++ < times) {
+          await realBatch([{
+            sql: "UPDATE ads_portfolio_sync SET lease_owner = 'other', lease_until = 9999999999999, generation = generation + 1 WHERE profile_id = ?",
+            args: [profileId],
+          }], "write");
+        }
+        return realBatch(stmts, mode);
+      });
+    };
+    const snapshot = async db => ({
+      portfolios: (await db.execute({ sql: "SELECT portfolio_id FROM ads_portfolios WHERE profile_id = ?", args: [profileId] })).rows.map(r => r.portfolio_id),
+      sync: { ...(await db.execute({ sql: "SELECT synced_at, generation, lease_owner FROM ads_portfolio_sync WHERE profile_id = ?", args: [profileId] })).rows[0] },
+    });
+
+    // The newer snapshot is still allowed after the claim, so it is written and the lease is kept.
+    const db = await setup();
+    try {
+      claimBeforeWrites(db, 1);
+      expect(await refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T12:30:00Z")).toEqual([]);
+      expect(await snapshot(db)).toEqual({
+        portfolios: ["p-new"],
+        sync: { synced_at: "2026-11-21T12:30:00Z", generation: 3, lease_owner: "other" },
+      });
+    } finally {
+      db.close();
+    }
+
+    // A row that changes before every attempt stops the write after three tries, leaving the old snapshot.
+    vi.restoreAllMocks();
+    const busyDb = await setup();
+    try {
+      claimBeforeWrites(busyDb, 3);
+      expect(await refreshCampaignMetadata(busyDb, ads, profileId, ["SP"], "2026-11-21T12:30:00Z"))
+        .toEqual(["Portfolios: Portfolio snapshot kept changing during refresh"]);
+      expect(await snapshot(busyDb)).toEqual({
+        portfolios: ["p-old"],
+        sync: { synced_at: "2026-11-21T12:00:00Z", generation: 4, lease_owner: "other" },
+      });
+    } finally {
+      busyDb.close();
+    }
+  });
 });
 
 describe("pending portfolio name repair", () => {
@@ -781,6 +849,105 @@ describe("pending portfolio name repair", () => {
       expect(await refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T13:02:00Z", { missingOnly: true })).toEqual([]);
       expect(lookups()).toBe(2);
       expect(await readDetails(db, "c2")).toMatchObject({ v: 4, portfolioId: "p2", portfolio: "Two" });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("fetches legacy details without a portfolio ID for every ad type, but not campaigns explicitly in no portfolio", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    try {
+      await storeWindow(db, {
+        profileId, product: "SP", start: "2026-11-20", end: "2026-11-20", syncedAt: "2026-11-21T12:00:00Z",
+        rows: [spRow("2026-11-20", "c-sp-legacy", "g1", "B0PRODUCTA"), spRow("2026-11-20", "c-sp-none", "g2", "B0PRODUCTA")],
+      });
+      for (const product of ["SB", "SD"]) {
+        const prefix = product.toLowerCase();
+        await storeWindow(db, {
+          profileId, product, start: "2026-11-20", end: "2026-11-20", syncedAt: "2026-11-21T12:00:00Z",
+          rows: [campRow("2026-11-20", `c-${prefix}-legacy`), campRow("2026-11-20", `c-${prefix}-none`)],
+        });
+      }
+      const details = {
+        "SP|c-sp-legacy": { v: 4, portfolio: "Old" },
+        "SP|c-sp-none": { v: 4, portfolioId: null, portfolio: null },
+        "SB|c-sb-legacy": { v: 4, isMultiAdGroupsEnabled: true, portfolio: "Old" },
+        "SB|c-sb-none": { v: 4, portfolioId: null, portfolio: null, isMultiAdGroupsEnabled: true },
+        "SD|c-sd-legacy": { v: 4, portfolio: "Old" },
+        "SD|c-sd-none": { v: 4, portfolioId: null, portfolio: null },
+      };
+      for (const [key, value] of Object.entries(details)) {
+        const [product, campaignId] = key.split("|");
+        await db.execute({
+          sql: `INSERT INTO ads_campaigns (profile_id, ad_product, campaign_id, name, state, targeting, budget, synced_at, details)
+                VALUES (?, ?, ?, ?, 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', ?)`,
+          args: [profileId, product, campaignId, campaignId, JSON.stringify(value)],
+        });
+      }
+      const requested = { SP: [], SB: [], SD: [] };
+      const listed = ids => ids.map(campaignId => ({ campaignId, name: campaignId, state: "ENABLED", portfolioId: "p1", isMultiAdGroupsEnabled: true }));
+      const ads = {
+        request: vi.fn(async (_method, path, { body } = {}) => {
+          if (path === "/portfolios/list") return { status: 200, data: { portfolios: [{ portfolioId: "p1", name: "Current" }] } };
+          if (path === "/sp/campaigns/list") return { status: 200, data: { campaigns: listed(requested.SP = body.campaignIdFilter.include) } };
+          if (path === "/sb/v4/campaigns/list") return { status: 200, data: { campaigns: listed(requested.SB = body.campaignIdFilter.include) } };
+          if (path.startsWith("/sd/campaigns?")) return { status: 200, data: listed(requested.SD = ["c-sd-legacy", "c-sd-none"]) };
+          throw new Error(`Unexpected ${path}`);
+        }),
+      };
+      expect(await refreshCampaignMetadata(db, ads, profileId, ["SP", "SB", "SD"], "2026-11-21T13:00:00Z", { missingOnly: true })).toEqual([]);
+      expect([requested.SP, requested.SB]).toEqual([["c-sp-legacy"], ["c-sb-legacy"]]);
+      const { rows } = await db.execute({ sql: "SELECT ad_product, campaign_id, synced_at, details FROM ads_campaigns WHERE profile_id = ? ORDER BY ad_product, campaign_id", args: [profileId] });
+      expect(rows.map(r => [r.ad_product, r.campaign_id, r.synced_at, JSON.parse(r.details).portfolioId, JSON.parse(r.details).portfolio])).toEqual([
+        ["SB", "c-sb-legacy", "2026-11-21T13:00:00Z", "p1", "Current"],
+        ["SB", "c-sb-none", "2026-11-20T00:00:00Z", null, null],
+        ["SD", "c-sd-legacy", "2026-11-21T13:00:00Z", "p1", "Current"],
+        ["SD", "c-sd-none", "2026-11-20T00:00:00Z", null, null],
+        ["SP", "c-sp-legacy", "2026-11-21T13:00:00Z", "p1", "Current"],
+        ["SP", "c-sp-none", "2026-11-20T00:00:00Z", null, null],
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("lets one waiting caller retry a timed-out shared lookup while the others wait for that retry", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    try {
+      await insertCampaign(db, "c1", pendingDetails("p-x"));
+      const callerA = new AbortController(), callerB = new AbortController(), shared = new AbortController();
+      const listening = ctrl => new Promise(resolve => {
+        const add = ctrl.signal.addEventListener.bind(ctrl.signal);
+        vi.spyOn(ctrl.signal, "addEventListener").mockImplementation((type, listener, opts) => {
+          add(type, listener, opts);
+          if (type === "abort") resolve();
+        });
+      });
+      const aListening = listening(callerA), bListening = listening(callerB);
+      const origTimeout = AbortSignal.timeout.bind(AbortSignal);
+      let timeouts = 0;
+      vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+        if (ms !== 8000) return origTimeout(ms);
+        timeouts++;
+        return timeouts === 1 ? callerA.signal : timeouts === 2 ? callerB.signal : shared.signal;
+      });
+      let lookups = 0;
+      const ads = {
+        request: vi.fn(async (_method, path, { signal } = {}) => {
+          expect(path).toBe("/portfolios/list");
+          if (++lookups === 1) {
+            return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+          }
+          return { status: 200, data: { portfolios: [{ portfolioId: "p-x", name: "Found" }] } };
+        }),
+      };
+      const first = refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T13:00:00Z", { missingOnly: true });
+      const second = refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T13:00:01Z", { missingOnly: true });
+      await Promise.all([aListening, bListening]);
+      shared.abort(new DOMException("Shared lookup timed out", "TimeoutError"));
+      expect(await Promise.all([first, second])).toEqual([[], []]);
+      expect(lookups).toBe(2);
+      expect(await readDetails(db, "c1")).toMatchObject({ v: 4, portfolioId: "p-x", portfolio: "Found" });
     } finally {
       db.close();
     }
@@ -1072,6 +1239,9 @@ describe("portfolio API routes and portfolioTrend", () => {
 
       const spOnly = await portfolioTrend(db, { profileId, portfolioId: "p1", from, to, productSets: ["B0PRODUCTA"] });
       expect(spOnly.days.map(d => d.adProduct)).toEqual(["SP"]);
+      expect(spOnly.adTypes).toEqual({ SP: { state: "ok" } });
+      const empty = await portfolioTrend(db, { profileId, portfolioId: "p-empty", from, to });
+      expect(empty.adTypes).toEqual({ SP: { state: "ok" }, SB: { state: "ok" } });
     } finally {
       db.close();
     }

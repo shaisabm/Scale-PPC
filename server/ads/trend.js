@@ -157,8 +157,11 @@ export async function portfolioTrend(db, { profileId, portfolioId, from, to, pro
   const waiting = new Set(pendingRows.rows.map(r => r.ad_product));
   const unsupported = new Set(refusedRows.rows.map(r => r.ad_product));
   const adTypes = {};
+  // Only the ad types this portfolio's matching campaigns run on must be synced for a period to show.
+  // With no matching campaigns, every synced type counts, so the trend shows zeros rather than gaps.
   for (const k of CAMPAIGN_PRODUCTS) {
-    if (!synced[k] && !everSynced.has(k) && !waiting.has(k) && !unsupported.has(k) && !portfolioProducts.has(k)) continue;
+    if (portfolioProducts.size ? !portfolioProducts.has(k)
+      : !synced[k] && !everSynced.has(k) && !waiting.has(k) && !unsupported.has(k)) continue;
     adTypes[k] = { state: unsupported.has(k) ? "unsupported" : synced[k] ? "ok" : waiting.has(k) ? "pending" : "missing" };
   }
 

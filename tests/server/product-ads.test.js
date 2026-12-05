@@ -1480,7 +1480,7 @@ describe("productAdsPerformance", () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     await db.batch([
       { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-stale', 'Old SB', 'enabled', 'manual', 10, '2026-11-26T00:00:00Z', '{\"v\":3,\"portfolio\":\"P\"}')", args: [profileId] },
-      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-explicit-false', 'Explicit Legacy', 'enabled', 'manual', 10, '2026-11-26T00:00:00Z', '{\"v\":3,\"isMultiAdGroupsEnabled\":false}')", args: [profileId] },
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-explicit-false', 'Explicit Legacy', 'enabled', 'manual', 10, '2026-11-26T00:00:00Z', '{\"v\":3,\"portfolioId\":null,\"isMultiAdGroupsEnabled\":false}')", args: [profileId] },
       { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', '2026-11-21', 'sb-stale', 'g-new', '', 50, 2, 2, 0, 0, 0)", args: [profileId] },
       { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', '2026-11-21', 'sb-explicit-false', 'g-old', '', 10, 1, 1, 0, 0, 0)", args: [profileId] },
     ], "write");
@@ -1762,7 +1762,7 @@ describe("productAdsPerformance", () => {
       // v4 SB details missing flag & non-boolean string flag -> both must trigger refresh; explicit false stays valid
       { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-missing-v4', 'NoFlag', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{\"v\":4}')", args: [profileId] },
       { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-nonbool', 'StrFlag', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{\"v\":4,\"isMultiAdGroupsEnabled\":\"false\"}')", args: [profileId] },
-      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-explicit-false', 'LegFlag', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{\"v\":3,\"isMultiAdGroupsEnabled\":false}')", args: [profileId] },
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-explicit-false', 'LegFlag', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{\"v\":3,\"portfolioId\":null,\"isMultiAdGroupsEnabled\":false}')", args: [profileId] },
       { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-high-spend', 'HighDaily', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{\"v\":4}')", args: [profileId] },
       { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', '2026-11-21', 'sb-high-spend', 'g1', '', 100, 5, 50, 0, 0, 0)", args: [profileId] },
       { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', '2026-11-21', 'sb-missing-v4', 'g2', '', 100, 5, 10, 0, 0, 0)", args: [profileId] },

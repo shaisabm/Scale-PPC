@@ -8,6 +8,9 @@ const sources = {
 const PAGE = 100;
 const PORTFOLIO_MEDIA = "application/vnd.spPortfolio.v3+json";
 const PORTFOLIO_LEASE_MS = 10_000;
+const PORTFOLIO_STORE_ATTEMPTS = 3;
+const portfolioStoreError = reason => reason === "lease_lost" ? "Portfolio refresh lease lost"
+  : reason === "busy" ? "Portfolio snapshot kept changing during refresh" : "Stale portfolio snapshot";
 const CAMPAIGN_BACKFILL_MAX_AGE_MS = 5 * 60_000;
 const CAMPAIGN_BACKFILL_RETRY_MS = 60_000;
 const BACKFILL_PORTFOLIO_TIMEOUT_MS = 8000;
@@ -125,13 +128,21 @@ async function storePortfolios(db, profileId, rows, stamp, { expectedGeneration,
     sql: "SELECT synced_at, generation, lease_owner FROM ads_portfolio_sync WHERE profile_id = ?",
     args: [profileId],
   })).rows[0];
-  const current = await readSync();
-  const refusal = portfolioStoreRefusal(current, syncStamp, { expectedGeneration, leaseOwner });
-  if (refusal) return { stored: false, reason: refusal };
+  // A guarded write that misses because the sync row changed (a lease claim, an older commit) is
+  // checked again against the new row and retried while that row still allows it.
+  for (let attempt = 0; attempt < PORTFOLIO_STORE_ATTEMPTS; attempt++) {
+    const current = await readSync();
+    const refusal = portfolioStoreRefusal(current, syncStamp, { expectedGeneration, leaseOwner });
+    if (refusal) return { stored: false, reason: refusal };
+    if (await writePortfolioSnapshot(db, profileId, rows, syncStamp, current, leaseOwner)) return { stored: true };
+  }
+  return { stored: false, reason: "busy" };
+}
 
-  // One batch instead of an open transaction, so other work on a single-connection client isn't
-  // blocked. Every statement applies only while the sync row is exactly as read above, and the batch
-  // runs atomically, so either the whole snapshot is published or nothing changes.
+// Publishes the snapshot in one batch instead of an open transaction, so other work on a
+// single-connection client isn't blocked. Every statement applies only while the sync row is exactly
+// `current`, and the batch runs atomically, so either the whole snapshot is published or nothing changes.
+async function writePortfolioSnapshot(db, profileId, rows, syncStamp, current, leaseOwner) {
   const unchanged = current
     ? { sql: "EXISTS (SELECT 1 FROM ads_portfolio_sync WHERE profile_id = ? AND generation = ? AND synced_at IS ? AND lease_owner IS ?)",
       args: [profileId, current.generation, current.synced_at, current.lease_owner] }
@@ -183,9 +194,7 @@ async function storePortfolios(db, profileId, rows, stamp, { expectedGeneration,
         args: [profileId, syncStamp, ...unchanged.args],
       },
   ], "write");
-  if (results.at(-1).rowsAffected) return { stored: true };
-  // The sync row changed after it was read, so nothing was written; say why, as a fresh check would.
-  return { stored: false, reason: portfolioStoreRefusal(await readSync(), syncStamp, { expectedGeneration, leaseOwner }) || "stale" };
+  return Boolean(results.at(-1).rowsAffected);
 }
 
 async function fetchPortfolioList(ads, profileId, signal) {
@@ -238,7 +247,7 @@ async function loadPortfolios(ads, profileId, signal, { db, stamp, expectedGener
       if (!stored) {
         resolvedNames = await loadStoredPortfolioNames(db, profileId);
         partial = true;
-        if (onStoreError) onStoreError(new Error(reason === "lease_lost" ? "Portfolio refresh lease lost" : "Stale portfolio snapshot"));
+        if (onStoreError) onStoreError(new Error(portfolioStoreError(reason)));
       }
     } catch (err) {
       if (!onStoreError) throw err;
@@ -310,14 +319,24 @@ async function resolveBackfillPortfolioNames(db, ads, profileId, signal, { stamp
     if (signal?.aborted) throw err;
     const timedOut = err?.name === "TimeoutError" || err?.name === "AbortError";
     if (!timedOut) throw err;
-    try {
-      const { names } = await fetchPortfolioList(ads, profileId, signal);
-      failures.delete(profileId);
-      return { names, partial: false };
-    } catch (retryErr) {
-      if (!signal?.aborted) failures.set(profileId, now());
-      throw retryErr;
+    // One caller retries a timed-out lookup within its own budget; the others wait for that retry
+    // instead of each asking Amazon again.
+    let retry = perDb.get(profileId);
+    if (!retry) {
+      retry = fetchPortfolioList(ads, profileId, signal)
+        .then(({ names }) => {
+          failures.delete(profileId);
+          return { names, partial: false };
+        }, retryErr => {
+          if (!signal?.aborted) failures.set(profileId, now());
+          throw retryErr;
+        })
+        .finally(() => {
+          if (perDb.get(profileId) === retry) perDb.delete(profileId);
+        });
+      perDb.set(profileId, retry);
     }
+    return awaitWithSignal(retry, signal);
   }
 }
 
@@ -400,7 +419,7 @@ export async function refreshPortfolios(db, ads, profileId, stamp = new Date().t
         leaseOwner: owner,
       });
       if (!stored) {
-        return [`Portfolios: ${reason === "lease_lost" ? "Refresh lease lost" : "Stale portfolio snapshot"}`];
+        return [`Portfolios: ${reason === "lease_lost" ? "Refresh lease lost" : portfolioStoreError(reason)}`];
       }
       return [];
     } catch (err) {
@@ -570,7 +589,10 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
   // Rows waiting only for a portfolio name are left to the name-only repair in missing-only
   // passes, but a full refresh still reads them first.
   const pendingCond = `instr(c.details, '"portfolioPending":true') > 0`;
+  // Details written before portfolio IDs were stored lack the key, whatever their version; an
+  // explicit null is a campaign in no portfolio and needs no fetch.
   const staleCond = `c.campaign_id IS NULL OR c.details IS NULL OR c.state = ''
+            OR (CASE WHEN json_valid(c.details) THEN json_type(c.details, '$.portfolioId') IS NULL ELSE 0 END) = 1
             OR (? <> 'SB' AND instr(c.details, ?) = 0 AND NOT (${pendingCond}))
             OR (? = 'SB' AND (CASE WHEN json_valid(c.details) THEN COALESCE(json_type(c.details, '$.isMultiAdGroupsEnabled'), '') NOT IN ('true', 'false') ELSE 1 END) = 1)`;
   const { rows } = await db.execute({

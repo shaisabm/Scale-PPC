@@ -10,6 +10,8 @@ export const AD_TYPE_LABELS = {
 };
 
 const AD_TYPE_ALIASES = {
+  0: "",
+  all: "",
   sp: "SP",
   "sponsored products": "SP",
   1: "SP",

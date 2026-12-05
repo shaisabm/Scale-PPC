@@ -237,7 +237,7 @@ it.each(["PUT", "DELETE"])("ignores a completed %s selection after replacing the
   if (method === "DELETE") click("[data-filter-delete]");
   click(".modal-wrap [data-ok]");
   expect(fetch.mock.lastCall[1].method).toBe(method);
-  [...document.querySelectorAll("[data-tabs=perf] button")].find(button => button.textContent === "Products").click();
+  [...document.querySelectorAll("[data-tabs=perf] button")].find(button => button.textContent === "Portfolios").click();
   click("[data-filter-open]");
   click('[data-filter-id="zero-orders"]');
   const url = location.href;

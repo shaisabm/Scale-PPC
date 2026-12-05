@@ -130,6 +130,7 @@ table.grid.is-resized th, table.grid.is-resized td { overflow: hidden; text-over
 .grid td.r { text-align: right; white-space: nowrap; }
 .grid tr.sumrow td { background: #f7f8f9; font-weight: 600; }
 .grid th[draggable="true"] { cursor: grab; }
+.grid th[data-gcol]:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
 .grid th.gcol-before { box-shadow: inset 3px 0 0 var(--link); }
 .grid th.gcol-after { box-shadow: inset -3px 0 0 var(--link); }
 .grid tr.grow td { font-size: .875rem; }

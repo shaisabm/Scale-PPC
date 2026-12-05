@@ -417,11 +417,11 @@ describe("Performance report's Keywords tab", () => {
     const choices = () => [...document.querySelectorAll(".products-pop [data-asin]")].map(input => input.dataset.asin);
     await vi.waitFor(() => expect(choices()).toEqual(["B0PRODUCTA"]));
     const catalogUrls = () => fetch.mock.calls.map(([url]) => String(url)).filter(url => url.includes("view=catalog"));
-    expect(catalogUrls()[0]).toBe("/api/ads/search-terms?view=catalog&from=2026-10-28&to=2026-11-26");
+    expect(catalogUrls()[0]).toBe("/api/ads/search-terms?view=catalog&from=2026-10-28&to=2026-11-26&kind=products");
     document.querySelector(".page-ads").dispatchEvent(new CustomEvent("rangechange", { detail: { from: "2026-11-01", to: "2026-11-20" } }));
     picker.click();
     await vi.waitFor(() => {
-      expect(catalogUrls()).toContain("/api/ads/search-terms?view=catalog&from=2026-11-01&to=2026-11-20");
+      expect(catalogUrls()).toContain("/api/ads/search-terms?view=catalog&from=2026-11-01&to=2026-11-20&kind=products");
       expect(choices()).toEqual(["B0PRODUCTA"]);
     });
   });

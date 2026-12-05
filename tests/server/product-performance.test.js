@@ -4,7 +4,8 @@ import { GET as keywordsRoute } from "../../api/ads/keywords.js";
 import { GET as searchTermsRoute, PUT as saveFilter, DELETE as deleteFilter } from "../../api/ads/search-terms.js";
 import { GET as trendRoute } from "../../api/ads/trend.js";
 import { PRODUCT_INSIGHT_DEFAULTS, cleanInsightSettings } from "../../server/ads/insight-settings.js";
-import { productPerformance } from "../../server/ads/product-performance.js";
+import { listAdsProductCatalog } from "../../server/ads/products.js";
+import { productDailyRows, productPerformance } from "../../server/ads/product-performance.js";
 import { storeWindow } from "../../server/ads/sync.js";
 import { productTrend } from "../../server/ads/trend.js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
@@ -301,6 +302,163 @@ describe("Products performance, trends, filters, and Campaigns sponsoredType rou
       ]);
       const spOnly = await searchTermsRoute(signedIn(`https://app.test/api/ads/search-terms?view=campaigns&asin=B0PRODUCTA&sponsoredType=1&from=${from}&to=${to}`));
       expect((await spOnly.json()).rows.map(r => [r.adProduct, r.campaignId])).toEqual([["SP", "c1"]]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("aligns kind=products catalog with single-ASIN SP rows and campaign SB/SD sets so every option returns its rows", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    try {
+      vi.stubEnv("SESSION_SECRET", "secret");
+      vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", profileId);
+      vi.spyOn(await import("../../server/db.js"), "getDb").mockReturnValue(db);
+
+      // Multi-ASIN SP ad group g_shared only advertises B0PRODUCTA + B0PRODUCTB together.
+      await storeWindow(db, {
+        profileId,
+        product: "SP",
+        start: "2026-11-05",
+        end: "2026-11-05",
+        syncedAt: "2026-11-06T12:00:00Z",
+        rows: [
+          spRow("2026-11-05", "c_shared", "g_shared", "B0PRODUCTA", { cost: 30, orders: 1, sales: 40 }),
+          spRow("2026-11-05", "c_shared", "g_shared", "B0PRODUCTB", { cost: 15, orders: 1, sales: 20 }),
+        ],
+      });
+      // SB campaign with two overlapping ad groups and an SD campaign with two ad groups.
+      await storeWindow(db, {
+        profileId,
+        product: "SB",
+        start: "2026-11-05",
+        end: "2026-11-06",
+        syncedAt: "2026-11-07T12:00:00Z",
+        rows: [
+          campRow("2026-11-05", "sbc_single", { cost: 20, orders: 1, sales: 30 }),
+          campRow("2026-11-06", "sbc_duo", { cost: 50, orders: 2, sales: 75 }),
+        ],
+      });
+      await storeWindow(db, {
+        profileId,
+        product: "SD",
+        start: "2026-11-05",
+        end: "2026-11-05",
+        syncedAt: "2026-11-06T12:00:00Z",
+        rows: [campRow("2026-11-05", "sdc_duo", { cost: 12, orders: 0, sales: 0 })],
+      });
+      await db.batch([
+        { sql: "INSERT INTO ads_search_product_history VALUES (?, 'SP_SEARCH', 'c_shared', 'g_shared', 'B0PRODUCTA,B0PRODUCTB', '2026-11-01', '2026-11-10', 'now')", args: [profileId] },
+        { sql: "INSERT INTO ads_search_product_history VALUES (?, 'SB_SEARCH', 'sbc_single', 'sbg1', 'B0PRODUCTC', '2026-11-01', '2026-11-10', 'now')", args: [profileId] },
+        { sql: "INSERT INTO ads_search_product_history VALUES (?, 'SB_SEARCH', 'sbc_duo', 'sbg2', 'B0PRODUCTC', '2026-11-06', '2026-11-10', 'now')", args: [profileId] },
+        { sql: "INSERT INTO ads_search_product_history VALUES (?, 'SB_SEARCH', 'sbc_duo', 'sbg3', 'B0PRODUCTD', '2026-11-06', '2026-11-10', 'now')", args: [profileId] },
+        { sql: "INSERT INTO ads_sd_product_ads VALUES (?, 'ad1', 'sdc_duo', 'sdg1', 'B0PRODUCTC', 'enabled', 'now')", args: [profileId] },
+        { sql: "INSERT INTO ads_sd_product_ads VALUES (?, 'ad2', 'sdc_duo', 'sdg2', 'B0PRODUCTE', 'enabled', 'now')", args: [profileId] },
+      ], "write");
+
+      const catalog = await listAdsProductCatalog(db, profileId, { from: "2026-11-05", to: "2026-11-06", singleSp: true });
+      expect(catalog.map(p => p.asin)).toEqual([
+        "B0PRODUCTA",
+        "B0PRODUCTB",
+        "B0PRODUCTC",
+        "B0PRODUCTC,B0PRODUCTD",
+        "B0PRODUCTC,B0PRODUCTE",
+      ]);
+
+      const routeRes = await searchTermsRoute(signedIn("https://app.test/api/ads/search-terms?view=catalog&kind=products&from=2026-11-05&to=2026-11-06"));
+      expect(routeRes.status).toBe(200);
+      expect((await routeRes.json()).products.map(p => p.asin)).toEqual(catalog.map(p => p.asin));
+
+      for (const option of catalog) {
+        const res = await productPerformance(db, { profileId, from: "2026-11-05", to: "2026-11-06", productSets: [option.asin] });
+        expect(res.rows.length).toBeGreaterThan(0);
+        expect(res.rows.every(r => r.asin === option.asin)).toBe(true);
+      }
+
+      // Filtering to multi-ASIN SB/SD set skips SP query rather than returning zeroed/mismatched SP buckets.
+      const batchSpy = vi.spyOn(db, "batch");
+      const pairRes = await productPerformance(db, { profileId, from: "2026-11-05", to: "2026-11-06", productSets: ["B0PRODUCTC,B0PRODUCTD"] });
+      expect(pairRes.rows.map(r => [r.asin, r.sponsored, r.spend])).toEqual([["B0PRODUCTC,B0PRODUCTD", "Brands", 50]]);
+      const sqls = batchSpy.mock.calls.flatMap(([stmts]) => stmts.map(s => s.sql));
+      expect(sqls.some(sql => sql.includes("ad_product = 'SP'"))).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("filters daily buckets before materializing in productTrend and productDailyRows while preserving exact-set attribution", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    try {
+      await storeWindow(db, {
+        profileId,
+        product: "SP",
+        start: "2026-11-05",
+        end: "2026-11-05",
+        syncedAt: "2026-11-06T12:00:00Z",
+        rows: [
+          spRow("2026-11-05", "c1", "g1", "B0PRODUCTA", { cost: 25, orders: 1, sales: 40 }),
+          spRow("2026-11-05", "c2", "g2", "B0OTHERAS1", { cost: 99, orders: 4, sales: 120 }),
+        ],
+      });
+      await storeWindow(db, {
+        profileId,
+        product: "SB",
+        start: "2026-11-05",
+        end: "2026-11-05",
+        syncedAt: "2026-11-06T12:00:00Z",
+        rows: [
+          campRow("2026-11-05", "sbc_solo", { cost: 30, orders: 1, sales: 50 }),
+          campRow("2026-11-05", "sbc_pair", { cost: 70, orders: 3, sales: 140 }),
+          campRow("2026-11-05", "sbc_other", { cost: 80, orders: 2, sales: 90 }),
+        ],
+      });
+      await storeWindow(db, {
+        profileId,
+        product: "SD",
+        start: "2026-11-05",
+        end: "2026-11-05",
+        syncedAt: "2026-11-06T12:00:00Z",
+        rows: [
+          campRow("2026-11-05", "sdc_solo", { cost: 18, orders: 1, sales: 25 }),
+          campRow("2026-11-05", "sdc_pair", { cost: 44, orders: 2, sales: 65 }),
+          campRow("2026-11-05", "sdc_other", { cost: 60, orders: 1, sales: 35 }),
+        ],
+      });
+      await db.batch([
+        { sql: "INSERT INTO ads_search_product_history VALUES (?, 'SB_SEARCH', 'sbc_solo', 'sbg1', 'B0PRODUCTA', '2026-11-01', '2026-11-10', 'now')", args: [profileId] },
+        { sql: "INSERT INTO ads_search_product_history VALUES (?, 'SB_SEARCH', 'sbc_pair', 'sbg2', 'B0PRODUCTA', '2026-11-01', '2026-11-10', 'now')", args: [profileId] },
+        { sql: "INSERT INTO ads_search_product_history VALUES (?, 'SB_SEARCH', 'sbc_pair', 'sbg3', 'B0PRODUCTB', '2026-11-01', '2026-11-10', 'now')", args: [profileId] },
+        { sql: "INSERT INTO ads_search_product_history VALUES (?, 'SB_SEARCH', 'sbc_other', 'sbg4', 'B0OTHERAS1', '2026-11-01', '2026-11-10', 'now')", args: [profileId] },
+        { sql: "INSERT INTO ads_sd_product_ads VALUES (?, 'ad1', 'sdc_solo', 'sdg1', 'B0PRODUCTA', 'enabled', 'now')", args: [profileId] },
+        { sql: "INSERT INTO ads_sd_product_ads VALUES (?, 'ad2', 'sdc_pair', 'sdg2', 'B0PRODUCTA', 'enabled', 'now')", args: [profileId] },
+        { sql: "INSERT INTO ads_sd_product_ads VALUES (?, 'ad3', 'sdc_pair', 'sdg3', 'B0PRODUCTB', 'enabled', 'now')", args: [profileId] },
+        { sql: "INSERT INTO ads_sd_product_ads VALUES (?, 'ad4', 'sdc_other', 'sdg4', 'B0OTHERAS1', 'enabled', 'now')", args: [profileId] },
+      ], "write");
+
+      const batchSpy = vi.spyOn(db, "batch");
+      const spTrend = await productTrend(db, { profileId, adProduct: "SP", asin: "B0PRODUCTA", from: "2026-11-05", to: "2026-11-05" });
+      expect(spTrend.days.map(d => [d.date, d.cost])).toEqual([["2026-11-05", 25]]);
+      expect(batchSpy.mock.calls[0][0][0].sql).toContain("UPPER(TRIM(asin)) IN");
+
+      const sbSoloTrend = await productTrend(db, { profileId, adProduct: "SB", asin: "B0PRODUCTA", from: "2026-11-05", to: "2026-11-05" });
+      expect(sbSoloTrend.days.map(d => [d.date, d.cost])).toEqual([["2026-11-05", 30]]);
+
+      const sbPairTrend = await productTrend(db, { profileId, adProduct: "SB", asin: "B0PRODUCTB,B0PRODUCTA", from: "2026-11-05", to: "2026-11-05" });
+      expect(sbPairTrend.days.map(d => [d.date, d.cost])).toEqual([["2026-11-05", 70]]);
+
+      const sdSoloTrend = await productTrend(db, { profileId, adProduct: "SD", asin: "B0PRODUCTA", from: "2026-11-05", to: "2026-11-05" });
+      expect(sdSoloTrend.days.map(d => [d.date, d.cost])).toEqual([["2026-11-05", 18]]);
+
+      const sdPairTrend = await productTrend(db, { profileId, adProduct: "SD", asin: "B0PRODUCTA,B0PRODUCTB", from: "2026-11-05", to: "2026-11-05" });
+      expect(sdPairTrend.days.map(d => [d.date, d.cost])).toEqual([["2026-11-05", 44]]);
+
+      const filteredDaily = await productDailyRows(db, { profileId, from: "2026-11-05", to: "2026-11-05", byDate: true, productSets: ["B0PRODUCTA"] });
+      expect(filteredDaily.rows.map(r => [r.adProduct, r.asin, r.cost]).sort()).toEqual([
+        ["SB", "B0PRODUCTA", 30],
+        ["SD", "B0PRODUCTA", 18],
+        ["SP", "B0PRODUCTA", 25],
+      ]);
+      expect(filteredDaily.unattributed).toEqual({ SB: 0, SD: 0 });
     } finally {
       db.close();
     }

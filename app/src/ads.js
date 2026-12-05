@@ -1775,11 +1775,15 @@
       let activeTab = tab, { filterId, campaignId = "", adGroupId = "", sponsoredType = "", adType = "" } = initial, campaignName = "", adGroupName = "", latest = 0;
       let kwType = sponsoredType ? Math.max(0, KEYWORD_CATEGORIES.findIndex(c => c.id === sponsoredType)) : adGroupId ? -1 : 0;
       const AD_TYPE_PRODUCT_HELP = "Each choice is an advertised product set (one ASIN or several together). Sponsored Products requires an exact set, while Sponsored Brands and Sponsored Display require all selected ASINs to be present.";
+      const PRODUCT_TAB_HELP = "Each choice is an advertised product (for Sponsored Products) or campaign product set (for Sponsored Brands and Display).";
       const product = wireReportProducts(root, initial);
       const syncProductHelp = () => {
         if (activeTab === adTypeTab) {
           product.dataset.productHelp = AD_TYPE_PRODUCT_HELP;
           product.dataset.catalogKind = "ad-types";
+        } else if (activeTab === productTab) {
+          product.dataset.productHelp = PRODUCT_TAB_HELP;
+          product.dataset.catalogKind = "products";
         } else {
           delete product.dataset.productHelp;
           delete product.dataset.catalogKind;
@@ -1992,9 +1996,10 @@
         if (e.detail.id !== "perf") return;
         const previous = activeTab, kind = reportKind(previous);
         activeTab = e.detail.i;
-        if ((previous === adTypeTab) !== (activeTab === adTypeTab)) {
-          syncProductHelp();
-          if (SP.usesRealData()) delete product._catalog;
+        const prevCatalogKind = product.dataset.catalogKind || "";
+        syncProductHelp();
+        if (prevCatalogKind !== (product.dataset.catalogKind || "") && SP.usesRealData()) {
+          delete product._catalog;
         }
         if (activeTab !== campaignTab) adType = "";
         if (activeTab !== adGroupTab) { campaignId = ""; campaignName = ""; }

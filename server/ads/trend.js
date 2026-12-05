@@ -4,6 +4,7 @@ import { adTypeDailyQuery } from "./ad-types.js";
 import { placementAliases } from "./placements.js";
 import { productDailyRows } from "./product-performance.js";
 import { PLACEMENT_PRODUCTS, REPORTS, TARGETING_PRODUCTS } from "./sync.js";
+import { normalizeProductSet } from "./zero-sales.js";
 
 const money = v => Math.round(Number(v) * 100) / 100;
 
@@ -75,15 +76,16 @@ export async function adTypeTrend(db, { profileId, adProduct, from, to, productS
  */
 export async function productTrend(db, { profileId, adProduct, asin, from, to }) {
   await migrate(db);
+  const target = normalizeProductSet(asin) || asin;
   const [{ rows }, stored] = await Promise.all([
-    productDailyRows(db, { profileId, from, to, adProduct, byDate: true }),
+    productDailyRows(db, { profileId, from, to, adProduct, byDate: true, productSets: target ? [target] : [] }),
     db.execute({
       sql: "SELECT ad_product, date, synced_at FROM ads_synced_days WHERE profile_id = ? AND ad_product = ? AND date BETWEEN ? AND ? ORDER BY date",
       args: [profileId, adProduct, from, to],
     }),
   ]);
   const days = rows
-    .filter(r => r.asin === asin)
+    .filter(r => r.asin === target)
     .sort((a, b) => a.date.localeCompare(b.date))
     .map(r => ({
       adProduct: r.adProduct, date: r.date,

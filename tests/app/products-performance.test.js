@@ -137,6 +137,10 @@ it("loads live products, supports search, column filters, column toggling, resiz
   expect(Object.fromEntries(new URL(fetch.mock.calls[0][0], location.origin).searchParams)).toEqual({
     view: "products", filterId: "", from: "2026-11-20", to: "2026-12-03",
   });
+  expect(document.querySelector("[data-products]").dataset.catalogKind).toBe("products");
+  document.querySelector("[data-products]").click();
+  expect(fetch.mock.calls.map(([u]) => String(u))).toContain("/api/ads/search-terms?view=catalog&from=2026-11-20&to=2026-12-03&kind=products");
+  document.querySelector(".products-pop [data-product-search]").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   expect(gridRows()[0].querySelector(".zero-thumb").getAttribute("src")).toBe(prodA.image);
   expect(gridRows()[0].querySelector(".product-sku").textContent).toBe("SLX-HG-PINK");
   expect(document.querySelector('[data-grid="perf"] .sumrow').textContent).toContain("$1,458.89");
@@ -282,4 +286,27 @@ it("shows sync and SB map notices on Products and reloads after Sync now", async
   document.querySelector("[data-zero-sync]").click();
   await vi.waitFor(() => expect(gridRows()).toHaveLength(1));
   expect(document.querySelector("[data-zero-status]")).toBeNull();
+});
+
+it("switches product catalog kind between Products, Ad types, and other tabs", async () => {
+  const fetch = stubFetch({
+    "GET /api/ads/keywords": { from: "2026-11-01", to: "2026-11-08", rows: [], totals: {}, coverage: {}, filterId: "", settings: { sort: "spend", dir: "desc", filters: {} } },
+    "GET /api/ads/search-terms": { products: [{ asin: "B0PRODUCTA", title: "Rope A" }], rows: [], totals: {}, filterId: "", settings: { sort: "spend", dir: "desc", filters: {}, track: [], order: [] } },
+  });
+  const selectTab = name => [...document.querySelectorAll("[data-tabs=perf] button")].find(button => button.textContent === name).click();
+  const catalogUrls = () => fetch.mock.calls.map(([u]) => String(u)).filter(u => u.includes("view=catalog"));
+
+  openApp("/Ads/Performance/Products?from=2026-11-01&to=2026-11-08", { env: "production", realData: true });
+  document.querySelector("[data-products]").click();
+  await vi.waitFor(() => expect(catalogUrls()).toContain("/api/ads/search-terms?view=catalog&from=2026-11-01&to=2026-11-08&kind=products"));
+
+  selectTab("Ad types");
+  expect(document.querySelector("[data-products]").dataset.catalogKind).toBe("ad-types");
+  document.querySelector("[data-products]").click();
+  await vi.waitFor(() => expect(catalogUrls()).toContain("/api/ads/search-terms?view=catalog&from=2026-11-01&to=2026-11-08&kind=ad-types"));
+
+  selectTab("Campaigns");
+  expect(document.querySelector("[data-products]").dataset.catalogKind).toBeUndefined();
+  document.querySelector("[data-products]").click();
+  await vi.waitFor(() => expect(catalogUrls()).toContain("/api/ads/search-terms?view=catalog&from=2026-11-01&to=2026-11-08"));
 });

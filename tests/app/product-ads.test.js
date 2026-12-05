@@ -1844,6 +1844,7 @@ it("preserves off-filter Select all choices, reapplies live hidePaused filter wi
   // 4. Reload with includeAllStates=1 when browser holds confirmed Enabled override for an ad whose stored state is still paused ->
   // server returns it, browser merges Enabled first, and refilterLiveProductAds keeps it visible while filtering remaining paused ads.
   let reloadGetCount = 0;
+  const postedUpdates = [];
   vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
     const u = String(url);
     if (init.method === "POST" && u.includes("/api/ads/keywords?view=product-ads")) {
@@ -1851,6 +1852,7 @@ it("preserves off-filter Select all choices, reapplies live hidePaused filter wi
       if (body.action === "reconcile") {
         return new Response(JSON.stringify({ reconciled: [], missing: [{ adProduct: "SP", adId: "sp-pa", refreshFailed: true }], refreshed: [], superseded: [], persistenceFailed: [] }), { status: 200 });
       }
+      postedUpdates.push(body);
       return new Response(JSON.stringify({
         state: "enabled",
         confirmedAt: "2026-11-30T00:05:00Z",
@@ -1885,6 +1887,12 @@ it("preserves off-filter Select all choices, reapplies live hidePaused filter wi
   await vi.waitFor(() => expect(gridRows()).toHaveLength(2));
   gridRows()[1].querySelector("[data-product-ad-toggle]").click(); // enable sp-pa (stays confirmed Enabled in browser)
   await vi.waitFor(() => expect(document.querySelector("[data-reconcile-retry]")).not.toBeNull());
+  expect(postedUpdates).toEqual([
+    expect.objectContaining({
+      state: "enabled",
+      items: [expect.objectContaining({ adProduct: "SP", adId: "sp-pa" })],
+    }),
+  ]);
   expect(gridRows()[1].querySelector("[data-product-ad-toggle]").textContent).toBe("Enabled");
   // Reload with hidePaused filter active -> browser requests includeAllStates=1, merges Enabled before filtering out sp-still-p!
   document.querySelector("[data-apply]").click();
@@ -2283,4 +2291,57 @@ it("retains highest accepted positive opSeq across an intervening unsequenced li
     expect(gridRows()[0]?.textContent).toContain("666");
     expect(gridRows()[0].querySelector("[data-product-ad-toggle]").textContent).toBe("Paused");
   });
+});
+
+it("restores focus using the rendered page row index rather than the full grid row index on page 2", async () => {
+  localStorage.clear();
+  const mkPageRow = (adId, spend) => ({
+    adProduct: "SP", adId, campaignId: "c1", adGroupId: "g1", asin: "B0PAGE", sku: "SKU-P", title: `Ad ${adId}`,
+    image: null, products: [{ asin: "B0PAGE", title: `Ad ${adId}`, image: null }],
+    state: "enabled", stateSyncedAt: "2026-11-30T00:00:00Z", stateOpSeq: 0, type: "SP Manual", portfolio: null,
+    campaign: "Camp P", campaignState: "enabled", adGroup: "Group P", adGroupState: "enabled",
+    impressions: 100, clicks: 5, orders: 0, units: 0, sales: 0, conversion: 0, spend, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -spend, breakEvenBid: null, lastDate: "2026-11-29",
+  });
+  const rows = Array.from({ length: 10 }, (_, idx) => mkPageRow(`sp-${String(idx + 1).padStart(2, "0")}`, 100 - idx * 10));
+  vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+    const u = String(url);
+    if (init.method === "POST" && u.includes("/api/ads/keywords?view=product-ads")) {
+      const body = JSON.parse(init.body);
+      return new Response(JSON.stringify({
+        state: body.state,
+        confirmedAt: "2026-11-30T00:05:00Z",
+        updated: body.items.map((item, idx) => ({ adProduct: item.adProduct, adId: item.adId, state: body.state, confirmedAt: "2026-11-30T00:05:00Z", opSeq: idx + 1 })),
+        persistenceFailed: [],
+      }), { status: 200 });
+    }
+    if (u.includes("view=product-ads")) {
+      return new Response(JSON.stringify({
+        from: "2026-11-01", to: "2026-11-29", rows,
+        totals: { impressions: 1000, clicks: 50, orders: 0, units: 0, spend: 550, sales: 0, conversion: 0, cpc: 1, ctr: 5, acos: null, roas: 0, pl: -550, breakEvenBid: null },
+        coverage: {}, hasSbCampaigns: false, hasLegacySbCampaigns: false, filterId: "",
+        settings: { sort: "spend", dir: "desc", filters: {}, hidePaused: true, hideEnabled: false, pageSize: 7 },
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ products: [] }), { status: 200 });
+  }));
+
+  openApp("/Ads/Performance/ProductAds?from=2026-11-01&to=2026-11-29", { env: "production", realData: true });
+  await vi.waitFor(() => expect(gridRows()).toHaveLength(7));
+  document.querySelector('[data-gfoot="perf"] [data-gpage="next"]').click();
+  await vi.waitFor(() => expect(gridRows().map(r => r.dataset.k)).toEqual([
+    expect.stringContaining("|sp-08|"),
+    expect.stringContaining("|sp-09|"),
+    expect.stringContaining("|sp-10|"),
+  ]));
+
+  // Pause the first row on page 2 (grid.rows index 7, rendered page index 0) ->
+  // sp-08 is hidden and focus must move to rendered index 0 (sp-09), NOT the last row on page 2 (sp-10)!
+  const firstOnPage2Switch = gridRows()[0].querySelector("[data-product-ad-toggle]");
+  firstOnPage2Switch.focus();
+  firstOnPage2Switch.click();
+  await vi.waitFor(() => expect(gridRows().map(r => r.dataset.k)).toEqual([
+    expect.stringContaining("|sp-09|"),
+    expect.stringContaining("|sp-10|"),
+  ]));
+  expect(document.activeElement).toBe(gridRows()[0].querySelector("[data-product-ad-toggle]"));
 });

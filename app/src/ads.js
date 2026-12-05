@@ -2366,7 +2366,11 @@
         const focusedRowKey = activeSwitch && gridEl?.contains(activeSwitch) && targetRows.some(r => r._k === activeSwitch.dataset.productAdToggle)
           ? activeSwitch.dataset.productAdToggle
           : null;
-        const focusedRowIndex = focusedRowKey ? (grid.rows || []).findIndex(r => r._k === focusedRowKey) : -1;
+        const renderedRows = focusedRowKey && gridEl ? [...gridEl.querySelectorAll("tbody tr[data-k]")] : [];
+        const focusedRowEl = focusedRowKey ? activeSwitch.closest("tbody tr[data-k]") : null;
+        const focusedRowIndex = focusedRowKey
+          ? renderedRows.findIndex(tr => (focusedRowEl && tr === focusedRowEl) || tr.dataset.k === focusedRowKey)
+          : -1;
         let lastRestoredEl = null;
         const canRestoreSwitchFocus = () => {
           if (!focusedRowKey) return false;

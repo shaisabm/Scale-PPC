@@ -439,6 +439,30 @@ export async function migrate(db) {
       }
       if (!(await columns("ads_report_requests")).includes("request_seq")) {
         await tx.execute("ALTER TABLE ads_report_requests ADD COLUMN request_seq INTEGER NOT NULL DEFAULT 0");
+        await tx.execute(`
+          INSERT OR IGNORE INTO ads_synced_day_order (profile_id, ad_product, date, requested_at, request_seq, synced_at)
+          SELECT s.profile_id, s.ad_product, s.date, r.requested_at, r.request_seq, s.synced_at
+          FROM ads_synced_days s
+          JOIN ads_report_requests r
+            ON r.profile_id = s.profile_id
+           AND r.ad_product = s.ad_product
+           AND r.time_unit = 'DAILY'
+           AND r.status = 'STORED'
+           AND s.date BETWEEN r.start_date AND r.end_date
+           AND r.requested_at GLOB '[0-9][0-9][0-9][0-9]-*'
+           AND r.updated_at >= s.synced_at
+           AND (
+             SELECT COUNT(DISTINCT r2.requested_at || '|' || r2.request_seq)
+             FROM ads_report_requests r2
+             WHERE r2.profile_id = s.profile_id
+               AND r2.ad_product = s.ad_product
+               AND r2.time_unit = 'DAILY'
+               AND r2.status = 'STORED'
+               AND s.date BETWEEN r2.start_date AND r2.end_date
+               AND r2.requested_at GLOB '[0-9][0-9][0-9][0-9]-*'
+               AND r2.updated_at >= s.synced_at
+           ) = 1
+        `);
       }
       await tx.commit();
     } finally {

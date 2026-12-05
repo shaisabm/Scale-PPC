@@ -146,9 +146,9 @@ const allocateSyncGen = async (db, profileId, adProduct) => {
   return Number(res.rows[0].next_gen);
 };
 
-const productAdUpsert = (profileId, adProduct, ad, at, syncGen) => ({
+const productAdUpsert = (profileId, adProduct, ad, at, syncGen, extraGuard = "", extraArgs = []) => ({
   sql: `INSERT INTO ads_product_ads (profile_id, ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at)
-        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${latestProductAdSnapshot}
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${latestProductAdSnapshot}${extraGuard ? ` AND ${extraGuard}` : ""}
         ON CONFLICT (profile_id, ad_product, ad_id) DO UPDATE SET
           campaign_id = excluded.campaign_id, ad_group_id = excluded.ad_group_id,
           asin = excluded.asin, sku = excluded.sku, state = excluded.state, synced_at = excluded.synced_at
@@ -157,40 +157,40 @@ const productAdUpsert = (profileId, adProduct, ad, at, syncGen) => ({
   args: [
     profileId, adProduct, String(ad.adId), String(ad.campaignId), String(ad.adGroupId),
     String(ad.asin), String(ad.sku || ""), normalizeAdState(ad.state), at,
-    ...latestSnapshotArgs(profileId, adProduct, at, syncGen),
+    ...latestSnapshotArgs(profileId, adProduct, at, syncGen), ...extraArgs,
   ],
 });
 
-const productAdSyncStamp = (profileId, adProduct, at, syncGen) => ({
+const productAdSyncStamp = (profileId, adProduct, at, syncGen, extraGuard = "", extraArgs = []) => ({
   sql: `INSERT INTO ads_product_ad_sync (profile_id, ad_product, synced_at)
-        SELECT ?, ?, ? WHERE ${latestProductAdSnapshot}
+        SELECT ?, ?, ? WHERE ${latestProductAdSnapshot}${extraGuard ? ` AND ${extraGuard}` : ""}
         ON CONFLICT (profile_id, ad_product) DO UPDATE SET synced_at = excluded.synced_at
         WHERE ${isOlderSnapshot("ads_product_ad_sync.synced_at", "excluded.synced_at")}`,
-  args: [profileId, adProduct, at, ...latestSnapshotArgs(profileId, adProduct, at, syncGen)],
+  args: [profileId, adProduct, at, ...latestSnapshotArgs(profileId, adProduct, at, syncGen), ...extraArgs],
 });
 
-const productAdSyncGenCommit = (profileId, adProduct, at, syncGen) => ({
+const productAdSyncGenCommit = (profileId, adProduct, at, syncGen, extraGuard = "", extraArgs = []) => ({
   sql: `INSERT INTO ads_product_ad_sync_gen (profile_id, ad_product, next_gen, active_gen, synced_at)
-        SELECT ?, ?, ?, ?, ? WHERE ${latestProductAdSnapshot}
+        SELECT ?, ?, ?, ?, ? WHERE ${latestProductAdSnapshot}${extraGuard ? ` AND ${extraGuard}` : ""}
         ON CONFLICT (profile_id, ad_product) DO UPDATE SET
           active_gen = excluded.active_gen, synced_at = excluded.synced_at
         WHERE (ads_product_ad_sync_gen.synced_at NOT GLOB '[0-9][0-9][0-9][0-9]-*'
           OR ads_product_ad_sync_gen.synced_at < excluded.synced_at
           OR (ads_product_ad_sync_gen.synced_at = excluded.synced_at AND ads_product_ad_sync_gen.active_gen <= excluded.active_gen))`,
-  args: [profileId, adProduct, syncGen, syncGen, at, ...latestSnapshotArgs(profileId, adProduct, at, syncGen)],
+  args: [profileId, adProduct, syncGen, syncGen, at, ...latestSnapshotArgs(profileId, adProduct, at, syncGen), ...extraArgs],
 });
 
-const replaceProductAdsStatements = (profileId, adProduct, valid, startedAt, syncGen) => [
+const replaceProductAdsStatements = (profileId, adProduct, valid, startedAt, syncGen, extraGuard = "", extraArgs = []) => [
   {
     sql: `DELETE FROM ads_product_ads WHERE profile_id = ? AND ad_product = ?
           AND ${isOlderSnapshot("synced_at", "?")}
           AND ${noNewerConfirmedOp("ads_product_ads.profile_id", "ads_product_ads.ad_product", "ads_product_ads.ad_id", "?")}
-          AND ${latestProductAdSnapshot}`,
-    args: [profileId, adProduct, startedAt, startedAt, startedAt, ...latestSnapshotArgs(profileId, adProduct, startedAt, syncGen)],
+          AND ${latestProductAdSnapshot}${extraGuard ? ` AND ${extraGuard}` : ""}`,
+    args: [profileId, adProduct, startedAt, startedAt, startedAt, ...latestSnapshotArgs(profileId, adProduct, startedAt, syncGen), ...extraArgs],
   },
-  ...valid.map(ad => productAdUpsert(profileId, adProduct, { ...ad, asin: ad.asin || "" }, startedAt, syncGen)),
-  productAdSyncStamp(profileId, adProduct, startedAt, syncGen),
-  productAdSyncGenCommit(profileId, adProduct, startedAt, syncGen),
+  ...valid.map(ad => productAdUpsert(profileId, adProduct, { ...ad, asin: ad.asin || "" }, startedAt, syncGen, extraGuard, extraArgs)),
+  productAdSyncStamp(profileId, adProduct, startedAt, syncGen, extraGuard, extraArgs),
+  productAdSyncGenCommit(profileId, adProduct, startedAt, syncGen, extraGuard, extraArgs),
 ];
 
 const recordListedIds = (listed, listedAdIds) => {
@@ -327,79 +327,113 @@ export async function refreshSbProductAds(db, ads, profileId, { now = Date.now, 
     if (asins.length !== 1) continue;
     valid.push({ ...ad, asin: asins[0], sku: "" });
   }
-  const [existingHistory, existingObservations] = await db.batch([
-    {
-      sql: "SELECT ad_id, ad_format, asins, valid_from, valid_to, observed_at FROM ads_sb_ad_product_history WHERE profile_id = ? ORDER BY valid_to",
-      args: [profileId],
-    },
-    {
-      sql: "SELECT ad_id, ad_format, asins, existed_from, existed_to, creative_since FROM ads_sb_ad_observation WHERE profile_id = ?",
-      args: [profileId],
-    },
-  ], "read");
-  const latestHistory = new Map(existingHistory.rows.map(r => [String(r.ad_id), r]));
-  const prevObservations = new Map(existingObservations.rows.map(r => [String(r.ad_id), r]));
   const startedMs = Date.parse(startedAt), dayOf = ms => todayIn(timeZone, ms);
   const startedDay = dayOf(startedMs);
   const through = addDays(startedDay, -1);
-  const historyStmts = [];
-  for (const ad of listed) {
-    const adId = String(ad.adId);
-    const campaignId = String(ad.campaignId);
-    const format = sbAdFormat(ad);
-    const asins = [...new Set((Array.isArray(ad.creative?.asins) ? ad.creative.asins : []).map(a => String(a).trim()).filter(Boolean))].sort().join(",");
-    const adState = String(ad.state || "").toLowerCase();
-    const prev = latestHistory.get(adId);
-    const prevObs = prevObservations.get(adId);
-    const rawCreated = ad.extendedData?.creationDate, rawUpdated = ad.extendedData?.lastUpdateDate;
-    const hasDates = rawCreated != null && rawUpdated != null && Number.isFinite(Number(rawCreated)) && Number.isFinite(Number(rawUpdated));
-    const createdMs = hasDates ? Number(rawCreated) : startedMs;
-    const updatedMs = hasDates ? Number(rawUpdated) : startedMs;
-    const createdDay = dayOf(createdMs);
-    const changedOn = dayOf(updatedMs);
-    const obsFrom = hasDates ? createdDay : (prevObs ? String(prevObs.existed_from || startedDay) : startedDay);
-    const rawObsTo = hasDates && adState === "archived" ? changedOn : startedDay;
-    const obsTo = rawObsTo < obsFrom ? obsFrom : rawObsTo;
-    const sameCreativeObs = Boolean(prevObs && String(prevObs.ad_format || "") === format && String(prevObs.asins || "") === asins);
-    const undatedStart = sameCreativeObs && prevObs.creative_since ? String(prevObs.creative_since) : startedDay;
-    let start = !hasDates ? undatedStart : changedOn === createdDay ? changedOn : addDays(changedOn, 1);
-    historyStmts.push({
-      sql: `INSERT INTO ads_sb_ad_observation (profile_id, ad_id, campaign_id, ad_format, asins, existed_from, existed_to, creative_since, synced_at)
-            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${latestProductAdSnapshot}
-            ON CONFLICT (profile_id, ad_id) DO UPDATE SET
-              campaign_id = excluded.campaign_id,
-              ad_format = excluded.ad_format,
-              asins = excluded.asins,
-              existed_from = MIN(ads_sb_ad_observation.existed_from, excluded.existed_from),
-              existed_to = MAX(ads_sb_ad_observation.existed_to, excluded.existed_to),
-              creative_since = CASE
-                WHEN ads_sb_ad_observation.ad_format = excluded.ad_format AND ads_sb_ad_observation.asins = excluded.asins
-                THEN MIN(ads_sb_ad_observation.creative_since, excluded.creative_since)
-                ELSE excluded.creative_since
-              END,
-              synced_at = excluded.synced_at
-            WHERE ${isOlderSnapshot("ads_sb_ad_observation.synced_at", "excluded.synced_at")}`,
-      args: [profileId, adId, campaignId, format, asins, obsFrom, obsTo, start, startedAt, ...latestSnapshotArgs(profileId, "SB", startedAt, syncGen)],
-    });
-    if (prev && prev.asins === asins && prev.ad_format === format && updatedMs < Date.parse(prev.observed_at)) {
-      if (prev.valid_to <= through) {
-        historyStmts.push({
-          sql: `UPDATE ads_sb_ad_product_history SET valid_to = ?, observed_at = ?
-                WHERE profile_id = ? AND ad_id = ? AND valid_from = ? AND ${latestProductAdSnapshot}`,
-          args: [through, startedAt, profileId, adId, prev.valid_from, ...latestSnapshotArgs(profileId, "SB", startedAt, syncGen)],
-        });
+  const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  const sbHistoryUnchanged = `(
+    (SELECT COUNT(*) FROM ads_sb_ad_product_history WHERE profile_id = ?) = ?
+    AND COALESCE((
+      SELECT GROUP_CONCAT(val, char(10)) FROM (
+        SELECT ad_id || '|' || ad_format || '|' || asins || '|' || valid_from || '|' || valid_to || '|' || observed_at AS val
+        FROM ads_sb_ad_product_history
+        WHERE profile_id = ?
+        ORDER BY ad_id, valid_from
+        LIMIT -1
+      )
+    ), '') = ?
+  )`;
+  const maxAttempts = 5;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const [existingHistory, existingObservations] = await db.batch([
+      {
+        sql: "SELECT ad_id, ad_format, asins, valid_from, valid_to, observed_at FROM ads_sb_ad_product_history WHERE profile_id = ? ORDER BY valid_to",
+        args: [profileId],
+      },
+      {
+        sql: "SELECT ad_id, ad_format, asins, existed_from, existed_to, creative_since FROM ads_sb_ad_observation WHERE profile_id = ?",
+        args: [profileId],
+      },
+    ], "read");
+    const historyDigest = [...existingHistory.rows]
+      .sort((a, b) => cmpStr(String(a.ad_id), String(b.ad_id)) || cmpStr(String(a.valid_from), String(b.valid_from)))
+      .map(r => `${r.ad_id}|${r.ad_format}|${r.asins}|${r.valid_from}|${r.valid_to}|${r.observed_at}`)
+      .join("\n");
+    const historyGuardArgs = [profileId, existingHistory.rows.length, profileId, historyDigest];
+    const latestHistory = new Map(existingHistory.rows.map(r => [String(r.ad_id), r]));
+    const prevObservations = new Map(existingObservations.rows.map(r => [String(r.ad_id), r]));
+    const historyStmts = [];
+    for (const ad of listed) {
+      const adId = String(ad.adId);
+      const campaignId = String(ad.campaignId);
+      const format = sbAdFormat(ad);
+      const asins = [...new Set((Array.isArray(ad.creative?.asins) ? ad.creative.asins : []).map(a => String(a).trim()).filter(Boolean))].sort().join(",");
+      const adState = String(ad.state || "").toLowerCase();
+      const prev = latestHistory.get(adId);
+      const prevObs = prevObservations.get(adId);
+      const rawCreated = ad.extendedData?.creationDate, rawUpdated = ad.extendedData?.lastUpdateDate;
+      const hasDates = rawCreated != null && rawUpdated != null && Number.isFinite(Number(rawCreated)) && Number.isFinite(Number(rawUpdated));
+      const createdMs = hasDates ? Number(rawCreated) : startedMs;
+      const updatedMs = hasDates ? Number(rawUpdated) : startedMs;
+      const createdDay = dayOf(createdMs);
+      const changedOn = dayOf(updatedMs);
+      const obsFrom = hasDates ? createdDay : (prevObs ? String(prevObs.existed_from || startedDay) : startedDay);
+      const rawObsTo = adState === "archived"
+        ? (hasDates ? changedOn : String(prevObs?.existed_to || obsFrom))
+        : startedDay;
+      const obsTo = rawObsTo < obsFrom ? obsFrom : rawObsTo;
+      const sameCreativeObs = Boolean(prevObs && String(prevObs.ad_format || "") === format && String(prevObs.asins || "") === asins);
+      const undatedStart = sameCreativeObs && prevObs.creative_since ? String(prevObs.creative_since) : startedDay;
+      let start = !hasDates ? undatedStart : changedOn === createdDay ? changedOn : addDays(changedOn, 1);
+      historyStmts.push({
+        sql: `INSERT INTO ads_sb_ad_observation (profile_id, ad_id, campaign_id, ad_format, asins, existed_from, existed_to, creative_since, synced_at)
+              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${latestProductAdSnapshot} AND ${sbHistoryUnchanged}
+              ON CONFLICT (profile_id, ad_id) DO UPDATE SET
+                campaign_id = excluded.campaign_id,
+                ad_format = excluded.ad_format,
+                asins = excluded.asins,
+                existed_from = MIN(ads_sb_ad_observation.existed_from, excluded.existed_from),
+                existed_to = MAX(ads_sb_ad_observation.existed_to, excluded.existed_to),
+                creative_since = CASE
+                  WHEN ads_sb_ad_observation.ad_format = excluded.ad_format AND ads_sb_ad_observation.asins = excluded.asins
+                  THEN MIN(ads_sb_ad_observation.creative_since, excluded.creative_since)
+                  ELSE excluded.creative_since
+                END,
+                synced_at = excluded.synced_at
+              WHERE ${isOlderSnapshot("ads_sb_ad_observation.synced_at", "excluded.synced_at")}`,
+        args: [profileId, adId, campaignId, format, asins, obsFrom, obsTo, start, startedAt, ...latestSnapshotArgs(profileId, "SB", startedAt, syncGen), ...historyGuardArgs],
+      });
+      if (prev && prev.asins === asins && prev.ad_format === format && updatedMs < Date.parse(prev.observed_at)) {
+        if (prev.valid_to <= through) {
+          historyStmts.push({
+            sql: `UPDATE ads_sb_ad_product_history SET valid_to = ?, observed_at = ?
+                  WHERE profile_id = ? AND ad_id = ? AND valid_from = ? AND ${latestProductAdSnapshot} AND ${sbHistoryUnchanged}`,
+            args: [through, startedAt, profileId, adId, prev.valid_from, ...latestSnapshotArgs(profileId, "SB", startedAt, syncGen), ...historyGuardArgs],
+          });
+        }
+        continue;
       }
-      continue;
+      if (prev && start <= prev.valid_to) start = addDays(prev.valid_to, 1);
+      if (start > through) continue;
+      historyStmts.push({
+        sql: `INSERT OR REPLACE INTO ads_sb_ad_product_history (profile_id, ad_id, campaign_id, ad_group_id, ad_format, asins, valid_from, valid_to, observed_at)
+              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${latestProductAdSnapshot} AND ${sbHistoryUnchanged}`,
+        args: [profileId, adId, campaignId, String(ad.adGroupId), format, asins, start, through, startedAt, ...latestSnapshotArgs(profileId, "SB", startedAt, syncGen), ...historyGuardArgs],
+      });
     }
-    if (prev && start <= prev.valid_to) start = addDays(prev.valid_to, 1);
-    if (start > through) continue;
-    historyStmts.push({
-      sql: `INSERT OR REPLACE INTO ads_sb_ad_product_history (profile_id, ad_id, campaign_id, ad_group_id, ad_format, asins, valid_from, valid_to, observed_at)
-            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${latestProductAdSnapshot}`,
-      args: [profileId, adId, campaignId, String(ad.adGroupId), format, asins, start, through, startedAt, ...latestSnapshotArgs(profileId, "SB", startedAt, syncGen)],
+    const applied = await commitProductAdSnapshot(
+      db,
+      [...historyStmts, ...replaceProductAdsStatements(profileId, "SB", valid, startedAt, syncGen, sbHistoryUnchanged, historyGuardArgs)],
+      listed,
+      { listedAdIds, snapshot, syncGen },
+    );
+    if (applied) break;
+    const stillLatest = await db.execute({
+      sql: `SELECT 1 AS ok WHERE ${latestProductAdSnapshot}`,
+      args: latestSnapshotArgs(profileId, "SB", startedAt, syncGen),
     });
+    if (!stillLatest.rows.length) break;
   }
-  await commitProductAdSnapshot(db, [...historyStmts, ...replaceProductAdsStatements(profileId, "SB", valid, startedAt, syncGen)], listed, { listedAdIds, snapshot, syncGen });
   return valid.length;
 }
 

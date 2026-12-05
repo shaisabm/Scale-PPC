@@ -584,11 +584,17 @@ async function requestReport(ads, profileId, product, w, remember) {
 
 const orderIsNewer = (alias, orderSeq, orderAt) => {
   const n = Math.max(0, Math.floor(Number(orderSeq || 0)));
-  const effAt = `COALESCE(NULLIF((
+  const hasOrder = `EXISTS (
+    SELECT 1 FROM ads_synced_day_order o
+    WHERE o.profile_id = ${alias}.profile_id AND o.ad_product = ${alias}.ad_product AND o.date = ${alias}.date
+      AND o.synced_at = ${alias}.synced_at
+      AND (o.request_seq > 0 OR o.requested_at GLOB '[0-9][0-9][0-9][0-9]-*')
+  )`;
+  const effAt = `COALESCE((
     SELECT o.requested_at FROM ads_synced_day_order o
     WHERE o.profile_id = ${alias}.profile_id AND o.ad_product = ${alias}.ad_product AND o.date = ${alias}.date
       AND o.synced_at = ${alias}.synced_at
-  ), ''), ${alias}.synced_at)`;
+  ), '')`;
   const effSeq = `COALESCE((
     SELECT o.request_seq FROM ads_synced_day_order o
     WHERE o.profile_id = ${alias}.profile_id AND o.ad_product = ${alias}.ad_product AND o.date = ${alias}.date
@@ -596,12 +602,12 @@ const orderIsNewer = (alias, orderSeq, orderAt) => {
   ), 0)`;
   if (n > 0) {
     return {
-      sql: `(${effSeq} > ? OR (${effSeq} = 0 AND ${effAt} GLOB '[0-9][0-9][0-9][0-9]-*' AND ${effAt} > ?))`,
+      sql: `(${hasOrder} AND (${effSeq} > ? OR (${effSeq} = 0 AND ${effAt} GLOB '[0-9][0-9][0-9][0-9]-*' AND ${effAt} > ?)))`,
       args: [n, orderAt],
     };
   }
   return {
-    sql: `(${effAt} GLOB '[0-9][0-9][0-9][0-9]-*' AND (${effAt} > ? OR (${effAt} = ? AND ${effSeq} > 0)))`,
+    sql: `(${hasOrder} AND ${effAt} GLOB '[0-9][0-9][0-9][0-9]-*' AND (${effAt} > ? OR (${effAt} = ? AND ${effSeq} > 0)))`,
     args: [orderAt, orderAt],
   };
 };
@@ -717,6 +723,7 @@ export async function storeWindow(db, { profileId, product, start, end, rows, sy
     const g = dayNotStale(syncProduct, "?");
     return { sql: g.sql, args: [g.args[0], d, ...g.args.slice(1)] };
   };
+  const syncedDayIndices = [];
   for (let d = start; d <= end; d = addDays(d, 1)) {
     const skipMarkers = omittedDays?.has(d);
     const prodDayGuard = dayGuard(product, d);
@@ -820,6 +827,7 @@ export async function storeWindow(db, { profileId, product, start, end, rows, sy
               requested_at = excluded.requested_at, request_seq = excluded.request_seq, synced_at = excluded.synced_at`,
       args: [profileId, product, d, orderAt, orderSeq, syncedAt, ...prodDayGuard.args],
     });
+    syncedDayIndices.push(stmts.length);
     stmts.push({
       sql: `INSERT INTO ads_synced_days (profile_id, ad_product, date, synced_at)
             SELECT ?, ?, ?, ?
@@ -832,7 +840,9 @@ export async function storeWindow(db, { profileId, product, start, end, rows, sy
       args: [profileId, product, d, syncedAt, profileId, product, d, orderAt, orderSeq, syncedAt],
     });
   }
-  await db.batch(stmts, "write");
+  const results = await db.batch(stmts, "write");
+  const acceptedDays = syncedDayIndices.reduce((n, idx) => n + (Number(results?.[idx]?.rowsAffected ?? 0) > 0 ? 1 : 0), 0);
+  return { acceptedDays, totalDays: syncedDayIndices.length };
 }
 
 async function analyzeSbCoverage(db, { profileId, start, end, rows, reportedByDay: givenReported }) {
@@ -987,6 +997,7 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
               FROM ads_sb_coverage_pending p
               LEFT JOIN ads_synced_day_order o
                 ON o.profile_id = p.profile_id AND o.ad_product = 'SB_PRODUCT_ADS' AND o.date = p.date
+               AND o.synced_at = p.synced_at
               WHERE p.profile_id = ?
               ORDER BY p.date`,
         args: [profileId],
@@ -1067,6 +1078,15 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
         attemptedDays++;
         const isOmitted = omittedDays.has(d);
         const newerSb = orderIsNewer("s", reqSeq, reqAt);
+        const sbNewerOrUnknownNewerSync = {
+          sql: `(${newerSb.sql} OR (NOT EXISTS (
+            SELECT 1 FROM ads_synced_day_order o2
+            WHERE o2.profile_id = s.profile_id AND o2.ad_product = s.ad_product
+              AND o2.date = s.date AND o2.synced_at = s.synced_at
+              AND (o2.request_seq > 0 OR o2.requested_at GLOB '[0-9][0-9][0-9][0-9]-*')
+          ) AND s.synced_at > ?))`,
+          args: [...newerSb.args, syncedAt],
+        };
         const exactPendingMatch = `EXISTS (
         SELECT 1 FROM ads_sb_coverage_pending p
         WHERE p.profile_id = ? AND p.date = ? AND p.synced_at = ? AND p.campaigns_json = ?
@@ -1085,9 +1105,9 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
                   AND NOT EXISTS (
                     SELECT 1 FROM ads_synced_days s
                     WHERE s.profile_id = ads_product_ad_days.profile_id AND s.ad_product = 'SB_PRODUCT_ADS'
-                      AND s.date = ads_product_ad_days.date AND ${newerSb.sql}
+                      AND s.date = ads_product_ad_days.date AND ${sbNewerOrUnknownNewerSync.sql}
                   )`,
-            args: [profileId, d, syncedAt, campaignsJson, sbSyncedAt, ...newerSb.args],
+            args: [profileId, d, syncedAt, campaignsJson, sbSyncedAt, ...sbNewerOrUnknownNewerSync.args],
           });
         } else {
           stmts.push({
@@ -1096,7 +1116,7 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
                 WHERE ${exactPendingMatch}
                   AND NOT EXISTS (
                     SELECT 1 FROM ads_synced_days s
-                    WHERE s.profile_id = ? AND s.ad_product = 'SB_PRODUCT_ADS' AND s.date = ? AND ${newerSb.sql}
+                    WHERE s.profile_id = ? AND s.ad_product = 'SB_PRODUCT_ADS' AND s.date = ? AND ${sbNewerOrUnknownNewerSync.sql}
                   )
                 ON CONFLICT (profile_id, ad_product, date) DO UPDATE SET synced_at = excluded.synced_at
                 WHERE EXISTS (
@@ -1108,9 +1128,9 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
                   AND NOT EXISTS (
                     SELECT 1 FROM ads_synced_days s
                     WHERE s.profile_id = ads_product_ad_days.profile_id AND s.ad_product = 'SB_PRODUCT_ADS'
-                      AND s.date = ads_product_ad_days.date AND ${newerSb.sql}
+                      AND s.date = ads_product_ad_days.date AND ${sbNewerOrUnknownNewerSync.sql}
                   )`,
-            args: [profileId, d, syncedAt, profileId, d, syncedAt, campaignsJson, sbSyncedAt, profileId, d, ...newerSb.args, campaignsJson, sbSyncedAt, ...newerSb.args],
+            args: [profileId, d, syncedAt, profileId, d, syncedAt, campaignsJson, sbSyncedAt, profileId, d, ...sbNewerOrUnknownNewerSync.args, campaignsJson, sbSyncedAt, ...sbNewerOrUnknownNewerSync.args],
           });
         }
         deleteIndices.push(stmts.length);
@@ -1179,14 +1199,18 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
             const omittedDays = req.ad_product === "SB_PRODUCT_ADS" && !deferSbCoverage
               ? await sbOmittedMultiAdGroupDays(db, { profileId, start: req.start_date, end: req.end_date, rows })
               : undefined;
-            await storeWindow(db, {
+            const storedWindow = await storeWindow(db, {
               profileId, product: req.ad_product, start: req.start_date, end: req.end_date,
               rows, syncedAt, requestedAt, requestSeq, detailRows, productAdRows, omittedDays,
               deferProductAdDays: req.ad_product === "SB_PRODUCT_ADS" && deferSbCoverage,
             });
-            await setStatus(req.report_id, "STORED");
-            summary.stored++;
-            summary.rows += rows.length;
+            if (storedWindow.totalDays > 0 && storedWindow.acceptedDays === 0) {
+              await setStatus(req.report_id, "SUPERSEDED", "Superseded by a newer report");
+            } else {
+              await setStatus(req.report_id, "STORED");
+              summary.stored++;
+              summary.rows += rows.length;
+            }
           }
         } else if (report.status === "FAILED" || expired) {
           await setStatus(req.report_id, "FAILED", report.failureReason || "Not ready after 24 hours");
@@ -1249,26 +1273,13 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
           await db.execute({ sql: "DELETE FROM ads_unsupported WHERE profile_id = ? AND ad_product = ?", args: [profileId, product] });
         }
         const hasProductAdDetails = product === "SP" && REPORTS.SP.columns.includes("adId") && REPORTS.SP.columns.includes("advertisedSku") ? 1 : 0;
-        await db.execute({
+        const insRes = await db.execute({
           sql: `INSERT INTO ads_report_requests (report_id, profile_id, ad_product, start_date, end_date, status, requested_at, updated_at, search_details, product_ad_details, time_unit, request_seq)
                 VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, 'DAILY', ?)
-                ON CONFLICT (report_id) DO UPDATE SET
-                  profile_id = excluded.profile_id,
-                  ad_product = excluded.ad_product,
-                  start_date = excluded.start_date,
-                  end_date = excluded.end_date,
-                  status = excluded.status,
-                  requested_at = excluded.requested_at,
-                  updated_at = excluded.updated_at,
-                  error = NULL,
-                  search_details = excluded.search_details,
-                  product_ad_details = excluded.product_ad_details,
-                  time_unit = excluded.time_unit,
-                  request_seq = excluded.request_seq
-                WHERE ads_report_requests.status NOT IN ('PENDING', 'PROCESSING')`,
+                ON CONFLICT (report_id) DO NOTHING`,
           args: [req.reportId, profileId, product, req.start, req.end, reqAt, iso(), SEARCH_PRODUCTS.includes(product) ? 1 : 0, hasProductAdDetails, reqSeq],
         });
-        summary.requested++;
+        if (Number(insRes?.rowsAffected ?? 0) > 0) summary.requested++;
       }
       if (SHARE_PRODUCTS.includes(product)) {
         const [shareStored, retentionRow, unsupportedRow] = await db.batch([

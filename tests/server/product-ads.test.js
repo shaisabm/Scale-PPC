@@ -2619,6 +2619,7 @@ describe("productAdsPerformance", () => {
     const earlyEnteredCreateP = new Promise(r => { earlyEnteredCreate = r; });
     const lateEnteredCreateP = new Promise(r => { lateEnteredCreate = r; });
     const specsById = new Map();
+    const downloadedIds = [];
     const dayRowsSeed = [];
     for (let i = 2; i <= 90; i++) {
       const d = new Date(Date.UTC(2026, 10, 26) - i * 86_400_000).toISOString().slice(0, 10);
@@ -2638,7 +2639,9 @@ describe("productAdsPerformance", () => {
         async getReport(_p, id) {
           return id === "early-1" ? { status: "COMPLETED", url: `https://s3.test/${id}` } : { status: "PENDING" };
         },
-        async downloadReport() {
+        async downloadReport(url) {
+          const id = url.split("/").pop();
+          downloadedIds.push(id);
           const spec = specsById.get("early-1");
           return [{
             date: spec.startDate, campaignId: "c1", adGroupId: "g1", adId: "early-ad",
@@ -2665,7 +2668,9 @@ describe("productAdsPerformance", () => {
         async getReport(_p, id) {
           return id === "late-1" ? { status: "COMPLETED", url: `https://s3.test/${id}` } : { status: "PENDING" };
         },
-        async downloadReport() {
+        async downloadReport(url) {
+          const id = url.split("/").pop();
+          downloadedIds.push(id);
           const spec = specsById.get("late-1");
           return [{
             date: spec.startDate, campaignId: "c1", adGroupId: "g1", adId: "late-ad",
@@ -2680,12 +2685,15 @@ describe("productAdsPerformance", () => {
       sleep: async ms => { runLateClock += ms; },
     });
     await lateEnteredCreateP;
-    // Release late create FIRST (B gets reportId first while having higher pre-reserved seq=2), finish late run, then release early create!
+    // Release late create FIRST (B gets reportId first while having higher pre-reserved seq=2), finish late run, then release early create within its 45s polling budget!
     releaseLateCreate();
     await lateRun;
-    runEarlyClock = Date.parse("2026-11-27T00:10:00Z");
+    runEarlyClock = Date.parse("2026-11-27T00:00:10Z");
     releaseEarlyCreate();
-    await earlyRun;
+    const earlySummary = await earlyRun;
+    expect(downloadedIds).toEqual(["late-1", "early-1"]);
+    expect(earlySummary.stored).toBe(0);
+    expect((await overlapDb.execute("SELECT status FROM ads_report_requests WHERE report_id = 'early-1'")).rows[0].status).toBe("SUPERSEDED");
     const finalSp = await overlapDb.execute("SELECT asin, sales FROM ads_daily WHERE ad_product = 'SP' AND date = '2026-11-25'");
     expect(finalSp.rows).toEqual([{ asin: "B0LATE", sales: 99 }]);
     const finalSynced = await overlapDb.execute("SELECT synced_at FROM ads_synced_days WHERE ad_product = 'SP' AND date = '2026-11-25'");
@@ -2885,6 +2893,29 @@ describe("productAdsPerformance", () => {
     await refreshSbProductAds(obsDb, sbObsAds("nov26"), profileId, { now: () => Date.UTC(2026, 10, 26, 16), timeZone: "America/Los_Angeles" });
     expect((await obsDb.execute("SELECT valid_from, valid_to, asins FROM ads_sb_ad_product_history WHERE ad_id = 'sbv-nodates'")).rows)
       .toEqual([{ valid_from: "2026-11-25", valid_to: "2026-11-25", asins: "B0NODATE" }]);
+    // Archive sbv-nodates without dates on Nov 27 -> existed_to keeps prior bound (2026-11-26) instead of advancing to 2026-11-27;
+    // an undated archived ad without prior observation uses obsFrom (= 2026-11-27).
+    await refreshSbProductAds(obsDb, {
+      async request(_m, path) {
+        if (path === "/sb/v4/ads/list") {
+          return {
+            status: 200,
+            data: {
+              ads: [
+                { adId: "sbv-nodates", campaignId: "sb-obs", adGroupId: "g1", state: "ARCHIVED", creative: { asins: ["B0NODATE"] }, adType: "video" },
+                { adId: "sbv-nodates-arch-new", campaignId: "sb-obs", adGroupId: "g1", state: "ARCHIVED", creative: { asins: ["B0ARCH"] }, adType: "video" },
+              ],
+            },
+          };
+        }
+        return { status: 200, data: {} };
+      },
+    }, profileId, { now: () => Date.UTC(2026, 10, 27, 16), timeZone: "America/Los_Angeles" });
+    expect((await obsDb.execute("SELECT ad_id, existed_from, existed_to FROM ads_sb_ad_observation WHERE ad_id IN ('sbv-nodates', 'sbv-nodates-arch-new') ORDER BY ad_id")).rows)
+      .toEqual([
+        { ad_id: "sbv-nodates", existed_from: "2026-11-25", existed_to: "2026-11-26" },
+        { ad_id: "sbv-nodates-arch-new", existed_from: "2026-11-27", existed_to: "2026-11-27" },
+      ]);
 
     // 15. Disappeared historical ad emits completed listing stateSyncedAt from ads_product_ad_sync & SD_TARGETING runs before SB metadata calls
     const dispDb = await migrate(createClient({ url: ":memory:" }));
@@ -2944,6 +2975,7 @@ describe("productAdsPerformance", () => {
       ...dupSeed,
       { sql: "INSERT INTO ads_report_request_seq VALUES (?, 1)", args: [profileId] },
       { sql: "INSERT INTO ads_report_requests (report_id, profile_id, ad_product, start_date, end_date, status, requested_at, updated_at, time_unit, request_seq) VALUES ('dup-a', ?, 'SP', '2026-11-24', '2026-11-24', 'PENDING', '2026-11-27T00:01:00Z', '2026-11-27T00:01:00Z', 'DAILY', 1)", args: [profileId] },
+      { sql: "INSERT INTO ads_report_requests (report_id, profile_id, ad_product, start_date, end_date, status, requested_at, updated_at, time_unit, request_seq) VALUES ('dup-stored', ?, 'SP', '2026-11-23', '2026-11-23', 'STORED', '2026-11-27T00:01:00Z', '2026-11-27T00:01:00Z', 'DAILY', 1)", args: [profileId] },
     ], "write");
     await storeWindow(dupDb, {
       profileId,
@@ -2955,12 +2987,16 @@ describe("productAdsPerformance", () => {
       requestSeq: 2,
       rows: [{ date: "2026-11-25", campaignId: "c1", adGroupId: "g1", adId: "b", asin: "B0BSEQ", sku: "", impressions: 1, clicks: 1, cost: 1, orders: 0, units: 0, sales: 20 }],
     });
-    await dupDb.execute("DELETE FROM ads_synced_days WHERE ad_product = 'SP' AND date = '2026-11-25'");
-    // Simulate Amazon returning duplicate 'dup-a' to a new createReport (request_seq=2+) -> original seq=1 must NOT be replaced!
+    await dupDb.batch([
+      { sql: "DELETE FROM ads_synced_days WHERE ad_product = 'SP' AND date IN ('2026-10-05', '2026-11-01', '2026-11-25')", args: [] },
+    ], "write");
+    // Simulate Amazon returning duplicate 'dup-a' (PENDING) and 'dup-stored' (STORED) alongside a new report 'fresh-rep' ->
+    // existing request_seq=1 and status must stay untouched while 'fresh-rep' registers normally!
+    const createdDupIds = ["dup-a", "dup-stored", "fresh-rep"];
     await syncAds({
       db: dupDb,
       ads: {
-        async createReport() { return "dup-a"; },
+        async createReport() { return createdDupIds.shift() || "extra-rep"; },
         async getReport() { return { status: "PENDING" }; },
         async downloadReport() { return []; },
       },
@@ -2969,7 +3005,9 @@ describe("productAdsPerformance", () => {
       now: () => Date.parse("2026-11-27T00:05:00Z"),
       budgetMs: 0,
     });
-    expect((await dupDb.execute("SELECT request_seq FROM ads_report_requests WHERE report_id = 'dup-a'")).rows[0].request_seq).toBe(1);
+    expect((await dupDb.execute("SELECT status, request_seq FROM ads_report_requests WHERE report_id = 'dup-a'")).rows[0]).toEqual({ status: "PENDING", request_seq: 1 });
+    expect((await dupDb.execute("SELECT status, request_seq FROM ads_report_requests WHERE report_id = 'dup-stored'")).rows[0]).toEqual({ status: "STORED", request_seq: 1 });
+    expect((await dupDb.execute("SELECT status, request_seq FROM ads_report_requests WHERE report_id = 'fresh-rep'")).rows[0]).toMatchObject({ status: "PENDING" });
 
     // 17. Observation-only SB campaign gets metadata refreshed + certified SB day re-evaluated once isMultiAdGroupsEnabled=false arrives
     const metaRecheckDb = await migrate(createClient({ url: ":memory:" }));
@@ -3039,5 +3077,82 @@ describe("productAdsPerformance", () => {
     ], "write");
     const labelPerf = await productAdsPerformance(labelDb, { profileId, from: "2026-11-24", to: "2026-11-24" });
     expect(labelPerf.rows.find(r => r.adId === "sb-unv-ad")).toMatchObject({ type: "SB", asin: "", spend: 1.5 });
+
+    // 19. Concurrent SB history refresh detects mid-flight history change, recomputes without overlapping intervals
+    const histRaceDb = await migrate(createClient({ url: ":memory:" }));
+    await histRaceDb.execute({
+      sql: "INSERT INTO ads_sb_ad_product_history VALUES (?, 'sbv-race', 'sb-r', 'g-r', 'video', 'B0OLD', '2026-11-20', '2026-11-22', '2026-11-24T00:00:00Z')",
+      args: [profileId],
+    });
+    const origHistBatch = histRaceDb.batch.bind(histRaceDb);
+    let injectedHistOverlap = false;
+    vi.spyOn(histRaceDb, "batch").mockImplementation(async (stmts, mode) => {
+      if (!injectedHistOverlap && mode === "write" && Array.isArray(stmts) && stmts.some(s => String(s?.sql).includes("ads_sb_ad_product_history"))) {
+        injectedHistOverlap = true;
+        // Older worker commits an intervening creative interval (valid_from 2026-11-23 .. 2026-11-24) before newer worker commits
+        await origHistBatch([
+          { sql: "INSERT INTO ads_sb_ad_product_history VALUES (?, 'sbv-race', 'sb-r', 'g-r', 'video', 'B0MID', '2026-11-23', '2026-11-24', '2026-11-25T00:00:00Z')", args: [profileId] },
+        ], "write");
+      }
+      return origHistBatch(stmts, mode);
+    });
+    await refreshSbProductAds(histRaceDb, {
+      async request(_m, path) {
+        if (path === "/sb/v4/ads/list") {
+          return {
+            status: 200,
+            data: {
+              ads: [{
+                adId: "sbv-race", campaignId: "sb-r", adGroupId: "g-r", state: "ENABLED",
+                adType: "video", creative: { asins: ["B0NEW"] },
+                extendedData: { creationDate: Date.UTC(2026, 10, 20, 16), lastUpdateDate: Date.UTC(2026, 10, 22, 16) },
+              }],
+            },
+          };
+        }
+        return { status: 200, data: {} };
+      },
+    }, profileId, { now: () => Date.UTC(2026, 10, 26, 16), timeZone: "America/Los_Angeles" });
+    vi.restoreAllMocks();
+    const intervals = (await histRaceDb.execute("SELECT asins, valid_from, valid_to FROM ads_sb_ad_product_history WHERE ad_id = 'sbv-race' ORDER BY valid_from")).rows;
+    expect(intervals).toEqual([
+      { asins: "B0OLD", valid_from: "2026-11-20", valid_to: "2026-11-22" },
+      { asins: "B0MID", valid_from: "2026-11-23", valid_to: "2026-11-24" },
+      { asins: "B0NEW", valid_from: "2026-11-25", valid_to: "2026-11-25" },
+    ]);
+
+    // 20. Legacy-day migration backfills identifiable source report order and treats unidentifiable legacy synced_at as unknown
+    const migDb = createClient({ url: ":memory:" });
+    await migDb.batch([
+      "CREATE TABLE ads_campaigns (profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, campaign_id TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, targeting TEXT NOT NULL, daily_budget REAL, updated_at TEXT NOT NULL, details TEXT, PRIMARY KEY (profile_id, ad_product, campaign_id))",
+      "CREATE TABLE ads_search_terms_daily (profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, date TEXT NOT NULL, campaign_id TEXT NOT NULL, ad_group_id TEXT NOT NULL, search_term TEXT NOT NULL, impressions INTEGER NOT NULL DEFAULT 0, clicks INTEGER NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0, orders INTEGER NOT NULL DEFAULT 0, units INTEGER NOT NULL DEFAULT 0, sales REAL NOT NULL DEFAULT 0)",
+      "CREATE TABLE ads_product_map_status (profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, ready_at TEXT, ready_through TEXT, error TEXT, next_token TEXT, scan_started_at TEXT, lease_owner TEXT, lease_until INTEGER, PRIMARY KEY (profile_id, ad_product))",
+      "CREATE TABLE ads_sb_ads_scan (profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, ad_id TEXT NOT NULL, ad_format TEXT NOT NULL DEFAULT '', PRIMARY KEY (profile_id, ad_product, ad_id))",
+      "CREATE TABLE ads_ad_group_metadata (profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, campaign_id TEXT NOT NULL, ad_group_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', PRIMARY KEY (profile_id, ad_product, campaign_id, ad_group_id))",
+      "CREATE TABLE ads_report_requests (report_id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL, status TEXT NOT NULL, requested_at TEXT NOT NULL, updated_at TEXT NOT NULL, error TEXT, search_details INTEGER NOT NULL DEFAULT 0, time_unit TEXT NOT NULL DEFAULT 'DAILY', product_ad_details INTEGER NOT NULL DEFAULT 0)",
+      "CREATE TABLE ads_synced_days (profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, date TEXT NOT NULL, synced_at TEXT NOT NULL, PRIMARY KEY (profile_id, ad_product, date))",
+      { sql: "INSERT INTO ads_report_requests VALUES ('leg-known', ?, 'SP', '2026-11-20', '2026-11-20', 'STORED', '2026-11-26T00:04:00Z', '2026-11-26T00:05:00Z', NULL, 0, 'DAILY', 1)", args: [profileId] },
+      { sql: "INSERT INTO ads_synced_days VALUES (?, 'SP', '2026-11-20', '2026-11-26T00:05:00Z')", args: [profileId] },
+      // No identifiable STORED source report for 2026-11-21 (synced_at must NOT be treated as request time)
+      { sql: "INSERT INTO ads_synced_days VALUES (?, 'SP', '2026-11-21', '2026-11-26T00:10:00Z')", args: [profileId] },
+    ], "write");
+    await migrate(migDb);
+    expect((await migDb.execute("SELECT date, requested_at FROM ads_synced_day_order ORDER BY date")).rows)
+      .toEqual([{ date: "2026-11-20", requested_at: "2026-11-26T00:04:00Z" }]);
+    // Older report against backfilled day (requested 00:02 < backfilled 00:04) is rejected;
+    // report against unknown-order day (requested 00:05 < legacy synced_at 00:10) is accepted!
+    const rejKnown = await storeWindow(migDb, {
+      profileId, product: "SP", start: "2026-11-20", end: "2026-11-20",
+      syncedAt: "2026-11-26T00:06:00Z", requestedAt: "2026-11-26T00:02:00Z", requestSeq: 0,
+      rows: [{ date: "2026-11-20", campaignId: "c1", adGroupId: "g1", asin: "B0OLD", impressions: 1, clicks: 0, cost: 0, orders: 0, units: 0, sales: 1 }],
+    });
+    expect(rejKnown.acceptedDays).toBe(0);
+    const accUnknown = await storeWindow(migDb, {
+      profileId, product: "SP", start: "2026-11-21", end: "2026-11-21",
+      syncedAt: "2026-11-26T00:06:00Z", requestedAt: "2026-11-26T00:05:00Z", requestSeq: 0,
+      rows: [{ date: "2026-11-21", campaignId: "c1", adGroupId: "g1", asin: "B0FRESH", impressions: 1, clicks: 0, cost: 0, orders: 0, units: 0, sales: 2 }],
+    });
+    expect(accUnknown.acceptedDays).toBe(1);
+    expect((await migDb.execute("SELECT asin FROM ads_daily WHERE date = '2026-11-21'")).rows).toEqual([{ asin: "B0FRESH" }]);
   });
 });

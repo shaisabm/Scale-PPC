@@ -46,9 +46,110 @@ describe("refreshProducts", () => {
     await expect(refreshProducts(db, { request: async () => ({ status: 500, data: {} }) }, profileId)).rejects.toThrow(/HTTP 500/);
     expect((await db.execute("SELECT title FROM ads_products")).rows[0].title).toBe("Kept");
   });
+
+  it("passes AbortSignal.timeout(20) to /product/metadata and rejects when that signal aborts", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.execute({ sql: "INSERT INTO ads_search_product_history (profile_id, ad_product, campaign_id, ad_group_id, asins, valid_from, valid_to, observed_at) VALUES (?, 'SB_SEARCH', '7', '8', 'B0BBBBBBBB', '2026-10-01', '2026-11-21', 't')", args: [profileId] });
+    const ctrl = new AbortController();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(ctrl.signal);
+    let seenSignal;
+    const request = vi.fn((_m, _p, opts) => {
+      seenSignal = opts.signal;
+      return new Promise((_, reject) => {
+        opts.signal.addEventListener("abort", () => reject(opts.signal.reason || new Error("Aborted")), { once: true });
+      });
+    });
+    const pending = expect(refreshProducts(db, { request }, profileId, undefined, { timeoutMs: 20 })).rejects.toThrow(/Aborted/);
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    expect(timeoutSpy).toHaveBeenCalledWith(20);
+    expect(seenSignal).toBe(ctrl.signal);
+    ctrl.abort(new Error("Aborted"));
+    await pending;
+    timeoutSpy.mockRestore();
+  });
+
+  it("persists completed metadata pages before later page timeout, advances retries past completed pages, guards older timestamps, and includes historical SB video ASINs", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const asinsPage1 = Array.from({ length: 300 }, (_, i) => `B0P1${String(i).padStart(6, "0")}`);
+    await db.batch([
+      ...asinsPage1.map((a, i) => ({
+        sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', ?, 'c1', 'g1', ?, '', 'enabled', '2026-11-20T00:00:00Z')",
+        args: [profileId, `ad-${i}`, a],
+      })),
+      { sql: "INSERT INTO ads_sb_ad_product_history VALUES (?, 'sb-old', 'c2', 'g2', 'video', 'B0SBOLD001', '2026-11-01', '2026-11-10', '2026-11-20T00:00:00Z')", args: [profileId] },
+    ], "write");
+
+    let call = 0;
+    const request = vi.fn(async (_m, _p, opts) => {
+      call++;
+      if (call === 1) {
+        return { status: 200, data: { ProductMetadataList: opts.body.asins.map(a => product(a, { title: `Fetched ${a}` })) } };
+      }
+      if (call === 2) throw new Error("Timed out on page 2");
+      return { status: 200, data: { ProductMetadataList: opts.body.asins.map(a => product(a, { title: `Fetched ${a}` })) } };
+    });
+
+    await expect(refreshProducts(db, { request }, profileId, "2026-11-20T00:00:00Z", { signal: new AbortController().signal })).rejects.toThrow("Timed out on page 2");
+    expect((await db.execute({ sql: "SELECT title FROM ads_products WHERE asin = 'B0P1000000'", args: [] })).rows[0].title).toBe("Fetched B0P1000000");
+
+    // Retry advances straight to un-persisted B0SBOLD001 instead of repeating Page 1; older timestamp does not overwrite newer rows.
+    const retriedCount = await refreshProducts(db, { request }, profileId, "2026-11-21T00:00:00Z", { missingOnly: true, signal: new AbortController().signal });
+    expect(retriedCount).toBe(1);
+    expect(request).toHaveBeenLastCalledWith("POST", "/product/metadata", expect.objectContaining({
+      body: expect.objectContaining({ asins: ["B0SBOLD001"] }),
+    }));
+    expect((await db.execute({ sql: "SELECT title FROM ads_products WHERE asin = 'B0SBOLD001'", args: [] })).rows[0].title).toBe("Fetched B0SBOLD001");
+
+    await db.execute({ sql: "INSERT OR REPLACE INTO ads_products VALUES (?, 'B0P1000000', 'Newer Title', '', '2026-11-25T00:00:00Z')", args: [profileId] });
+    const smallDb = await migrate(createClient({ url: ":memory:" }));
+    await db.execute({ sql: "DELETE FROM ads_products WHERE asin <> 'B0P1000000'", args: [] });
+    void smallDb;
+    await db.batch([
+      { sql: "DELETE FROM ads_product_ads WHERE ad_id <> 'ad-0'", args: [] },
+      { sql: "DELETE FROM ads_sb_ad_product_history", args: [] },
+    ], "write");
+    await refreshProducts(db, {
+      request: async () => ({ status: 200, data: { ProductMetadataList: [product("B0P1000000", { title: "Older Overwrite" })] } }),
+    }, profileId, "2026-11-10T00:00:00Z", { signal: new AbortController().signal });
+    expect((await db.execute({ sql: "SELECT title FROM ads_products WHERE asin = 'B0P1000000'", args: [] })).rows[0].title).toBe("Newer Title");
+  });
+
+  it("advances past ASINs omitted by Amazon instead of stalling retries, and keeps omitted ASINs out of ads_products", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const omittedPage = Array.from({ length: 300 }, (_, i) => `B0OM${String(i).padStart(6, "0")}`);
+    await db.batch([
+      ...omittedPage.map((a, i) => ({
+        sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', ?, 'c1', 'g1', ?, '', 'enabled', '2026-11-20T00:00:00Z')",
+        args: [profileId, `om-${i}`, a],
+      })),
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'om-301', 'c1', 'g1', 'B0ZZFOUND1', '', 'enabled', '2026-11-20T00:00:00Z')", args: [profileId] },
+    ], "write");
+    let round = 0;
+    const req = vi.fn(async (_m, _p, opts) => {
+      round++;
+      if (round === 1) return { status: 200, data: { ProductMetadataList: [] } };
+      if (round === 2) throw new Error("Page 2 timed out");
+      return { status: 200, data: { ProductMetadataList: opts.body.asins.filter(a => a === "B0ZZFOUND1").map(a => product(a)) } };
+    });
+    await expect(refreshProducts(db, { request: req }, profileId, "2026-11-20T00:00:00Z", { signal: new AbortController().signal })).rejects.toThrow("Page 2 timed out");
+    expect((await db.execute("SELECT asin FROM ads_products")).rows).toEqual([]);
+    expect(await refreshProducts(db, { request: req }, profileId, "2026-11-20T00:05:00Z", { missingOnly: true, signal: new AbortController().signal })).toBe(1);
+    expect(req).toHaveBeenLastCalledWith("POST", "/product/metadata", expect.objectContaining({
+      body: expect.objectContaining({ asins: ["B0ZZFOUND1"] }),
+    }));
+  });
 });
 
 describe("listAdsProductCatalog", () => {
+  it("excludes legacy-only SP ASINs from the individual Product Ads picker", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SP', '2026-11-15', 'c1', 'g1', 'B0LEGACYSP', 10, 1, 1, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'pa-1', 'c1', 'g1', 'B0ACTIVES1', 'S1', 'enabled', '2026-11-15T00:00:00Z')", args: [profileId] },
+    ], "write");
+    const cat = await listAdsProductCatalog(db, profileId, { from: "2026-11-01", to: "2026-11-20", individual: true });
+    expect(cat.map(p => p.asin)).toEqual(["B0ACTIVES1"]);
+  });
   it("returns singles and multi-asin sets seen in stored ads data", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     await db.batch([

@@ -20,7 +20,7 @@ const SCHEMA = [
   )`,
   `CREATE TABLE IF NOT EXISTS ads_ad_group_metadata (
     profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, campaign_id TEXT NOT NULL, ad_group_id TEXT NOT NULL,
-    state TEXT NOT NULL, default_bid REAL, synced_at TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, default_bid REAL, synced_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, ad_product, campaign_id, ad_group_id)
   )`,
   `CREATE TABLE IF NOT EXISTS ads_ad_group_metadata_sync (
@@ -177,6 +177,108 @@ const SCHEMA = [
     synced_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, ad_id)
   )`,
+  // Current product ads (Sponsored Products and Sponsored Display) in every state, from the product ads lists.
+  `CREATE TABLE IF NOT EXISTS ads_product_ads (
+    profile_id TEXT NOT NULL,
+    ad_product TEXT NOT NULL,
+    ad_id TEXT NOT NULL,
+    campaign_id TEXT NOT NULL,
+    ad_group_id TEXT NOT NULL,
+    asin TEXT NOT NULL,
+    sku TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_product, ad_id)
+  )`,
+  // Monotonic operation-ordering sequence per profile and last applied sequence per ad.
+  `CREATE TABLE IF NOT EXISTS ads_product_ad_op_seq (
+    profile_id TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE TABLE IF NOT EXISTS ads_product_ad_state_seq (
+    profile_id TEXT NOT NULL,
+    ad_product TEXT NOT NULL,
+    ad_id TEXT NOT NULL,
+    state_seq INTEGER NOT NULL DEFAULT 0,
+    synced_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (profile_id, ad_product, ad_id)
+  )`,
+  // Monotonic generation per product-ad list refresh so equal-timestamp snapshots stay ordered.
+  `CREATE TABLE IF NOT EXISTS ads_product_ad_sync_gen (
+    profile_id TEXT NOT NULL,
+    ad_product TEXT NOT NULL,
+    next_gen INTEGER NOT NULL DEFAULT 0,
+    active_gen INTEGER NOT NULL DEFAULT 0,
+    synced_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (profile_id, ad_product)
+  )`,
+  // Provisional SB product-ad coverage awaiting entity list and campaign metadata confirmation.
+  `CREATE TABLE IF NOT EXISTS ads_sb_coverage_pending (
+    profile_id TEXT NOT NULL,
+    date TEXT NOT NULL,
+    synced_at TEXT NOT NULL,
+    campaigns_json TEXT NOT NULL,
+    PRIMARY KEY (profile_id, date)
+  )`,
+  // Daily performance at individual product-ad grain (campaign, ad group, adId, ASIN, SKU).
+  `CREATE TABLE IF NOT EXISTS ads_product_ads_daily (
+    profile_id TEXT NOT NULL,
+    ad_product TEXT NOT NULL,
+    date TEXT NOT NULL,
+    campaign_id TEXT NOT NULL,
+    ad_group_id TEXT NOT NULL,
+    ad_id TEXT NOT NULL DEFAULT '',
+    asin TEXT NOT NULL DEFAULT '',
+    sku TEXT NOT NULL DEFAULT '',
+    impressions INTEGER NOT NULL DEFAULT 0,
+    clicks INTEGER NOT NULL DEFAULT 0,
+    cost REAL NOT NULL DEFAULT 0,
+    orders INTEGER NOT NULL DEFAULT 0,
+    units INTEGER NOT NULL DEFAULT 0,
+    sales REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (profile_id, ad_product, date, campaign_id, ad_group_id, ad_id, asin, sku)
+  )`,
+  `CREATE INDEX IF NOT EXISTS ads_product_ads_daily_profile_date ON ads_product_ads_daily (profile_id, date)`,
+  `CREATE TABLE IF NOT EXISTS ads_product_ad_days (
+    profile_id TEXT NOT NULL,
+    ad_product TEXT NOT NULL,
+    date TEXT NOT NULL,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_product, date)
+  )`,
+  `CREATE TABLE IF NOT EXISTS ads_product_ad_sync (
+    profile_id TEXT NOT NULL,
+    ad_product TEXT NOT NULL,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_product)
+  )`,
+  // Verified per-date creative ASINs for individual Sponsored Brands ads from /sb/v4/ads/list.
+  `CREATE TABLE IF NOT EXISTS ads_sb_ad_product_history (
+    profile_id TEXT NOT NULL,
+    ad_id TEXT NOT NULL,
+    campaign_id TEXT NOT NULL,
+    ad_group_id TEXT NOT NULL,
+    ad_format TEXT NOT NULL DEFAULT '',
+    asins TEXT NOT NULL,
+    valid_from TEXT NOT NULL,
+    valid_to TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_id, valid_from)
+  )`,
+  // Existence span and first observation per SB ad from /sb/v4/ads/list, separating ad existence
+  // from creative ASIN attribution intervals in ads_sb_ad_product_history.
+  `CREATE TABLE IF NOT EXISTS ads_sb_ad_observation (
+    profile_id TEXT NOT NULL,
+    ad_id TEXT NOT NULL,
+    campaign_id TEXT NOT NULL,
+    ad_format TEXT NOT NULL DEFAULT '',
+    asins TEXT NOT NULL DEFAULT '',
+    existed_from TEXT NOT NULL,
+    existed_to TEXT NOT NULL,
+    creative_since TEXT NOT NULL,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_id)
+  )`,
   // Titles and image URLs of advertised products, from the Ads API product metadata lookup.
   `CREATE TABLE IF NOT EXISTS ads_products (
     profile_id TEXT NOT NULL,
@@ -184,6 +286,13 @@ const SCHEMA = [
     title TEXT NOT NULL DEFAULT '',
     image_url TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, asin)
+  )`,
+  // Last metadata attempt timestamp per ASIN so ASINs omitted by Amazon do not stall retries for later pages.
+  `CREATE TABLE IF NOT EXISTS ads_product_metadata_attempts (
+    profile_id TEXT NOT NULL,
+    asin TEXT NOT NULL,
+    attempted_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, asin)
   )`,
   // When that history last finished updating (ready_at) and the last date it confirms
@@ -210,6 +319,29 @@ const SCHEMA = [
     date TEXT NOT NULL,
     synced_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, ad_product, date)
+  )`,
+  // Request order of the latest accepted report per day, so an earlier-requested report finishing late
+  // cannot replace a later-requested report whose download completed sooner.
+  `CREATE TABLE IF NOT EXISTS ads_synced_day_order (
+    profile_id TEXT NOT NULL,
+    ad_product TEXT NOT NULL,
+    date TEXT NOT NULL,
+    requested_at TEXT NOT NULL DEFAULT '',
+    request_seq INTEGER NOT NULL DEFAULT 0,
+    synced_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (profile_id, ad_product, date)
+  )`,
+  // Monotonic per-profile sequence assigned when a report request is recorded.
+  `CREATE TABLE IF NOT EXISTS ads_report_request_seq (
+    profile_id TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL DEFAULT 0
+  )`,
+  // Each exact daily report request's place in that sequence, taken before it goes to Amazon, so
+  // callers sending the same request share it (Amazon answers a repeat with the first report's ID).
+  `CREATE TABLE IF NOT EXISTS ads_report_reservations (
+    profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL,
+    request_seq INTEGER NOT NULL, requested_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_product, start_date, end_date)
   )`,
   // Ad types Amazon refused for a profile (HTTP 401 or 403 on a report request), so combined
   // totals can leave them out instead of waiting for them. Cleared when a request succeeds.
@@ -452,6 +584,9 @@ export async function migrate(db) {
       if (!(await columns("ads_report_requests")).includes("time_unit")) {
         await tx.execute("ALTER TABLE ads_report_requests ADD COLUMN time_unit TEXT NOT NULL DEFAULT 'DAILY'");
       }
+      if (!(await columns("ads_report_requests")).includes("product_ad_details")) {
+        await tx.execute("ALTER TABLE ads_report_requests ADD COLUMN product_ad_details INTEGER NOT NULL DEFAULT 0");
+      }
       // Product maps built before they had dates are dropped, and marked not ready, so the next sync
       // builds the dated history instead.
       const status = await columns("ads_product_map_status");
@@ -473,6 +608,14 @@ export async function migrate(db) {
       if (!(await columns("ads_sb_ads_scan")).includes("ad_format")) {
         await tx.execute("ALTER TABLE ads_sb_ads_scan ADD COLUMN ad_format TEXT NOT NULL DEFAULT ''");
         await tx.execute("UPDATE ads_product_map_status SET next_token = NULL, scan_started_at = NULL WHERE ad_product = 'SB_SEARCH' AND scan_started_at IS NOT NULL");
+      }
+      if (!(await columns("ads_ad_group_metadata")).includes("name")) {
+        await tx.execute("ALTER TABLE ads_ad_group_metadata ADD COLUMN name TEXT NOT NULL DEFAULT ''");
+      }
+      // Days stored before reports had a request order keep an unknown one (no ads_synced_day_order
+      // row): nothing stored says which report wrote them, so the next report for the day is accepted.
+      if (!(await columns("ads_report_requests")).includes("request_seq")) {
+        await tx.execute("ALTER TABLE ads_report_requests ADD COLUMN request_seq INTEGER NOT NULL DEFAULT 0");
       }
       // Sponsored Products' 14-day and Sponsored Display's click-only attribution. The sync fetches
       // again any stored day whose rows lack them (see refetchDates in ads/sync.js).

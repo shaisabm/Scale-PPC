@@ -6,8 +6,9 @@ afterEach(() => localStorage.clear());
 
 const grid = () => document.querySelector('[data-grid="perf"]');
 const headers = () => [...document.querySelectorAll('[data-grid="perf"] > thead > tr:last-child > th')];
-const labels = () => headers().map(th => th.firstChild.textContent.trim());
-const header = label => headers().find(th => th.firstChild.textContent.trim() === label);
+const labelOf = th => th.querySelector(".sr-only")?.textContent.trim() || th.firstChild?.textContent?.trim() || (th.querySelector("[data-gall]") ? "Select" : "");
+const labels = () => headers().map(labelOf);
+const header = label => headers().find(th => labelOf(th) === label);
 const rows = () => [...document.querySelectorAll('[data-grid="perf"] > tbody > tr[data-k]')];
 
 function drag(fromLabel, toLabel, { onOver } = {}) {
@@ -35,7 +36,7 @@ describe("Performance report draggable columns", () => {
       { tab: "Portfolios", from: "Clicks", to: "Portfolio", direction: "left" },
       { tab: "Campaigns", from: "Daily budget", to: "Type", direction: "left" },
       { tab: "Ad groups", from: "Ad group", to: "Sponsored", direction: "right" },
-      { tab: "Product ads", from: "Spend", to: "Impressions", direction: "left" },
+      { tab: "Product ads", from: "Spend", to: "Impressions", direction: "left", fixedFirst: "Select" },
       { tab: "Keywords", from: "Current bid", to: "Keyword", direction: "left", fixedFirst: "Details" },
       { tab: "Match types", from: "Match Type", to: "Clicks", direction: "right" },
       { tab: "Placements", from: "Placement", to: "Campaign", direction: "left" },
@@ -54,7 +55,7 @@ describe("Performance report draggable columns", () => {
       const sumFromCell = grid().querySelector(".sumrow").children[fromIndex].textContent;
 
       if (spec.fixedFirst) {
-        expect(headers()[0].firstChild.textContent.trim()).toBe(spec.fixedFirst);
+        expect(labelOf(headers()[0])).toBe(spec.fixedFirst);
         expect(headers()[0].hasAttribute("draggable")).toBe(false);
         expect(headers()[0].dataset.gcol).toBeUndefined();
       }
@@ -87,7 +88,7 @@ describe("Performance report draggable columns", () => {
     selectTab("Portfolios");
     await vi.waitFor(() => expect(labels().slice(0, 2)).toEqual(["Clicks", "Portfolio"]));
     selectTab("Product ads");
-    await vi.waitFor(() => expect(labels().slice(0, 3)).toEqual(["Product ad", "Spend", "Impressions"]));
+    await vi.waitFor(() => expect(labels().slice(9, 12)).toEqual(["Ad group state", "Spend", "Impressions"]));
   });
 
   it("remembers each tab's dragged column order across direct routes, reloads, sorting, paging, and filter updates in live mode", async () => {
@@ -218,6 +219,8 @@ describe("Performance report draggable columns", () => {
   });
 
   it("ignores malformed saved column orders and still reorders in-memory when localStorage blocks writes", async () => {
+    stubNavigation();
+    const fetch = stubFetch({});
     localStorage.setItem("sp-ads-performance-order", "{bad json");
     openApp("/Ads/Performance/MatchTypes", { env: "preview", realData: false });
     await vi.waitFor(() => expect(rows()).toHaveLength(7));
@@ -232,15 +235,91 @@ describe("Performance report draggable columns", () => {
     try {
       drag("Spend", "Impressions");
       expect(labels().slice(0, 3)).toEqual(["Match Type", "Spend", "Impressions"]);
-      expect(document.querySelector("#toast").textContent).toBe("Could not save the column order in this browser, so it won't be remembered after a reload.");
+      expect(document.querySelector("#toast").textContent).toBe("Could not save the column order in this browser, so it won't be remembered after you leave or reload this page.");
 
       // Switching tabs and coming back still keeps the in-memory column order for this page session.
       [...document.querySelectorAll("[data-tabs=perf] button")].find(b => b.textContent === "Products").click();
       await vi.waitFor(() => expect(labels()[0]).toBe("Product"));
       [...document.querySelectorAll("[data-tabs=perf] button")].find(b => b.textContent === "Match types").click();
       await vi.waitFor(() => expect(labels().slice(0, 3)).toEqual(["Match Type", "Spend", "Impressions"]));
+
+      // Remounting Performance in-app (without a page reload) also preserves the in-memory order.
+      const callsBefore = fetch.mock.calls.length;
+      document.querySelector(".data-switch input").click();
+      await vi.waitFor(() => expect(fetch.mock.calls.length).toBeGreaterThan(callsBefore));
+      await vi.waitFor(() => expect(document.querySelector(".data-switch input").checked).toBe(true));
+      document.querySelector(".data-switch input").click();
+      await vi.waitFor(() => expect(document.querySelector(".data-switch input").checked).toBe(false));
+      await vi.waitFor(() => expect(rows()).toHaveLength(7));
+      expect(labels().slice(0, 3)).toEqual(["Match Type", "Spend", "Impressions"]);
     } finally {
       setItem.mockRestore();
     }
+  });
+
+  it("supports keyboard column reordering with focus preservation and screen-reader announcements", async () => {
+    stubNavigation();
+    stubFetch({});
+    openApp("/Ads/Performance/Keywords", { env: "preview", realData: false });
+    await vi.waitFor(() => expect(rows()).toHaveLength(7));
+
+    const hint = document.querySelector("#grid-reorder-hint-perf");
+    const status = document.querySelector('[data-greorder-status="perf"]');
+    expect(hint.textContent).toBe("Press Shift plus Left or Right arrow to move column.");
+    expect(status.getAttribute("role")).toBe("status");
+    expect(status.getAttribute("aria-live")).toBe("polite");
+
+    // Fixed non-reorderable header is not given drag/focus-reorder semantics; movable headers are focusable with instructions.
+    expect(header("Details").getAttribute("tabindex")).toBeNull();
+    expect(header("Details").getAttribute("aria-describedby")).toBeNull();
+    const bidHeader = header("Current bid");
+    expect(bidHeader.getAttribute("tabindex")).toBe("0");
+    expect(bidHeader.getAttribute("aria-label")).toBe("Current bid");
+    expect(bidHeader.getAttribute("aria-describedby")).toBe("grid-reorder-hint-perf");
+
+    const press = (label, key, shiftKey = true) => {
+      const th = header(label);
+      th.focus();
+      th.dispatchEvent(new KeyboardEvent("keydown", { key, shiftKey, bubbles: true, cancelable: true }));
+    };
+
+    const reordered = [];
+    document.addEventListener("gridreorder", e => reordered.push(e.detail));
+
+    // Plain ArrowLeft without Shift does not move columns.
+    const beforePlain = labels();
+    press("Current bid", "ArrowLeft", false);
+    expect(labels()).toEqual(beforePlain);
+    expect(reordered).toHaveLength(0);
+
+    // Shift+ArrowLeft moves Current bid one column left, preserves focus, announces the move, and saves the order.
+    const bidStart = beforePlain.indexOf("Current bid");
+    const movableCount = beforePlain.length - 1;
+    press("Current bid", "ArrowLeft", true);
+    expect(labels()[bidStart - 1]).toBe("Current bid");
+    expect(document.activeElement).toBe(header("Current bid"));
+    expect(status.textContent).toBe(`Moved Current bid left to column ${bidStart - 1} of ${movableCount}.`);
+    expect(reordered).toHaveLength(1);
+    expect(JSON.parse(localStorage.getItem("sp-ads-performance-order")).keywords[bidStart - 2]).toBe("currentBid");
+
+    // Shift+ArrowRight moves Current bid back right and restores focus.
+    press("Current bid", "ArrowRight", true);
+    expect(labels()).toEqual(beforePlain);
+    expect(document.activeElement).toBe(header("Current bid"));
+    expect(status.textContent).toBe(`Moved Current bid right to column ${bidStart} of ${movableCount}.`);
+
+    // Boundary moves on the first movable column (Actions, right after fixed Details) and last column announce boundaries without moving.
+    press("Actions", "ArrowLeft", true);
+    expect(labels()).toEqual(beforePlain);
+    expect(document.activeElement).toBe(header("Actions"));
+    expect(status.textContent).toBe("Actions is already the first column.");
+    expect(reordered).toHaveLength(2);
+
+    const lastLabel = beforePlain[beforePlain.length - 1];
+    press(lastLabel, "ArrowRight", true);
+    expect(labels()).toEqual(beforePlain);
+    expect(document.activeElement).toBe(header(lastLabel));
+    expect(status.textContent).toBe(`${lastLabel} is already the last column.`);
+    expect(reordered).toHaveLength(2);
   });
 });

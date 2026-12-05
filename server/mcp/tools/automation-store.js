@@ -99,6 +99,20 @@ function checkFields(kind, fields, keys) {
   return problems;
 }
 
+/** The rule keys a rule's ref and refs fields name. */
+const refsIn = (kind, fields) => Object.entries(CATALOG[kind] || {}).filter(([, [type]]) => type.startsWith("ref"))
+  .flatMap(([name]) => [].concat(fields?.[name] ?? [])).filter(v => v != null && v !== "").map(String);
+
+/** References to rules that don't exist: assignments, and rule fields naming another rule. */
+export function danglingReferences(store) {
+  const keys = new Set(store.rules.map(r => r.key));
+  const ids = new Set(store.rules.map(r => r.id));
+  const out = [];
+  for (const a of store.assignments) if (!ids.has(a.ruleId)) out.push(`${a.slot} in ${a.adProduct} ${a.campaignId}/${a.adGroupId || "-"} -> rule ${a.ruleId}`);
+  for (const r of store.rules) for (const v of refsIn(r.kind, r.fields)) if (!keys.has(v)) out.push(`${r.key} -> ${v}`);
+  return out;
+}
+
 /**
  * Validates a package against the stored definitions and resolves its assignments to ad groups or
  * campaigns. `adGroups` is every ad group [{adProduct, campaignId, adGroupId, name, campaignName,
@@ -137,6 +151,12 @@ export function planPackage(pkg, store, adGroups) {
     if (action === "create" || action === "copy") { if (!fields.Name) problems.push(`${d.key} needs a Name`); }
     definitions.push({ key: d.key, kind: parsed.kind, action, fields, reason: d.reason || "" });
   }
+  // Once applied, nothing may point to a rule the package deletes: no rule's fields (stored or in
+  // the package) and no assignment it adds.
+  const deleted = new Set(definitions.filter(d => d.action === "delete").map(d => d.key));
+  const after = new Map([...existing].filter(([k]) => !deleted.has(k)).map(([k, r]) => [k, r]));
+  for (const d of definitions) if (d.action !== "delete") after.set(d.key, d);
+  for (const [key, r] of after) for (const v of refsIn(r.kind, r.fields)) if (deleted.has(v)) problems.push(`${key} refers to ${v}, which this package deletes`);
   const assignments = [];
   for (const [i, a] of assigns.entries()) {
     const slot = a.slot;
@@ -145,6 +165,7 @@ export function planPackage(pkg, store, adGroups) {
     const allowed = SINGLE_SLOTS.has(slot) ? ["set", "clear"] : ["add", "remove", "replace", "clear"];
     if (!allowed.includes(action)) { problems.push(`assignments[${i}]: ${slot} takes ${allowed.join(" or ")}`); continue; }
     const refs = a.references || [];
+    if (action !== "remove" && action !== "clear") for (const r of refs) if (deleted.has(r)) problems.push(`assignments[${i}] assigns ${r}, which this package deletes`);
     for (const r of refs) if (!keys.has(r)) problems.push(`assignments[${i}] refers to ${r}, which doesn't exist`);
     if (SINGLE_SLOTS.has(slot) && action === "set" && refs.length !== 1) problems.push(`assignments[${i}]: ${slot} holds exactly one`);
     const adType = String(a.adType || "SP").toUpperCase();
@@ -222,7 +243,8 @@ export async function applyRulePackage(ctx, profile, plan) {
   const at = ctx.iso();
   // Read in the same transaction as the writes: a package whose rules or assignments changed since
   // its preview is refused whole.
-  if (plan.basis && JSON.stringify(ruleBasis(await loadRules(db, profile.amazonId), plan)) !== JSON.stringify(plan.basis)) {
+  const before = await loadRules(db, profile.amazonId);
+  if (plan.basis && JSON.stringify(ruleBasis(before, plan)) !== JSON.stringify(plan.basis)) {
     throw Object.assign(new ToolError("Rules or assignments this package changes were edited since its preview, so nothing was applied. Build the package again from the current setup."), { stale: true });
   }
   const ids = new Map();
@@ -256,6 +278,13 @@ export async function applyRulePackage(ctx, profile, plan) {
     }
     if (stmts.length) await db.batch(stmts, "write");
     results.push({ status: "applied", assignment: `${a.action} ${a.slot}`, targets: a.scope.length, references: a.references });
+  }
+  // The saved setup must not point to a deleted rule where it didn't before. This runs in the
+  // apply's transaction, so throwing here leaves nothing saved.
+  const known = new Set(danglingReferences(before));
+  const broken = danglingReferences(await loadRules(db, profile.amazonId)).filter(x => !known.has(x));
+  if (broken.length) {
+    throw Object.assign(new ToolError(`This package would leave ${broken.length} reference(s) to deleted rules (${broken.slice(0, 5).join("; ")}), so nothing was applied. Build the package again from the current setup.`), { stale: true });
   }
   return results;
 }

@@ -354,7 +354,8 @@
     const r = pb._catalogRange;
     const range = r?.from && r?.to ? `&from=${encodeURIComponent(r.from)}&to=${encodeURIComponent(r.to)}` : "";
     const kind = pb.dataset.catalogKind ? `&kind=${encodeURIComponent(pb.dataset.catalogKind)}` : "";
-    return range + kind;
+    const individual = pb._individual ? "&individual=1" : "";
+    return range + kind + individual;
   };
   const loadProductCatalog = pb => {
     if (pb._catalog?.length) return Promise.resolve(pb._catalog);
@@ -384,7 +385,9 @@
     pb._sel ||= new Set(pb._applied || []);
     const pop = document.createElement("div");
     pop.className = "popover multi products-pop";
-    const help = pb.dataset.productHelp || "Each choice is an advertised product set (one ASIN or several together). Rows must match a selected set exactly.";
+    const help = pb.dataset.productHelp || (pb._individual
+      ? "Each choice is an individual product (ASIN). Selecting a product isolates that product's ad rows and metrics."
+      : "Each choice is an advertised product set (one ASIN or several together). Rows must match a selected set exactly.");
     pop.innerHTML = `<label class="instant product-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" data-product-search aria-label="Instant search"></label>`
       + `<p class="product-pick-hd">Select products (up to ${PRODUCT_PICK_LIMIT}): <span class="info-ico" title="${SP.esc(help)}">${SP.svg(I.info)}</span></p>`
       + `<button type="button" data-product-clear>Clear product selection</button><div class="product-pick-list"></div>`;
@@ -451,10 +454,12 @@
     const id = cfg.id || `g${++gid}`;
     grids[id] = { ...cfg, id, q: cfg.q || "", sortKey: cfg.sortKey || null, dir: cfg.dir || -1, hidden: cfg.hidden || new Set(), colWidths: cfg.colWidths || new Map(), page: cfg.page || 0, checked: cfg.checked || new Set(), open: cfg.open || new Set() };
     const g = grids[id];
+    ensureGridRowKeys(g);
     g.page = Math.max(0, Math.min(g.page, Math.ceil(gridRows(g).length / (g.pageSize || 1e9)) - 1));
     const search = cfg.instantSearch === false ? "" : `<label class="instant">${SP.svg(I.search)}<input placeholder="Instant search" data-gsearch="${id}" aria-label="Instant search"${g.q ? ` value="${SP.esc(g.q)}"` : ""}></label>`;
     const tools = cfg.search === false ? "" : `<div class="grid-tools">${cfg.toolsBefore || ""}${search}${cfg.columns ? `<div class="anchor"><button class="plain-btn" data-gcols="${id}">${SP.svg(I.columns)}Columns</button></div>` : ""}${cfg.tools || ""}</div>`;
     const width = gridTableWidth(g);
+    if (cfg.check) queueMicrotask(() => { const t = SP.$(`[data-grid="${id}"]`); if (t && grids[id] === g) syncGridSelectAll(g, t); });
     return `${tools}<div class="grid-wrap ${cfg.cls || ""}"><table class="grid${g.colWidths.size ? " is-resized" : ""}" data-grid="${id}"${width ? ` style="width:${width}"` : ""}>${gridTableMarkup(g)}</table></div><div class="grid-foot" data-gfoot="${id}">${gridFoot(g)}</div>`;
   };
   const visCols = g => g.cols.filter(c => !g.hidden.has(c.key));
@@ -484,6 +489,45 @@
     const a = matchesNumericRule(column, raw, active[0]), b = matchesNumericRule(column, raw, active[1]);
     return filter.join === "or" ? (a || b) : (a && b);
   };
+  const plainColumnLabel = c => {
+    const txt = String(c.label ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    if (!txt.includes("&")) return txt || c.key;
+    const el = document.createElement("textarea");
+    el.innerHTML = txt;
+    return el.value.trim() || c.key;
+  };
+  const gridRowKey = (g, r, fallbackIdx) => {
+    if (r && r._k != null) return String(r._k);
+    if (r && typeof r === "object") {
+      if (!g._rowKeys) g._rowKeys = new WeakMap();
+      if (!g._rowKeys.has(r)) g._rowKeys.set(r, String(g._rowKeySeq = (g._rowKeySeq || 0) + 1));
+      return g._rowKeys.get(r);
+    }
+    return String(fallbackIdx);
+  };
+  const ensureGridRowKeys = g => {
+    if (!g?.rows) return;
+    for (let i = 0; i < g.rows.length; i++) gridRowKey(g, g.rows[i], i);
+  };
+  const isRowCheckable = (g, r) => !g.rowCheckable || g.rowCheckable(r);
+  const gridSelectionState = g => {
+    const filtered = g.check ? gridRows(g) : [];
+    const selectable = filtered.filter(r => isRowCheckable(g, r));
+    const selectedCount = filtered.filter((r, i) => isRowCheckable(g, r) && g.checked.has(gridRowKey(g, r, i))).length;
+    return {
+      filtered,
+      selectable,
+      allChecked: selectable.length > 0 && selectedCount === selectable.length,
+      indeterminate: selectedCount > 0 && selectedCount < selectable.length,
+    };
+  };
+  const syncGridSelectAll = (g, table) => {
+    const allBox = table && SP.$("[data-gall]", table);
+    if (!allBox) return;
+    const state = gridSelectionState(g);
+    allBox.checked = state.allChecked;
+    allBox.indeterminate = state.indeterminate;
+  };
   function gridHead(g) {
     const cols = visCols(g);
     let top = "";
@@ -498,14 +542,15 @@
     }
     const th = c => {
       const sorted = g.sortKey === c.key;
-      const filter = g.columnFilters && c.filterable !== false ? `<button type="button" class="grid-column-filter${g.columnFilters.has(c.key) ? " active" : ""}" data-gfilter="${SP.esc(c.key)}" aria-expanded="false" aria-label="Filter ${SP.esc(c.label)}${g.columnFilters.has(c.key) ? " (active)" : ""}">${SP.svg(I.funnel, "fun")}</button>`
+      const plainLabel = plainColumnLabel(c);
+      const filter = g.columnFilters && c.filterable !== false ? `<button type="button" class="grid-column-filter${g.columnFilters.has(c.key) ? " active" : ""}" data-gfilter="${SP.esc(c.key)}" aria-expanded="false" aria-label="Filter ${SP.esc(plainLabel)}${g.columnFilters.has(c.key) ? " (active)" : ""}">${SP.svg(I.funnel, "fun")}</button>`
         : c.filter && !c.muted ? SP.svg(I.funnel, "fun") : "";
       const tools = c.muted && !filter ? "" : `<span class="th-tools">${c.sort === false || c.muted ? "" : `<span class="arr ${sorted ? "on" : ""}">${sorted && g.dir > 0 ? "↑" : "↓"}</span>`}${filter}</span>`;
-      const plainLabel = c.label.replace(/<[^>]+>/g, " ").trim() || c.key;
       const resizer = g.resize === false ? "" : `<span class="col-resizer" data-gresize="${SP.esc(c.key)}" role="separator" aria-orientation="vertical" aria-label="Resize ${SP.esc(plainLabel)} column"></span>`;
       return `<th class="${c.align || "l"} ${c.muted ? "muted" : ""} ${sorted ? "sorted" : ""}" ${c.sort === false || c.muted ? "" : `data-gsort="${c.key}"`}${g.reorder ? ` draggable="true" data-gcol="${c.key}"` : ""} style="${!g.colWidths?.size && c.w ? `min-width:${c.w}px` : ""}">${c.label}${tools}${resizer}</th>`;
     };
-    return `<thead>${top}<tr>${g.check ? `<th class="c"><input type="checkbox" data-gall aria-label="Select all"></th>` : ""}${g.details ? `<th class="l muted">Details</th>` : ""}${cols.map(th).join("")}</tr></thead>`;
+    const { allChecked } = gridSelectionState(g);
+    return `<thead>${top}<tr>${g.check ? `<th class="c"><input type="checkbox" data-gall ${allChecked ? "checked" : ""} aria-label="Select all"></th>` : ""}${g.details ? `<th class="l muted">Details</th>` : ""}${cols.map(th).join("")}</tr></thead>`;
   }
   function gridRows(g) {
     let rows = g.rows.slice();
@@ -552,9 +597,13 @@
     }
     if (g.sumTop) h += sumRow;
     h += shown.map((r, i) => {
-      const key = r._k ?? `${start + i}`;
+      const key = gridRowKey(g, r, start + i);
       const open = g.open.has(key);
-      return `<tr data-k="${key}">${g.check ? `<td class="c"><input type="checkbox" data-gchk="${key}" ${g.checked.has(key) ? "checked" : ""} aria-label="Select row"></td>` : ""}${g.details ? `<td class="l"><button class="details-btn" data-gdet="${key}" aria-expanded="${open}">${open ? "Hide details" : "Details"} ${SP.svg(I.chevron, open ? "up" : "")}</button></td>` : ""}${cols.map(c => cell(c, r)).join("")}</tr>${open && g.details ? `<tr class="detrow"><td colspan="${span}">${g.details(r)}</td></tr>` : ""}`;
+      const rowCheck = isRowCheckable(g, r);
+      const checkCell = g.check
+        ? `<td class="c">${rowCheck ? `<input type="checkbox" data-gchk="${key}" ${g.checked.has(key) ? "checked" : ""} aria-label="Select row">` : '<input type="checkbox" disabled aria-label="Row cannot be edited">'}</td>`
+        : "";
+      return `<tr data-k="${key}">${checkCell}${g.details ? `<td class="l"><button class="details-btn" data-gdet="${key}" aria-expanded="${open}">${open ? "Hide details" : "Details"} ${SP.svg(I.chevron, open ? "up" : "")}</button></td>` : ""}${cols.map(c => cell(c, r)).join("")}</tr>${open && g.details ? `<tr class="detrow"><td colspan="${span}">${g.details(r)}</td></tr>` : ""}`;
     }).join("");
     if (!g.sumTop) h += sumRow;
     // `below`: HTML for a full-width last row, such as a card's own pager under the totals.
@@ -657,7 +706,7 @@
       // Keep applied choices available to remove even if a newly loaded range has no matching rows.
       const values = [...new Set([...g.rows.map(row => columnFilterValue(column, row)), ...selected])]
         .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-      pop.innerHTML = `<label class="instant grid-filter-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" aria-label="Search ${SP.esc(column.label)} values"></label>
+      pop.innerHTML = `<label class="instant grid-filter-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" aria-label="Search ${SP.esc(plainColumnLabel(column))} values"></label>
         <label class="grid-filter-all"><input type="checkbox" data-gfilter-all> Select All</label>
         <div class="grid-filter-list"></div>
         <div class="grid-filter-count" role="status"></div>
@@ -717,15 +766,22 @@
 
   SP.refreshGrid = id => {
     const g = grids[id], t = SP.$(`[data-grid="${id}"]`); if (!g || !t) return;
+    ensureGridRowKeys(g);
     const filter = SP.$(".grid-filter-pop");
     if (filter && t.contains(filterButtons.get(filter))) SP.closePops();
+    const active = document.activeElement;
+    const focusSelectAll = Boolean(active && t.contains(active) && active.matches("[data-gall]"));
     g.page = Math.max(0, Math.min(g.page, Math.ceil(gridRows(g).length / (g.pageSize || 1e9)) - 1));
     t.classList.toggle("is-resized", Boolean(g.colWidths?.size));
     t.style.width = gridTableWidth(g);
     t.innerHTML = gridTableMarkup(g);
+    syncGridSelectAll(g, t);
+    if (focusSelectAll) SP.$("[data-gall]", t)?.focus();
     SP.$(`[data-gfoot="${id}"]`).innerHTML = gridFoot(g);
+    t.dispatchEvent(new CustomEvent("gridrefresh", { bubbles: true, detail: { id } }));
   };
   SP.gridChecked = id => [...grids[id].checked];
+  SP.gridFilteredRows = id => (grids[id] ? gridRows(grids[id]) : []);
 
   // ---------- Trend table (metrics down, periods across) ----------
   const HEAT = ["", "#fbe3e3", "#f6caca", "#f0b0b0", "#ea9a9a"];
@@ -805,6 +861,7 @@
   // ---------- Generic wiring for any page ----------
   SP.wireCommon = root => {
     SP.paintHeat(root);
+    SP.$$("[data-grid]", root).forEach(t => { const g = grids[t.dataset.grid]; if (g) syncGridSelectAll(g, t); });
     root.addEventListener("click", e => {
       const t = e.target;
       if (t.closest?.("[data-gresize]")) return;
@@ -978,9 +1035,24 @@
     });
     root.addEventListener("change", e => {
       const all = e.target.closest("[data-gall]");
-      if (all) { const g = grids[all.closest("[data-grid]").dataset.grid]; g.checked = all.checked ? new Set(gridRows(g).map((r, i) => r._k ?? `${i}`)) : new Set(); SP.refreshGrid(g.id); SP.$(`[data-grid="${g.id}"] [data-gall]`).checked = all.checked; return; }
+      if (all) {
+        const table = all.closest("[data-grid]"), g = grids[table.dataset.grid];
+        const keys = gridRows(g).flatMap((r, i) => (isRowCheckable(g, r) ? [gridRowKey(g, r, i)] : []));
+        if (!g.checked) g.checked = new Set();
+        for (const k of keys) {
+          if (all.checked) g.checked.add(k);
+          else g.checked.delete(k);
+        }
+        SP.refreshGrid(g.id);
+        return;
+      }
       const ck = e.target.closest("[data-gchk]");
-      if (ck) { const g = grids[ck.closest("[data-grid]").dataset.grid]; ck.checked ? g.checked.add(ck.dataset.gchk) : g.checked.delete(ck.dataset.gchk); return; }
+      if (ck) {
+        const table = ck.closest("[data-grid]"), g = grids[table.dataset.grid];
+        ck.checked ? g.checked.add(ck.dataset.gchk) : g.checked.delete(ck.dataset.gchk);
+        syncGridSelectAll(g, table);
+        return;
+      }
       const ps = e.target.closest("[data-gpsize]");
       if (ps) { const g = grids[ps.closest("[data-gfoot]").dataset.gfoot]; g.pageSize = +ps.value; g.page = 0; SP.refreshGrid(g.id); return; }
       const f = e.target.closest(".file input");

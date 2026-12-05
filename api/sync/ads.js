@@ -1,5 +1,5 @@
 import { createAdsClient } from "../../server/amazon/ads.js";
-import { PLACEMENT_PRODUCTS, SEARCH_PRODUCTS, TARGETING_PRODUCTS, syncAds } from "../../server/ads/sync.js";
+import { PLACEMENT_PRODUCTS, PRODUCT_AD_PRODUCTS, SEARCH_PRODUCTS, TARGETING_PRODUCTS, syncAds } from "../../server/ads/sync.js";
 import { requireUser, secretMatches } from "../../server/auth.js";
 import { adsConfig } from "../../server/config.js";
 import { getDb } from "../../server/db.js";
@@ -28,7 +28,9 @@ export async function POST(request) {
 
 async function run(startedAt) {
   const cfg = adsConfig();
-  const summary = await syncAds({ db: getDb(), ads: createAdsClient(cfg), profileId: cfg.profileId, timeZone: cfg.timeZone, products: ["SP", "SB", "SD", ...SEARCH_PRODUCTS, ...TARGETING_PRODUCTS, ...PLACEMENT_PRODUCTS], budgetMs: 45_000 });
+  // syncAds ends within budgetMs, the work after its polling included, so the Seller Central step
+  // below still has its time before SP_DEADLINE_MS.
+  const summary = await syncAds({ db: getDb(), ads: createAdsClient(cfg), profileId: cfg.profileId, timeZone: cfg.timeZone, products: ["SP", "SB", "SD", ...SEARCH_PRODUCTS, ...TARGETING_PRODUCTS, ...PLACEMENT_PRODUCTS, ...PRODUCT_AD_PRODUCTS], budgetMs: 45_000 });
   // Seller Central data for the MCP tools: a few report requests and downloads per run (Amazon
   // allows about one a minute), so a day's new reports are in after the two daily runs. It stops
   // at the deadline, and the next run carries on.

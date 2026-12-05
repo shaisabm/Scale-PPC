@@ -228,8 +228,8 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
   }
 }
 
-export async function refreshCampaignMetadata(db, ads, profileId, products, stamp, { missingOnly = false, range } = {}) {
-  const signal = AbortSignal.timeout(8000);
+export async function refreshCampaignMetadata(db, ads, profileId, products, stamp, { missingOnly = false, range, timeoutMs = 8000 } = {}) {
+  const signal = AbortSignal.timeout(timeoutMs);
   const selected = Object.keys(sources).filter(product => products.includes(product) || products.includes(`${product}_PLACEMENT`));
   const portfolios = portfolioNames(ads, profileId, signal);
   const results = await Promise.allSettled(selected.map(product => product !== "SD" || missingOnly

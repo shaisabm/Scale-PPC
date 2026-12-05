@@ -346,6 +346,9 @@ const STALE_MS = 20 * 3600 * 1000;
 const MAX_WINDOW = 31; // Longest date range a daily report may cover.
 const GIVE_UP_MS = 24 * 3600 * 1000;
 const POLL_MS = 10_000;
+// Time kept back from polling for the work after it (ads lists, metadata, product details), which
+// is also cut off at the end of the budget, so a run ends within budgetMs.
+const POST_POLL_MS = 8_000;
 
 export function reportSpec(product, { start, end }, timeUnit = "DAILY") {
   const r = REPORTS[product];
@@ -614,17 +617,58 @@ export function normalizeProductAds(product, rows) {
  * far, the window starts at the earliest date Amazon gives instead, or is skipped (null), and
  * `remember` is told that date.
  */
-async function requestReport(ads, profileId, product, w, remember) {
+async function requestReport(ads, profileId, product, w, remember, reserve) {
+  const send = async win => {
+    const order = await reserve(win);
+    return { ...win, ...order, reportId: await ads.createReport(profileId, reportSpec(product, win)) };
+  };
   try {
-    return { ...w, reportId: await ads.createReport(profileId, reportSpec(product, w)) };
+    return await send(w);
   } catch (err) {
     const retention = /retention start date \((\d{4}-\d{2}-\d{2})\)/.exec(err.message);
     if (!retention) throw err;
     await remember(retention[1]);
     if (retention[1] > w.end) return null;
-    const clamped = { start: retention[1], end: w.end };
-    return { ...clamped, reportId: await ads.createReport(profileId, reportSpec(product, clamped)) };
+    return send({ start: retention[1], end: w.end });
   }
+}
+
+/**
+ * A daily report request's place in request order, taken before the request goes to Amazon and
+ * kept per exact request (ad type and dates). Amazon answers a repeat of a request it already has
+ * with the first report's ID, so a caller sending the same request shares the first caller's place,
+ * even when that caller hasn't recorded its report yet (it is still waiting, or stopped first). A
+ * different report gets its own place. Once the request's report has finished, it is new again.
+ */
+async function reserveReportRequest(db, profileId, product, { start, end }, nowMs) {
+  const [, , , reserved] = await db.batch([
+    { sql: "DELETE FROM ads_report_reservations WHERE profile_id = ? AND requested_at < ?", args: [profileId, new Date(nowMs - GIVE_UP_MS).toISOString()] },
+    {
+      sql: `INSERT INTO ads_report_request_seq (profile_id, seq) VALUES (?, 1)
+            ON CONFLICT (profile_id) DO UPDATE SET seq = ads_report_request_seq.seq + 1`,
+      args: [profileId],
+    },
+    {
+      sql: `INSERT INTO ads_report_reservations (profile_id, ad_product, start_date, end_date, request_seq, requested_at)
+            SELECT ?, ?, ?, ?, seq, ? FROM ads_report_request_seq WHERE profile_id = ?
+            ON CONFLICT (profile_id, ad_product, start_date, end_date) DO UPDATE SET
+              request_seq = excluded.request_seq, requested_at = excluded.requested_at
+            WHERE EXISTS (
+              SELECT 1 FROM ads_report_requests r
+              WHERE r.profile_id = ads_report_reservations.profile_id AND r.ad_product = ads_report_reservations.ad_product
+                AND r.start_date = ads_report_reservations.start_date AND r.end_date = ads_report_reservations.end_date
+                AND r.time_unit = 'DAILY' AND r.request_seq = ads_report_reservations.request_seq
+                AND r.status NOT IN ('PENDING', 'PROCESSING')
+            )`,
+      args: [profileId, product, start, end, new Date(nowMs).toISOString(), profileId],
+    },
+    {
+      sql: "SELECT request_seq, requested_at FROM ads_report_reservations WHERE profile_id = ? AND ad_product = ? AND start_date = ? AND end_date = ?",
+      args: [profileId, product, start, end],
+    },
+  ], "write");
+  const row = reserved.rows[0];
+  return { requestSeq: Number(row.request_seq), requestedAt: String(row.requested_at) };
 }
 
 const orderIsNewer = (alias, orderSeq, orderAt) => {
@@ -1021,10 +1065,17 @@ async function sbOmittedMultiAdGroupDays(db, opts) {
  * for them while `budgetMs` allows. Unfinished reports are picked up by the next run.
  */
 export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Angeles", products = ["SP", "SB", "SD"], budgetMs = 45_000, now = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms)) }) {
-  await migrate(db);
   const started = now();
+  await migrate(db);
   const iso = () => new Date(now()).toISOString();
   const summary = { requested: 0, stored: 0, failed: 0, pending: 0, rows: 0, errors: [] };
+  // Work after polling ends with the budget (no limit when budgetMs is 0 or less). Each step gets
+  // its usual timeout cut to the time left, and once none is left it is skipped for the next run.
+  const runDeadline = budgetMs > 0 ? started + budgetMs : null;
+  const postPollStep = async (label, timeoutMs, step) => {
+    const ms = runDeadline == null ? timeoutMs : Math.min(timeoutMs, runDeadline - now());
+    return ms > 0 ? step(ms) : [`${label}: Timed out`];
+  };
 
   const pendingRequests = async () =>
     (await db.execute({ sql: "SELECT * FROM ads_report_requests WHERE profile_id = ? AND status IN ('PENDING', 'PROCESSING') ORDER BY requested_at", args: [profileId] })).rows;
@@ -1298,24 +1349,11 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
       let accepted = false;
       for (const w of planWindows({ lastDate, synced, now: now(), historyDays: REPORTS[product].historyDays })) {
         if (pending.some(p => p.time_unit !== "SUMMARY" && p.ad_product === product && p.start_date <= w.end && p.end_date >= w.start)) continue;
-        const reqAt = iso();
-        const [, seqRow] = await db.batch([
-          {
-            sql: `INSERT INTO ads_report_request_seq (profile_id, seq) VALUES (?, 1)
-                  ON CONFLICT (profile_id) DO UPDATE SET seq = ads_report_request_seq.seq + 1`,
-            args: [profileId],
-          },
-          {
-            sql: "SELECT seq FROM ads_report_request_seq WHERE profile_id = ?",
-            args: [profileId],
-          },
-        ], "write");
-        const reqSeq = Number(seqRow.rows[0]?.seq || 1);
         const req = await requestReport(ads, profileId, product, w, start => db.execute({
           sql: `INSERT INTO ads_report_retention (profile_id, ad_product, start_date, checked_at) VALUES (?, ?, ?, ?)
                 ON CONFLICT (profile_id, ad_product) DO UPDATE SET start_date = MAX(start_date, excluded.start_date), checked_at = excluded.checked_at`,
           args: [profileId, product, start, iso()],
-        }));
+        }), win => reserveReportRequest(db, profileId, product, win, now()));
         if (!req) continue;
         if (!accepted) {
           accepted = true;
@@ -1326,7 +1364,7 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
           sql: `INSERT INTO ads_report_requests (report_id, profile_id, ad_product, start_date, end_date, status, requested_at, updated_at, search_details, product_ad_details, time_unit, request_seq)
                 VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, 'DAILY', ?)
                 ON CONFLICT (report_id) DO NOTHING`,
-          args: [req.reportId, profileId, product, req.start, req.end, reqAt, iso(), SEARCH_PRODUCTS.includes(product) ? 1 : 0, hasProductAdDetails, reqSeq],
+          args: [req.reportId, profileId, product, req.start, req.end, req.requestedAt, iso(), SEARCH_PRODUCTS.includes(product) ? 1 : 0, hasProductAdDetails, req.requestSeq],
         });
         if (Number(insRes?.rowsAffected ?? 0) > 0) summary.requested++;
       }
@@ -1381,12 +1419,12 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
   if (products.some(p => SEARCH_PRODUCTS.includes(p) || TARGETING_PRODUCTS.includes(p)) && typeof ads.request === "function") {
     summary.errors.push(...await refreshKeywordStates(db, ads, profileId, { now, products }));
   }
-  // Product ad states (SP and SB) for Product Ads; reserve at least one polling cycle before running them.
+  // Product ad states (SP and SB) for Product Ads; they leave at least one polling cycle, and the work after it.
   let sbRefreshFailed = false;
   if ((listSpProductAds || listSbProductAds) && typeof ads.request === "function") {
     const adProductsToList = [...(listSpProductAds ? ["SP"] : []), ...(listSbProductAds ? ["SB"] : [])];
     const hasPending = (await pendingRequests()).length > 0;
-    const listingDeadline = hasPending && budgetMs > POLL_MS ? started + budgetMs - POLL_MS - 1000 : null;
+    const listingDeadline = hasPending && budgetMs > POLL_MS + POST_POLL_MS ? started + budgetMs - POLL_MS - POST_POLL_MS - 1000 : null;
     const adErrors = await refreshProductAds(db, ads, profileId, { now, deadline: listingDeadline, products: adProductsToList, timeZone });
     sbRefreshFailed = adErrors.some(e => e.startsWith("SB product ads:"));
     summary.errors.push(...adErrors);
@@ -1398,7 +1436,7 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
       args: [profileId],
     })).rows[0]?.n || 0);
     if (!pendingCount) return false;
-    const sbMetaErrors = await refreshCampaignMetadata(db, ads, profileId, ["SB"], iso(), { missingOnly: true });
+    const sbMetaErrors = await postPollStep("SB campaigns", 8000, ms => refreshCampaignMetadata(db, ads, profileId, ["SB"], iso(), { missingOnly: true, timeoutMs: ms }));
     summary.errors.push(...sbMetaErrors);
     return sbMetaErrors.length > 0;
   };
@@ -1411,14 +1449,14 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
     catch (err) { summary.errors.push(`SB product map: ${err.message}`); }
   }
 
-  while ((await pendingRequests()).length && now() - started + POLL_MS < budgetMs) {
+  while ((await pendingRequests()).length && now() - started + POLL_MS + POST_POLL_MS < budgetMs) {
     await sleep(POLL_MS);
     await collect();
   }
   summary.errors.push(...await metadata);
   // Refresh SD product ads immediately after polling so slow post-poll SB/metadata calls cannot starve SD_TARGETING mapping.
   if (listSdProductAds && typeof ads.request === "function") {
-    summary.errors.push(...await refreshProductAds(db, ads, profileId, { now, products: ["SD_TARGETING"], timeZone }));
+    summary.errors.push(...await refreshProductAds(db, ads, profileId, { now, deadline: runDeadline, products: ["SD_TARGETING"], timeZone }));
   }
   // If polling collected SB_PRODUCT_ADS reports after the pre-poll SB list, refresh SB ads again
   // so finalization has listing evidence at or after the newly collected report timestamps.
@@ -1434,7 +1472,7 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
     if (stalePendingSb.rows.length) {
       const postPollSbErrors = await refreshProductAds(db, ads, profileId, {
         now,
-        deadline: budgetMs > 0 ? started + budgetMs : null,
+        deadline: runDeadline,
         products: ["SB"],
         timeZone,
       });
@@ -1444,7 +1482,9 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
   }
   // The refresh above starts before this run stores its reports, so a campaign seen for the
   // first time here has no name or budget yet. List those once the reports are in.
-  if (typeof ads.request === "function") summary.errors.push(...await refreshCampaignMetadata(db, ads, profileId, products, iso(), { missingOnly: true }));
+  if (typeof ads.request === "function") {
+    summary.errors.push(...await postPollStep("Campaigns", 8000, ms => refreshCampaignMetadata(db, ads, profileId, products, iso(), { missingOnly: true, timeoutMs: ms })));
+  }
   await ensureSbCampaignMeta();
   if (listSbProductAds && !sbRefreshFailed) {
     await finalizeSbCoverage();
@@ -1486,13 +1526,15 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
       ...(products.includes("SD_PRODUCT_ADS") ? ["SP_TARGETING", "SD_TARGETING"] : []),
       ...(products.includes("SB_PRODUCT_ADS") ? ["SP_TARGETING", "SB_TARGETING"] : []),
     ])];
-    summary.errors.push(...await refreshAdGroupMetadata(db, ads, profileId, { now, products: groupProducts }));
+    summary.errors.push(...await postPollStep("Ad groups", 5000, ms => refreshAdGroupMetadata(db, ads, profileId, { now, products: groupProducts, timeoutMs: ms })));
   }
 
   // The search term, keyword and product ads insights show each product's title and image.
   if (products.some(p => SEARCH_PRODUCTS.includes(p) || PRODUCT_AD_PRODUCTS.includes(p) || p === "SD_TARGETING") && typeof ads.request === "function") {
-    try { await refreshProducts(db, ads, profileId, iso()); }
-    catch (err) { summary.errors.push(`Product details: ${err.message}`); }
+    summary.errors.push(...await postPollStep("Product details", 8000, async ms => {
+      try { await refreshProducts(db, ads, profileId, iso(), { timeoutMs: ms }); return []; }
+      catch (err) { return [`Product details: ${err.message}`]; }
+    }));
   }
   return summary;
 }

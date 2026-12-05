@@ -28,6 +28,8 @@ export async function POST(request) {
 
 async function run(startedAt) {
   const cfg = adsConfig();
+  // syncAds ends within budgetMs, the work after its polling included, so the Seller Central step
+  // below still has its time before SP_DEADLINE_MS.
   const summary = await syncAds({ db: getDb(), ads: createAdsClient(cfg), profileId: cfg.profileId, timeZone: cfg.timeZone, products: ["SP", "SB", "SD", ...SEARCH_PRODUCTS, ...TARGETING_PRODUCTS, ...PLACEMENT_PRODUCTS, ...PRODUCT_AD_PRODUCTS], budgetMs: 45_000 });
   // Seller Central data for the MCP tools: a few report requests and downloads per run (Amazon
   // allows about one a minute), so a day's new reports are in after the two daily runs. It stops

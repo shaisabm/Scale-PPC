@@ -2223,19 +2223,26 @@ describe("productAdsPerformance", () => {
     vi.spyOn(dbModule, "getDb").mockReturnValue(db);
 
     try {
-      // 1. CSRF check on POST /api/ads/keywords?view=product-ads rejects cross-origin & sibling-origin requests with 403
+      // 1. CSRF check on POST /api/ads/keywords?view=product-ads rejects cross-origin & sibling-origin requests with 403,
+      // before anything reaches Amazon
+      const originFetch = vi.fn(async () => { throw new Error("No network in tests"); });
+      vi.stubGlobal("fetch", originFetch);
       const crossRes = await keywordsPost(new Request("https://app.test/api/ads/keywords?view=product-ads", {
         method: "POST",
         headers: { cookie: `${SESSION_COOKIE}=${createSessionToken("secret")}`, origin: "https://sibling.app.test", "content-type": "application/json" },
         body: JSON.stringify({ items: [{ adProduct: "SP", adId: "x" }], state: "paused" }),
       }));
       expect(crossRes.status).toBe(403);
+      expect(await crossRes.json()).toEqual({ error: "Cross-origin requests are forbidden." });
       const fetchSiteRes = await keywordsPost(new Request("https://app.test/api/ads/keywords?view=product-ads", {
         method: "POST",
         headers: { cookie: `${SESSION_COOKIE}=${createSessionToken("secret")}`, "sec-fetch-site": "same-site", "content-type": "application/json" },
         body: JSON.stringify({ items: [{ adProduct: "SP", adId: "x" }], state: "paused" }),
       }));
       expect(fetchSiteRes.status).toBe(403);
+      expect(await fetchSiteRes.json()).toEqual({ error: "Cross-origin requests are forbidden." });
+      expect(originFetch).not.toHaveBeenCalled();
+      vi.unstubAllGlobals();
 
       // 2. Empty reportable interval (before availableFrom) marks zero-activity rows metricsUnavailable (null metrics)
       const emptyRangeDb = await migrate(createClient({ url: ":memory:" }));
@@ -2361,7 +2368,7 @@ describe("productAdsPerformance", () => {
           async downloadReport() { return []; },
           async request(_m, path) {
             if (path === "/sp/productAds/list") {
-              clockMs += 34_500; // exceeds listingDeadline (34_000), leaving 10_500 > POLL_MS (10_000) for polling
+              clockMs += 26_500; // exceeds listingDeadline (26_000), leaving 18_500 > POLL_MS + POST_POLL_MS (18_000) for polling
               return { status: 200, data: { productAds: [] } };
             }
             if (path === "/sb/v4/ads/list") {
@@ -2607,11 +2614,11 @@ describe("productAdsPerformance", () => {
     expect((await partMetaDb.execute("SELECT date FROM ads_product_ad_days WHERE ad_product = 'SB'")).rows).toEqual([{ date: "2026-11-24" }]);
     expect((await partMetaDb.execute("SELECT date FROM ads_sb_coverage_pending")).rows).toEqual([{ date: "2026-11-25" }]);
 
-    // 9. Overlapping syncAds runs: earlier-dispatched report B loses create race? No: A dispatches first (seq=1), B dispatches second (seq=2)
+    // 9. Overlapping syncAds runs request different, overlapping windows: A dispatches first (seq=1), B a day later (seq=2),
     // and Amazon returns B's report ID before A's; B finishes first and A's late download cannot overwrite B!
     const overlapDb = await migrate(createClient({ url: ":memory:" }));
     let runEarlyClock = Date.parse("2026-11-27T00:00:00Z");
-    let runLateClock = Date.parse("2026-11-27T00:05:00Z");
+    let runLateClock = Date.parse("2026-11-28T00:05:00Z");
     let releaseEarlyCreate;
     let releaseLateCreate;
     let earlyEnteredCreate;
@@ -2623,8 +2630,8 @@ describe("productAdsPerformance", () => {
     const dayRowsSeed = [];
     for (let i = 2; i <= 90; i++) {
       const d = new Date(Date.UTC(2026, 10, 26) - i * 86_400_000).toISOString().slice(0, 10);
-      dayRowsSeed.push({ sql: "INSERT INTO ads_synced_days VALUES (?, 'SP', ?, '2026-11-27T00:04:00Z')", args: [profileId, d] });
-      dayRowsSeed.push({ sql: "INSERT INTO ads_product_ad_days VALUES (?, 'SP', ?, '2026-11-27T00:04:00Z')", args: [profileId, d] });
+      dayRowsSeed.push({ sql: "INSERT INTO ads_synced_days VALUES (?, 'SP', ?, '2026-11-27T23:00:00Z')", args: [profileId, d] });
+      dayRowsSeed.push({ sql: "INSERT INTO ads_product_ad_days VALUES (?, 'SP', ?, '2026-11-27T23:00:00Z')", args: [profileId, d] });
     }
     await overlapDb.batch(dayRowsSeed, "write");
     const earlyRun = syncAds({
@@ -2697,9 +2704,13 @@ describe("productAdsPerformance", () => {
     const finalSp = await overlapDb.execute("SELECT asin, sales FROM ads_daily WHERE ad_product = 'SP' AND date = '2026-11-25'");
     expect(finalSp.rows).toEqual([{ asin: "B0LATE", sales: 99 }]);
     const finalSynced = await overlapDb.execute("SELECT synced_at FROM ads_synced_days WHERE ad_product = 'SP' AND date = '2026-11-25'");
-    expect(finalSynced.rows[0].synced_at).toBe("2026-11-27T00:05:10.000Z");
+    expect(finalSynced.rows[0].synced_at).toBe("2026-11-28T00:05:10.000Z");
     expect((await overlapDb.execute("SELECT synced_at FROM ads_product_ad_days WHERE ad_product = 'SP' AND date = '2026-11-25'")).rows)
-      .toEqual([{ synced_at: "2026-11-27T00:05:10.000Z" }]);
+      .toEqual([{ synced_at: "2026-11-28T00:05:10.000Z" }]);
+    expect((await overlapDb.execute("SELECT report_id, start_date, end_date, request_seq FROM ads_report_requests ORDER BY request_seq")).rows).toEqual([
+      { report_id: "early-1", start_date: "2026-11-25", end_date: "2026-11-25", request_seq: 1 },
+      { report_id: "late-1", start_date: "2026-11-25", end_date: "2026-11-26", request_seq: 2 },
+    ]);
 
     // 10. Same-ms SB pending delete does not remove a newer request_seq pending row with identical campaigns_json
     const pendRaceDb = await migrate(createClient({ url: ":memory:" }));
@@ -3123,7 +3134,8 @@ describe("productAdsPerformance", () => {
       { asins: "B0NEW", valid_from: "2026-11-25", valid_to: "2026-11-25" },
     ]);
 
-    // 20. Legacy-day migration backfills identifiable source report order and treats unidentifiable legacy synced_at as unknown
+    // 20. Legacy-day migration leaves every legacy day's order unknown: a STORED request whose status changed after the day
+    // was stored doesn't show it wrote the day, and the day's synced_at isn't its request time either
     const migDb = createClient({ url: ":memory:" });
     await migDb.batch([
       "CREATE TABLE ads_campaigns (profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, campaign_id TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, targeting TEXT NOT NULL, daily_budget REAL, updated_at TEXT NOT NULL, details TEXT, PRIMARY KEY (profile_id, ad_product, campaign_id))",
@@ -3135,20 +3147,25 @@ describe("productAdsPerformance", () => {
       "CREATE TABLE ads_synced_days (profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, date TEXT NOT NULL, synced_at TEXT NOT NULL, PRIMARY KEY (profile_id, ad_product, date))",
       { sql: "INSERT INTO ads_report_requests VALUES ('leg-known', ?, 'SP', '2026-11-20', '2026-11-20', 'STORED', '2026-11-26T00:04:00Z', '2026-11-26T00:05:00Z', NULL, 0, 'DAILY', 1)", args: [profileId] },
       { sql: "INSERT INTO ads_synced_days VALUES (?, 'SP', '2026-11-20', '2026-11-26T00:05:00Z')", args: [profileId] },
-      // No identifiable STORED source report for 2026-11-21 (synced_at must NOT be treated as request time)
       { sql: "INSERT INTO ads_synced_days VALUES (?, 'SP', '2026-11-21', '2026-11-26T00:10:00Z')", args: [profileId] },
     ], "write");
     await migrate(migDb);
-    expect((await migDb.execute("SELECT date, requested_at FROM ads_synced_day_order ORDER BY date")).rows)
-      .toEqual([{ date: "2026-11-20", requested_at: "2026-11-26T00:04:00Z" }]);
-    // Older report against backfilled day (requested 00:02 < backfilled 00:04) is rejected;
-    // report against unknown-order day (requested 00:05 < legacy synced_at 00:10) is accepted!
-    const rejKnown = await storeWindow(migDb, {
+    expect((await migDb.execute("SELECT date, requested_at FROM ads_synced_day_order ORDER BY date")).rows).toEqual([]);
+    // A report requested before the legacy STORED request (00:02 < 00:04) is still accepted for its day, and records its order;
+    // an older report after that is rejected. A report against the other legacy day (requested 00:05 < its synced_at 00:10) is accepted.
+    const accLegacy = await storeWindow(migDb, {
       profileId, product: "SP", start: "2026-11-20", end: "2026-11-20",
       syncedAt: "2026-11-26T00:06:00Z", requestedAt: "2026-11-26T00:02:00Z", requestSeq: 0,
+      rows: [{ date: "2026-11-20", campaignId: "c1", adGroupId: "g1", asin: "B0NEXT", impressions: 1, clicks: 0, cost: 0, orders: 0, units: 0, sales: 1 }],
+    });
+    expect(accLegacy.acceptedDays).toBe(1);
+    const rejKnown = await storeWindow(migDb, {
+      profileId, product: "SP", start: "2026-11-20", end: "2026-11-20",
+      syncedAt: "2026-11-26T00:07:00Z", requestedAt: "2026-11-26T00:01:00Z", requestSeq: 0,
       rows: [{ date: "2026-11-20", campaignId: "c1", adGroupId: "g1", asin: "B0OLD", impressions: 1, clicks: 0, cost: 0, orders: 0, units: 0, sales: 1 }],
     });
     expect(rejKnown.acceptedDays).toBe(0);
+    expect((await migDb.execute("SELECT asin FROM ads_daily WHERE date = '2026-11-20'")).rows).toEqual([{ asin: "B0NEXT" }]);
     const accUnknown = await storeWindow(migDb, {
       profileId, product: "SP", start: "2026-11-21", end: "2026-11-21",
       syncedAt: "2026-11-26T00:06:00Z", requestedAt: "2026-11-26T00:05:00Z", requestSeq: 0,
@@ -3179,5 +3196,86 @@ describe("productAdsPerformance", () => {
     expect((await db.execute("SELECT ad_id, valid_from, valid_to FROM ads_sb_ad_product_history ORDER BY ad_id")).rows)
       .toEqual(listed.map(a => ({ ad_id: a.adId, valid_from: "2026-11-20", valid_to: "2026-11-26" })));
     expect((await db.execute("SELECT COUNT(*) AS n FROM ads_sb_ad_observation")).rows[0].n).toBe(8);
+  });
+
+  it("shares a report request's order with callers sending the same request, and gives a different overlapping one its own", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const seed = [];
+    for (let i = 2; i <= 90; i++) {
+      const d = new Date(Date.UTC(2026, 10, 26) - i * 86_400_000).toISOString().slice(0, 10);
+      seed.push({ sql: "INSERT INTO ads_synced_days VALUES (?, 'SP', ?, '2026-11-27T23:00:00Z')", args: [profileId, d] });
+    }
+    await db.batch(seed, "write");
+    const gate = () => {
+      let open;
+      const opened = new Promise(r => { open = r; });
+      return { open, opened };
+    };
+    // A sync whose report request is answered once `release` settles. Amazon answers a repeat of a
+    // request it already has with the first report's ID.
+    const run = (clockIso, reportId, release) => {
+      const entered = gate();
+      const done = syncAds({
+        db, profileId, products: ["SP"], budgetMs: 0, now: () => Date.parse(clockIso), sleep: async () => {},
+        ads: {
+          async createReport() {
+            entered.open();
+            if (release) await release;
+            return reportId;
+          },
+          async getReport() { return { status: "PENDING" }; },
+          async downloadReport() { return []; },
+        },
+      });
+      return { entered: entered.opened, done };
+    };
+    const releaseA = gate(), releaseB = gate();
+    // A asks for 2026-11-25 and waits for Amazon; B, a day later, asks for 2026-11-25..26 and waits too.
+    const a = run("2026-11-27T00:00:00Z", "rep-s", releaseA.opened);
+    await a.entered;
+    const b = run("2026-11-28T00:00:00Z", "rep-t", releaseB.opened);
+    await b.entered;
+    // C sends A's request again before A has recorded its report, and gets A's report back.
+    await run("2026-11-27T00:00:30Z", "rep-s").done;
+    releaseB.open();
+    await b.done;
+    releaseA.open();
+    await a.done;
+    const requests = async () => (await db.execute("SELECT report_id, start_date, end_date, requested_at, request_seq FROM ads_report_requests ORDER BY request_seq")).rows;
+    expect(await requests()).toEqual([
+      { report_id: "rep-s", start_date: "2026-11-25", end_date: "2026-11-25", requested_at: "2026-11-27T00:00:00.000Z", request_seq: 1 },
+      { report_id: "rep-t", start_date: "2026-11-25", end_date: "2026-11-26", requested_at: "2026-11-28T00:00:00.000Z", request_seq: 2 },
+    ]);
+    // Once that report has finished, the same request is new again.
+    await db.execute("UPDATE ads_report_requests SET status = 'STORED'");
+    await run("2026-11-27T00:01:00Z", "rep-s2").done;
+    expect((await requests()).at(-1)).toMatchObject({ report_id: "rep-s2", start_date: "2026-11-25", end_date: "2026-11-25", request_seq: 4 });
+  });
+
+  it("keeps the work after polling inside the sync budget", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const started = Date.parse("2026-11-27T12:00:00Z");
+    let clock = started;
+    const calls = [];
+    const summary = await syncAds({
+      db, profileId, products: ["SD_TARGETING"], budgetMs: 45_000, now: () => clock, sleep: async ms => { clock += ms; },
+      ads: {
+        async createReport(_p, spec) { return `rep-${spec.startDate}`; },
+        async getReport() { return { status: "PENDING" }; },
+        async downloadReport() { return []; },
+        async request(_method, path) {
+          calls.push({ path, at: clock - started });
+          // The Sponsored Display list runs past the end of the budget.
+          if (path.startsWith("/sd/productAds")) clock += 16_000;
+          return { status: 200, data: [] };
+        },
+      },
+    });
+    const sdList = calls.findIndex(c => c.path.startsWith("/sd/productAds"));
+    // Polling leaves a poll and POST_POLL_MS (8 seconds): it polls at 0, 10 and 20 seconds, not at 30.
+    expect(calls[sdList].at).toBe(30_000);
+    // Nothing after the list reaches Amazon; those steps wait for the next run.
+    expect(calls.slice(sdList + 1)).toEqual([]);
+    expect(summary.errors).toEqual(expect.arrayContaining(["Campaigns: Timed out", "Ad groups: Timed out", "Product details: Timed out"]));
   });
 });

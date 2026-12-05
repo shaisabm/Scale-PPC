@@ -336,6 +336,13 @@ const SCHEMA = [
     profile_id TEXT PRIMARY KEY,
     seq INTEGER NOT NULL DEFAULT 0
   )`,
+  // Each exact daily report request's place in that sequence, taken before it goes to Amazon, so
+  // callers sending the same request share it (Amazon answers a repeat with the first report's ID).
+  `CREATE TABLE IF NOT EXISTS ads_report_reservations (
+    profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL,
+    request_seq INTEGER NOT NULL, requested_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_product, start_date, end_date)
+  )`,
   // Ad types Amazon refused for a profile (HTTP 401 or 403 on a report request), so combined
   // totals can leave them out instead of waiting for them. Cleared when a request succeeds.
   `CREATE TABLE IF NOT EXISTS ads_unsupported (
@@ -605,32 +612,10 @@ export async function migrate(db) {
       if (!(await columns("ads_ad_group_metadata")).includes("name")) {
         await tx.execute("ALTER TABLE ads_ad_group_metadata ADD COLUMN name TEXT NOT NULL DEFAULT ''");
       }
+      // Days stored before reports had a request order keep an unknown one (no ads_synced_day_order
+      // row): nothing stored says which report wrote them, so the next report for the day is accepted.
       if (!(await columns("ads_report_requests")).includes("request_seq")) {
         await tx.execute("ALTER TABLE ads_report_requests ADD COLUMN request_seq INTEGER NOT NULL DEFAULT 0");
-        await tx.execute(`
-          INSERT OR IGNORE INTO ads_synced_day_order (profile_id, ad_product, date, requested_at, request_seq, synced_at)
-          SELECT s.profile_id, s.ad_product, s.date, r.requested_at, r.request_seq, s.synced_at
-          FROM ads_synced_days s
-          JOIN ads_report_requests r
-            ON r.profile_id = s.profile_id
-           AND r.ad_product = s.ad_product
-           AND r.time_unit = 'DAILY'
-           AND r.status = 'STORED'
-           AND s.date BETWEEN r.start_date AND r.end_date
-           AND r.requested_at GLOB '[0-9][0-9][0-9][0-9]-*'
-           AND r.updated_at >= s.synced_at
-           AND (
-             SELECT COUNT(DISTINCT r2.requested_at || '|' || r2.request_seq)
-             FROM ads_report_requests r2
-             WHERE r2.profile_id = s.profile_id
-               AND r2.ad_product = s.ad_product
-               AND r2.time_unit = 'DAILY'
-               AND r2.status = 'STORED'
-               AND s.date BETWEEN r2.start_date AND r2.end_date
-               AND r2.requested_at GLOB '[0-9][0-9][0-9][0-9]-*'
-               AND r2.updated_at >= s.synced_at
-           ) = 1
-        `);
       }
       // Sponsored Products' 14-day and Sponsored Display's click-only attribution. The sync fetches
       // again any stored day whose rows lack them (see refetchDates in ads/sync.js).

@@ -25,6 +25,7 @@ const campRow = (date, campaignId, { impressions = 1000, clicks = 20, cost = 15,
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -102,6 +103,144 @@ describe("ads_portfolios metadata sync and refreshPortfolios", () => {
       const failingAds = { request: vi.fn(async () => ({ status: 503 })) };
       expect(await refreshPortfolios(db, failingAds, profileId, "2026-11-21T12:10:00Z", { maxAgeMs: 5 * 60_000 })).toEqual(["Portfolios: HTTP 503"]);
       expect((await db.execute("SELECT COUNT(*) AS n FROM ads_portfolios")).rows[0].n).toBe(2);
+
+      // Failed refresh records cooldown without advancing synced_at, avoiding immediate repeat fetches.
+      expect(await refreshPortfolios(db, failingAds, profileId, "2026-11-21T12:10:20Z", { maxAgeMs: 5 * 60_000 })).toEqual(["Portfolios: HTTP 503"]);
+      expect(failingAds.request).toHaveBeenCalledTimes(1);
+      const syncRowAfterFail = (await db.execute({ sql: "SELECT synced_at, failed_at FROM ads_portfolio_sync WHERE profile_id = ?", args: [profileId] })).rows[0];
+      expect(syncRowAfterFail.synced_at).toBe("2026-11-21T12:00:00Z");
+      expect(syncRowAfterFail.failed_at).toBe("2026-11-21T12:10:00Z");
+
+      // Empty portfolio list deletes stored rows AND records freshness so subsequent requests do not re-fetch.
+      const emptyAds = { request: vi.fn(async () => ({ status: 200, data: { portfolios: [] } })) };
+      expect(await refreshPortfolios(db, emptyAds, profileId, "2026-11-21T12:12:00Z", { maxAgeMs: 5 * 60_000 })).toEqual([]);
+      expect((await db.execute("SELECT COUNT(*) AS n FROM ads_portfolios")).rows[0].n).toBe(0);
+      expect(await refreshPortfolios(db, emptyAds, profileId, "2026-11-21T12:13:00Z", { maxAgeMs: 5 * 60_000 })).toEqual([]);
+      expect(emptyAds.request).toHaveBeenCalledTimes(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("fences out-of-order snapshots, coordinates concurrent stale readers, and keeps names on store failure", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    try {
+      let releaseStale;
+      const staleGate = new Promise(resolve => { releaseStale = resolve; });
+      const slowAds = {
+        request: vi.fn(async (_method, path) => {
+          if (path === "/portfolios/list") {
+            await staleGate;
+            return {
+              status: 200,
+              data: {
+                portfolios: [
+                  { portfolioId: "p1", name: "Stale Name", state: "ENABLED", budget: { policy: "NO_CAP" } },
+                  { portfolioId: "p-removed", name: "Deleted Later", state: "ENABLED", budget: { policy: "NO_CAP" } },
+                ],
+              },
+            };
+          }
+          return { status: 200, data: { campaigns: [] } };
+        }),
+      };
+      const newerAds = {
+        request: vi.fn(async () => ({
+          status: 200,
+          data: { portfolios: [{ portfolioId: "p1", name: "Fresh Name", state: "PAUSED", budget: { policy: "NO_CAP" } }] },
+        })),
+      };
+
+      await storeWindow(db, {
+        profileId, product: "SP", start: "2026-11-20", end: "2026-11-20", syncedAt: "2026-11-21T12:00:00Z",
+        rows: [spRow("2026-11-20", "c1", "g1", "B0PRODUCTA")],
+      });
+      // Pause stale slowAds on /portfolios/list at T1 while newerAds finishes at T2.
+      slowAds.request.mockImplementationOnce(async () => ({
+        status: 200,
+        data: { campaigns: [{ campaignId: "c1", name: "SP | Exact", state: "ENABLED", targetingType: "MANUAL", portfolioId: "p1" }] },
+      }));
+      const slowWithCampaign = refreshCampaignMetadata(db, slowAds, profileId, ["SP"], "2026-11-21T12:00:00Z");
+      await vi.waitFor(() => expect(slowAds.request.mock.calls.some(([, p]) => p === "/portfolios/list")).toBe(true));
+
+      expect(await refreshPortfolios(db, newerAds, profileId, "2026-11-21T12:01:00Z")).toEqual([]);
+      releaseStale();
+      await slowWithCampaign;
+
+      const stored = (await db.execute("SELECT portfolio_id, name, state, synced_at FROM ads_portfolios WHERE profile_id = ?", [profileId])).rows;
+      expect(stored).toEqual([{ portfolio_id: "p1", name: "Fresh Name", state: "paused", synced_at: "2026-11-21T12:01:00Z" }]);
+
+      // Even a fresh empty snapshot is never overwritten or reinserted by an older refresh finishing late.
+      let releaseOld;
+      const oldGate = new Promise(resolve => { releaseOld = resolve; });
+      const oldListAds = {
+        request: vi.fn(async (_method, path) => {
+          if (path === "/portfolios/list") {
+            await oldGate;
+            return { status: 200, data: { portfolios: [{ portfolioId: "p-old", name: "Ghost", state: "ENABLED", budget: { policy: "NO_CAP" } }] } };
+          }
+          return {
+            status: 200,
+            data: { campaigns: [{ campaignId: "c1", name: "SP | Exact", state: "ENABLED", targetingType: "MANUAL", portfolioId: "p-old" }] },
+          };
+        }),
+      };
+      const oldRefresh = refreshCampaignMetadata(db, oldListAds, profileId, ["SP"], "2026-11-21T12:02:00Z");
+      await vi.waitFor(() => expect(oldListAds.request.mock.calls.some(([, p]) => p === "/portfolios/list")).toBe(true));
+      const emptyNewAds = { request: vi.fn(async () => ({ status: 200, data: { portfolios: [] } })) };
+      expect(await refreshPortfolios(db, emptyNewAds, profileId, "2026-11-21T12:03:00Z")).toEqual([]);
+      releaseOld();
+      await oldRefresh;
+      expect((await db.execute("SELECT portfolio_id FROM ads_portfolios WHERE profile_id = ?", [profileId])).rows).toEqual([]);
+
+      // Concurrent stale callers share one /portfolios/list request via in-process coordination.
+      let releaseShared;
+      const sharedGate = new Promise(resolve => { releaseShared = resolve; });
+      const sharedAds = {
+        request: vi.fn(async () => {
+          await sharedGate;
+          return { status: 200, data: { portfolios: [{ portfolioId: "p1", name: "Shared", state: "ENABLED", budget: { policy: "NO_CAP" } }] } };
+        }),
+      };
+      const [r1, r2] = [
+        refreshPortfolios(db, sharedAds, profileId, "2026-11-21T12:15:00Z", { maxAgeMs: 5 * 60_000 }),
+        refreshPortfolios(db, sharedAds, profileId, "2026-11-21T12:15:01Z", { maxAgeMs: 5 * 60_000 }),
+      ];
+      await vi.waitFor(() => expect(sharedAds.request).toHaveBeenCalledTimes(1));
+      releaseShared();
+      expect(await Promise.all([r1, r2])).toEqual([[], []]);
+      expect(sharedAds.request).toHaveBeenCalledTimes(1);
+
+      // Held DB lease from another process also prevents duplicate /portfolios/list fetches.
+      const leaseAds = { request: vi.fn(async () => ({ status: 200, data: { portfolios: [] } })) };
+      await db.execute({
+        sql: "UPDATE ads_portfolio_sync SET lease_owner = 'other-worker', lease_until = ? WHERE profile_id = ?",
+        args: [Date.parse("2026-11-21T12:25:10Z"), profileId],
+      });
+      expect(await refreshPortfolios(db, leaseAds, profileId, "2026-11-21T12:25:00Z", { maxAgeMs: 5 * 60_000 })).toEqual([]);
+      expect(leaseAds.request).not.toHaveBeenCalled();
+
+      // Freshness SELECT rejection inside refreshPortfolios returns a refresh error rather than throwing.
+      vi.spyOn(db, "execute").mockRejectedValueOnce(new Error("read failed"));
+      expect(await refreshPortfolios(db, leaseAds, profileId, "2026-11-21T12:30:00Z", { maxAgeMs: 5 * 60_000 })).toEqual(["Portfolios: read failed"]);
+
+      // A failed ads_portfolios write inside loadPortfolios still returns resolved names to campaign details AND reports the storage error.
+      const storeFailAds = {
+        request: vi.fn(async (_method, path) => {
+          if (path === "/portfolios/list") {
+            return { status: 200, data: { portfolios: [{ portfolioId: "p9", name: "Kept Name", state: "ENABLED", budget: { policy: "NO_CAP" } }] } };
+          }
+          return {
+            status: 200,
+            data: { campaigns: [{ campaignId: "c1", name: "SP | Exact", state: "ENABLED", targetingType: "MANUAL", portfolioId: "p9" }] },
+          };
+        }),
+      };
+      vi.spyOn(db, "transaction").mockRejectedValueOnce(new Error("portfolios table readonly"));
+      expect(await refreshCampaignMetadata(db, storeFailAds, profileId, ["SP"], "2026-11-21T12:35:00Z"))
+        .toEqual(["Portfolios: portfolios table readonly"]);
+      const updatedCamp = (await db.execute({ sql: "SELECT details FROM ads_campaigns WHERE profile_id = ? AND campaign_id = 'c1'", args: [profileId] })).rows[0];
+      expect(JSON.parse(updatedCamp.details)).toMatchObject({ portfolioId: "p9", portfolio: "Kept Name" });
     } finally {
       db.close();
     }
@@ -250,6 +389,41 @@ describe("portfolioPerformance", () => {
       db.close();
     }
   });
+
+  it("evaluates cross-month MONTHLY_RECURRING days against each date's own month cap in one read transaction", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    try {
+      await db.batch([
+        {
+          sql: "INSERT INTO ads_portfolios VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          args: [profileId, "p-cross", "Cross Month Cap", "enabled", 1, 310, "MONTHLY_RECURRING", null, null, "PORTFOLIO_STATUS_ENABLED", "now"],
+        },
+        {
+          sql: "INSERT INTO ads_campaigns VALUES (?, 'SP', 'c-cross', 'SP Cross', 'enabled', 'manual', 20, 'now', ?)",
+          args: [profileId, JSON.stringify({ v: 4, portfolioId: "p-cross", portfolio: "Cross Month Cap" })],
+        },
+      ], "write");
+      await storeWindow(db, {
+        profileId, product: "SP", start: "2026-11-30", end: "2026-12-01", syncedAt: "2026-12-02T12:00:00Z",
+        rows: [
+          // Nov cap = 310/30 = 10.3333 -> 10.10 is under Nov's cap (97.74%)
+          spRow("2026-11-30", "c-cross", "g1", "B0PRODUCTA", { cost: 10.10, orders: 1, sales: 30 }),
+          // Dec cap = 310/31 = 10.00 -> 10.00 meets Dec's cap (100%)
+          spRow("2026-12-01", "c-cross", "g1", "B0PRODUCTA", { cost: 10, orders: 1, sales: 30 }),
+        ],
+      });
+
+      const txSpy = vi.spyOn(db, "transaction");
+      const res = await portfolioPerformance(db, { profileId, from: "2026-11-30", to: "2026-12-01", today: "2026-12-02" });
+      expect(txSpy).toHaveBeenCalledWith("read");
+      expect(res.rows[0].allocatedPerDay).toBe(10);
+      expect(res.rows[0].overCapFrequencyPct).toBeCloseTo(50);
+      expect(res.rows[0].peakBudgetUsagePct).toBeCloseTo(100);
+      expect(res.rows[0].daysToCap).toBe(30);
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe("portfolio API routes and portfolioTrend", () => {
@@ -259,7 +433,11 @@ describe("portfolio API routes and portfolioTrend", () => {
       vi.stubEnv("SESSION_SECRET", "secret");
       vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
       vi.stubEnv("AMAZON_ADS_PROFILE_ID", profileId);
+      vi.stubEnv("AMAZON_ADS_CLIENT_ID", "");
+      vi.stubEnv("AMAZON_ADS_CLIENT_SECRET", "");
+      vi.stubEnv("AMAZON_ADS_REFRESH_TOKEN", "");
       vi.spyOn(await import("../../server/db.js"), "getDb").mockReturnValue(db);
+      vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("unexpected network call"); }));
 
       await db.batch([
         {
@@ -342,6 +520,56 @@ describe("portfolio API routes and portfolioTrend", () => {
 
       const spOnly = await portfolioTrend(db, { profileId, portfolioId: "p1", from, to, productSets: ["B0PRODUCTA"] });
       expect(spOnly.days.map(d => d.adProduct)).toEqual(["SP"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refreshes stored portfolios with an injected Ads client and returns metadataWarning when refresh fails", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    try {
+      vi.stubEnv("SESSION_SECRET", "secret");
+      vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", profileId);
+      vi.stubEnv("AMAZON_ADS_CLIENT_ID", "fake-client");
+      vi.stubEnv("AMAZON_ADS_CLIENT_SECRET", "fake-secret");
+      vi.stubEnv("AMAZON_ADS_REFRESH_TOKEN", "fake-refresh");
+      vi.spyOn(await import("../../server/db.js"), "getDb").mockReturnValue(db);
+
+      await db.execute({
+        sql: "INSERT INTO ads_campaigns VALUES (?, 'SP', 'c1', 'SP | P1', 'enabled', 'manual', 20, 'now', ?)",
+        args: [profileId, JSON.stringify({ v: 4, portfolioId: "p1", portfolio: "Old Name" })],
+      });
+      await storeWindow(db, {
+        profileId, product: "SP", start: "2026-11-20", end: "2026-11-20", syncedAt: "2026-11-21T12:00:00Z",
+        rows: [spRow("2026-11-20", "c1", "g1", "B0PRODUCTA", { cost: 25, orders: 1, sales: 40 })],
+      });
+
+      const fakeAds = {
+        request: vi.fn(async () => ({
+          status: 200,
+          data: { portfolios: [{ portfolioId: "p1", name: "Refreshed Name", state: "ENABLED", budget: { policy: "NO_CAP" } }] },
+        })),
+      };
+      vi.spyOn(await import("../../server/amazon/ads.js"), "createAdsClient").mockReturnValue(fakeAds);
+
+      const okRes = await keywordsRoute(signedIn("https://app.test/api/ads/keywords?view=portfolios&from=2026-11-20&to=2026-11-20"));
+      expect(okRes.status).toBe(200);
+      const okBody = await okRes.json();
+      expect(okBody.metadataWarning).toBeUndefined();
+      expect(okBody.rows.map(r => [r.portfolioId, r.portfolio])).toEqual([["p1", "Refreshed Name"]]);
+
+      // Force freshness SELECT rejection to verify warning fallback preserves stored report rows.
+      const originalExecute = db.execute.bind(db);
+      vi.spyOn(db, "execute").mockImplementation(async query => {
+        if (String(query?.sql || query).includes("FROM ads_portfolio_sync")) throw new Error("sync state unavailable");
+        return originalExecute(query);
+      });
+      const warnRes = await keywordsRoute(signedIn("https://app.test/api/ads/keywords?view=portfolios&from=2026-11-20&to=2026-11-20"));
+      expect(warnRes.status).toBe(200);
+      const warnBody = await warnRes.json();
+      expect(warnBody.metadataWarning).toBe("Portfolio details could not be refreshed. Showing stored data.");
+      expect(warnBody.rows.map(r => [r.portfolioId, r.portfolio])).toEqual([["p1", "Refreshed Name"]]);
     } finally {
       db.close();
     }

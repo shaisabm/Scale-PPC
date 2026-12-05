@@ -17,17 +17,25 @@ export function campaignProductsQueries(profileId, from, to) {
 
 /** Builds per-campaign advertised product lookup and set-matching predicates. */
 export function buildCampaignProductMatcher(sp, sb, sd) {
-  const products = new Map();
+  const collected = new Map();
   for (const [product, data] of [["SP", sp], ["SB", sb], ["SD", sd]]) {
     for (const row of data.rows) {
-      const key = JSON.stringify([product, String(row.campaign_id)]);
-      products.set(key, [...(products.get(key) || []), row.asin]);
+      const key = `${product}|${row.campaign_id}`;
+      let list = collected.get(key);
+      if (!list) collected.set(key, list = []);
+      list.push(row.asin);
     }
   }
-  const campaignProducts = (product, id) => normalizeProductSet(products.get(JSON.stringify([product, String(id)]))?.join(","));
+  const byCampaign = new Map();
+  for (const [key, list] of collected) {
+    const normalized = normalizeProductSet(list.join(","));
+    byCampaign.set(key, { normalized, asins: normalized ? new Set(normalized.split(",")) : new Set() });
+  }
+  const empty = new Set();
+  const campaignProducts = (product, id) => byCampaign.get(`${product}|${id}`)?.normalized || "";
   const matchesProducts = (product, id, productSets) => {
     if (!productSets?.length) return true;
-    const advertised = new Set(campaignProducts(product, id).split(","));
+    const advertised = byCampaign.get(`${product}|${id}`)?.asins || empty;
     return productSets.some(set => set.split(",").every(asin => advertised.has(asin)));
   };
   return { campaignProducts, matchesProducts };

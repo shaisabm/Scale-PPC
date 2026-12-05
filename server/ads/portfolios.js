@@ -28,6 +28,18 @@ function cycleStartFor(portfolio, from, to) {
   return policy === "DATE_RANGE" ? (portfolio.start_date || from) : null;
 }
 
+const monthDaysCache = new Map();
+function daysInMonth(date) {
+  const ym = String(date || "").slice(0, 7);
+  let days = monthDaysCache.get(ym);
+  if (!days) {
+    const [year, month] = ym.split("-").map(Number);
+    days = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    monthDaysCache.set(ym, days);
+  }
+  return days;
+}
+
 function budgetMetrics(portfolio, { from, to, dailySpend, cycleSpend, portfolioDailySpend }) {
   const policy = String(portfolio?.budget_policy || "NO_CAP").toUpperCase();
   const rawBudget = portfolio?.budget_amount;
@@ -47,8 +59,9 @@ function budgetMetrics(portfolio, { from, to, dailySpend, cycleSpend, portfolioD
   let dailyCap = null;
   let allocatedPerDay = null;
   if (policy === "MONTHLY_RECURRING") {
-    const [year, month] = to.split("-").map(Number);
-    const monthDays = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    // Allocated per day reflects the active/end month (`to`), while daily usage evaluates each
+    // date against that date's own calendar month allocation across cross-month ranges.
+    const monthDays = daysInMonth(to);
     allocatedPerDay = cents(budget / monthDays);
     dailyCap = budget > 0 ? budget / monthDays : null;
   } else if (policy === "DATE_RANGE" && startDate && endDate && endDate >= startDate) {
@@ -65,18 +78,19 @@ function budgetMetrics(portfolio, { from, to, dailySpend, cycleSpend, portfolioD
   let peakBudgetUsagePct = null;
   let overCapFrequencyPct = null;
   if (dailyCap != null && dailyCap > 0 && activeDays > 0) {
-    let rangeSpend = 0;
-    let peak = 0;
+    let usageSum = 0;
+    let peakPct = 0;
     let overDays = 0;
     for (const [date, cost] of dailySpend) {
       if (date < activeFrom || date > activeTo) continue;
-      rangeSpend += cost;
-      if (cost > peak) peak = cost;
-      if (cost + 1e-9 >= dailyCap) overDays++;
+      const dayCap = policy === "MONTHLY_RECURRING" ? budget / daysInMonth(date) : dailyCap;
+      const pct = (cost / dayCap) * 100;
+      usageSum += pct;
+      if (pct > peakPct) peakPct = pct;
+      if (cost + 1e-9 >= dayCap) overDays++;
     }
-    const avgDailySpend = rangeSpend / activeDays;
-    avgDailyUsagePct = (avgDailySpend / dailyCap) * 100;
-    peakBudgetUsagePct = (peak / dailyCap) * 100;
+    avgDailyUsagePct = usageSum / activeDays;
+    peakBudgetUsagePct = peakPct;
     overCapFrequencyPct = (overDays / activeDays) * 100;
   }
 
@@ -110,79 +124,87 @@ function budgetMetrics(portfolio, { from, to, dailySpend, cycleSpend, portfolioD
 export async function portfolioPerformance(db, { profileId, from, to, today, settings = DEFAULT_SETTINGS, productSets = [], asins = productSets }) {
   await migrate(db);
   const productFiltered = Boolean(asins?.length);
-  const batch = await db.batch([
-    {
-      sql: `SELECT ad_product, campaign_id, date, ${SUMS.map(k => `SUM(${k}) AS ${k}`).join(", ")}
-            FROM ads_daily
-            WHERE profile_id = ? AND date BETWEEN ? AND ? AND campaign_id <> ''
-            GROUP BY ad_product, campaign_id, date`,
-      args: [profileId, from, to],
-    },
-    { sql: "SELECT ad_product, campaign_id, details FROM ads_campaigns WHERE profile_id = ?", args: [profileId] },
-    { sql: "SELECT portfolio_id, name, state, in_budget, budget_amount, budget_policy, start_date, end_date, serving_status FROM ads_portfolios WHERE profile_id = ?", args: [profileId] },
-    ...(productFiltered ? campaignProductsQueries(profileId, from, to) : []),
-    ...targetingCoverageQueries(profileId, from, to, CAMPAIGN_PRODUCTS),
-    ...(productFiltered ? [{ sql: "SELECT ready_through FROM ads_product_map_status WHERE profile_id = ? AND ad_product = 'SB_SEARCH'", args: [profileId] }] : []),
-  ], "read");
-
-  let idx = 0;
-  const raw = batch[idx++];
-  const campaignMeta = batch[idx++];
-  const portfolioMeta = batch[idx++];
-  const sp = productFiltered ? batch[idx++] : null;
-  const sb = productFiltered ? batch[idx++] : null;
-  const sd = productFiltered ? batch[idx++] : null;
-  const synced = batch[idx++];
-  const pending = batch[idx++];
-  const refused = batch[idx++];
-  const retention = batch[idx++];
-  const sbMap = productFiltered ? batch[idx] : null;
-
-  const { matchesProducts } = productFiltered ? buildCampaignProductMatcher(sp, sb, sd) : { matchesProducts: () => true };
-  const { uniqueNameToId } = portfolioLookup(portfolioMeta.rows);
-  const portfolioRowsById = new Map(portfolioMeta.rows.map(r => [String(r.portfolio_id), r]));
-
-  const campaignToPortfolio = new Map();
-  for (const camp of campaignMeta.rows) {
-    let details = {};
-    if (camp.details) {
-      try { details = JSON.parse(camp.details); } catch { details = {}; }
-    }
-    const portfolioId = campaignPortfolioId(details, uniqueNameToId);
-    if (!portfolioId) continue;
-    campaignToPortfolio.set(`${camp.ad_product}|${camp.campaign_id}`, {
-      portfolioId,
-      fallbackName: details.portfolio ? String(details.portfolio) : portfolioId,
-    });
-  }
-
-  let earliestCycleStart = null;
-  for (const pf of portfolioMeta.rows) {
-    const start = cycleStartFor(pf, from, to);
-    if (start && start < from && (!earliestCycleStart || start < earliestCycleStart)) earliestCycleStart = start;
-  }
+  const tx = await db.transaction("read");
+  let raw, campaignMeta, portfolioMeta, sp, sb, sd, synced, pending, refused, retention, sbMap;
+  let portfolioRowsById, campaignToPortfolio;
   const extraCycleSpend = new Map();
-  if (earliestCycleStart) {
-    const lookbackFrom = earliestCycleStart < addDays(to, -399) ? addDays(to, -399) : earliestCycleStart;
-    const beforeFrom = addDays(from, -1);
-    if (lookbackFrom <= beforeFrom) {
-      const prior = await db.execute({
-        sql: `SELECT ad_product, campaign_id, date, SUM(cost) AS cost
+  try {
+    const batch = await tx.batch([
+      {
+        sql: `SELECT ad_product, campaign_id, date, ${SUMS.map(k => `SUM(${k}) AS ${k}`).join(", ")}
               FROM ads_daily
               WHERE profile_id = ? AND date BETWEEN ? AND ? AND campaign_id <> ''
               GROUP BY ad_product, campaign_id, date`,
-        args: [profileId, lookbackFrom, beforeFrom],
+        args: [profileId, from, to],
+      },
+      { sql: "SELECT ad_product, campaign_id, details FROM ads_campaigns WHERE profile_id = ?", args: [profileId] },
+      { sql: "SELECT portfolio_id, name, state, in_budget, budget_amount, budget_policy, start_date, end_date, serving_status FROM ads_portfolios WHERE profile_id = ?", args: [profileId] },
+      ...(productFiltered ? campaignProductsQueries(profileId, from, to) : []),
+      ...targetingCoverageQueries(profileId, from, to, CAMPAIGN_PRODUCTS),
+      ...(productFiltered ? [{ sql: "SELECT ready_through FROM ads_product_map_status WHERE profile_id = ? AND ad_product = 'SB_SEARCH'", args: [profileId] }] : []),
+    ]);
+
+    let idx = 0;
+    raw = batch[idx++];
+    campaignMeta = batch[idx++];
+    portfolioMeta = batch[idx++];
+    sp = productFiltered ? batch[idx++] : null;
+    sb = productFiltered ? batch[idx++] : null;
+    sd = productFiltered ? batch[idx++] : null;
+    synced = batch[idx++];
+    pending = batch[idx++];
+    refused = batch[idx++];
+    retention = batch[idx++];
+    sbMap = productFiltered ? batch[idx] : null;
+
+    portfolioRowsById = new Map(portfolioMeta.rows.map(r => [String(r.portfolio_id), r]));
+    const { uniqueNameToId } = portfolioLookup(portfolioMeta.rows);
+    campaignToPortfolio = new Map();
+    for (const camp of campaignMeta.rows) {
+      let details = {};
+      if (camp.details) {
+        try { details = JSON.parse(camp.details); } catch { details = {}; }
+      }
+      const portfolioId = campaignPortfolioId(details, uniqueNameToId);
+      if (!portfolioId) continue;
+      campaignToPortfolio.set(`${camp.ad_product}|${camp.campaign_id}`, {
+        portfolioId,
+        fallbackName: details.portfolio ? String(details.portfolio) : portfolioId,
       });
-      for (const r of prior.rows) {
-        const mapped = campaignToPortfolio.get(`${r.ad_product}|${r.campaign_id}`);
-        if (!mapped) continue;
-        const pf = portfolioRowsById.get(mapped.portfolioId);
-        const start = cycleStartFor(pf, from, to);
-        if (!start || r.date < start) continue;
-        extraCycleSpend.set(mapped.portfolioId, (extraCycleSpend.get(mapped.portfolioId) || 0) + Number(r.cost || 0));
+    }
+
+    let earliestCycleStart = null;
+    for (const pf of portfolioMeta.rows) {
+      const start = cycleStartFor(pf, from, to);
+      if (start && start < from && (!earliestCycleStart || start < earliestCycleStart)) earliestCycleStart = start;
+    }
+    if (earliestCycleStart) {
+      const lookbackFrom = earliestCycleStart < addDays(to, -399) ? addDays(to, -399) : earliestCycleStart;
+      const beforeFrom = addDays(from, -1);
+      if (lookbackFrom <= beforeFrom) {
+        const prior = await tx.execute({
+          sql: `SELECT ad_product, campaign_id, date, SUM(cost) AS cost
+                FROM ads_daily
+                WHERE profile_id = ? AND date BETWEEN ? AND ? AND campaign_id <> ''
+                GROUP BY ad_product, campaign_id, date`,
+          args: [profileId, lookbackFrom, beforeFrom],
+        });
+        for (const r of prior.rows) {
+          const mapped = campaignToPortfolio.get(`${r.ad_product}|${r.campaign_id}`);
+          if (!mapped) continue;
+          const pf = portfolioRowsById.get(mapped.portfolioId);
+          const start = cycleStartFor(pf, from, to);
+          if (!start || r.date < start) continue;
+          extraCycleSpend.set(mapped.portfolioId, (extraCycleSpend.get(mapped.portfolioId) || 0) + Number(r.cost || 0));
+        }
       }
     }
+    await tx.commit();
+  } finally {
+    tx.close();
   }
+
+  const { matchesProducts } = productFiltered ? buildCampaignProductMatcher(sp, sb, sd) : { matchesProducts: () => true };
 
   const grouped = new Map();
   const ensureAcc = (portfolioId, fallbackName) => {

@@ -16,6 +16,15 @@ const SCHEMA = [
     synced_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, portfolio_id)
   )`,
+  `CREATE TABLE IF NOT EXISTS ads_portfolio_sync (
+    profile_id TEXT PRIMARY KEY,
+    synced_at TEXT,
+    generation INTEGER NOT NULL DEFAULT 0,
+    failed_at TEXT,
+    last_error TEXT,
+    lease_owner TEXT,
+    lease_until INTEGER
+  )`,
   `CREATE TABLE IF NOT EXISTS ads_campaign_metadata_cursor (
     profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, start_index INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, ad_product)

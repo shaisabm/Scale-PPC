@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 const sources = {
   SP: { path: "/sp/campaigns/list", media: "application/vnd.spCampaign.v3+json" },
   SB: { path: "/sb/v4/campaigns/list", media: "application/vnd.sbcampaignresource.v4+json" },
@@ -5,6 +7,8 @@ const sources = {
 };
 const PAGE = 100;
 const PORTFOLIO_MEDIA = "application/vnd.spPortfolio.v3+json";
+const PORTFOLIO_LEASE_MS = 10_000;
+const inflightPortfolios = new WeakMap();
 // Bumping this re-reads stored campaign details once, so earlier rows pick up new fields.
 const DETAILS_VERSION = 4;
 // The v4 Sponsored Brands payload marks every audience cohort AUDIENCE_SEGMENT and names no
@@ -21,6 +25,18 @@ const PLACEMENT_ADJUSTMENT_KEYS = {
 };
 
 const isoDate = value => typeof value === "string" ? value.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3") : value;
+const parseStampMs = value => {
+  if (!value) return NaN;
+  const ms = Date.parse(String(value));
+  return Number.isFinite(ms) ? ms : NaN;
+};
+const isNewerStamp = (existingStamp, incomingStamp) => {
+  if (!existingStamp) return false;
+  const existingMs = parseStampMs(existingStamp);
+  const incomingMs = parseStampMs(incomingStamp);
+  if (Number.isFinite(existingMs) && Number.isFinite(incomingMs)) return existingMs > incomingMs;
+  return String(existingStamp) > String(incomingStamp);
+};
 
 function placementBiddingMap(row, bidding) {
   const list = row.dynamicBidding?.placementBidding ?? bidding.bidAdjustmentsByPlacement;
@@ -60,38 +76,82 @@ function campaignDetails(row, portfolios) {
   };
 }
 
-async function storePortfolios(db, profileId, rows, stamp) {
+async function storePortfolios(db, profileId, rows, stamp, expectedGeneration) {
   const syncStamp = stamp || new Date().toISOString();
-  await db.batch([
-    { sql: "DELETE FROM ads_portfolios WHERE profile_id = ? AND synced_at <= ?", args: [profileId, syncStamp] },
-    ...rows.map(row => {
-      const policy = String(row.budget?.policy || "NO_CAP").toUpperCase();
-      const rawAmount = row.budget?.amount;
-      const amount = policy !== "NO_CAP" && rawAmount != null && rawAmount !== "" && Number.isFinite(Number(rawAmount))
-        ? Number(rawAmount) : null;
-      return {
-        sql: `INSERT OR REPLACE INTO ads_portfolios
-              (profile_id, portfolio_id, name, state, in_budget, budget_amount, budget_policy, start_date, end_date, serving_status, synced_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [
-          profileId,
-          String(row.portfolioId),
-          String(row.name || ""),
-          String(row.state || "").toLowerCase(),
-          row.inBudget === false ? 0 : 1,
-          amount,
-          policy,
-          isoDate(row.budget?.startDate) || null,
-          isoDate(row.budget?.endDate) || null,
-          String(row.extendedData?.servingStatus || ""),
-          syncStamp,
-        ],
-      };
-    }),
-  ], "write");
+  const tx = await db.transaction("write");
+  try {
+    const { rows: syncRows } = await tx.execute({
+      sql: "SELECT synced_at, generation FROM ads_portfolio_sync WHERE profile_id = ?",
+      args: [profileId],
+    });
+    const current = syncRows[0];
+    const currentGen = Number(current?.generation || 0);
+    if ((expectedGeneration != null && currentGen !== expectedGeneration) || isNewerStamp(current?.synced_at, syncStamp)) {
+      await tx.commit();
+      return false;
+    }
+    await tx.execute({ sql: "DELETE FROM ads_portfolios WHERE profile_id = ?", args: [profileId] });
+    if (rows.length) {
+      await tx.batch(rows.map(row => {
+        const policy = String(row.budget?.policy || "NO_CAP").toUpperCase();
+        const rawAmount = row.budget?.amount;
+        const amount = policy !== "NO_CAP" && rawAmount != null && rawAmount !== "" && Number.isFinite(Number(rawAmount))
+          ? Number(rawAmount) : null;
+        return {
+          sql: `INSERT INTO ads_portfolios
+                (profile_id, portfolio_id, name, state, in_budget, budget_amount, budget_policy, start_date, end_date, serving_status, synced_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          args: [
+            profileId,
+            String(row.portfolioId),
+            String(row.name || ""),
+            String(row.state || "").toLowerCase(),
+            row.inBudget === false ? 0 : 1,
+            amount,
+            policy,
+            isoDate(row.budget?.startDate) || null,
+            isoDate(row.budget?.endDate) || null,
+            String(row.extendedData?.servingStatus || ""),
+            syncStamp,
+          ],
+        };
+      }));
+    }
+    await tx.execute({
+      sql: `INSERT INTO ads_portfolio_sync (profile_id, synced_at, generation, failed_at, last_error, lease_owner, lease_until)
+            VALUES (?, ?, 1, NULL, NULL, NULL, NULL)
+            ON CONFLICT (profile_id) DO UPDATE SET
+              synced_at = excluded.synced_at,
+              generation = ads_portfolio_sync.generation + 1,
+              failed_at = NULL,
+              last_error = NULL,
+              lease_owner = NULL,
+              lease_until = NULL`,
+      args: [profileId, syncStamp],
+    });
+    await tx.commit();
+    return true;
+  } finally {
+    tx.close();
+  }
 }
 
-async function loadPortfolios(ads, profileId, signal, { db, stamp } = {}) {
+async function loadPortfolios(ads, profileId, signal, { db, stamp, expectedGeneration, onStoreError } = {}) {
+  let expected = expectedGeneration;
+  let canStore = Boolean(db);
+  if (canStore && expected == null) {
+    try {
+      const { rows: syncRows } = await db.execute({
+        sql: "SELECT generation FROM ads_portfolio_sync WHERE profile_id = ?",
+        args: [profileId],
+      });
+      expected = Number(syncRows[0]?.generation || 0);
+    } catch (err) {
+      if (!onStoreError) throw err;
+      onStoreError(err);
+      canStore = false;
+    }
+  }
   const names = new Map();
   const rows = new Map();
   let nextToken;
@@ -109,29 +169,113 @@ async function loadPortfolios(ads, profileId, signal, { db, stamp } = {}) {
     }
     nextToken = result.data.nextToken;
   } while (nextToken);
-  if (db) await storePortfolios(db, profileId, [...rows.values()], stamp);
+  if (canStore) {
+    try {
+      await storePortfolios(db, profileId, [...rows.values()], stamp, expected);
+    } catch (err) {
+      if (!onStoreError) throw err;
+      onStoreError(err);
+    }
+  }
   return names;
 }
 
 // Portfolio names are read once per refresh, and only when there is a campaign to store.
-const portfolioNames = (ads, profileId, signal, { db, stamp } = {}) => {
+const portfolioNames = (ads, profileId, signal, { db, stamp, onStoreError } = {}) => {
   let pending;
-  return () => (pending ??= loadPortfolios(ads, profileId, signal, { db, stamp })).catch(() => new Map());
+  return () => (pending ??= loadPortfolios(ads, profileId, signal, { db, stamp, onStoreError })).catch(() => new Map());
+};
+
+const syncFresh = (syncedAt, nowMs, maxAgeMs) => {
+  if (!(maxAgeMs > 0)) return false;
+  const latest = parseStampMs(syncedAt);
+  return Number.isFinite(latest) && nowMs - latest < maxAgeMs;
+};
+
+const syncInRetryCooldown = (row, nowMs, retryDelayMs) => {
+  if (!(retryDelayMs > 0)) return false;
+  const failedAt = parseStampMs(row?.failed_at);
+  return Number.isFinite(failedAt) && nowMs - failedAt < retryDelayMs;
 };
 
 /** Refreshes `ads_portfolios` from `/portfolios/list` unless a snapshot newer than `maxAgeMs` exists. */
-export async function refreshPortfolios(db, ads, profileId, stamp = new Date().toISOString(), { maxAgeMs = 0 } = {}) {
-  if (maxAgeMs > 0) {
-    const { rows } = await db.execute({ sql: "SELECT MAX(synced_at) AS synced_at FROM ads_portfolios WHERE profile_id = ?", args: [profileId] });
-    const latest = rows[0]?.synced_at ? Date.parse(String(rows[0].synced_at)) : NaN;
-    const nowMs = Date.parse(stamp);
-    if (Number.isFinite(latest) && Number.isFinite(nowMs) && nowMs - latest < maxAgeMs) return [];
-  }
+export async function refreshPortfolios(db, ads, profileId, stamp = new Date().toISOString(), { maxAgeMs = 0, retryDelayMs } = {}) {
+  const syncStamp = stamp || new Date().toISOString();
+  const parsedNow = parseStampMs(syncStamp);
+  const nowMs = Number.isFinite(parsedNow) ? parsedNow : Date.now();
+  const cooldownMs = retryDelayMs ?? (maxAgeMs > 0 ? Math.min(maxAgeMs, 60_000) : 0);
+
+  let perDb = inflightPortfolios.get(db);
+  if (!perDb) inflightPortfolios.set(db, perDb = new Map());
+  const existing = perDb.get(profileId);
+  if (existing && maxAgeMs > 0) return existing;
+  if (existing) await existing.catch(() => {});
+
+  const task = (async () => {
+    let owner = null;
+    try {
+      const { rows } = await db.execute({
+        sql: "SELECT synced_at, failed_at, last_error, generation FROM ads_portfolio_sync WHERE profile_id = ?",
+        args: [profileId],
+      });
+      const current = rows[0];
+      if (syncFresh(current?.synced_at, nowMs, maxAgeMs)) return [];
+      if (syncInRetryCooldown(current, nowMs, cooldownMs)) return [current.last_error || "Portfolios: refresh recently failed"];
+
+      const claimOwner = randomUUID();
+      const [, claim, afterClaim] = await db.batch([
+        { sql: "INSERT INTO ads_portfolio_sync (profile_id) VALUES (?) ON CONFLICT (profile_id) DO NOTHING", args: [profileId] },
+        {
+          sql: `UPDATE ads_portfolio_sync SET lease_owner = ?, lease_until = ?
+                WHERE profile_id = ? AND (lease_owner IS NULL OR lease_until <= ?)`,
+          args: [claimOwner, nowMs + PORTFOLIO_LEASE_MS, profileId, nowMs],
+        },
+        { sql: "SELECT synced_at, failed_at, last_error, generation FROM ads_portfolio_sync WHERE profile_id = ?", args: [profileId] },
+      ], "write");
+
+      const latest = afterClaim.rows[0];
+      if (!claim.rowsAffected) {
+        if (syncInRetryCooldown(latest, nowMs, cooldownMs)) return [latest.last_error || "Portfolios: refresh recently failed"];
+        return [];
+      }
+      owner = claimOwner;
+
+      if (syncFresh(latest?.synced_at, nowMs, maxAgeMs)) return [];
+      if (syncInRetryCooldown(latest, nowMs, cooldownMs)) return [latest.last_error || "Portfolios: refresh recently failed"];
+
+      await loadPortfolios(ads, profileId, AbortSignal.timeout(8000), {
+        db,
+        stamp: syncStamp,
+        expectedGeneration: Number(latest?.generation || 0),
+      });
+      return [];
+    } catch (err) {
+      const message = `Portfolios: ${err.message}`;
+      if (owner) {
+        await db.execute({
+          sql: `UPDATE ads_portfolio_sync
+                SET failed_at = ?, last_error = ?, lease_owner = NULL, lease_until = NULL
+                WHERE profile_id = ? AND lease_owner = ?`,
+          args: [syncStamp, message, profileId, owner],
+        }).catch(() => {});
+        owner = null;
+      }
+      return [message];
+    } finally {
+      if (owner) {
+        await db.execute({
+          sql: "UPDATE ads_portfolio_sync SET lease_owner = NULL, lease_until = NULL WHERE profile_id = ? AND lease_owner = ?",
+          args: [profileId, owner],
+        }).catch(() => {});
+      }
+    }
+  })();
+
+  perDb.set(profileId, task);
   try {
-    await loadPortfolios(ads, profileId, AbortSignal.timeout(8000), { db, stamp });
-    return [];
-  } catch (err) {
-    return [`Portfolios: ${err.message}`];
+    return await task;
+  } finally {
+    if (perDb.get(profileId) === task) perDb.delete(profileId);
   }
 }
 
@@ -248,9 +392,17 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
 export async function refreshCampaignMetadata(db, ads, profileId, products, stamp, { missingOnly = false, range } = {}) {
   const signal = AbortSignal.timeout(8000);
   const selected = Object.keys(sources).filter(product => products.includes(product) || products.includes(`${product}_PLACEMENT`));
-  const portfolios = portfolioNames(ads, profileId, signal, { db, stamp });
+  const portfolioErrors = [];
+  const portfolios = portfolioNames(ads, profileId, signal, {
+    db,
+    stamp,
+    onStoreError: err => portfolioErrors.push(`Portfolios: ${err.message}`),
+  });
   const results = await Promise.allSettled(selected.map(product => product !== "SD" || missingOnly
     ? refreshReportedCampaigns(db, ads, profileId, product, signal, stamp, { missingOnly, range, portfolios })
     : refreshCampaigns(db, ads, profileId, product, signal, stamp, undefined, portfolios)));
-  return results.flatMap((result, i) => result.status === "rejected" ? [`${selected[i]} campaigns: ${result.reason.message}`] : []);
+  return [
+    ...results.flatMap((result, i) => result.status === "rejected" ? [`${selected[i]} campaigns: ${result.reason.message}`] : []),
+    ...portfolioErrors,
+  ];
 }

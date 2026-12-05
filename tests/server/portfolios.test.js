@@ -1,4 +1,8 @@
 import { createClient } from "@libsql/client";
+import { rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GET as keywordsRoute } from "../../api/ads/keywords.js";
 import { GET as searchTermsRoute, PUT as saveFilter, DELETE as deleteFilter } from "../../api/ads/search-terms.js";
@@ -211,14 +215,35 @@ describe("ads_portfolios metadata sync and refreshPortfolios", () => {
       expect(await Promise.all([r1, r2])).toEqual([[], []]);
       expect(sharedAds.request).toHaveBeenCalledTimes(1);
 
-      // Held DB lease from another process also prevents duplicate /portfolios/list fetches.
+      // Held DB lease from another process also prevents duplicate /portfolios/list fetches,
+      // and lease expiry uses acquisition time (`now`) rather than an earlier `stamp`.
       const leaseAds = { request: vi.fn(async () => ({ status: 200, data: { portfolios: [] } })) };
       await db.execute({
         sql: "UPDATE ads_portfolio_sync SET lease_owner = 'other-worker', lease_until = ? WHERE profile_id = ?",
-        args: [Date.parse("2026-11-21T12:25:10Z"), profileId],
+        args: [Date.parse("2026-11-21T12:25:05Z"), profileId],
       });
-      expect(await refreshPortfolios(db, leaseAds, profileId, "2026-11-21T12:25:00Z", { maxAgeMs: 5 * 60_000 })).toEqual([]);
+      expect(await refreshPortfolios(db, leaseAds, profileId, "2026-11-21T12:24:50Z", {
+        maxAgeMs: 5 * 60_000,
+        now: () => Date.parse("2026-11-21T12:25:00Z"),
+      })).toEqual([]);
       expect(leaseAds.request).not.toHaveBeenCalled();
+
+      // When acquisition time passes lease_until even with an earlier report `stamp`, takeover succeeds
+      // and stores new lease_until relative to acquisition time (not cleared yet until fetch completes).
+      let observedLeaseUntil = null;
+      const takeoverAds = {
+        request: vi.fn(async () => {
+          const row = (await db.execute({ sql: "SELECT lease_until FROM ads_portfolio_sync WHERE profile_id = ?", args: [profileId] })).rows[0];
+          observedLeaseUntil = Number(row.lease_until);
+          return { status: 200, data: { portfolios: [{ portfolioId: "p1", name: "Took Over", state: "ENABLED", budget: { policy: "NO_CAP" } }] } };
+        }),
+      };
+      const takeoverNow = Date.parse("2026-11-21T12:25:06Z");
+      expect(await refreshPortfolios(db, takeoverAds, profileId, "2026-11-21T12:24:50Z", {
+        maxAgeMs: 5 * 60_000,
+        now: () => takeoverNow,
+      })).toEqual([]);
+      expect(observedLeaseUntil).toBe(takeoverNow + 10_000);
 
       // Freshness SELECT rejection inside refreshPortfolios returns a refresh error rather than throwing.
       vi.spyOn(db, "execute").mockRejectedValueOnce(new Error("read failed"));
@@ -243,6 +268,124 @@ describe("ads_portfolios metadata sync and refreshPortfolios", () => {
       expect(JSON.parse(updatedCamp.details)).toMatchObject({ portfolioId: "p9", portfolio: "Kept Name" });
     } finally {
       db.close();
+    }
+  });
+
+  it("publishes newer authorized loads after older commits, verifies lease ownership in tx, and keeps backfill read-only", async () => {
+    const dbPath = join(tmpdir(), `portfolios-race-${randomUUID()}.db`);
+    const db1 = await migrate(createClient({ url: `file:${dbPath}` }));
+    const db2 = await migrate(createClient({ url: `file:${dbPath}` }));
+    try {
+      await storeWindow(db1, {
+        profileId, product: "SP", start: "2026-11-20", end: "2026-11-20", syncedAt: "2026-11-21T12:00:00Z",
+        rows: [spRow("2026-11-20", "c1", "g1", "B0PRODUCTA")],
+      });
+
+      // 1) A still-authorized load with a newer timestamp publishes even if an older load committed first
+      //    and bumped generation; older snapshots are rejected and reported (not silently ignored).
+      let releaseNewer;
+      const newerGate = new Promise(resolve => { releaseNewer = resolve; });
+      const newerUnleasedAds = {
+        request: vi.fn(async (_method, path) => {
+          if (path === "/portfolios/list") {
+            await newerGate;
+            return { status: 200, data: { portfolios: [{ portfolioId: "p1", name: "Newer Unleased", state: "ENABLED", budget: { policy: "NO_CAP" } }] } };
+          }
+          return { status: 200, data: { campaigns: [{ campaignId: "c1", name: "SP 1", state: "ENABLED", portfolioId: "p1" }] } };
+        }),
+      };
+      const olderUnleasedAds = {
+        request: vi.fn(async () => ({
+          status: 200,
+          data: { portfolios: [{ portfolioId: "p1", name: "Older Committed First", state: "PAUSED", budget: { policy: "NO_CAP" } }] },
+        })),
+      };
+      const newerSync = refreshCampaignMetadata(db1, newerUnleasedAds, profileId, ["SP"], "2026-11-21T12:05:00Z");
+      await vi.waitFor(() => expect(newerUnleasedAds.request.mock.calls.some(([, p]) => p === "/portfolios/list")).toBe(true));
+      expect(await refreshPortfolios(db2, olderUnleasedAds, profileId, "2026-11-21T12:04:00Z")).toEqual([]);
+      releaseNewer();
+      expect(await newerSync).toEqual([]);
+      expect((await db1.execute({ sql: "SELECT name, synced_at FROM ads_portfolios WHERE profile_id = ?", args: [profileId] })).rows)
+        .toEqual([{ name: "Newer Unleased", synced_at: "2026-11-21T12:05:00Z" }]);
+
+      // Reject strictly older refreshPortfolios write rather than silently returning [].
+      expect(await refreshPortfolios(db2, olderUnleasedAds, profileId, "2026-11-21T12:03:00Z"))
+        .toEqual(["Portfolios: Stale portfolio snapshot"]);
+      expect((await db1.execute({ sql: "SELECT name FROM ads_portfolios WHERE profile_id = ?", args: [profileId] })).rows)
+        .toEqual([{ name: "Newer Unleased" }]);
+
+      // 2) Concurrent unleased commit preserves an active worker's lease_owner & lease_until so the active worker still publishes.
+      let releaseWorker;
+      const workerGate = new Promise(resolve => { releaseWorker = resolve; });
+      const activeWorkerAds = {
+        request: vi.fn(async () => {
+          await workerGate;
+          return { status: 200, data: { portfolios: [{ portfolioId: "p1", name: "Active Lease Winner", state: "ENABLED", budget: { policy: "NO_CAP" } }] } };
+        }),
+      };
+      const midSyncAds = {
+        request: vi.fn(async (_method, path) => path === "/portfolios/list"
+          ? { status: 200, data: { portfolios: [{ portfolioId: "p1", name: "Mid Unleased", state: "PAUSED", budget: { policy: "NO_CAP" } }] } }
+          : { status: 200, data: { campaigns: [{ campaignId: "c1", name: "SP 1", state: "ENABLED", portfolioId: "p1" }] } }),
+      };
+      const workerTime = Date.parse("2026-11-21T12:12:00Z");
+      const activeRun = refreshPortfolios(db1, activeWorkerAds, profileId, "2026-11-21T12:12:00Z", { now: () => workerTime });
+      await vi.waitFor(() => expect(activeWorkerAds.request).toHaveBeenCalledTimes(1));
+      const leaseBeforeMid = (await db1.execute({ sql: "SELECT lease_owner, lease_until FROM ads_portfolio_sync WHERE profile_id = ?", args: [profileId] })).rows[0];
+      expect(leaseBeforeMid.lease_owner).toBeTruthy();
+
+      expect(await refreshCampaignMetadata(db2, midSyncAds, profileId, ["SP"], "2026-11-21T12:11:00Z")).toEqual([]);
+      const leaseAfterMid = (await db1.execute({ sql: "SELECT lease_owner, lease_until FROM ads_portfolio_sync WHERE profile_id = ?", args: [profileId] })).rows[0];
+      expect(leaseAfterMid).toEqual(leaseBeforeMid);
+
+      releaseWorker();
+      expect(await activeRun).toEqual([]);
+      expect((await db1.execute({ sql: "SELECT name, synced_at FROM ads_portfolios WHERE profile_id = ?", args: [profileId] })).rows)
+        .toEqual([{ name: "Active Lease Winner", synced_at: "2026-11-21T12:12:00Z" }]);
+
+      // 3) Lease takeover advances generation and causes a late prior owner to fail inside commit tx with a refresh warning.
+      let releaseStaleOwner;
+      const staleOwnerGate = new Promise(resolve => { releaseStaleOwner = resolve; });
+      const staleOwnerAds = {
+        request: vi.fn(async () => {
+          await staleOwnerGate;
+          return { status: 200, data: { portfolios: [{ portfolioId: "p1", name: "Ghost Stale Owner", state: "PAUSED", budget: { policy: "NO_CAP" } }] } };
+        }),
+      };
+      const newOwnerAds = {
+        request: vi.fn(async () => ({
+          status: 200,
+          data: { portfolios: [{ portfolioId: "p1", name: "New Lease Owner", state: "ENABLED", budget: { policy: "NO_CAP" } }] },
+        })),
+      };
+      const t0 = Date.parse("2026-11-21T12:20:00Z");
+      const staleOwnerRun = refreshPortfolios(db1, staleOwnerAds, profileId, "2026-11-21T12:20:00Z", { now: () => t0 });
+      await vi.waitFor(() => expect(staleOwnerAds.request).toHaveBeenCalledTimes(1));
+
+      // Take over after LEASE_MS (10s) expires and publish new snapshot before staleOwner wakes up.
+      const t1 = t0 + 15_000;
+      expect(await refreshPortfolios(db2, newOwnerAds, profileId, "2026-11-21T12:20:15Z", { now: () => t1 })).toEqual([]);
+      releaseStaleOwner();
+      expect(await staleOwnerRun).toEqual(["Portfolios: Refresh lease lost"]);
+      expect((await db1.execute({ sql: "SELECT name FROM ads_portfolios WHERE profile_id = ?", args: [profileId] })).rows)
+        .toEqual([{ name: "New Lease Owner" }]);
+
+      // 4) missingOnly backfill reads stored names cleanly when fresh without replacing ads_portfolios.
+      const backfillAds = {
+        request: vi.fn(async (_method, path) => {
+          if (path === "/portfolios/list") throw new Error("should not call /portfolios/list when fresh");
+          return { status: 200, data: { campaigns: [{ campaignId: "c1", name: "SP 1", state: "ENABLED", portfolioId: "p1" }] } };
+        }),
+      };
+      await db1.execute({ sql: "UPDATE ads_campaigns SET details = NULL WHERE profile_id = ? AND campaign_id = 'c1'", args: [profileId] });
+      expect(await refreshCampaignMetadata(db1, backfillAds, profileId, ["SP"], "2026-11-21T12:21:00Z", { missingOnly: true })).toEqual([]);
+      expect(backfillAds.request.mock.calls.filter(([, p]) => p === "/portfolios/list")).toHaveLength(0);
+      const backfilledCamp = (await db1.execute({ sql: "SELECT details FROM ads_campaigns WHERE profile_id = ? AND campaign_id = 'c1'", args: [profileId] })).rows[0];
+      expect(JSON.parse(backfilledCamp.details)).toMatchObject({ portfolioId: "p1", portfolio: "New Lease Owner" });
+    } finally {
+      db1.close();
+      db2.close();
+      rmSync(dbPath, { force: true });
     }
   });
 });
@@ -570,6 +713,37 @@ describe("portfolio API routes and portfolioTrend", () => {
       const warnBody = await warnRes.json();
       expect(warnBody.metadataWarning).toBe("Portfolio details could not be refreshed. Showing stored data.");
       expect(warnBody.rows.map(r => [r.portfolioId, r.portfolio])).toEqual([["p1", "Refreshed Name"]]);
+
+      // Restoring execute, verify view=portfolios runs refreshPortfolios BEFORE missing-campaign backfill
+      // so /portfolios/list is only called once (and never again inside backfill or failure cooldown).
+      vi.restoreAllMocks();
+      vi.spyOn(await import("../../server/db.js"), "getDb").mockReturnValue(db);
+      vi.spyOn(await import("../../server/amazon/ads.js"), "createAdsClient").mockReturnValue(fakeAds);
+      fakeAds.request.mockClear();
+      await db.execute({ sql: "UPDATE ads_portfolio_sync SET synced_at = '2020-01-01T00:00:00Z' WHERE profile_id = ?", args: [profileId] });
+      await db.execute({ sql: "UPDATE ads_campaigns SET details = NULL WHERE profile_id = ? AND campaign_id = 'c1'", args: [profileId] });
+      fakeAds.request.mockImplementation(async (_method, path) => {
+        if (path === "/portfolios/list") {
+          return { status: 200, data: { portfolios: [{ portfolioId: "p1", name: "Ordered Refresh", state: "ENABLED", budget: { policy: "NO_CAP" } }] } };
+        }
+        return { status: 200, data: { campaigns: [{ campaignId: "c1", name: "SP | P1", state: "ENABLED", targetingType: "MANUAL", portfolioId: "p1" }] } };
+      });
+      const orderedRes = await keywordsRoute(signedIn("https://app.test/api/ads/keywords?view=portfolios&from=2026-11-20&to=2026-11-20"));
+      expect(orderedRes.status).toBe(200);
+      expect(fakeAds.request.mock.calls.filter(([, p]) => p === "/portfolios/list")).toHaveLength(1);
+      expect((await orderedRes.json()).rows[0].portfolio).toBe("Ordered Refresh");
+
+      // During retry cooldown with a missing campaign, neither refreshPortfolios nor backfill calls /portfolios/list.
+      fakeAds.request.mockClear();
+      await db.execute({
+        sql: "UPDATE ads_portfolio_sync SET synced_at = '2020-01-01T00:00:00Z', failed_at = ?, last_error = 'Portfolios: HTTP 429' WHERE profile_id = ?",
+        args: [new Date().toISOString(), profileId],
+      });
+      await db.execute({ sql: "UPDATE ads_campaigns SET details = NULL WHERE profile_id = ? AND campaign_id = 'c1'", args: [profileId] });
+      const cooldownRes = await keywordsRoute(signedIn("https://app.test/api/ads/keywords?view=portfolios&from=2026-11-20&to=2026-11-20"));
+      expect(cooldownRes.status).toBe(200);
+      expect(fakeAds.request.mock.calls.filter(([, p]) => p === "/portfolios/list")).toHaveLength(0);
+      expect((await cooldownRes.json()).metadataWarning).toBe("Portfolio details could not be refreshed. Showing stored data.");
     } finally {
       db.close();
     }

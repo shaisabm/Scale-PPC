@@ -98,10 +98,9 @@ export async function GET(request) {
     let metadataWarning;
     if (hasAdsCreds()) {
       await migrate(db);
-      const stamp = new Date().toISOString();
       const ads = createAdsClient(adsConfig());
-      const campaignErrors = await refreshCampaignMetadata(db, ads, profileId, ["SP", "SB", "SD"], stamp, { missingOnly: true, range: query });
-      const portfolioErrors = await refreshPortfolios(db, ads, profileId, stamp, { maxAgeMs: 5 * 60_000 });
+      const portfolioErrors = await refreshPortfolios(db, ads, profileId, new Date().toISOString(), { maxAgeMs: 5 * 60_000 });
+      const campaignErrors = await refreshCampaignMetadata(db, ads, profileId, ["SP", "SB", "SD"], new Date().toISOString(), { missingOnly: true, range: query });
       if (campaignErrors.length || portfolioErrors.length) metadataWarning = "Portfolio details could not be refreshed. Showing stored data.";
     }
     return json({ ...(metadataWarning ? { metadataWarning } : {}), ...await portfolioPerformance(db, { profileId, ...query, settings }), filterId });

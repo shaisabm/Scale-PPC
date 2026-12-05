@@ -2,7 +2,9 @@ import { migrate } from "../db.js";
 import { addDays } from "../http.js";
 import { adTypeDailyQuery } from "./ad-types.js";
 import { placementAliases } from "./placements.js";
+import { productDailyRows } from "./product-performance.js";
 import { PLACEMENT_PRODUCTS, REPORTS, TARGETING_PRODUCTS } from "./sync.js";
+import { normalizeProductSet } from "./zero-sales.js";
 
 const money = v => Math.round(Number(v) * 100) / 100;
 
@@ -67,6 +69,28 @@ export async function adTypeTrend(db, { profileId, adProduct, from, to, productS
     },
   ], "read");
   return { from, to, days: trendDays(raw.rows, Number), synced: syncedRanges(stored.rows) };
+}
+
+/**
+ * Daily totals and sync coverage for one advertised product set and ad type (SP, SB, or SD).
+ */
+export async function productTrend(db, { profileId, adProduct, asin, from, to }) {
+  await migrate(db);
+  const target = normalizeProductSet(asin) || asin;
+  const { rows, attributedDays } = await productDailyRows(db, {
+    profileId, from, to, adProduct, byDate: true,
+    productSets: target ? [target] : [],
+    includeAttributedDays: true,
+  });
+  const days = rows
+    .filter(r => r.asin === target)
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map(r => ({
+      adProduct: r.adProduct, date: r.date,
+      impressions: Number(r.impressions), clicks: Number(r.clicks), cost: Number(r.cost),
+      orders: Number(r.orders), units: Number(r.units), sales: Number(r.sales),
+    }));
+  return { from, to, days, synced: syncedRanges(attributedDays) };
 }
 
 /**

@@ -195,6 +195,40 @@ describe("GET /api/ads/search-terms?view=catalog", () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it("rejects invalid or over-limit date ranges with 400 rather than falling back to full history", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    try {
+      vi.stubEnv("SESSION_SECRET", "test-session-secret");
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", profileId);
+      const getDbSpy = vi.spyOn(await import("../../server/db.js"), "getDb").mockReturnValue(db);
+      const signedIn = url => new Request(url, { headers: { cookie: `${SESSION_COOKIE}=${createSessionToken("test-session-secret")}` } });
+      await db.execute({
+        sql: "INSERT INTO ads_search_product_history VALUES (?, 'SB_SEARCH', 'sb1', 'g1', 'B0AAAAAAAA', '2025-01-01', '2026-11-30', 't')",
+        args: [profileId],
+      });
+
+      for (const qs of [
+        "view=catalog&kind=products&from=2026-11-10&to=2026-11-01",
+        "view=catalog&kind=products&from=2025-01-01&to=2026-11-01",
+        "view=catalog&kind=products&from=not-a-date&to=2026-11-01",
+        "view=catalog&kind=products&days=99",
+        "view=catalog&kind=products&to=2099-01-01",
+      ]) {
+        const res = await searchTermsRoute(signedIn(`https://app.test/api/ads/search-terms?${qs}`));
+        expect(res.status).toBe(400);
+      }
+      expect(getDbSpy).not.toHaveBeenCalled();
+
+      const valid = await searchTermsRoute(signedIn("https://app.test/api/ads/search-terms?view=catalog&kind=products&from=2026-11-01&to=2026-11-10"));
+      expect(valid.status).toBe(200);
+      expect((await valid.json()).products.map(p => p.asin)).toEqual(["B0AAAAAAAA"]);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+      db.close();
+    }
+  });
 });
 
 describe("imageSource", () => {

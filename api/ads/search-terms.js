@@ -3,7 +3,7 @@ import { adsConfig } from "../../server/config.js";
 import { normalizeAdType } from "../../server/ads/ad-types.js";
 import { refreshCampaignMetadata } from "../../server/ads/campaign-metadata.js";
 import { ALL_CAMPAIGNS, campaignPerformance } from "../../server/ads/campaigns.js";
-import { AD_GROUP_INSIGHT_DEFAULTS, AD_TYPE_INSIGHT_DEFAULTS, CAMPAIGN_ACOS_ID, CAMPAIGN_INSIGHT_DEFAULTS, KEYWORD_INSIGHT_DEFAULTS, MATCH_TYPE_INSIGHT_DEFAULTS, PLACEMENT_INSIGHT_DEFAULTS, PRODUCT_AD_INSIGHT_DEFAULTS, SEARCH_INSIGHT_DEFAULTS as INSIGHT_DEFAULTS, WORD_INSIGHT_DEFAULTS, cleanInsightSettings, customFilterId, deleteReportFilter, listReportFilters, loadZeroSettings, reportFilterDeleted, saveReportFilter } from "../../server/ads/insight-settings.js";
+import { AD_GROUP_INSIGHT_DEFAULTS, AD_TYPE_INSIGHT_DEFAULTS, CAMPAIGN_ACOS_ID, CAMPAIGN_INSIGHT_DEFAULTS, KEYWORD_INSIGHT_DEFAULTS, MATCH_TYPE_INSIGHT_DEFAULTS, PLACEMENT_INSIGHT_DEFAULTS, PRODUCT_AD_INSIGHT_DEFAULTS, PRODUCT_INSIGHT_DEFAULTS, SEARCH_INSIGHT_DEFAULTS as INSIGHT_DEFAULTS, WORD_INSIGHT_DEFAULTS, cleanInsightSettings, customFilterId, deleteReportFilter, listReportFilters, loadZeroSettings, reportFilterDeleted, saveReportFilter } from "../../server/ads/insight-settings.js";
 import { listAdsProductCatalog } from "../../server/ads/products.js";
 import { searchTerms, ALL_TERMS } from "../../server/ads/search-terms.js";
 import { ALL_WORDS, mainWords, wordInsight } from "../../server/ads/words.js";
@@ -24,13 +24,14 @@ export async function GET(request) {
   const params = new URL(request.url).searchParams;
   const view = params.get("view") || "";
   if (view === "catalog") {
-    if (!process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Amazon Ads is not configured." }, 500);
     const query = insightQuery(params);
-    const range = query ? { from: query.from, to: query.to } : {};
+    if (!query) return json({ error: "Invalid date range." }, 400);
+    if (!process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Amazon Ads is not configured." }, 500);
+    const kind = params.get("kind") || "";
     const individual = params.get("individual") === "1";
     const db = getDb();
     await migrate(db);
-    return json({ products: await listAdsProductCatalog(db, process.env.AMAZON_ADS_PROFILE_ID, { ...range, individual, dailySp: params.get("kind") === "ad-types" }) });
+    return json({ products: await listAdsProductCatalog(db, process.env.AMAZON_ADS_PROFILE_ID, { from: query.from, to: query.to, individual, dailySp: kind === "ad-types", singleSp: kind === "products" }) });
   }
   if (view === "filters") {
     const kind = params.get("kind");
@@ -44,9 +45,9 @@ export async function GET(request) {
   let filterId = params.get("filterId") || "";
   if (view === "campaigns" || view === "campaign-insight") {
     const overview = view === "campaign-insight";
-    const rawAdType = view === "campaigns" ? (params.get("adType") || params.get("adProduct") || "").trim() : "";
+    const rawAdType = view === "campaigns" ? (params.get("adType") || params.get("adProduct") || params.get("sponsoredType") || "").trim() : "";
     const adProduct = normalizeAdType(rawAdType);
-    if (rawAdType && !adProduct) return json({ error: "Invalid ad type." }, 400);
+    if (rawAdType && adProduct === null) return json({ error: "Invalid ad type." }, 400);
     if (!query || (overview && filterId !== CAMPAIGN_ACOS_ID) ||
         (filterId && !Object.hasOwn(CAMPAIGN_INSIGHT_DEFAULTS, filterId) && !customFilterId(filterId))) {
       return json({ error: "Invalid campaign filters." }, 400);
@@ -90,6 +91,7 @@ const reportDefaults = kind => kind === "search" ? INSIGHT_DEFAULTS
   : kind === "words" ? WORD_INSIGHT_DEFAULTS
   : kind === "campaigns" ? CAMPAIGN_INSIGHT_DEFAULTS
   : kind === "ad-groups" ? AD_GROUP_INSIGHT_DEFAULTS
+  : kind === "products" ? PRODUCT_INSIGHT_DEFAULTS
   : kind === "ad-types" ? AD_TYPE_INSIGHT_DEFAULTS
   : kind === "keywords" ? KEYWORD_INSIGHT_DEFAULTS
   : kind === "match-types" ? MATCH_TYPE_INSIGHT_DEFAULTS

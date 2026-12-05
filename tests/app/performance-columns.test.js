@@ -84,7 +84,7 @@ describe("Performance report draggable columns", () => {
     // Switching back to Products and Product ads confirms each tab kept its own independent order.
     const selectTab = name => [...document.querySelectorAll("[data-tabs=perf] button")].find(b => b.textContent === name).click();
     selectTab("Products");
-    await vi.waitFor(() => expect(labels().indexOf("Spend")).toBe(1));
+    await vi.waitFor(() => expect(labels().indexOf("Spend")).toBe(2));
     selectTab("Portfolios");
     await vi.waitFor(() => expect(labels().slice(0, 2)).toEqual(["Clicks", "Portfolio"]));
     selectTab("Product ads");
@@ -177,13 +177,13 @@ describe("Performance report draggable columns", () => {
     await vi.waitFor(() => expect(rows()).toHaveLength(7));
     expect(labels().slice(0, 6)).toEqual(["Details", "Actions", "Current bid", "Product", "Keyword", "Keyword status"]);
 
-    // Products (non-detailed initial render) also restores its saved order immediately on reload.
+    // Products also restores its saved order immediately on reload.
     openApp("/Ads/Performance", { env: "preview", realData: false });
     await vi.waitFor(() => expect(rows()).toHaveLength(6));
     drag("Spend", "Product");
-    expect(labels().slice(0, 3)).toEqual(["Spend", "Product", "Sponsored"]);
+    expect(labels().slice(0, 3)).toEqual(["Spend", "Product", "ASIN"]);
     openApp("/Ads/Performance", { env: "preview", realData: false });
-    expect(labels().slice(0, 3)).toEqual(["Spend", "Product", "Sponsored"]);
+    expect(labels().slice(0, 3)).toEqual(["Spend", "Product", "ASIN"]);
   });
 
   it("keeps hidden column positions and resized column widths when dragging columns", async () => {

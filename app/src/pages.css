@@ -531,6 +531,18 @@ body.hero .topbar { padding: 0 24px; }
 .ad-group-trend-modal .trend-wrap { margin: 16px 0 0; }
 .ad-group-trend-modal .achart { max-width: 100%; }
 
+.product-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.product-info-item { min-width: 0; }
+.product-info-title { max-width: 210px; }
+.grid.is-resized .product-info-title { max-width: 100%; }
+.product-info-meta { display: flex; align-items: center; gap: 8px; min-width: 0; margin-top: 2px; }
+.product-asin-link { display: inline-flex; align-items: center; gap: 4px; color: var(--body); white-space: nowrap; flex: none; }
+.product-asin-link:hover { color: var(--link); text-decoration: underline; }
+.product-asin-link .ext-ico { width: 13px; height: 13px; color: var(--link); flex: none; }
+.product-sku { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.product-actions { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.product-campaigns-action { color: #51479c; }
+.product-campaigns-action:hover { background: #eeecf9; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 .product-ad-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .product-ad-info .sub { color: var(--muted); font-size: .78rem; }

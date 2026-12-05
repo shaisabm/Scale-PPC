@@ -13,8 +13,8 @@ const CAMPAIGN_BACKFILL_RETRY_MS = 60_000;
 const BACKFILL_PORTFOLIO_TIMEOUT_MS = 8000;
 const inflightPortfolios = new WeakMap();
 const inflightReadOnlyPortfolios = new WeakMap();
-// When a read-only backfill lookup last failed, per database and profile, so later requests wait
-// CAMPAIGN_BACKFILL_RETRY_MS before asking Amazon again.
+// The clock time (ms) a read-only backfill lookup last failed, per database and profile, so later
+// requests wait CAMPAIGN_BACKFILL_RETRY_MS from the failure before asking Amazon again.
 const failedReadOnlyPortfolios = new WeakMap();
 // Bumping this re-reads stored campaign details once, so earlier rows pick up new fields.
 const DETAILS_VERSION = 4;
@@ -285,13 +285,13 @@ async function resolveBackfillPortfolioNames(db, ads, profileId, signal, { stamp
   }
   let failures = failedReadOnlyPortfolios.get(db);
   if (!failures) failedReadOnlyPortfolios.set(db, failures = new Map());
-  if (syncInRetryCooldown({ failed_at: failures.get(profileId) }, checkMs, CAMPAIGN_BACKFILL_RETRY_MS)) {
+  const failedAt = failures.get(profileId);
+  if (failedAt != null && now() - failedAt < CAMPAIGN_BACKFILL_RETRY_MS) {
     return { names: await loadStoredPortfolioNames(db, profileId), partial: true };
   }
   if (signal?.aborted) {
     return Promise.reject(signal.reason || new DOMException("Aborted", "AbortError"));
   }
-  const failedStamp = new Date(checkMs).toISOString();
   let perDb = inflightReadOnlyPortfolios.get(db);
   if (!perDb) inflightReadOnlyPortfolios.set(db, perDb = new Map());
   let shared = perDb.get(profileId);
@@ -303,7 +303,7 @@ async function resolveBackfillPortfolioNames(db, ads, profileId, signal, { stamp
         failures.delete(profileId);
         return { names, partial: false };
       }, err => {
-        failures.set(profileId, failedStamp);
+        failures.set(profileId, now());
         throw err;
       })
       .finally(() => {
@@ -322,7 +322,7 @@ async function resolveBackfillPortfolioNames(db, ads, profileId, signal, { stamp
       failures.delete(profileId);
       return { names, partial: false };
     } catch (retryErr) {
-      if (!signal?.aborted) failures.set(profileId, failedStamp);
+      if (!signal?.aborted) failures.set(profileId, now());
       throw retryErr;
     }
   }

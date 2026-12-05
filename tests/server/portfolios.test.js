@@ -499,6 +499,9 @@ describe("ads_portfolios metadata sync and refreshPortfolios", () => {
       expect(await refreshCampaignMetadata(db1, errPortfolioAds, profileId, ["SP"], "2026-11-21T12:23:00Z", { missingOnly: true })).toEqual([]);
       const c1After503 = (await db1.execute({ sql: "SELECT details FROM ads_campaigns WHERE profile_id = ? AND campaign_id = 'c1'", args: [profileId] })).rows[0];
       expect(JSON.parse(c1After503.details)).toMatchObject({ v: 3, portfolioId: "p1", portfolio: null, portfolioPending: true });
+      // The scenarios below run after the failed lookup's retry delay has passed.
+      const realNow = Date.now;
+      vi.spyOn(Date, "now").mockImplementation(() => realNow() + 2 * 60_000);
 
       // 5) Shared backfill /portfolios/list uses explicit AbortController gates: already-aborted caller never starts
       //    a shared request, caller1 abort leaves shared running, and shared abort lets caller2 retry within its budget.
@@ -705,8 +708,16 @@ describe("pending portfolio name repair", () => {
       await insertPortfolio(db, "p1", "Stored One");
       await insertCampaign(db, "c1", pendingDetails("p1"));
       await insertCampaign(db, "c2", pendingDetails("p2"));
+      let clock = Date.parse("2026-11-21T13:00:00Z");
+      vi.spyOn(Date, "now").mockImplementation(() => clock);
       let response = { status: 503 };
-      const ads = { request: vi.fn(async () => response) };
+      const ads = {
+        request: vi.fn(async () => {
+          // The failing lookup ends 50 seconds after the request started.
+          if (response.status !== 200) clock = Date.parse("2026-11-21T13:00:50Z");
+          return response;
+        }),
+      };
       const lookups = () => ads.request.mock.calls.filter(([, path]) => path === "/portfolios/list").length;
 
       expect(await refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T13:00:00Z", { missingOnly: true })).toEqual([]);
@@ -716,12 +727,14 @@ describe("pending portfolio name repair", () => {
       expect(c1.portfolioPending).toBeUndefined();
       expect(await readDetails(db, "c2")).toMatchObject({ v: 3, portfolioId: "p2", portfolio: null, portfolioPending: true });
 
-      // Within the retry delay a failed lookup is not repeated.
-      expect(await refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T13:00:30Z", { missingOnly: true })).toEqual([]);
+      // The retry delay counts from the failure, not from the failed request's stamp.
+      clock = Date.parse("2026-11-21T13:01:10Z");
+      expect(await refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T13:01:10Z", { missingOnly: true })).toEqual([]);
       expect(lookups()).toBe(1);
       expect(await readDetails(db, "c2")).toMatchObject({ v: 3, portfolioPending: true });
 
       // After it, the lookup runs again and repairs the remaining campaign.
+      clock = Date.parse("2026-11-21T13:02:00Z");
       response = { status: 200, data: { portfolios: [{ portfolioId: "p2", name: "Two" }] } };
       expect(await refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T13:02:00Z", { missingOnly: true })).toEqual([]);
       expect(lookups()).toBe(2);

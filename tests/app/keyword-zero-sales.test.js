@@ -407,17 +407,23 @@ describe("Performance report's Keywords tab", () => {
   });
 
   it("loads the account product catalog for the selected range in real data mode", async () => {
-    const fetch = stubFetch({ "GET /api/ads/search-terms": { products: [{ asin: "B0PRODUCTA", title: "Account product" }] } });
+    const fetch = stubFetch({
+      "GET /api/ads/keywords": { from: "2026-10-28", to: "2026-11-26", rows: [], totals: {}, coverage: {}, filterId: "", settings: { sort: "spend", dir: "desc", filters: {} } },
+      "GET /api/ads/search-terms": { products: [{ asin: "B0PRODUCTA", title: "Account product" }] },
+    });
     openApp("/Ads/Performance?from=2026-10-28&to=2026-11-26", { env: "preview", realData: true });
     const picker = document.querySelector("[data-products]");
     picker.click();
     const choices = () => [...document.querySelectorAll(".products-pop [data-asin]")].map(input => input.dataset.asin);
     await vi.waitFor(() => expect(choices()).toEqual(["B0PRODUCTA"]));
-    expect(fetch.mock.calls[0][0]).toBe("/api/ads/search-terms?view=catalog&from=2026-10-28&to=2026-11-26");
+    const catalogUrls = () => fetch.mock.calls.map(([url]) => String(url)).filter(url => url.includes("view=catalog"));
+    expect(catalogUrls()[0]).toBe("/api/ads/search-terms?view=catalog&from=2026-10-28&to=2026-11-26");
     document.querySelector(".page-ads").dispatchEvent(new CustomEvent("rangechange", { detail: { from: "2026-11-01", to: "2026-11-20" } }));
     picker.click();
-    await vi.waitFor(() => expect(choices()).toEqual(["B0PRODUCTA"]));
-    expect(fetch.mock.lastCall[0]).toBe("/api/ads/search-terms?view=catalog&from=2026-11-01&to=2026-11-20");
+    await vi.waitFor(() => {
+      expect(catalogUrls()).toContain("/api/ads/search-terms?view=catalog&from=2026-11-01&to=2026-11-20");
+      expect(choices()).toEqual(["B0PRODUCTA"]);
+    });
   });
 
   it("loads live keywords for linked dates and sets even when those products are absent from the catalog", async () => {
@@ -447,37 +453,40 @@ describe("Performance report's Keywords tab", () => {
     expect(query(fetch.mock.lastCall[0]).asin).toBeUndefined();
   });
 
-  it("sorts the Performance grid by computed ROAS when selected in the editor", () => {
+  it("sorts the Performance grid by computed ROAS when selected in the editor", async () => {
     stubFetch({});
     openApp("/Ads/Performance", { env: "preview", realData: false });
     const click = selector => document.querySelector(selector).click();
+    await vi.waitFor(() => expect(document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")).toHaveLength(6));
     click("[data-filter-open]");
     click("[data-filter-create]");
     field('[data-z="name"]').value = "ROAS order";
     field('[data-z="sort"]').value = "roas:desc";
     click("[data-ok]");
     const amount = cell => Number(cell.textContent.replace(/[^0-9.]/g, ""));
-    const ratios = [...document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")]
-      .map(row => amount(row.children[6]) / amount(row.children[8]));
-    expect(ratios).toHaveLength(6);
-    expect(ratios).toEqual([...ratios].sort((a, b) => b - a));
-    localStorage.removeItem("sp-ad-filters-performance");
+    await vi.waitFor(() => {
+      const ratios = [...document.querySelectorAll("[data-grid=perf] tbody tr[data-k]")]
+        .map(row => amount(row.children[7]) / amount(row.children[9]));
+      expect(ratios).toHaveLength(6);
+      expect(ratios).toEqual([...ratios].sort((a, b) => b - a));
+    });
+    localStorage.removeItem("sp-ad-filters-products");
   });
 
-  it("applies the shared product picker and the selected filter to Performance rows", () => {
+  it("applies the shared product picker and the selected filter to Performance rows", async () => {
     stubFetch({});
     openApp("/Ads/Performance", { env: "preview", realData: false });
     const click = selector => document.querySelector(selector).click();
     const rows = () => document.querySelectorAll("[data-grid=perf] tbody tr[data-k]");
-    expect(rows()).toHaveLength(6);
+    await vi.waitFor(() => expect(rows()).toHaveLength(6));
     click("[data-products]");
     click(".products-pop [data-asin]");
     click("[data-apply]");
-    expect(rows()).toHaveLength(3);
+    await vi.waitFor(() => expect(rows()).toHaveLength(3));
     click("[data-filter-open]");
-    click('[data-filter-id="zero-orders"]');
-    expect(rows()).toHaveLength(1);
-    expect(new URLSearchParams(location.search).get("filterId")).toBe("zero-orders");
+    click('[data-filter-id="zero-orders-products"]');
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+    expect(new URLSearchParams(location.search).get("filterId")).toBe("zero-orders-products");
   });
 
   it("clamps sample search-term dates, keeps ACOS keywords when filter is cleared, and computes sample unfiltered topShare", async () => {

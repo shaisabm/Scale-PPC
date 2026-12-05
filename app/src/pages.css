@@ -124,6 +124,7 @@ table.grid.is-resized th, table.grid.is-resized td { overflow: hidden; text-over
 .grid th.sorted { color: #1f5fa9; }
 .th-tools { display: flex; gap: 6px; align-items: center; margin-top: 10px; color: var(--faint); font-weight: 400; min-height: 16px; }
 .grid th.r .th-tools { justify-content: flex-end; }
+.grid th.c .th-tools { justify-content: center; }
 .th-tools .arr.on { color: var(--link); }
 .th-tools .fun { width: 14px; height: 14px; fill: #c9ced6; stroke: none; }
 .grid td { padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; }
@@ -523,6 +524,10 @@ body.hero .topbar { padding: 0 24px; }
 .ad-group-trend-action { display: inline-flex; padding: 5px; border: 0; border-radius: 5px; background: none; color: #087d80; cursor: pointer; }
 .ad-group-trend-action:hover { background: #e7f4f3; }
 .ad-group-trend-action svg { width: 23px; height: 23px; }
+.portfolio-actions { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.portfolio-campaigns-action { display: inline-flex; padding: 5px; border: 0; border-radius: 5px; color: #2f3e9e; cursor: pointer; }
+.portfolio-campaigns-action:hover { background: #eef1fb; }
+.portfolio-campaigns-action svg { width: 23px; height: 23px; }
 .ad-group-trend-modal .modal { width: min(1280px, 100%); max-height: min(92dvh, 100%); overflow: auto; }
 .ad-group-trend-modal .modal-head { position: sticky; top: 0; z-index: 2; background: #fff; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
 .ad-group-trend-modal .modal-foot { display: none; }

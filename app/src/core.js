@@ -155,6 +155,7 @@
     tree: '<circle cx="12" cy="5" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="18" r="2"/><path d="M12 7v4M6 16v-3h12v3"/>',
     alarm: '<circle cx="12" cy="13" r="7"/><path d="M12 10v3l2 1.5M4 5l3-2M20 5l-3-2"/>',
     gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>',
+    adBadge: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M7.3 15.5l2-6.5 2 6.5M7.9 13.5h2.8M16.2 8.8v6.7M16.2 12a2 2 0 1 0 0 3.2"/>',
   });
 
   // ---------- Navigation map ----------
@@ -456,6 +457,7 @@
     return `${tools}<div class="grid-wrap ${cfg.cls || ""}"><table class="grid${g.colWidths.size ? " is-resized" : ""}" data-grid="${id}"${width ? ` style="width:${width}"` : ""}>${gridTableMarkup(g)}</table></div><div class="grid-foot" data-gfoot="${id}">${gridFoot(g)}</div>`;
   };
   const visCols = g => g.cols.filter(c => !g.hidden.has(c.key));
+  const colLabel = c => c.ariaLabel || c.label.replace(/<[^>]+>/g, " ").trim() || c.key;
   const columnFilterValue = (column, row) => String(column.filterText ? column.filterText(row[column.key], row) : row[column.key] ?? "Unavailable");
   const isNumericColumn = (column, rows) => {
     if (typeof column.numeric === "boolean") return column.numeric;
@@ -496,10 +498,10 @@
     }
     const th = c => {
       const sorted = g.sortKey === c.key;
-      const filter = g.columnFilters && c.filterable !== false ? `<button type="button" class="grid-column-filter${g.columnFilters.has(c.key) ? " active" : ""}" data-gfilter="${SP.esc(c.key)}" aria-expanded="false" aria-label="Filter ${SP.esc(c.label)}${g.columnFilters.has(c.key) ? " (active)" : ""}">${SP.svg(I.funnel, "fun")}</button>`
+      const plainLabel = colLabel(c);
+      const filter = g.columnFilters && c.filterable !== false ? `<button type="button" class="grid-column-filter${g.columnFilters.has(c.key) ? " active" : ""}" data-gfilter="${SP.esc(c.key)}" aria-expanded="false" aria-label="Filter ${SP.esc(plainLabel)}${g.columnFilters.has(c.key) ? " (active)" : ""}">${SP.svg(I.funnel, "fun")}</button>`
         : c.filter && !c.muted ? SP.svg(I.funnel, "fun") : "";
       const tools = c.muted && !filter ? "" : `<span class="th-tools">${c.sort === false || c.muted ? "" : `<span class="arr ${sorted ? "on" : ""}">${sorted && g.dir > 0 ? "↑" : "↓"}</span>`}${filter}</span>`;
-      const plainLabel = c.label.replace(/<[^>]+>/g, " ").trim() || c.key;
       const resizer = g.resize === false ? "" : `<span class="col-resizer" data-gresize="${SP.esc(c.key)}" role="separator" aria-orientation="vertical" aria-label="Resize ${SP.esc(plainLabel)} column"></span>`;
       return `<th class="${c.align || "l"} ${c.muted ? "muted" : ""} ${sorted ? "sorted" : ""}" ${c.sort === false || c.muted ? "" : `data-gsort="${c.key}"`}${g.reorder ? ` draggable="true" data-gcol="${c.key}"` : ""} style="${!g.colWidths?.size && c.w ? `min-width:${c.w}px` : ""}">${c.label}${tools}${resizer}</th>`;
     };
@@ -655,7 +657,7 @@
       // Keep applied choices available to remove even if a newly loaded range has no matching rows.
       const values = [...new Set([...g.rows.map(row => columnFilterValue(column, row)), ...selected])]
         .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-      pop.innerHTML = `<label class="instant grid-filter-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" aria-label="Search ${SP.esc(column.label)} values"></label>
+      pop.innerHTML = `<label class="instant grid-filter-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" aria-label="Search ${SP.esc(colLabel(column))} values"></label>
         <label class="grid-filter-all"><input type="checkbox" data-gfilter-all> Select All</label>
         <div class="grid-filter-list"></div>
         <div class="grid-filter-count" role="status"></div>
@@ -838,7 +840,7 @@
       if (gc) {
         e.stopPropagation();
         const g = grids[gc.dataset.gcols];
-        SP.popover(gc, g.cols.map(c => ({ label: c.label.replace(/<[^>]+>/g, " ") || c.key, key: c.key, on: !g.hidden.has(c.key) })), (it, on) => { on ? g.hidden.delete(it.key) : g.hidden.add(it.key); SP.refreshGrid(g.id); }, { multi: true });
+        SP.popover(gc, g.cols.map(c => ({ label: colLabel(c), key: c.key, on: !g.hidden.has(c.key) })), (it, on) => { on ? g.hidden.delete(it.key) : g.hidden.add(it.key); SP.refreshGrid(g.id); }, { multi: true });
         return;
       }
       const rng = t.closest("[data-range]");

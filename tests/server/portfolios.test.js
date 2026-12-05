@@ -628,6 +628,110 @@ describe("ads_portfolios metadata sync and refreshPortfolios", () => {
   });
 });
 
+describe("pending portfolio name repair", () => {
+  const pendingDetails = portfolioId => JSON.stringify({ v: 3, budgetType: "DAILY", portfolioId, portfolio: null, portfolioPending: true });
+  const insertCampaign = (db, campaignId, details) => db.execute({
+    sql: `INSERT INTO ads_campaigns (profile_id, ad_product, campaign_id, name, state, targeting, budget, synced_at, details)
+          VALUES (?, 'SP', ?, ?, 'enabled', 'manual', 10, '2026-11-21T12:00:00Z', ?)`,
+    args: [profileId, campaignId, campaignId, details],
+  });
+  const insertPortfolio = (db, portfolioId, name) => db.execute({
+    sql: "INSERT INTO ads_portfolios (profile_id, portfolio_id, name, synced_at) VALUES (?, ?, ?, '2026-11-20T00:00:00Z')",
+    args: [profileId, portfolioId, name],
+  });
+  const readDetails = async (db, campaignId) => {
+    const { rows } = await db.execute({ sql: "SELECT details FROM ads_campaigns WHERE profile_id = ? AND campaign_id = ?", args: [profileId, campaignId] });
+    return rows[0] ? JSON.parse(rows[0].details) : undefined;
+  };
+
+  it("fetches missing campaigns before the repair's portfolio lookup can spend the shared budget", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    try {
+      await storeWindow(db, {
+        profileId, product: "SP", start: "2026-11-20", end: "2026-11-20", syncedAt: "2026-11-21T12:00:00Z",
+        rows: [spRow("2026-11-20", "c-new", "g1", "B0PRODUCTA")],
+      });
+      await insertCampaign(db, "c-pend", pendingDetails("p-unknown"));
+      const budget = new AbortController();
+      const origTimeout = AbortSignal.timeout.bind(AbortSignal);
+      let timeouts = 0;
+      vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => (ms === 8000 && ++timeouts === 1 ? budget.signal : origTimeout(ms)));
+      const ads = {
+        request: vi.fn(async (_method, path) => {
+          if (path === "/portfolios/list") {
+            // A slow portfolio lookup uses up the whole request budget.
+            await null;
+            budget.abort(new DOMException("Budget spent", "TimeoutError"));
+            throw new DOMException("Budget spent", "TimeoutError");
+          }
+          return { status: 200, data: { campaigns: [{ campaignId: "c-new", name: "SP New", state: "ENABLED", portfolioId: "p-unknown" }] } };
+        }),
+      };
+      expect(await refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T13:00:00Z", { missingOnly: true })).toEqual([]);
+      expect(ads.request.mock.calls.map(([, path]) => path)).toEqual(["/sp/campaigns/list", "/portfolios/list"]);
+      expect(await readDetails(db, "c-new")).toMatchObject({ v: 3, portfolioId: "p-unknown", portfolioPending: true });
+      expect(await readDetails(db, "c-pend")).toMatchObject({ v: 3, portfolioPending: true });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("leaves a campaign untouched when a sync rewrites its details during the repair's lookup", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    try {
+      await insertCampaign(db, "c1", pendingDetails("p-old"));
+      const newer = JSON.stringify({ v: 4, budgetType: "DAILY", portfolioId: "p-moved", portfolio: "Moved" });
+      const ads = {
+        request: vi.fn(async (_method, path) => {
+          expect(path).toBe("/portfolios/list");
+          await db.execute({
+            sql: "UPDATE ads_campaigns SET details = ?, synced_at = '2026-11-21T13:00:01Z' WHERE profile_id = ? AND campaign_id = 'c1'",
+            args: [newer, profileId],
+          });
+          return { status: 200, data: { portfolios: [{ portfolioId: "p-old", name: "Old" }, { portfolioId: "p-moved", name: "Moved" }] } };
+        }),
+      };
+      expect(await refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T13:00:00Z", { missingOnly: true })).toEqual([]);
+      expect(ads.request).toHaveBeenCalledTimes(1);
+      expect(await readDetails(db, "c1")).toEqual(JSON.parse(newer));
+    } finally {
+      db.close();
+    }
+  });
+
+  it("keeps repairs from stored names when the lookup fails, and waits before asking Amazon again", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    try {
+      await insertPortfolio(db, "p1", "Stored One");
+      await insertCampaign(db, "c1", pendingDetails("p1"));
+      await insertCampaign(db, "c2", pendingDetails("p2"));
+      let response = { status: 503 };
+      const ads = { request: vi.fn(async () => response) };
+      const lookups = () => ads.request.mock.calls.filter(([, path]) => path === "/portfolios/list").length;
+
+      expect(await refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T13:00:00Z", { missingOnly: true })).toEqual([]);
+      expect(lookups()).toBe(1);
+      const c1 = await readDetails(db, "c1");
+      expect(c1).toMatchObject({ v: 4, portfolioId: "p1", portfolio: "Stored One" });
+      expect(c1.portfolioPending).toBeUndefined();
+      expect(await readDetails(db, "c2")).toMatchObject({ v: 3, portfolioId: "p2", portfolio: null, portfolioPending: true });
+
+      // Within the retry delay a failed lookup is not repeated.
+      expect(await refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T13:00:30Z", { missingOnly: true })).toEqual([]);
+      expect(lookups()).toBe(1);
+      expect(await readDetails(db, "c2")).toMatchObject({ v: 3, portfolioPending: true });
+
+      // After it, the lookup runs again and repairs the remaining campaign.
+      response = { status: 200, data: { portfolios: [{ portfolioId: "p2", name: "Two" }] } };
+      expect(await refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T13:02:00Z", { missingOnly: true })).toEqual([]);
+      expect(lookups()).toBe(2);
+      expect(await readDetails(db, "c2")).toMatchObject({ v: 4, portfolioId: "p2", portfolio: "Two" });
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("portfolioPerformance", () => {
   it("aggregates SP, SB, SD campaigns per portfolio, computes budget-cap metrics, and excludes unportfolioed campaigns", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));

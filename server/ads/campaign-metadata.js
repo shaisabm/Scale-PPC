@@ -13,6 +13,9 @@ const CAMPAIGN_BACKFILL_RETRY_MS = 60_000;
 const BACKFILL_PORTFOLIO_TIMEOUT_MS = 8000;
 const inflightPortfolios = new WeakMap();
 const inflightReadOnlyPortfolios = new WeakMap();
+// When a read-only backfill lookup last failed, per database and profile, so later requests wait
+// CAMPAIGN_BACKFILL_RETRY_MS before asking Amazon again.
+const failedReadOnlyPortfolios = new WeakMap();
 // Bumping this re-reads stored campaign details once, so earlier rows pick up new fields.
 const DETAILS_VERSION = 4;
 // The v4 Sponsored Brands payload marks every audience cohort AUDIENCE_SEGMENT and names no
@@ -280,9 +283,15 @@ async function resolveBackfillPortfolioNames(db, ads, profileId, signal, { stamp
   } catch {
     // Fall back to reading portfolio names from the API if sync state cannot be queried.
   }
+  let failures = failedReadOnlyPortfolios.get(db);
+  if (!failures) failedReadOnlyPortfolios.set(db, failures = new Map());
+  if (syncInRetryCooldown({ failed_at: failures.get(profileId) }, checkMs, CAMPAIGN_BACKFILL_RETRY_MS)) {
+    return { names: await loadStoredPortfolioNames(db, profileId), partial: true };
+  }
   if (signal?.aborted) {
     return Promise.reject(signal.reason || new DOMException("Aborted", "AbortError"));
   }
+  const failedStamp = new Date(checkMs).toISOString();
   let perDb = inflightReadOnlyPortfolios.get(db);
   if (!perDb) inflightReadOnlyPortfolios.set(db, perDb = new Map());
   let shared = perDb.get(profileId);
@@ -290,7 +299,13 @@ async function resolveBackfillPortfolioNames(db, ads, profileId, signal, { stamp
     // Give the shared lookup its own bounded deadline so an early caller's short remaining budget
     // does not abort later concurrent callers.
     shared = fetchPortfolioList(ads, profileId, AbortSignal.timeout(BACKFILL_PORTFOLIO_TIMEOUT_MS))
-      .then(({ names }) => ({ names, partial: false }))
+      .then(({ names }) => {
+        failures.delete(profileId);
+        return { names, partial: false };
+      }, err => {
+        failures.set(profileId, failedStamp);
+        throw err;
+      })
       .finally(() => {
         if (perDb.get(profileId) === shared) perDb.delete(profileId);
       });
@@ -302,8 +317,14 @@ async function resolveBackfillPortfolioNames(db, ads, profileId, signal, { stamp
     if (signal?.aborted) throw err;
     const timedOut = err?.name === "TimeoutError" || err?.name === "AbortError";
     if (!timedOut) throw err;
-    const { names } = await fetchPortfolioList(ads, profileId, signal);
-    return { names, partial: false };
+    try {
+      const { names } = await fetchPortfolioList(ads, profileId, signal);
+      failures.delete(profileId);
+      return { names, partial: false };
+    } catch (retryErr) {
+      if (!signal?.aborted) failures.set(profileId, failedStamp);
+      throw retryErr;
+    }
   }
 }
 
@@ -498,8 +519,8 @@ async function refreshCampaigns(db, ads, profileId, product, signal, stamp, ids,
   } while (nextToken);
 }
 
-async function repairPendingCampaigns(db, profileId, products, portfolios) {
-  if (!products.length) return;
+async function readPendingCampaigns(db, profileId, products) {
+  if (!products.length) return [];
   const placeholders = products.map(() => "?").join(", ");
   const { rows } = await db.execute({
     sql: `SELECT ad_product, campaign_id, details FROM ads_campaigns
@@ -507,6 +528,10 @@ async function repairPendingCampaigns(db, profileId, products, portfolios) {
             AND details IS NOT NULL AND instr(details, '"portfolioPending":true') > 0`,
     args: [profileId, ...products],
   });
+  return rows;
+}
+
+async function repairPendingCampaigns(db, profileId, rows, portfolios) {
   if (!rows.length) return;
   const buildUpdate = (row, names, completeList) => {
     let details;
@@ -517,25 +542,26 @@ async function repairPendingCampaigns(db, profileId, products, portfolios) {
     if (!name && !completeList) return false;
     const repaired = { ...details, v: DETAILS_VERSION, portfolio: name || details.portfolio || pid };
     delete repaired.portfolioPending;
+    // Only replace the details this repair read, so a sync that wrote newer details meanwhile wins.
     return {
-      sql: "UPDATE ads_campaigns SET details = ? WHERE profile_id = ? AND ad_product = ? AND campaign_id = ?",
-      args: [JSON.stringify(repaired), profileId, row.ad_product, row.campaign_id],
+      sql: "UPDATE ads_campaigns SET details = ? WHERE profile_id = ? AND ad_product = ? AND campaign_id = ? AND details = ?",
+      args: [JSON.stringify(repaired), profileId, row.ad_product, row.campaign_id, row.details],
     };
   };
   const stored = await loadStoredPortfolioNames(db, profileId);
   const updates = [];
-  let needsLookup = false;
+  const needLookup = [];
   for (const row of rows) {
     const stmt = buildUpdate(row, stored, false);
-    if (stmt === false) needsLookup = true;
+    if (stmt === false) needLookup.push(row);
     else if (stmt) updates.push(stmt);
   }
-  if (needsLookup) {
+  // Repairs from stored names stand even when the lookup for the rest fails or comes back partial.
+  if (needLookup.length) {
     const lookup = await portfolios();
     const names = lookup?.names || new Map();
     const completeList = !lookup?.partial;
-    updates.length = 0;
-    for (const row of rows) {
+    for (const row of needLookup) {
       const stmt = buildUpdate(row, names, completeList);
       if (stmt) updates.push(stmt);
     }
@@ -585,12 +611,13 @@ export async function refreshCampaignMetadata(db, ads, profileId, products, stam
     missingOnly,
     onStoreError: err => portfolioErrors.push(`Portfolios: ${err.message}`),
   });
-  if (missingOnly && selected.length) {
-    await repairPendingCampaigns(db, profileId, selected, portfolios).catch(() => {});
-  }
+  // Pending rows are read first but repaired only after missing campaigns are fetched and stored,
+  // so the repair's portfolio lookup can't spend the shared budget before the campaign requests.
+  const pending = missingOnly ? await readPendingCampaigns(db, profileId, selected).catch(() => []) : [];
   const results = await Promise.allSettled(selected.map(product => product !== "SD" || missingOnly
     ? refreshReportedCampaigns(db, ads, profileId, product, signal, stamp, { missingOnly, range, portfolios })
     : refreshCampaigns(db, ads, profileId, product, signal, stamp, undefined, portfolios)));
+  await repairPendingCampaigns(db, profileId, pending, portfolios).catch(() => {});
   return [
     ...results.flatMap((result, i) => result.status === "rejected" ? [`${selected[i]} campaigns: ${result.reason.message}`] : []),
     ...portfolioErrors,

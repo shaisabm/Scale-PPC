@@ -319,16 +319,17 @@ async function resolveBackfillPortfolioNames(db, ads, profileId, signal, { stamp
     if (signal?.aborted) throw err;
     const timedOut = err?.name === "TimeoutError" || err?.name === "AbortError";
     if (!timedOut) throw err;
-    // One caller retries a timed-out lookup within its own budget; the others wait for that retry
-    // instead of each asking Amazon again.
+    // One retry of a timed-out lookup is shared like the first try, with its own bounded deadline,
+    // so the others wait for it instead of each asking Amazon again, and no caller's cancellation
+    // ends it for the rest. Each caller still waits only as long as its own budget allows.
     let retry = perDb.get(profileId);
     if (!retry) {
-      retry = fetchPortfolioList(ads, profileId, signal)
+      retry = fetchPortfolioList(ads, profileId, AbortSignal.timeout(BACKFILL_PORTFOLIO_TIMEOUT_MS))
         .then(({ names }) => {
           failures.delete(profileId);
           return { names, partial: false };
         }, retryErr => {
-          if (!signal?.aborted) failures.set(profileId, now());
+          failures.set(profileId, now());
           throw retryErr;
         })
         .finally(() => {
@@ -590,9 +591,10 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
   // passes, but a full refresh still reads them first.
   const pendingCond = `instr(c.details, '"portfolioPending":true') > 0`;
   // Details written before portfolio IDs were stored lack the key, whatever their version; an
-  // explicit null is a campaign in no portfolio and needs no fetch.
+  // explicit null is a campaign in no portfolio and needs no fetch. These are read after the rows
+  // that are stale in any other way.
+  const noPortfolioIdCond = `(CASE WHEN json_valid(c.details) THEN json_type(c.details, '$.portfolioId') IS NULL ELSE 0 END) = 1`;
   const staleCond = `c.campaign_id IS NULL OR c.details IS NULL OR c.state = ''
-            OR (CASE WHEN json_valid(c.details) THEN json_type(c.details, '$.portfolioId') IS NULL ELSE 0 END) = 1
             OR (? <> 'SB' AND instr(c.details, ?) = 0 AND NOT (${pendingCond}))
             OR (? = 'SB' AND (CASE WHEN json_valid(c.details) THEN COALESCE(json_type(c.details, '$.isMultiAdGroupsEnabled'), '') NOT IN ('true', 'false') ELSE 1 END) = 1)`;
   const { rows } = await db.execute({
@@ -631,8 +633,8 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
           )
           SELECT g.campaign_id FROM grouped g
           LEFT JOIN ads_campaigns c ON c.profile_id = ? AND c.ad_product = ? AND c.campaign_id = g.campaign_id
-          WHERE (? = 0 OR ${staleCond})
-          ORDER BY ((${staleCond}) OR ${pendingCond}) DESC,
+          WHERE (? = 0 OR ${staleCond} OR ${noPortfolioIdCond})
+          ORDER BY CASE WHEN (${staleCond}) OR ${pendingCond} THEN 2 WHEN ${noPortfolioIdCond} THEN 1 ELSE 0 END DESC,
             c.synced_at ASC, g.cost DESC, g.campaign_id`,
     args: [
       profileId, product, ...rangeArgs,

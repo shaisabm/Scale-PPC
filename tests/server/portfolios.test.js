@@ -555,12 +555,13 @@ describe("ads_portfolios metadata sync and refreshPortfolios", () => {
       let sharedEntered;
       const sharedGate = new Promise(resolve => { sharedEntered = resolve; });
       let rejectShared;
+      const retryCtrl = new AbortController();
       const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
         if (ms === 8000) {
           timeoutSpy.count = (timeoutSpy.count || 0) + 1;
           if (timeoutSpy.count === 1) return caller1Ctrl.signal;
           if (timeoutSpy.count === 2) return caller2Ctrl.signal;
-          return sharedCtrl.signal;
+          return timeoutSpy.count === 3 ? sharedCtrl.signal : retryCtrl.signal;
         }
         return origTimeout(ms);
       });
@@ -575,7 +576,8 @@ describe("ads_portfolios metadata sync and refreshPortfolios", () => {
                 signal?.addEventListener("abort", rejectShared, { once: true });
               });
             }
-            expect(signal).toBe(caller2Ctrl.signal);
+            // The retry runs on its own deadline rather than the retrying caller's.
+            expect(signal).toBe(retryCtrl.signal);
             expect(signal.aborted).toBe(false);
             return {
               status: 200,
@@ -692,12 +694,13 @@ describe("ads_portfolios metadata sync and refreshPortfolios", () => {
         ? { status: 200, data: { portfolios: [{ portfolioId: "p-new", name: "New" }] } }
         : { status: 200, data: { campaigns: [{ campaignId: "c1", name: "SP 1", state: "ENABLED", portfolioId: "p-new" }] } }),
     };
-    // A refresh claims the lease just before each of the first `times` portfolio writes.
+    // A refresh claims the lease just before each of the first `times` portfolio snapshot writes;
+    // campaign writes pass through untouched. Returns the count of snapshot write attempts.
     const claimBeforeWrites = (db, times) => {
       const realBatch = db.batch.bind(db);
-      let calls = 0;
+      const writes = { count: 0 };
       vi.spyOn(db, "batch").mockImplementation(async (stmts, mode) => {
-        if (calls++ < times) {
+        if (stmts.some(stmt => stmt.sql.includes("ads_portfolio_sync")) && writes.count++ < times) {
           await realBatch([{
             sql: "UPDATE ads_portfolio_sync SET lease_owner = 'other', lease_until = 9999999999999, generation = generation + 1 WHERE profile_id = ?",
             args: [profileId],
@@ -705,6 +708,7 @@ describe("ads_portfolios metadata sync and refreshPortfolios", () => {
         }
         return realBatch(stmts, mode);
       });
+      return writes;
     };
     const snapshot = async db => ({
       portfolios: (await db.execute({ sql: "SELECT portfolio_id FROM ads_portfolios WHERE profile_id = ?", args: [profileId] })).rows.map(r => r.portfolio_id),
@@ -714,8 +718,9 @@ describe("ads_portfolios metadata sync and refreshPortfolios", () => {
     // The newer snapshot is still allowed after the claim, so it is written and the lease is kept.
     const db = await setup();
     try {
-      claimBeforeWrites(db, 1);
+      const writes = claimBeforeWrites(db, 1);
       expect(await refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T12:30:00Z")).toEqual([]);
+      expect(writes.count).toBe(2);
       expect(await snapshot(db)).toEqual({
         portfolios: ["p-new"],
         sync: { synced_at: "2026-11-21T12:30:00Z", generation: 3, lease_owner: "other" },
@@ -728,9 +733,10 @@ describe("ads_portfolios metadata sync and refreshPortfolios", () => {
     vi.restoreAllMocks();
     const busyDb = await setup();
     try {
-      claimBeforeWrites(busyDb, 3);
+      const writes = claimBeforeWrites(busyDb, 3);
       expect(await refreshCampaignMetadata(busyDb, ads, profileId, ["SP"], "2026-11-21T12:30:00Z"))
         .toEqual(["Portfolios: Portfolio snapshot kept changing during refresh"]);
+      expect(writes.count).toBe(3);
       expect(await snapshot(busyDb)).toEqual({
         portfolios: ["p-old"],
         sync: { synced_at: "2026-11-21T12:00:00Z", generation: 4, lease_owner: "other" },
@@ -911,11 +917,44 @@ describe("pending portfolio name repair", () => {
     }
   });
 
-  it("lets one waiting caller retry a timed-out shared lookup while the others wait for that retry", async () => {
+  it("fetches campaigns that are stale in other ways before ones only missing a portfolio ID", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    try {
+      await storeWindow(db, {
+        profileId, product: "SP", start: "2026-11-20", end: "2026-11-20", syncedAt: "2026-11-21T12:00:00Z",
+        rows: [spRow("2026-11-20", "c-legacy", "g1", "B0PRODUCTA"), spRow("2026-11-20", "c-old-version", "g2", "B0PRODUCTA")],
+      });
+      // The legacy row was synced longer ago, so only the stale-first order puts it second.
+      for (const [campaignId, syncedAt, details] of [
+        ["c-legacy", "2026-11-10T00:00:00Z", { v: 4, portfolio: "Old" }],
+        ["c-old-version", "2026-11-15T00:00:00Z", { v: 2, portfolioId: null, portfolio: null }],
+      ]) {
+        await db.execute({
+          sql: `INSERT INTO ads_campaigns (profile_id, ad_product, campaign_id, name, state, targeting, budget, synced_at, details)
+                VALUES (?, 'SP', ?, ?, 'enabled', 'manual', 10, ?, ?)`,
+          args: [profileId, campaignId, campaignId, syncedAt, JSON.stringify(details)],
+        });
+      }
+      let requested;
+      const ads = {
+        request: vi.fn(async (_method, path, { body } = {}) => {
+          if (path === "/portfolios/list") return { status: 200, data: { portfolios: [] } };
+          requested = body.campaignIdFilter.include;
+          return { status: 200, data: { campaigns: [] } };
+        }),
+      };
+      expect(await refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T13:00:00Z", { missingOnly: true })).toEqual([]);
+      expect(requested).toEqual(["c-old-version", "c-legacy"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("shares one retry of a timed-out lookup on its own deadline, so callers wait for it and one's cancellation doesn't end it", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     try {
       await insertCampaign(db, "c1", pendingDetails("p-x"));
-      const callerA = new AbortController(), callerB = new AbortController(), shared = new AbortController();
+      const callerA = new AbortController(), callerB = new AbortController(), shared = new AbortController(), retryDeadline = new AbortController();
       const listening = ctrl => new Promise(resolve => {
         const add = ctrl.signal.addEventListener.bind(ctrl.signal);
         vi.spyOn(ctrl.signal, "addEventListener").mockImplementation((type, listener, opts) => {
@@ -929,22 +968,39 @@ describe("pending portfolio name repair", () => {
       vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
         if (ms !== 8000) return origTimeout(ms);
         timeouts++;
-        return timeouts === 1 ? callerA.signal : timeouts === 2 ? callerB.signal : shared.signal;
+        return [callerA.signal, callerB.signal, shared.signal][timeouts - 1] || retryDeadline.signal;
       });
-      let lookups = 0;
+      let lookups = 0, retrySignal, retryStarted, releaseRetry;
+      const retryStart = new Promise(resolve => { retryStarted = resolve; });
       const ads = {
         request: vi.fn(async (_method, path, { signal } = {}) => {
           expect(path).toBe("/portfolios/list");
-          if (++lookups === 1) {
-            return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
-          }
-          return { status: 200, data: { portfolios: [{ portfolioId: "p-x", name: "Found" }] } };
+          const attempt = ++lookups;
+          // Each lookup stays open until released, and ends early only if its own signal aborts.
+          return new Promise((resolve, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+            if (attempt === 2) {
+              retrySignal = signal;
+              releaseRetry = resolve;
+              retryStarted();
+            }
+          });
         }),
       };
-      const first = refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T13:00:00Z", { missingOnly: true });
-      const second = refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T13:00:01Z", { missingOnly: true });
+      const done = { first: false, second: false };
+      const first = refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T13:00:00Z", { missingOnly: true }).finally(() => { done.first = true; });
+      const second = refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T13:00:01Z", { missingOnly: true }).finally(() => { done.second = true; });
       await Promise.all([aListening, bListening]);
       shared.abort(new DOMException("Shared lookup timed out", "TimeoutError"));
+      await retryStart;
+      expect(retrySignal).toBe(retryDeadline.signal);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(done).toEqual({ first: false, second: false });
+      // The first caller runs out of time while the retry is still out; the retry keeps going for the other.
+      callerA.abort(new DOMException("Caller A timed out", "TimeoutError"));
+      expect(await first).toEqual([]);
+      expect(done.second).toBe(false);
+      releaseRetry({ status: 200, data: { portfolios: [{ portfolioId: "p-x", name: "Found" }] } });
       expect(await Promise.all([first, second])).toEqual([[], []]);
       expect(lookups).toBe(2);
       expect(await readDetails(db, "c1")).toMatchObject({ v: 4, portfolioId: "p-x", portfolio: "Found" });
@@ -1240,6 +1296,11 @@ describe("portfolio API routes and portfolioTrend", () => {
       const spOnly = await portfolioTrend(db, { profileId, portfolioId: "p1", from, to, productSets: ["B0PRODUCTA"] });
       expect(spOnly.days.map(d => d.adProduct)).toEqual(["SP"]);
       expect(spOnly.adTypes).toEqual({ SP: { state: "ok" } });
+      // SD has a report waiting but has never synced, so an empty portfolio's trend doesn't wait on it.
+      await db.execute({
+        sql: "INSERT INTO ads_report_requests (report_id, profile_id, ad_product, start_date, end_date, status, requested_at, updated_at) VALUES ('sd-wait', ?, 'SD', ?, ?, 'PENDING', 't', 't')",
+        args: [profileId, from, to],
+      });
       const empty = await portfolioTrend(db, { profileId, portfolioId: "p-empty", from, to });
       expect(empty.adTypes).toEqual({ SP: { state: "ok" }, SB: { state: "ok" } });
     } finally {

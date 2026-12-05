@@ -158,10 +158,11 @@ export async function portfolioTrend(db, { profileId, portfolioId, from, to, pro
   const unsupported = new Set(refusedRows.rows.map(r => r.ad_product));
   const adTypes = {};
   // Only the ad types this portfolio's matching campaigns run on must be synced for a period to show.
-  // With no matching campaigns, every synced type counts, so the trend shows zeros rather than gaps.
+  // With no matching campaigns, every type that has synced (or that Amazon refuses) counts, so the
+  // trend shows zeros rather than gaps; a type still waiting on its first sync doesn't.
   for (const k of CAMPAIGN_PRODUCTS) {
     if (portfolioProducts.size ? !portfolioProducts.has(k)
-      : !synced[k] && !everSynced.has(k) && !waiting.has(k) && !unsupported.has(k)) continue;
+      : !synced[k] && !everSynced.has(k) && !unsupported.has(k)) continue;
     adTypes[k] = { state: unsupported.has(k) ? "unsupported" : synced[k] ? "ok" : waiting.has(k) ? "pending" : "missing" };
   }
 

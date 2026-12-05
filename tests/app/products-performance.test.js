@@ -310,3 +310,57 @@ it("switches product catalog kind between Products, Ad types, and other tabs", a
   document.querySelector("[data-products]").click();
   await vi.waitFor(() => expect(catalogUrls()).toContain("/api/ads/search-terms?view=catalog&from=2026-11-01&to=2026-11-08"));
 });
+
+it("keeps attributed zero-activity trend columns as $0.00 and unattributed columns blank even when days contain partial activity", async () => {
+  const prod = { asin: "B0PRODUCTA", sku: "SKU-A", title: "Rope A", image: null };
+  let trendReply = {
+    from: "2026-11-01", to: "2026-11-03",
+    synced: { SB: { ranges: [["2026-11-01", "2026-11-02"]] } },
+    days: [{ date: "2026-11-01", adProduct: "SB", impressions: 100, clicks: 5, cost: 25, orders: 1, units: 1, sales: 50 }],
+  };
+  const fetch = stubFetch({
+    "GET /api/ads/keywords": {
+      from: "2026-11-01", to: "2026-11-03",
+      rows: [{ adProduct: "SB", sponsored: "Brands", asin: prod.asin, sku: prod.sku, title: prod.title, image: null, products: [prod], impressions: 100, clicks: 5, orders: 1, units: 1, sales: 50, spend: 25, cpc: 5, ctr: 5, conversion: 20, acos: 50, roas: 2 }],
+      totals: { impressions: 100, clicks: 5, orders: 1, units: 1, sales: 50, spend: 25 },
+      coverage: { SP: { days: 3, expectedDays: 3, pending: false }, SB: { days: 3, expectedDays: 3, pending: false, mapReady: true }, SD: { days: 3, expectedDays: 3, pending: false } },
+      filterId: "",
+      settings: { sort: "spend", dir: "desc", filters: {} },
+    },
+  });
+  const baseFetch = fetch.getMockImplementation();
+  fetch.mockImplementation((url, init) => {
+    const parsed = new URL(url, location.origin);
+    if (parsed.pathname === "/api/ads/trend") return Promise.resolve(Response.json(trendReply));
+    return baseFetch(url, init);
+  });
+
+  openApp("/Ads/Performance/Products?from=2026-11-01&to=2026-11-03", { env: "production", realData: true });
+  await vi.waitFor(() => expect(gridRows()).toHaveLength(1));
+  document.querySelector('[aria-label="PPC trends for B0PRODUCTA (Brands)"]').click();
+  const modal = document.querySelector(".ad-group-trend-modal");
+  modal.querySelector("[data-k=cols]").value = "3";
+  modal.querySelector("[data-k=days]").value = "1";
+  modal.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await vi.waitFor(() => expect([...modal.querySelectorAll('tr[data-metric="ppcCost"] td.heat')].map(td => td.textContent)).toEqual([
+    "$25.00",
+    "$0.00",
+    "",
+  ]));
+  expect(modal.querySelector('tr[data-metric="ppcCost"] .sumcol').textContent).toBe("$25.00");
+
+  // Even when no dates are attributed (synced: {}) and days holds partial activity, columns stay blank rather than synthesizing ranges.
+  trendReply = {
+    from: "2026-11-01", to: "2026-11-03",
+    synced: {},
+    days: [{ date: "2026-11-01", adProduct: "SB", impressions: 100, clicks: 5, cost: 25, orders: 1, units: 1, sales: 50 }],
+  };
+  modal.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await vi.waitFor(() => expect([...modal.querySelectorAll('tr[data-metric="ppcCost"] td.heat')].map(td => td.textContent)).toEqual([
+    "",
+    "",
+    "",
+  ]));
+  expect(modal.querySelector("[data-ad-group-trend-status]").textContent).toContain("No fully synced periods");
+  modal.querySelector(".modal-head button").click();
+});

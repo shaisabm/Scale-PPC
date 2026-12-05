@@ -463,4 +463,81 @@ describe("Products performance, trends, filters, and Campaigns sponsoredType rou
       db.close();
     }
   });
+
+  it("derives productTrend synced ranges from attributed dates across SP, SB, and SD (zero vs unknown)", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    try {
+      // SP: Nov 1 has B0PRODUCTA activity, Nov 2 has only B0OTHERAS1 (attributed zero for B0PRODUCTA), Nov 3 has empty-ASIN unattributed SP activity.
+      await storeWindow(db, {
+        profileId,
+        product: "SP",
+        start: "2026-11-01",
+        end: "2026-11-04",
+        syncedAt: "2026-11-05T12:00:00Z",
+        rows: [
+          spRow("2026-11-01", "sp1", "g1", "B0PRODUCTA", { cost: 20, sales: 40 }),
+          spRow("2026-11-02", "sp2", "g2", "B0OTHERAS1", { cost: 15, sales: 30 }),
+          spRow("2026-11-03", "sp3", "g3", "", { cost: 10, sales: 0 }),
+        ],
+      });
+
+      // SB: map ready through Nov 4; Nov 1 has B0PRODUCTA, Nov 2 has B0OTHERAS1 (attributed zero), Nov 3 has unmapped SB campaign, Nov 4 has 0 SB rows (attributed zero), Nov 5 is beyond ready_through.
+      await storeWindow(db, {
+        profileId,
+        product: "SB",
+        start: "2026-11-01",
+        end: "2026-11-05",
+        syncedAt: "2026-11-06T12:00:00Z",
+        rows: [
+          campRow("2026-11-01", "sbc1", { cost: 30, sales: 60 }),
+          campRow("2026-11-02", "sbc_other", { cost: 12, sales: 24 }),
+          campRow("2026-11-03", "sbc_unmapped", { cost: 9, sales: 0 }),
+        ],
+      });
+      await db.batch([
+        { sql: "INSERT INTO ads_product_map_status (profile_id, ad_product, ready_through) VALUES (?, 'SB_SEARCH', '2026-11-04')", args: [profileId] },
+        { sql: "INSERT INTO ads_search_product_history VALUES (?, 'SB_SEARCH', 'sbc1', 'sbg1', 'B0PRODUCTA', '2026-11-01', '2026-11-05', 'now')", args: [profileId] },
+        { sql: "INSERT INTO ads_search_product_history VALUES (?, 'SB_SEARCH', 'sbc_other', 'sbg2', 'B0OTHERAS1', '2026-11-01', '2026-11-05', 'now')", args: [profileId] },
+      ], "write");
+
+      // SD: Nov 1 has B0PRODUCTA, Nov 2 has B0OTHERAS1 (attributed zero), Nov 3 has unmapped campaign, Nov 4 has 0 SD rows (attributed zero).
+      await storeWindow(db, {
+        profileId,
+        product: "SD",
+        start: "2026-11-01",
+        end: "2026-11-04",
+        syncedAt: "2026-11-05T12:00:00Z",
+        rows: [
+          campRow("2026-11-01", "sdc1", { cost: 14, sales: 28 }),
+          campRow("2026-11-02", "sdc_other", { cost: 11, sales: 22 }),
+          campRow("2026-11-03", "sdc_unmapped", { cost: 7, sales: 0 }),
+        ],
+      });
+      await db.batch([
+        { sql: "INSERT INTO ads_sd_product_ads VALUES (?, 'ad1', 'sdc1', 'sdg1', 'B0PRODUCTA', 'enabled', 'now')", args: [profileId] },
+        { sql: "INSERT INTO ads_sd_product_ads VALUES (?, 'ad2', 'sdc_other', 'sdg2', 'B0OTHERAS1', 'enabled', 'now')", args: [profileId] },
+        // Empty-ASIN SD ad must not count as product attribution on Nov 3.
+        { sql: "INSERT INTO ads_sd_product_ads VALUES (?, 'ad3', 'sdc_unmapped', 'sdg3', '', 'enabled', 'now')", args: [profileId] },
+      ], "write");
+
+      const sp = await productTrend(db, { profileId, adProduct: "SP", asin: "B0PRODUCTA", from: "2026-11-01", to: "2026-11-05" });
+      expect(sp.days.map(d => [d.date, d.cost])).toEqual([["2026-11-01", 20]]);
+      expect(sp.synced.SP.ranges).toEqual([["2026-11-01", "2026-11-02"], ["2026-11-04", "2026-11-04"]]);
+
+      const sb = await productTrend(db, { profileId, adProduct: "SB", asin: "B0PRODUCTA", from: "2026-11-01", to: "2026-11-05" });
+      expect(sb.days.map(d => [d.date, d.cost])).toEqual([["2026-11-01", 30]]);
+      expect(sb.synced.SB.ranges).toEqual([["2026-11-01", "2026-11-02"], ["2026-11-04", "2026-11-04"]]);
+
+      const sd = await productTrend(db, { profileId, adProduct: "SD", asin: "B0PRODUCTA", from: "2026-11-01", to: "2026-11-05" });
+      expect(sd.days.map(d => [d.date, d.cost])).toEqual([["2026-11-01", 14]]);
+      expect(sd.synced.SD.ranges).toEqual([["2026-11-01", "2026-11-02"], ["2026-11-04", "2026-11-04"]]);
+
+      // When SB attribution map has never finished (ready_through IS NULL), SB has no attributed dates.
+      await db.execute({ sql: "DELETE FROM ads_product_map_status WHERE profile_id = ?", args: [profileId] });
+      const sbNoMap = await productTrend(db, { profileId, adProduct: "SB", asin: "B0PRODUCTA", from: "2026-11-01", to: "2026-11-05" });
+      expect(sbNoMap.synced).toEqual({});
+    } finally {
+      db.close();
+    }
+  });
 });

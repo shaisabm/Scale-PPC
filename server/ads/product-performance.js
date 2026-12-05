@@ -13,6 +13,14 @@ const SPONSORED_LABELS = {
 const DEFAULT_SETTINGS = { filters: {}, sort: "spend", dir: "desc" };
 const SUMS = ["impressions", "clicks", "orders", "units", "cost", "sales"];
 const sumColumns = (prefix = "") => SUMS.map(k => `SUM(${prefix}${k}) AS ${k}`).join(", ");
+const SB_HISTORY_MATCH = `h.profile_id = d.profile_id AND h.ad_product = 'SB_SEARCH'
+  AND h.campaign_id = d.campaign_id AND d.date BETWEEN h.valid_from AND h.valid_to AND TRIM(h.asins) <> ''`;
+const sdActiveClause = (alias, profileExpr) => `${alias}.profile_id = ${profileExpr} AND TRIM(${alias}.asin) <> ''
+  AND (${alias}.state = 'enabled' OR NOT EXISTS (
+    SELECT 1 FROM ads_sd_product_ads e
+    WHERE e.profile_id = ${alias}.profile_id AND e.campaign_id = ${alias}.campaign_id
+      AND e.ad_group_id = ${alias}.ad_group_id AND e.state = 'enabled'
+  ))`;
 
 const addCounts = (target, row) => {
   for (const k of SUMS) target[k] += Number(row[k] || 0);
@@ -87,8 +95,7 @@ function buildSbQueries({ profileId, from, to, selected, includeUnattributed }) 
                 SELECT 1
                 FROM selected s
                 JOIN ads_search_product_history h
-                  ON h.profile_id = d.profile_id AND h.ad_product = 'SB_SEARCH'
-                 AND h.campaign_id = d.campaign_id AND d.date BETWEEN h.valid_from AND h.valid_to
+                  ON ${SB_HISTORY_MATCH}
                  AND ${hasAsinClause}
                 GROUP BY s.set_id, s.set_len
                 HAVING COUNT(DISTINCT s.asin) = s.set_len
@@ -121,8 +128,7 @@ function buildSbQueries({ profileId, from, to, selected, includeUnattributed }) 
             WHERE d.profile_id = ? AND d.ad_product = 'SB' AND d.date BETWEEN ? AND ?
               AND NOT EXISTS (
                 SELECT 1 FROM ads_search_product_history h
-                WHERE h.profile_id = d.profile_id AND h.ad_product = 'SB_SEARCH'
-                  AND h.campaign_id = d.campaign_id AND d.date BETWEEN h.valid_from AND h.valid_to AND h.asins <> ''
+                WHERE ${SB_HISTORY_MATCH}
               )`,
       args: [profileId, from, to],
     }]] : []),
@@ -148,12 +154,7 @@ function buildSdQueries({ profileId, from, to, byDate, selected, includeUnattrib
             sd_active AS (
               SELECT DISTINCT campaign_id, UPPER(TRIM(asin)) AS asin
               FROM ads_sd_product_ads a
-              WHERE profile_id = ? AND TRIM(asin) <> ''
-                AND (state = 'enabled' OR NOT EXISTS (
-                  SELECT 1 FROM ads_sd_product_ads e
-                  WHERE e.profile_id = a.profile_id AND e.campaign_id = a.campaign_id
-                    AND e.ad_group_id = a.ad_group_id AND e.state = 'enabled'
-                ))
+              WHERE ${sdActiveClause("a", "?")}
             ),
             sd_counts AS (
               SELECT campaign_id, COUNT(*) AS total_asins, GROUP_CONCAT(asin) AS asins
@@ -181,21 +182,71 @@ function buildSdQueries({ profileId, from, to, byDate, selected, includeUnattrib
             WHERE d.profile_id = ? AND d.ad_product = 'SD' AND d.date BETWEEN ? AND ?
               AND NOT EXISTS (
                 SELECT 1 FROM ads_sd_product_ads sd
-                WHERE sd.profile_id = d.profile_id AND sd.campaign_id = d.campaign_id AND TRIM(sd.asin) <> ''
+                WHERE sd.campaign_id = d.campaign_id AND ${sdActiveClause("sd", "d.profile_id")}
               )`,
       args: [profileId, from, to],
     }]] : []),
   ];
 }
 
+function attributedCondition(product) {
+  if (product === "SP") {
+    return `NOT EXISTS (
+      SELECT 1 FROM ads_daily d
+      WHERE d.profile_id = s.profile_id AND d.ad_product = 'SP' AND d.date = s.date AND TRIM(d.asin) = ''
+    )`;
+  }
+  if (product === "SB") {
+    return `EXISTS (
+        SELECT 1 FROM ads_product_map_status m
+        WHERE m.profile_id = s.profile_id AND m.ad_product = 'SB_SEARCH'
+          AND m.ready_through IS NOT NULL AND m.ready_through >= s.date
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM ads_daily d
+        WHERE d.profile_id = s.profile_id AND d.ad_product = 'SB' AND d.date = s.date
+          AND NOT EXISTS (SELECT 1 FROM ads_search_product_history h WHERE ${SB_HISTORY_MATCH})
+      )`;
+  }
+  if (product === "SD") {
+    return `NOT EXISTS (
+      SELECT 1 FROM ads_daily d
+      WHERE d.profile_id = s.profile_id AND d.ad_product = 'SD' AND d.date = s.date
+        AND NOT EXISTS (
+          SELECT 1 FROM ads_sd_product_ads sd
+          WHERE sd.campaign_id = d.campaign_id AND ${sdActiveClause("sd", "d.profile_id")}
+        )
+    )`;
+  }
+  return "1 = 0";
+}
+
+function buildAttributedDaysQuery({ profileId, from, to, products }) {
+  const branches = products.map(p => `(s.ad_product = ? AND ${attributedCondition(p)})`);
+  return ["attributedDays", {
+    sql: `SELECT s.ad_product, s.date, s.synced_at
+          FROM ads_synced_days s
+          WHERE s.profile_id = ? AND s.date BETWEEN ? AND ?
+            AND (${branches.join(" OR ")})
+          ORDER BY s.date`,
+    args: [profileId, from, to, ...products],
+  }];
+}
+
 /**
  * Loads daily or period-summed rows from `ads_daily` attributed to product ASIN sets across SP,
  * SB, and SD, plus any unattributed SB/SD spend that could not be matched to products.
  */
-export async function productDailyRows(db, { profileId, from, to, adProduct = "", byDate = false, productSets = [], asins = productSets, includeUnattributed = !asins?.length }) {
+export async function productDailyRows(db, { profileId, from, to, adProduct = "", byDate = false, productSets = [], asins = productSets, includeUnattributed = !asins?.length, includeAttributedDays = false }) {
   const sets = [...new Set((asins || []).map(normalizeProductSet).filter(Boolean))];
   const filtered = asins?.length > 0;
-  if (filtered && !sets.length) return { rows: [], unattributed: { SB: 0, SD: 0 } };
+  if (filtered && !sets.length) {
+    return {
+      rows: [],
+      unattributed: { SB: 0, SD: 0 },
+      ...(includeAttributedDays ? { attributedDays: [] } : {}),
+    };
+  }
 
   const wantSet = filtered ? new Set(sets) : null;
   const singleAsins = filtered ? sets.filter(s => !s.includes(",")) : [];
@@ -206,6 +257,7 @@ export async function productDailyRows(db, { profileId, from, to, adProduct = ""
     ...(products.includes("SP") ? buildSpQueries({ profileId, from, to, byDate, singleAsins, filtered }) : []),
     ...(products.includes("SB") ? buildSbQueries({ profileId, from, to, selected, includeUnattributed }) : []),
     ...(products.includes("SD") ? buildSdQueries({ profileId, from, to, byDate, selected, includeUnattributed }) : []),
+    ...(includeAttributedDays ? [buildAttributedDaysQuery({ profileId, from, to, products })] : []),
   ];
   const results = namedQueries.length ? await db.batch(namedQueries.map(([, q]) => q), "read") : [];
   const res = Object.fromEntries(namedQueries.map(([name], i) => [name, results[i]]));
@@ -271,7 +323,11 @@ export async function productDailyRows(db, { profileId, from, to, adProduct = ""
     }
   }
 
-  return { rows: [...grouped.values()], unattributed };
+  return {
+    rows: [...grouped.values()],
+    unattributed,
+    ...(includeAttributedDays ? { attributedDays: res.attributedDays?.rows || [] } : {}),
+  };
 }
 
 function buildProductCatalogMap(adsProducts, spProducts, spInventory) {

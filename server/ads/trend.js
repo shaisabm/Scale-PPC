@@ -77,13 +77,11 @@ export async function adTypeTrend(db, { profileId, adProduct, from, to, productS
 export async function productTrend(db, { profileId, adProduct, asin, from, to }) {
   await migrate(db);
   const target = normalizeProductSet(asin) || asin;
-  const [{ rows }, stored] = await Promise.all([
-    productDailyRows(db, { profileId, from, to, adProduct, byDate: true, productSets: target ? [target] : [] }),
-    db.execute({
-      sql: "SELECT ad_product, date, synced_at FROM ads_synced_days WHERE profile_id = ? AND ad_product = ? AND date BETWEEN ? AND ? ORDER BY date",
-      args: [profileId, adProduct, from, to],
-    }),
-  ]);
+  const { rows, attributedDays } = await productDailyRows(db, {
+    profileId, from, to, adProduct, byDate: true,
+    productSets: target ? [target] : [],
+    includeAttributedDays: true,
+  });
   const days = rows
     .filter(r => r.asin === target)
     .sort((a, b) => a.date.localeCompare(b.date))
@@ -92,7 +90,7 @@ export async function productTrend(db, { profileId, adProduct, asin, from, to })
       impressions: Number(r.impressions), clicks: Number(r.clicks), cost: Number(r.cost),
       orders: Number(r.orders), units: Number(r.units), sales: Number(r.sales),
     }));
-  return { from, to, days, synced: syncedRanges(stored.rows) };
+  return { from, to, days, synced: syncedRanges(attributedDays) };
 }
 
 /**

@@ -3539,7 +3539,10 @@
           from, to });
         const data = real ? await SP.api.get(`/api/ads/trend?${params}`) : sampleAdGroupTrend(row, st, from, to, adProduct);
         if (!m.isConnected || request !== latest) return;
-        const trend = trendColumns(st, data, adProduct, adGroupTrendTotals);
+        const trendData = real && data.synced && !data.synced[adProduct]
+          ? { ...data, synced: { ...data.synced, [adProduct]: { ranges: [] } } }
+          : data;
+        const trend = trendColumns(st, trendData, adProduct, adGroupTrendTotals);
         const chart = trend.sum ? SP.areaChart({
           title: "PPC sales and spend by period",
           labels: trend.cols.map(c => SP.shortDate(c.end)),

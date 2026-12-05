@@ -24,14 +24,14 @@ export async function GET(request) {
   const params = new URL(request.url).searchParams;
   const view = params.get("view") || "";
   if (view === "catalog") {
-    if (!process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Amazon Ads is not configured." }, 500);
     const query = insightQuery(params);
-    const range = query ? { from: query.from, to: query.to } : {};
+    if (!query) return json({ error: "Invalid date range." }, 400);
+    if (!process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Amazon Ads is not configured." }, 500);
     const kind = params.get("kind") || "";
     const individual = params.get("individual") === "1";
     const db = getDb();
     await migrate(db);
-    return json({ products: await listAdsProductCatalog(db, process.env.AMAZON_ADS_PROFILE_ID, { ...range, individual, dailySp: kind === "ad-types", singleSp: kind === "products" }) });
+    return json({ products: await listAdsProductCatalog(db, process.env.AMAZON_ADS_PROFILE_ID, { from: query.from, to: query.to, individual, dailySp: kind === "ad-types", singleSp: kind === "products" }) });
   }
   if (view === "filters") {
     const kind = params.get("kind");

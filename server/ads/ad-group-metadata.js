@@ -29,7 +29,9 @@ async function listAdGroups(ads, source, profileId, signal, ids) {
       const state = String(row.state || "").toUpperCase();
       const bid = row.defaultBid == null || row.defaultBid === "" ? NaN : Number(row.defaultBid);
       rows.set(adGroupKey(source.product, row.campaignId, row.adGroupId), {
-        state: states.includes(state) ? state.toLowerCase() : "unknown", default_bid: Number.isFinite(bid) ? bid : null,
+        name: String(row.name || ""),
+        state: states.includes(state) ? state.toLowerCase() : "unknown",
+        default_bid: Number.isFinite(bid) ? bid : null,
       });
     }
     startIndex += 100;
@@ -40,7 +42,8 @@ async function listAdGroups(ads, source, profileId, signal, ids) {
   return rows;
 }
 
-const metadataArgs = (profileId, key, row, stamp) => [profileId, ...JSON.parse(key), row.state, row.default_bid, stamp];
+const metadataCols = "profile_id, ad_product, campaign_id, ad_group_id, name, state, default_bid, synced_at";
+const metadataArgs = (profileId, key, row, stamp) => [profileId, ...JSON.parse(key), row.name, row.state, row.default_bid, stamp];
 
 export async function refreshAdGroupMetadata(db, ads, profileId, { products, now = Date.now, timeoutMs = 5000 }) {
   const results = await Promise.all(sources.filter(source => products.includes(source.product)).map(async source => {
@@ -52,7 +55,7 @@ export async function refreshAdGroupMetadata(db, ads, profileId, { products, now
         { sql: `DELETE FROM ads_ad_group_metadata WHERE profile_id = ? AND ad_product = ? AND ${latestSnapshot} AND synced_at <= ?`,
           args: [profileId, source.product, ...version, stamp] },
         ...[...rows].map(([key, row]) => ({
-          sql: `INSERT OR IGNORE INTO ads_ad_group_metadata SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${latestSnapshot}`,
+          sql: `INSERT OR IGNORE INTO ads_ad_group_metadata (${metadataCols}) SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ${latestSnapshot}`,
           args: [...metadataArgs(profileId, key, row, stamp), ...version],
         })),
         { sql: `INSERT INTO ads_ad_group_metadata_sync VALUES (?, ?, ?) ON CONFLICT (profile_id, ad_product)
@@ -79,9 +82,9 @@ export async function backfillAdGroupMetadata(db, ads, profileId, groups, { now 
         if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("Ad group lookup cancelled");
         const rows = await listAdGroups(ads, source, profileId, signal, ids.slice(i, i + 100));
         const statements = [...rows].filter(([key]) => keys.has(key)).map(([key, row]) => ({
-          sql: `INSERT INTO ads_ad_group_metadata SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${latestSnapshot}
+          sql: `INSERT INTO ads_ad_group_metadata (${metadataCols}) SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ${latestSnapshot}
                 ON CONFLICT (profile_id, ad_product, campaign_id, ad_group_id)
-                DO UPDATE SET state = excluded.state, default_bid = excluded.default_bid, synced_at = excluded.synced_at
+                DO UPDATE SET name = excluded.name, state = excluded.state, default_bid = excluded.default_bid, synced_at = excluded.synced_at
                 WHERE synced_at <= excluded.synced_at`,
           args: [...metadataArgs(profileId, key, row, stamp), profileId, source.product, stamp],
         }));

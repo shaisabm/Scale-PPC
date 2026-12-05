@@ -317,7 +317,8 @@ describe("ads_portfolios metadata sync and refreshPortfolios", () => {
           };
         }),
       };
-      vi.spyOn(db, "transaction").mockRejectedValueOnce(new Error("portfolios table readonly"));
+      // The portfolio save is the first batch in this refresh.
+      vi.spyOn(db, "batch").mockRejectedValueOnce(new Error("portfolios table readonly"));
       expect(await refreshCampaignMetadata(db, storeFailAds, profileId, ["SP"], "2026-11-21T12:35:00Z"))
         .toEqual(["Portfolios: portfolios table readonly"]);
       const updatedCamp = (await db.execute({ sql: "SELECT details FROM ads_campaigns WHERE profile_id = ? AND campaign_id = 'c1'", args: [profileId] })).rows[0];
@@ -627,6 +628,47 @@ describe("ads_portfolios metadata sync and refreshPortfolios", () => {
     } finally {
       db1.close();
       db2.close();
+    }
+  });
+
+  it("writes nothing when another sync replaces the snapshot between the check and the write", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    try {
+      await storeWindow(db, {
+        profileId, product: "SP", start: "2026-11-20", end: "2026-11-20", syncedAt: "2026-11-21T12:00:00Z",
+        rows: [spRow("2026-11-20", "c1", "g1", "B0PRODUCTA")],
+      });
+      await db.batch([
+        { sql: "INSERT INTO ads_portfolio_sync (profile_id, synced_at, generation) VALUES (?, '2026-11-21T12:00:00Z', 1)", args: [profileId] },
+        { sql: "INSERT INTO ads_portfolios (profile_id, portfolio_id, name, synced_at) VALUES (?, 'p-old', 'Old', '2026-11-21T12:00:00Z')", args: [profileId] },
+      ], "write");
+      const ads = {
+        request: vi.fn(async (_method, path) => path === "/portfolios/list"
+          ? { status: 200, data: { portfolios: [{ portfolioId: "p-new", name: "New" }] } }
+          : { status: 200, data: { campaigns: [{ campaignId: "c1", name: "SP 1", state: "ENABLED", portfolioId: "p-new" }] } }),
+      };
+      // A newer sync publishes its snapshot just before this refresh writes its own.
+      const realBatch = db.batch.bind(db);
+      let raced = false;
+      vi.spyOn(db, "batch").mockImplementation(async (stmts, mode) => {
+        if (!raced) {
+          raced = true;
+          await realBatch([
+            { sql: "UPDATE ads_portfolio_sync SET synced_at = '2026-11-21T13:00:00Z', generation = generation + 1 WHERE profile_id = ?", args: [profileId] },
+            { sql: "DELETE FROM ads_portfolios WHERE profile_id = ?", args: [profileId] },
+            { sql: "INSERT INTO ads_portfolios (profile_id, portfolio_id, name, synced_at) VALUES (?, 'p-other', 'Other', '2026-11-21T13:00:00Z')", args: [profileId] },
+          ], "write");
+        }
+        return realBatch(stmts, mode);
+      });
+
+      expect(await refreshCampaignMetadata(db, ads, profileId, ["SP"], "2026-11-21T12:30:00Z")).toEqual(["Portfolios: Stale portfolio snapshot"]);
+      const portfolios = (await db.execute({ sql: "SELECT portfolio_id, name FROM ads_portfolios WHERE profile_id = ?", args: [profileId] })).rows;
+      expect(portfolios.map(r => [r.portfolio_id, r.name])).toEqual([["p-other", "Other"]]);
+      const sync = (await db.execute({ sql: "SELECT synced_at, generation FROM ads_portfolio_sync WHERE profile_id = ?", args: [profileId] })).rows[0];
+      expect([sync.synced_at, Number(sync.generation)]).toEqual(["2026-11-21T13:00:00Z", 2]);
+    } finally {
+      db.close();
     }
   });
 });

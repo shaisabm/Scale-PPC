@@ -100,99 +100,92 @@ function campaignDetails(row, portfolioLookup) {
     portfolioId,
     portfolio: missingBackfillName ? (row.portfolioName || null) : (portfolioName || row.portfolioName || portfolioId),
     ...(missingBackfillName ? { portfolioPending: true } : {}),
+    ...(typeof row.isMultiAdGroupsEnabled === "boolean" ? { isMultiAdGroupsEnabled: row.isMultiAdGroupsEnabled } : {}),
   };
+}
+
+// Why a portfolio snapshot stamped `syncStamp` can't replace the stored one described by `current`, or null.
+function portfolioStoreRefusal(current, syncStamp, { expectedGeneration, leaseOwner } = {}) {
+  if (leaseOwner != null) {
+    // Leased refreshes must still hold the DB lease when they write and never overwrite a newer timestamp.
+    if (!current || current.lease_owner !== leaseOwner) return "lease_lost";
+    return isNewerStamp(current.synced_at, syncStamp) ? "stale" : null;
+  }
+  // Unleased syncs reject older timestamps, allow strictly newer timestamps even if generation
+  // advanced after an older commit, and use expectedGeneration to break equal-stamp ties.
+  if (isNewerStamp(current?.synced_at, syncStamp)) return "stale";
+  const sameStamp = current?.synced_at != null && !isNewerStamp(syncStamp, current.synced_at);
+  if (sameStamp && expectedGeneration != null && Number(current?.generation || 0) !== expectedGeneration) return "stale";
+  return null;
 }
 
 async function storePortfolios(db, profileId, rows, stamp, { expectedGeneration, leaseOwner } = {}) {
   const syncStamp = stamp || new Date().toISOString();
-  const tx = await db.transaction("write");
-  try {
-    const { rows: syncRows } = await tx.execute({
-      sql: "SELECT synced_at, generation, lease_owner FROM ads_portfolio_sync WHERE profile_id = ?",
-      args: [profileId],
-    });
-    const current = syncRows[0];
-    const currentGen = Number(current?.generation || 0);
+  const readSync = async () => (await db.execute({
+    sql: "SELECT synced_at, generation, lease_owner FROM ads_portfolio_sync WHERE profile_id = ?",
+    args: [profileId],
+  })).rows[0];
+  const current = await readSync();
+  const refusal = portfolioStoreRefusal(current, syncStamp, { expectedGeneration, leaseOwner });
+  if (refusal) return { stored: false, reason: refusal };
 
-    if (leaseOwner != null) {
-      // Leased refreshes must still hold the DB lease at commit time and never overwrite a newer timestamp.
-      if (!current || current.lease_owner !== leaseOwner) {
-        await tx.commit();
-        return { stored: false, reason: "lease_lost" };
-      }
-      if (isNewerStamp(current.synced_at, syncStamp)) {
-        await tx.commit();
-        return { stored: false, reason: "stale" };
-      }
-    } else {
-      // Unleased syncs reject older timestamps, allow strictly newer timestamps even if generation
-      // advanced after an older commit, and use expectedGeneration to break equal-stamp ties.
-      if (isNewerStamp(current?.synced_at, syncStamp)) {
-        await tx.commit();
-        return { stored: false, reason: "stale" };
-      }
-      const sameStamp = current?.synced_at != null && !isNewerStamp(syncStamp, current.synced_at);
-      if (sameStamp && expectedGeneration != null && currentGen !== expectedGeneration) {
-        await tx.commit();
-        return { stored: false, reason: "stale" };
-      }
-    }
-
-    await tx.execute({ sql: "DELETE FROM ads_portfolios WHERE profile_id = ?", args: [profileId] });
-    if (rows.length) {
-      await tx.batch(rows.map(row => {
-        const policy = String(row.budget?.policy || "NO_CAP").toUpperCase();
-        const rawAmount = row.budget?.amount;
-        const amount = policy !== "NO_CAP" && rawAmount != null && rawAmount !== "" && Number.isFinite(Number(rawAmount))
-          ? Number(rawAmount) : null;
-        return {
-          sql: `INSERT INTO ads_portfolios
-                (profile_id, portfolio_id, name, state, in_budget, budget_amount, budget_policy, start_date, end_date, serving_status, synced_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          args: [
-            profileId,
-            String(row.portfolioId),
-            String(row.name || ""),
-            String(row.state || "").toLowerCase(),
-            typeof row.inBudget === "boolean" ? (row.inBudget ? 1 : 0) : null,
-            amount,
-            policy,
-            isoDate(row.budget?.startDate) || null,
-            isoDate(row.budget?.endDate) || null,
-            String(row.extendedData?.servingStatus || ""),
-            syncStamp,
-          ],
-        };
-      }));
-    }
-
-    if (leaseOwner != null) {
-      await tx.execute({
+  // One batch instead of an open transaction, so other work on a single-connection client isn't
+  // blocked. Every statement applies only while the sync row is exactly as read above, and the batch
+  // runs atomically, so either the whole snapshot is published or nothing changes.
+  const unchanged = current
+    ? { sql: "EXISTS (SELECT 1 FROM ads_portfolio_sync WHERE profile_id = ? AND generation = ? AND synced_at IS ? AND lease_owner IS ?)",
+      args: [profileId, current.generation, current.synced_at, current.lease_owner] }
+    : { sql: "NOT EXISTS (SELECT 1 FROM ads_portfolio_sync WHERE profile_id = ?)", args: [profileId] };
+  const results = await db.batch([
+    { sql: `DELETE FROM ads_portfolios WHERE profile_id = ? AND ${unchanged.sql}`, args: [profileId, ...unchanged.args] },
+    ...rows.map(row => {
+      const policy = String(row.budget?.policy || "NO_CAP").toUpperCase();
+      const rawAmount = row.budget?.amount;
+      const amount = policy !== "NO_CAP" && rawAmount != null && rawAmount !== "" && Number.isFinite(Number(rawAmount))
+        ? Number(rawAmount) : null;
+      return {
+        sql: `INSERT INTO ads_portfolios
+              (profile_id, portfolio_id, name, state, in_budget, budget_amount, budget_policy, start_date, end_date, serving_status, synced_at)
+              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${unchanged.sql}`,
+        args: [
+          profileId,
+          String(row.portfolioId),
+          String(row.name || ""),
+          String(row.state || "").toLowerCase(),
+          typeof row.inBudget === "boolean" ? (row.inBudget ? 1 : 0) : null,
+          amount,
+          policy,
+          isoDate(row.budget?.startDate) || null,
+          isoDate(row.budget?.endDate) || null,
+          String(row.extendedData?.servingStatus || ""),
+          syncStamp,
+          ...unchanged.args,
+        ],
+      };
+    }),
+    leaseOwner != null
+      ? {
         sql: `UPDATE ads_portfolio_sync
               SET synced_at = ?, generation = generation + 1, failed_at = NULL, last_error = NULL,
                   lease_owner = NULL, lease_until = NULL
-              WHERE profile_id = ? AND lease_owner = ?`,
-        args: [syncStamp, profileId, leaseOwner],
-      });
-    } else {
+              WHERE profile_id = ? AND lease_owner = ? AND ${unchanged.sql}`,
+        args: [syncStamp, profileId, leaseOwner, ...unchanged.args],
+      }
       // Preserve lease_owner and lease_until so unleased sync commits never strip an active refresh lease.
-      await tx.execute({
+      : {
         sql: `INSERT INTO ads_portfolio_sync (profile_id, synced_at, generation, failed_at, last_error)
-              VALUES (?, ?, 1, NULL, NULL)
+              SELECT ?, ?, 1, NULL, NULL WHERE ${unchanged.sql}
               ON CONFLICT (profile_id) DO UPDATE SET
                 synced_at = excluded.synced_at,
                 generation = ads_portfolio_sync.generation + 1,
                 failed_at = NULL,
                 last_error = NULL`,
-        args: [profileId, syncStamp],
-      });
-    }
-
-    await tx.commit();
-    return { stored: true };
-  } finally {
-    tx.close();
-  }
+        args: [profileId, syncStamp, ...unchanged.args],
+      },
+  ], "write");
+  if (results.at(-1).rowsAffected) return { stored: true };
+  // The sync row changed after it was read, so nothing was written; say why, as a fresh check would.
+  return { stored: false, reason: portfolioStoreRefusal(await readSync(), syncStamp, { expectedGeneration, leaseOwner }) || "stale" };
 }
 
 async function fetchPortfolioList(ads, profileId, signal) {
@@ -574,22 +567,62 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
   // metadata first so repeated short syncs can make progress through a large account.
   const version = `"v":${DETAILS_VERSION}`;
   const rangeArgs = range ? [range.from, range.to] : [];
+  // Rows waiting only for a portfolio name are left to the name-only repair in missing-only
+  // passes, but a full refresh still reads them first.
+  const pendingCond = `instr(c.details, '"portfolioPending":true') > 0`;
+  const staleCond = `c.campaign_id IS NULL OR c.details IS NULL OR c.state = ''
+            OR (? <> 'SB' AND instr(c.details, ?) = 0 AND NOT (${pendingCond}))
+            OR (? = 'SB' AND (CASE WHEN json_valid(c.details) THEN COALESCE(json_type(c.details, '$.isMultiAdGroupsEnabled'), '') NOT IN ('true', 'false') ELSE 1 END) = 1)`;
   const { rows } = await db.execute({
     sql: `WITH reported AS (
-            SELECT profile_id, ad_product, date, campaign_id, cost FROM ads_daily
-            WHERE profile_id = ? AND ad_product = ? AND campaign_id <> '' ${range ? "AND date BETWEEN ? AND ?" : ""}
+            SELECT d.campaign_id, SUM(d.cost) AS cost
+            FROM ads_daily d
+            WHERE d.profile_id = ? AND d.ad_product = ? AND d.campaign_id <> ''${range ? " AND d.date BETWEEN ? AND ?" : ""}
+            GROUP BY d.campaign_id
             UNION ALL
-            SELECT profile_id, REPLACE(ad_product, '_PLACEMENT', '') AS ad_product, date, campaign_id, cost FROM ads_placements_daily
-            WHERE profile_id = ? AND ad_product = ? AND campaign_id <> '' ${range ? "AND date BETWEEN ? AND ?" : ""}
+            SELECT ap.campaign_id, SUM(ap.cost) AS cost
+            FROM ads_placements_daily ap
+            WHERE ap.profile_id = ? AND ap.ad_product = ? AND ap.campaign_id <> ''${range ? " AND ap.date BETWEEN ? AND ?" : ""}
+            GROUP BY ap.campaign_id
+            UNION ALL
+            SELECT p.campaign_id, 0 AS cost
+            FROM ads_product_ads p
+            WHERE p.profile_id = ? AND p.ad_product = ? AND p.campaign_id <> ''
+            UNION ALL
+            SELECT pad.campaign_id, 0 AS cost
+            FROM ads_product_ads_daily pad
+            WHERE pad.profile_id = ? AND pad.ad_product = ? AND pad.campaign_id <> ''${range ? " AND pad.date BETWEEN ? AND ?" : ""}
+            GROUP BY pad.campaign_id
+            UNION ALL
+            SELECT h.campaign_id, 0 AS cost
+            FROM ads_sb_ad_product_history h
+            WHERE h.profile_id = ? AND ? = 'SB' AND h.campaign_id <> ''${range ? " AND h.valid_to >= ? AND h.valid_from <= ?" : ""}
+            GROUP BY h.campaign_id
+            UNION ALL
+            SELECT o.campaign_id, 0 AS cost
+            FROM ads_sb_ad_observation o
+            WHERE o.profile_id = ? AND ? = 'SB' AND o.campaign_id <> ''${range ? " AND o.existed_to >= ? AND o.existed_from <= ?" : ""}
+            GROUP BY o.campaign_id
+          ),
+          grouped AS (
+            SELECT campaign_id, SUM(cost) AS cost FROM reported GROUP BY campaign_id
           )
-          SELECT d.campaign_id FROM reported d
-          LEFT JOIN ads_campaigns c ON c.profile_id = d.profile_id AND c.ad_product = d.ad_product AND c.campaign_id = d.campaign_id
-          WHERE (? = 0 OR c.campaign_id IS NULL OR c.details IS NULL OR c.state = ''
-            OR (instr(c.details, ?) = 0 AND instr(c.details, '"portfolioPending":true') = 0))
-          GROUP BY d.campaign_id
-          ORDER BY (c.campaign_id IS NULL OR c.details IS NULL OR c.state = '' OR instr(c.details, ?) = 0) DESC,
-            c.synced_at ASC, SUM(d.cost) DESC, d.campaign_id`,
-    args: [profileId, product, ...rangeArgs, profileId, `${product}_PLACEMENT`, ...rangeArgs, missingOnly ? 1 : 0, version, version],
+          SELECT g.campaign_id FROM grouped g
+          LEFT JOIN ads_campaigns c ON c.profile_id = ? AND c.ad_product = ? AND c.campaign_id = g.campaign_id
+          WHERE (? = 0 OR ${staleCond})
+          ORDER BY ((${staleCond}) OR ${pendingCond}) DESC,
+            c.synced_at ASC, g.cost DESC, g.campaign_id`,
+    args: [
+      profileId, product, ...rangeArgs,
+      profileId, `${product}_PLACEMENT`, ...rangeArgs,
+      profileId, product,
+      profileId, product, ...rangeArgs,
+      profileId, product, ...rangeArgs,
+      profileId, product, ...rangeArgs,
+      profileId, product,
+      missingOnly ? 1 : 0, product, version, product,
+      product, version, product,
+    ],
   });
   const ids = rows.map(row => row.campaign_id);
   // SB v4 allows 100 results per page but only 10 IDs per campaignIdFilter. The Display list
@@ -601,8 +634,8 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
   }
 }
 
-export async function refreshCampaignMetadata(db, ads, profileId, products, stamp, { missingOnly = false, range } = {}) {
-  const signal = AbortSignal.timeout(8000);
+export async function refreshCampaignMetadata(db, ads, profileId, products, stamp, { missingOnly = false, range, timeoutMs = 8000 } = {}) {
+  const signal = AbortSignal.timeout(timeoutMs);
   const selected = Object.keys(sources).filter(product => products.includes(product) || products.includes(`${product}_PLACEMENT`));
   const portfolioErrors = [];
   const portfolios = portfolioNames(ads, profileId, signal, {

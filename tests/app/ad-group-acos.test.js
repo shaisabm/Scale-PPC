@@ -230,6 +230,13 @@ it.each(["PUT", "DELETE"])("ignores a completed %s selection after replacing the
     "GET /api/ads/keywords": { rows: [], totals: {}, filterId: "high-acos-ad-groups", settings: defaults },
     [`${method} /api/ads/search-terms`]: () => result.promise,
   });
+  // The Portfolios report answers with the filter it was asked for.
+  const baseFetch = fetch.getMockImplementation();
+  fetch.mockImplementation((url, init) => {
+    const parsed = new URL(url, location.origin);
+    if (parsed.pathname !== "/api/ads/keywords" || parsed.searchParams.get("view") !== "portfolios") return baseFetch(url, init);
+    return Promise.resolve(Response.json({ rows: [], totals: {}, filterId: parsed.searchParams.get("filterId") || "" }));
+  });
   openApp("/Ads/Performance/AdGroups?filterId=high-acos-ad-groups", { realData: true });
   const click = selector => document.querySelector(selector).click();
   await vi.waitFor(() => expect(document.querySelector("[data-perf-status]").hidden).toBe(true));
@@ -237,9 +244,9 @@ it.each(["PUT", "DELETE"])("ignores a completed %s selection after replacing the
   if (method === "DELETE") click("[data-filter-delete]");
   click(".modal-wrap [data-ok]");
   expect(fetch.mock.lastCall[1].method).toBe(method);
-  [...document.querySelectorAll("[data-tabs=perf] button")].find(button => button.textContent === "Products").click();
+  [...document.querySelectorAll("[data-tabs=perf] button")].find(button => button.textContent === "Portfolios").click();
   click("[data-filter-open]");
-  click('[data-filter-id="zero-orders"]');
+  click('[data-filter-id="zero-orders-portfolios"]');
   const url = location.href;
   result.resolve(method === "PUT" ? { settings: defaults } : { deleted: true });
   await vi.waitFor(() => expect(document.querySelector(".modal-wrap")).toBeNull());

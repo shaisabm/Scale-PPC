@@ -156,6 +156,8 @@
     alarm: '<circle cx="12" cy="13" r="7"/><path d="M12 10v3l2 1.5M4 5l3-2M20 5l-3-2"/>',
     gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>',
     adBadge: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M7.3 15.5l2-6.5 2 6.5M7.9 13.5h2.8M16.2 8.8v6.7M16.2 12a2 2 0 1 0 0 3.2"/>',
+    external: '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6"/><path d="M10 14L21 3"/>',
+    folderOpen: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v1H7a2 2 0 0 0-2 1.5L3 18V7z"/><path d="M5 18l1.8-6.5A1.5 1.5 0 0 1 8.2 10.5H20a1 1 0 0 1 1 1.3l-1.6 5.5A1.5 1.5 0 0 1 18 18.5H5z"/>',
   });
 
   // ---------- Navigation map ----------
@@ -353,7 +355,8 @@
     const r = pb._catalogRange;
     const range = r?.from && r?.to ? `&from=${encodeURIComponent(r.from)}&to=${encodeURIComponent(r.to)}` : "";
     const kind = pb.dataset.catalogKind ? `&kind=${encodeURIComponent(pb.dataset.catalogKind)}` : "";
-    return range + kind;
+    const individual = pb._individual ? "&individual=1" : "";
+    return range + kind + individual;
   };
   const loadProductCatalog = pb => {
     if (pb._catalog?.length) return Promise.resolve(pb._catalog);
@@ -383,7 +386,9 @@
     pb._sel ||= new Set(pb._applied || []);
     const pop = document.createElement("div");
     pop.className = "popover multi products-pop";
-    const help = pb.dataset.productHelp || "Each choice is an advertised product set (one ASIN or several together). Rows must match a selected set exactly.";
+    const help = pb.dataset.productHelp || (pb._individual
+      ? "Each choice is an individual product (ASIN). Selecting a product isolates that product's ad rows and metrics."
+      : "Each choice is an advertised product set (one ASIN or several together). Rows must match a selected set exactly.");
     pop.innerHTML = `<label class="instant product-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" data-product-search aria-label="Instant search"></label>`
       + `<p class="product-pick-hd">Select products (up to ${PRODUCT_PICK_LIMIT}): <span class="info-ico" title="${SP.esc(help)}">${SP.svg(I.info)}</span></p>`
       + `<button type="button" data-product-clear>Clear product selection</button><div class="product-pick-list"></div>`;
@@ -432,8 +437,9 @@
 
   // ---------- Data grid ----------
   // cols: {key,label,align('l'|'r'|'c'),muted,sort,filter,fmt(v,row),w,group}
-  // With `reorder`, headers can be dragged left or right; a drop fires a bubbling "gridreorder"
-  // event with { id, keys } (the visible column keys in their new order) for the page to apply.
+  // With `reorder`, headers can be dragged left or right, or moved with Shift+Left/Right when focused;
+  // a move fires a bubbling "gridreorder" event with { id, keys } (the visible column keys in their
+  // new order) for the page to apply.
   // `instantSearch: false` leaves out the search box but keeps the other tools; `rowsPager` pages
   // `pageSize` rows with the insight cards' pager (rows per page, the range shown, Previous and Next).
   const grids = (SP._grids = {});
@@ -450,14 +456,18 @@
     const id = cfg.id || `g${++gid}`;
     grids[id] = { ...cfg, id, q: cfg.q || "", sortKey: cfg.sortKey || null, dir: cfg.dir || -1, hidden: cfg.hidden || new Set(), colWidths: cfg.colWidths || new Map(), page: cfg.page || 0, checked: cfg.checked || new Set(), open: cfg.open || new Set() };
     const g = grids[id];
+    ensureGridRowKeys(g);
     g.page = Math.max(0, Math.min(g.page, Math.ceil(gridRows(g).length / (g.pageSize || 1e9)) - 1));
     const search = cfg.instantSearch === false ? "" : `<label class="instant">${SP.svg(I.search)}<input placeholder="Instant search" data-gsearch="${id}" aria-label="Instant search"${g.q ? ` value="${SP.esc(g.q)}"` : ""}></label>`;
     const tools = cfg.search === false ? "" : `<div class="grid-tools">${cfg.toolsBefore || ""}${search}${cfg.columns ? `<div class="anchor"><button class="plain-btn" data-gcols="${id}">${SP.svg(I.columns)}Columns</button></div>` : ""}${cfg.tools || ""}</div>`;
     const width = gridTableWidth(g);
-    return `${tools}<div class="grid-wrap ${cfg.cls || ""}"><table class="grid${g.colWidths.size ? " is-resized" : ""}" data-grid="${id}"${width ? ` style="width:${width}"` : ""}>${gridTableMarkup(g)}</table></div><div class="grid-foot" data-gfoot="${id}">${gridFoot(g)}</div>`;
+    if (cfg.check) queueMicrotask(() => { const t = SP.$(`[data-grid="${id}"]`); if (t && grids[id] === g) syncGridSelectAll(g, t); });
+    const reorderA11y = cfg.reorder
+      ? `<p id="grid-reorder-hint-${SP.esc(id)}" class="sr-only">Press Shift plus Left or Right arrow to move column.</p><p class="sr-only" data-greorder-status="${SP.esc(id)}" role="status" aria-live="polite" aria-atomic="true"></p>`
+      : "";
+    return `${tools}<div class="grid-wrap ${cfg.cls || ""}"><table class="grid${g.colWidths.size ? " is-resized" : ""}" data-grid="${id}"${width ? ` style="width:${width}"` : ""}>${gridTableMarkup(g)}</table></div><div class="grid-foot" data-gfoot="${id}">${gridFoot(g)}</div>${reorderA11y}`;
   };
   const visCols = g => g.cols.filter(c => !g.hidden.has(c.key));
-  const colLabel = c => c.ariaLabel || c.label.replace(/<[^>]+>/g, " ").trim() || c.key;
   const columnFilterValue = (column, row) => String(column.filterText ? column.filterText(row[column.key], row) : row[column.key] ?? "Unavailable");
   const isNumericColumn = (column, rows) => {
     if (typeof column.numeric === "boolean") return column.numeric;
@@ -484,6 +494,46 @@
     const a = matchesNumericRule(column, raw, active[0]), b = matchesNumericRule(column, raw, active[1]);
     return filter.join === "or" ? (a || b) : (a && b);
   };
+  const plainColumnLabel = c => {
+    if (c.ariaLabel) return c.ariaLabel;
+    const txt = String(c.label ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    if (!txt.includes("&")) return txt || c.key;
+    const el = document.createElement("textarea");
+    el.innerHTML = txt;
+    return el.value.trim() || c.key;
+  };
+  const gridRowKey = (g, r, fallbackIdx) => {
+    if (r && r._k != null) return String(r._k);
+    if (r && typeof r === "object") {
+      if (!g._rowKeys) g._rowKeys = new WeakMap();
+      if (!g._rowKeys.has(r)) g._rowKeys.set(r, String(g._rowKeySeq = (g._rowKeySeq || 0) + 1));
+      return g._rowKeys.get(r);
+    }
+    return String(fallbackIdx);
+  };
+  const ensureGridRowKeys = g => {
+    if (!g?.rows) return;
+    for (let i = 0; i < g.rows.length; i++) gridRowKey(g, g.rows[i], i);
+  };
+  const isRowCheckable = (g, r) => !g.rowCheckable || g.rowCheckable(r);
+  const gridSelectionState = g => {
+    const filtered = g.check ? gridRows(g) : [];
+    const selectable = filtered.filter(r => isRowCheckable(g, r));
+    const selectedCount = filtered.filter((r, i) => isRowCheckable(g, r) && g.checked.has(gridRowKey(g, r, i))).length;
+    return {
+      filtered,
+      selectable,
+      allChecked: selectable.length > 0 && selectedCount === selectable.length,
+      indeterminate: selectedCount > 0 && selectedCount < selectable.length,
+    };
+  };
+  const syncGridSelectAll = (g, table) => {
+    const allBox = table && SP.$("[data-gall]", table);
+    if (!allBox) return;
+    const state = gridSelectionState(g);
+    allBox.checked = state.allChecked;
+    allBox.indeterminate = state.indeterminate;
+  };
   function gridHead(g) {
     const cols = visCols(g);
     let top = "";
@@ -498,14 +548,15 @@
     }
     const th = c => {
       const sorted = g.sortKey === c.key;
-      const plainLabel = colLabel(c);
+      const plainLabel = plainColumnLabel(c);
       const filter = g.columnFilters && c.filterable !== false ? `<button type="button" class="grid-column-filter${g.columnFilters.has(c.key) ? " active" : ""}" data-gfilter="${SP.esc(c.key)}" aria-expanded="false" aria-label="Filter ${SP.esc(plainLabel)}${g.columnFilters.has(c.key) ? " (active)" : ""}">${SP.svg(I.funnel, "fun")}</button>`
         : c.filter && !c.muted ? SP.svg(I.funnel, "fun") : "";
       const tools = c.muted && !filter ? "" : `<span class="th-tools">${c.sort === false || c.muted ? "" : `<span class="arr ${sorted ? "on" : ""}">${sorted && g.dir > 0 ? "↑" : "↓"}</span>`}${filter}</span>`;
       const resizer = g.resize === false ? "" : `<span class="col-resizer" data-gresize="${SP.esc(c.key)}" role="separator" aria-orientation="vertical" aria-label="Resize ${SP.esc(plainLabel)} column"></span>`;
-      return `<th class="${c.align || "l"} ${c.muted ? "muted" : ""} ${sorted ? "sorted" : ""}" ${c.sort === false || c.muted ? "" : `data-gsort="${c.key}"`}${g.reorder ? ` draggable="true" data-gcol="${c.key}"` : ""} style="${!g.colWidths?.size && c.w ? `min-width:${c.w}px` : ""}">${c.label}${tools}${resizer}</th>`;
+      return `<th class="${c.align || "l"} ${c.muted ? "muted" : ""} ${sorted ? "sorted" : ""}" ${c.sort === false || c.muted ? "" : `data-gsort="${c.key}"`}${g.reorder ? ` draggable="true" data-gcol="${SP.esc(c.key)}" tabindex="0" aria-label="${SP.esc(plainLabel)}" aria-describedby="grid-reorder-hint-${SP.esc(g.id)}"` : ""} style="${!g.colWidths?.size && c.w ? `min-width:${c.w}px` : ""}">${c.label}${tools}${resizer}</th>`;
     };
-    return `<thead>${top}<tr>${g.check ? `<th class="c"><input type="checkbox" data-gall aria-label="Select all"></th>` : ""}${g.details ? `<th class="l muted">Details</th>` : ""}${cols.map(th).join("")}</tr></thead>`;
+    const { allChecked } = gridSelectionState(g);
+    return `<thead>${top}<tr>${g.check ? `<th class="c"><input type="checkbox" data-gall ${allChecked ? "checked" : ""} aria-label="Select all"></th>` : ""}${g.details ? `<th class="l muted">Details</th>` : ""}${cols.map(th).join("")}</tr></thead>`;
   }
   function gridRows(g) {
     let rows = g.rows.slice();
@@ -552,9 +603,13 @@
     }
     if (g.sumTop) h += sumRow;
     h += shown.map((r, i) => {
-      const key = r._k ?? `${start + i}`;
+      const key = gridRowKey(g, r, start + i);
       const open = g.open.has(key);
-      return `<tr data-k="${key}">${g.check ? `<td class="c"><input type="checkbox" data-gchk="${key}" ${g.checked.has(key) ? "checked" : ""} aria-label="Select row"></td>` : ""}${g.details ? `<td class="l"><button class="details-btn" data-gdet="${key}" aria-expanded="${open}">${open ? "Hide details" : "Details"} ${SP.svg(I.chevron, open ? "up" : "")}</button></td>` : ""}${cols.map(c => cell(c, r)).join("")}</tr>${open && g.details ? `<tr class="detrow"><td colspan="${span}">${g.details(r)}</td></tr>` : ""}`;
+      const rowCheck = isRowCheckable(g, r);
+      const checkCell = g.check
+        ? `<td class="c">${rowCheck ? `<input type="checkbox" data-gchk="${key}" ${g.checked.has(key) ? "checked" : ""} aria-label="Select row">` : '<input type="checkbox" disabled aria-label="Row cannot be edited">'}</td>`
+        : "";
+      return `<tr data-k="${key}">${checkCell}${g.details ? `<td class="l"><button class="details-btn" data-gdet="${key}" aria-expanded="${open}">${open ? "Hide details" : "Details"} ${SP.svg(I.chevron, open ? "up" : "")}</button></td>` : ""}${cols.map(c => cell(c, r)).join("")}</tr>${open && g.details ? `<tr class="detrow"><td colspan="${span}">${g.details(r)}</td></tr>` : ""}`;
     }).join("");
     if (!g.sumTop) h += sumRow;
     // `below`: HTML for a full-width last row, such as a card's own pager under the totals.
@@ -657,7 +712,7 @@
       // Keep applied choices available to remove even if a newly loaded range has no matching rows.
       const values = [...new Set([...g.rows.map(row => columnFilterValue(column, row)), ...selected])]
         .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-      pop.innerHTML = `<label class="instant grid-filter-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" aria-label="Search ${SP.esc(colLabel(column))} values"></label>
+      pop.innerHTML = `<label class="instant grid-filter-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" aria-label="Search ${SP.esc(plainColumnLabel(column))} values"></label>
         <label class="grid-filter-all"><input type="checkbox" data-gfilter-all> Select All</label>
         <div class="grid-filter-list"></div>
         <div class="grid-filter-count" role="status"></div>
@@ -717,15 +772,24 @@
 
   SP.refreshGrid = id => {
     const g = grids[id], t = SP.$(`[data-grid="${id}"]`); if (!g || !t) return;
+    ensureGridRowKeys(g);
     const filter = SP.$(".grid-filter-pop");
     if (filter && t.contains(filterButtons.get(filter))) SP.closePops();
+    const active = document.activeElement;
+    const focusSelectAll = Boolean(active && t.contains(active) && active.matches("[data-gall]"));
+    const focusCol = active && t.contains(active) && active.matches("th[data-gcol]") ? active.dataset.gcol : null;
     g.page = Math.max(0, Math.min(g.page, Math.ceil(gridRows(g).length / (g.pageSize || 1e9)) - 1));
     t.classList.toggle("is-resized", Boolean(g.colWidths?.size));
     t.style.width = gridTableWidth(g);
     t.innerHTML = gridTableMarkup(g);
+    syncGridSelectAll(g, t);
+    if (focusSelectAll) SP.$("[data-gall]", t)?.focus();
+    if (focusCol) SP.$$("th[data-gcol]", t).find(el => el.dataset.gcol === focusCol)?.focus();
     SP.$(`[data-gfoot="${id}"]`).innerHTML = gridFoot(g);
+    t.dispatchEvent(new CustomEvent("gridrefresh", { bubbles: true, detail: { id } }));
   };
   SP.gridChecked = id => [...grids[id].checked];
+  SP.gridFilteredRows = id => (grids[id] ? gridRows(grids[id]) : []);
 
   // ---------- Trend table (metrics down, periods across) ----------
   const HEAT = ["", "#fbe3e3", "#f6caca", "#f0b0b0", "#ea9a9a"];
@@ -805,6 +869,7 @@
   // ---------- Generic wiring for any page ----------
   SP.wireCommon = root => {
     SP.paintHeat(root);
+    SP.$$("[data-grid]", root).forEach(t => { const g = grids[t.dataset.grid]; if (g) syncGridSelectAll(g, t); });
     root.addEventListener("click", e => {
       const t = e.target;
       if (t.closest?.("[data-gresize]")) return;
@@ -840,7 +905,7 @@
       if (gc) {
         e.stopPropagation();
         const g = grids[gc.dataset.gcols];
-        SP.popover(gc, g.cols.map(c => ({ label: colLabel(c), key: c.key, on: !g.hidden.has(c.key) })), (it, on) => { on ? g.hidden.delete(it.key) : g.hidden.add(it.key); SP.refreshGrid(g.id); }, { multi: true });
+        SP.popover(gc, g.cols.map(c => ({ label: plainColumnLabel(c), key: c.key, on: !g.hidden.has(c.key) })), (it, on) => { on ? g.hidden.delete(it.key) : g.hidden.add(it.key); SP.refreshGrid(g.id); }, { multi: true });
         return;
       }
       const rng = t.closest("[data-range]");
@@ -927,14 +992,30 @@
       document.addEventListener("mousemove", onMove);
       document.addEventListener("mouseup", onUp);
     });
-    // Dragging a header of a `reorder` grid onto another moves its column there: before the target
-    // when dragged left, after it when dragged right.
+    // Dragging a header of a `reorder` grid onto another (or pressing Shift+Left/Right while
+    // focused on it) moves its column there: before the target when moved left, after it when moved right.
     let dragged = null;
     const dropOn = e => {
       const th = e.target.closest?.("th[data-gcol]");
       return dragged && th && th !== dragged && th.closest("[data-grid]") === dragged.closest("[data-grid]") ? th : null;
     };
     const clearMarks = () => SP.$$(".gcol-before, .gcol-after", root).forEach(th => th.classList.remove("gcol-before", "gcol-after"));
+    const reorderStatus = id => SP.$$("[data-greorder-status]", root).find(el => el.dataset.greorderStatus === id);
+    const moveGridColumn = (table, fromKey, toKey, direction = "") => {
+      const g = table && grids[table.dataset.grid];
+      if (!g || !fromKey || !toKey || fromKey === toKey) return;
+      const cols = visCols(g), keys = cols.map(c => c.key);
+      const from = keys.indexOf(fromKey), to = keys.indexOf(toKey);
+      if (from < 0 || to < 0) return;
+      const label = plainColumnLabel(cols[from]);
+      keys.splice(to, 0, ...keys.splice(from, 1));
+      table.dispatchEvent(new CustomEvent("gridreorder", { bubbles: true, detail: { id: g.id, keys } }));
+      const status = reorderStatus(g.id);
+      if (status) {
+        const dir = direction || (to < from ? "left" : "right");
+        status.textContent = `Moved ${label} ${dir} to column ${to + 1} of ${keys.length}.`;
+      }
+    };
     root.addEventListener("dragstart", e => {
       if (resizing || e.target.closest?.("[data-gresize]")) { e.preventDefault(); return; }
       const th = e.target.closest?.("th[data-gcol]");
@@ -955,14 +1036,30 @@
       const th = dropOn(e);
       if (!th) return;
       e.preventDefault();
-      const table = th.closest("[data-grid]"), g = grids[table.dataset.grid];
-      const keys = visCols(g).map(c => c.key), from = keys.indexOf(dragged.dataset.gcol);
-      keys.splice(keys.indexOf(th.dataset.gcol), 0, ...keys.splice(from, 1));
+      const fromKey = dragged.dataset.gcol, toKey = th.dataset.gcol, table = th.closest("[data-grid]");
       dragged = null;
       clearMarks();
-      table.dispatchEvent(new CustomEvent("gridreorder", { bubbles: true, detail: { id: g.id, keys } }));
+      moveGridColumn(table, fromKey, toKey);
     });
     root.addEventListener("dragend", () => { dragged = null; clearMarks(); });
+    root.addEventListener("keydown", e => {
+      if (!e.shiftKey || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      const th = e.target;
+      if (!th?.matches?.("th[data-gcol]")) return;
+      const table = th.closest("[data-grid]"), g = table && grids[table.dataset.grid];
+      if (!g) return;
+      e.preventDefault();
+      const cols = visCols(g), keys = cols.map(c => c.key), from = keys.indexOf(th.dataset.gcol);
+      if (from < 0) return;
+      const dir = e.key === "ArrowLeft" ? -1 : 1, to = from + dir;
+      if (to < 0 || to >= keys.length) {
+        const status = reorderStatus(g.id);
+        if (status) status.textContent = `${plainColumnLabel(cols[from])} is already the ${dir < 0 ? "first" : "last"} column.`;
+        return;
+      }
+      moveGridColumn(table, keys[from], keys[to], dir < 0 ? "left" : "right");
+    });
     const placeMultiPop = e => {
       const multi = e.target.closest?.("[data-zero-multi]"), panel = multi && SP.$(".zero-pop", multi);
       if (!panel) return;
@@ -978,9 +1075,24 @@
     });
     root.addEventListener("change", e => {
       const all = e.target.closest("[data-gall]");
-      if (all) { const g = grids[all.closest("[data-grid]").dataset.grid]; g.checked = all.checked ? new Set(gridRows(g).map((r, i) => r._k ?? `${i}`)) : new Set(); SP.refreshGrid(g.id); SP.$(`[data-grid="${g.id}"] [data-gall]`).checked = all.checked; return; }
+      if (all) {
+        const table = all.closest("[data-grid]"), g = grids[table.dataset.grid];
+        const keys = gridRows(g).flatMap((r, i) => (isRowCheckable(g, r) ? [gridRowKey(g, r, i)] : []));
+        if (!g.checked) g.checked = new Set();
+        for (const k of keys) {
+          if (all.checked) g.checked.add(k);
+          else g.checked.delete(k);
+        }
+        SP.refreshGrid(g.id);
+        return;
+      }
       const ck = e.target.closest("[data-gchk]");
-      if (ck) { const g = grids[ck.closest("[data-grid]").dataset.grid]; ck.checked ? g.checked.add(ck.dataset.gchk) : g.checked.delete(ck.dataset.gchk); return; }
+      if (ck) {
+        const table = ck.closest("[data-grid]"), g = grids[table.dataset.grid];
+        ck.checked ? g.checked.add(ck.dataset.gchk) : g.checked.delete(ck.dataset.gchk);
+        syncGridSelectAll(g, table);
+        return;
+      }
       const ps = e.target.closest("[data-gpsize]");
       if (ps) { const g = grids[ps.closest("[data-gfoot]").dataset.gfoot]; g.pageSize = +ps.value; g.page = 0; SP.refreshGrid(g.id); return; }
       const f = e.target.closest(".file input");

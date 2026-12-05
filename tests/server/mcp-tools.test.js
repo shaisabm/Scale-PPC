@@ -1164,3 +1164,62 @@ describe("architecture review: rule deletions and unanswered reversals", () => {
     expect(a.writes).toHaveLength(writes);
   });
 });
+
+describe("architecture review: dangling rules and one writer per account", () => {
+  const pkg = (c, definitions, assignments = []) => tool("build_rule_package")({ account_ref: "test", package: { title: "t", definitions, assignments } }, c);
+  const setup = async c => {
+    const made = await pkg(c, [{ action: "Create", key: "Criteria:new-c", fields: { Name: "10 clicks", MinClicks: 10 } }, { action: "Create", key: "Criteria:new-d", fields: { Name: "20 clicks", MinClicks: 20 } },
+      { action: "Create", key: "Bidding:new-b", fields: { Name: "b", CriteriaProfileId: "Criteria:new-c", TargetACOS: 40 } }]);
+    await tool("apply_change_set")({ account_ref: "test", change_set_id: made.applyHere.changeSetId }, c);
+    const id = async (kind, name) => Number((await db.execute({ sql: "SELECT id FROM mcp_rules WHERE kind = ? AND name = ?", args: [kind, name] })).rows[0].id);
+    return { c: await id("Criteria", "10 clicks"), d: await id("Criteria", "20 clicks"), b: await id("Bidding", "b") };
+  };
+
+  it("refuses at preview a package that deletes a rule something would still point to", async () => {
+    let now = NOW;
+    const c = createContext({ env: ENV, db, ads, now: () => (now += 31_000) });
+    const ids = await setup(c);
+    await db.execute({ sql: "INSERT INTO mcp_rule_assignments (profile_id, slot, ad_product, campaign_id, ad_group_id, rule_id, assigned_at) VALUES ('222', 'Bidding', 'SP', 'c1', 'g1', ?, 't')", args: [ids.b] });
+    // Removed from g1 and added back in the same package that deletes it.
+    const readd = await pkg(c, [{ action: "Delete", key: `Bidding:${ids.b}` }], [{ slot: "Bidding", action: "Remove", adGroupIds: ["g1"], references: [`Bidding:${ids.b}`] },
+      { slot: "Bidding", action: "Add", selector: { matchType: "any" }, references: [`Bidding:${ids.b}`] }]);
+    expect(readd.status).not.toBe("ok");
+    expect(JSON.stringify(readd)).toContain(`assignments[1] assigns Bidding:${ids.b}, which this package deletes`);
+    // A stored rule still uses the criteria being deleted.
+    const criteria = await pkg(c, [{ action: "Delete", key: `Criteria:${ids.c}` }]);
+    expect(criteria.status).not.toBe("ok");
+    expect(JSON.stringify(criteria)).toContain(`Bidding:${ids.b} refers to Criteria:${ids.c}, which this package deletes`);
+  });
+
+  it("rolls the apply back if the saved setup would point to a deleted rule", async () => {
+    let now = NOW;
+    const c = createContext({ env: ENV, db, ads, now: () => (now += 31_000) });
+    const ids = await setup(c);
+    const del = await pkg(c, [{ action: "Delete", key: `Criteria:${ids.d}` }]);
+    expect(del.status).toBe("ok");
+    // After the preview, a rule the package doesn't touch is pointed at the criteria it deletes.
+    await db.execute({ sql: "UPDATE mcp_rules SET fields = json_set(fields, '$.CriteriaProfileId', ?) WHERE id = ?", args: [`Criteria:${ids.d}`, ids.b] });
+    await expect(tool("apply_change_set")({ account_ref: "test", change_set_id: del.applyHere.changeSetId }, c)).rejects.toThrow(/reference\(s\) to deleted rules/);
+    expect((await db.execute({ sql: "SELECT status FROM mcp_change_sets WHERE id = ?", args: [del.applyHere.changeSetId] })).rows[0].status).toBe("stale");
+    expect((await db.execute({ sql: "SELECT COUNT(*) n FROM mcp_rules WHERE id = ?", args: [ids.d] })).rows[0].n).toBe(1);
+  });
+
+  it("applies one Amazon change-set at a time per account", async () => {
+    let now = NOW;
+    const c = createContext({ env: ENV, db, ads, now: () => now });
+    const propose = bid => tool("propose_bid_changes")({ account_ref: "test", action_type: "set_bid", action_value: bid, ids: ["k1"], not_changed_in_days: 0, end_date: "2026-11-30" }, c);
+    const first = await propose(0.9);
+    const second = await propose(1.5);
+    now += 31_000;
+    // The first set is mid-apply: the second waits its turn and sends nothing.
+    await db.execute({ sql: "UPDATE mcp_change_sets SET status = 'applying', claimed_at = ?, claim_id = 'other' WHERE id = ?", args: [new Date(now).toISOString(), first.change_set_id] });
+    await expect(tool("apply_change_set")({ account_ref: "test", change_set_id: second.change_set_id }, c)).rejects.toThrow(/Another change-set for this account is being applied or undone/);
+    expect(ads.writes).toHaveLength(0);
+    expect((await db.execute({ sql: "SELECT status FROM mcp_change_sets WHERE id = ?", args: [second.change_set_id] })).rows[0].status).toBe("preview");
+    // A claim older than two minutes was cut off, so it no longer holds the turn.
+    now += 3 * 60_000;
+    const out = await tool("apply_change_set")({ account_ref: "test", change_set_id: second.change_set_id }, c);
+    expect(out.applied).toHaveLength(1);
+    expect(ads.writes).toHaveLength(1);
+  });
+});

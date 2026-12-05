@@ -735,9 +735,21 @@ async function progressOf(db, setId, phase) {
 /** Takes the set for this call (from `from`, its current status and claim): a new claim_id, or null when another call has it. */
 async function claimSet(ctx, db, set, status) {
   const claimId = newId("claim");
-  const res = await db.execute({ sql: "UPDATE mcp_change_sets SET status = ?, claimed_at = ?, claim_id = ? WHERE id = ? AND status = ? AND COALESCE(claim_id, '') = ?",
-    args: [status, ctx.iso(), claimId, set.id, set.status, set.claim_id || ""] });
-  return res.rowsAffected ? claimId : null;
+  // Amazon change-sets for one account run one at a time: each checks the current values just
+  // before it writes, and Amazon takes no expected value with a write, so two running at once could
+  // both pass the check and overwrite each other. A claim older than STALE_CLAIM_MS was cut off.
+  const serial = AMAZON_KINDS.has(set.kind);
+  const kinds = [...AMAZON_KINDS];
+  const busy = serial ? ` AND NOT EXISTS (SELECT 1 FROM mcp_change_sets o WHERE o.profile_id = ? AND o.id <> ? AND o.status IN ('applying', 'undoing') AND o.kind IN (${kinds.map(() => "?").join(", ")}) AND o.claimed_at > ?)` : "";
+  const res = await db.execute({ sql: `UPDATE mcp_change_sets SET status = ?, claimed_at = ?, claim_id = ? WHERE id = ? AND status = ? AND COALESCE(claim_id, '') = ?${busy}`,
+    args: [status, ctx.iso(), claimId, set.id, set.status, set.claim_id || "", ...(serial ? [set.profile_id, set.id, ...kinds, new Date(ctx.now() - STALE_CLAIM_MS).toISOString()] : [])] });
+  if (res.rowsAffected) return claimId;
+  if (serial) {
+    // Still as this call found it, so another set for the account holds the turn.
+    const { rows } = await db.execute({ sql: "SELECT status, claim_id FROM mcp_change_sets WHERE id = ?", args: [set.id] });
+    if (rows[0]?.status === set.status && (rows[0].claim_id || "") === (set.claim_id || "")) throw new ToolError("Another change-set for this account is being applied or undone right now. Try again in a couple of minutes.");
+  }
+  return null;
 }
 
 const markInterrupted = (db, setId, claimId) => db.execute({ sql: "UPDATE mcp_change_sets SET status = 'interrupted' WHERE id = ? AND claim_id = ? AND status = 'applying'", args: [setId, claimId] }).catch(() => {});
@@ -1142,7 +1154,7 @@ export const tools = [
       max_negatives: { type: "integer" }, min_clicks: { type: "integer" }, min_spend: { type: "number" }, search_terms: { type: ["array", "null"], items: { type: ["string", "null"] } }, sponsored_type: { type: "string" } } }, annotations: PREVIEW, handler: proposeNegatives },
   { name: "propose_product_cost_changes", description: "PREVIEW new unit costs (production cost and freight per unit) for products; changes nothing. Without start_date an entry sets the default cost; with start_date (and optional end_date) a dated cost. Returns each cost now and after with the product's break-even ACOS before and after, warnings (a dated cost covering today, starting in the past, overlapping another, or more than 50% from the saved one), skipped entries and a change_set_id. Costs are Scale PPC's own data.",
     inputSchema: { type: "object", required: ["changes"], properties: { account_ref: accountRef, country, changes: { type: "array", items: { type: "object", properties: { asin: { type: ["string", "null"] }, production_cost: { type: ["number", "null"] }, freight_cost: { type: ["number", "null"] }, start_date: { type: ["string", "null"] }, end_date: { type: ["string", "null"] } } } } } }, annotations: PREVIEW, handler: proposeCosts },
-  { name: "apply_change_set", description: "APPLY a change-set from propose_bid_changes, propose_budget_changes, propose_negative_keywords, propose_keyword_state_changes, propose_campaign_changes, propose_product_cost_changes or build_rule_package. Always show the preview and get the person's explicit go-ahead first; a change-set younger than 30 seconds is refused. For Shaisab (product costs, rule packages) a person must also approve the change-set in the Scale PPC app: the first call answers needs_approval with approve_url to give them; run it again once they have approved. Change-sets that touch Amazon apply only on the Ads test account: on Shaisab they are refused. Each item's current value is checked again and items that drifted since the preview are skipped. Returns applied, skipped and failed items and an undo_token.",
+  { name: "apply_change_set", description: "APPLY a change-set from propose_bid_changes, propose_budget_changes, propose_negative_keywords, propose_keyword_state_changes, propose_campaign_changes, propose_product_cost_changes or build_rule_package. Always show the preview and get the person's explicit go-ahead first; a change-set younger than 30 seconds is refused. For Shaisab (product costs, rule packages) a person must also approve the change-set in the Scale PPC app: the first call answers needs_approval with approve_url to give them; run it again once they have approved. Change-sets that touch Amazon apply only on the Ads test account: on Shaisab they are refused. Each item's current value is checked again and items that drifted since the preview are skipped; Amazon takes no expected value with a write, so an edit made outside Scale PPC between that check and the write isn't caught. Change-sets that touch Amazon run one at a time per account. Returns applied, skipped and failed items and an undo_token.",
     inputSchema: { type: "object", required: ["change_set_id"], properties: { account_ref: accountRef, change_set_id: { type: "string" }, country } }, annotations: WRITE, handler: applyChangeSet },
   { name: "undo_change_set", description: "UNDO an applied change-set with the undo_token apply_change_set returned: bids, budgets, states and campaign settings go back to their earlier values, added negatives are archived and product costs restored. Items changed again since the apply are skipped. Items that fail stay open: run it again with the same undo_token (status partly_done) to retry them. For Shaisab a person approves the undo in the app first (needs_approval with approve_url). A best-effort reversal, not a guaranteed rollback.",
     inputSchema: { type: "object", required: ["undo_token"], properties: { account_ref: accountRef, country, undo_token: { type: "string" } } }, annotations: WRITE, handler: undoChangeSet },

@@ -5,10 +5,70 @@ import { cents, metrics, normalizeProductSet, productList, within } from "./zero
 export const ALL_CAMPAIGNS = { filters: {}, sort: "spend", dir: "desc" };
 const sums = ["impressions", "clicks", "orders", "units", "cost", "sales"];
 
-export async function campaignPerformance(db, { profileId, from, to, productSets, settings = ALL_CAMPAIGNS, page = 0, pageSize, overview = false, adProduct = "" }) {
+/** Queries returning advertised ASIN sets per campaign across SP, SB, and SD. */
+export function campaignProductsQueries(profileId, from, to) {
+  const args = [profileId, from, to];
+  return [
+    { sql: "SELECT DISTINCT campaign_id, asin FROM ads_daily WHERE profile_id = ? AND date BETWEEN ? AND ? AND ad_product = 'SP' AND asin <> ''", args },
+    { sql: "SELECT DISTINCT campaign_id, asins AS asin FROM ads_search_product_history WHERE profile_id = ? AND valid_to >= ? AND valid_from <= ? AND ad_product = 'SB_SEARCH'", args },
+    sdProductsQuery(profileId),
+  ];
+}
+
+/** Builds per-campaign advertised product lookup and set-matching predicates. */
+export function buildCampaignProductMatcher(sp, sb, sd) {
+  const collected = new Map();
+  for (const [product, data] of [["SP", sp], ["SB", sb], ["SD", sd]]) {
+    for (const row of data.rows) {
+      const key = `${product}|${row.campaign_id}`;
+      let list = collected.get(key);
+      if (!list) collected.set(key, list = []);
+      list.push(row.asin);
+    }
+  }
+  const byCampaign = new Map();
+  for (const [key, list] of collected) {
+    const normalized = normalizeProductSet(list.join(","));
+    byCampaign.set(key, { normalized, asins: normalized ? new Set(normalized.split(",")) : new Set() });
+  }
+  const empty = new Set();
+  const campaignProducts = (product, id) => byCampaign.get(`${product}|${id}`)?.normalized || "";
+  const matchesProducts = (product, id, productSets) => {
+    if (!productSets?.length) return true;
+    const advertised = byCampaign.get(`${product}|${id}`)?.asins || empty;
+    return productSets.some(set => set.split(",").every(asin => advertised.has(asin)));
+  };
+  return { campaignProducts, matchesProducts };
+}
+
+/** Maps portfolio IDs and unique portfolio names from `ads_portfolios` rows. */
+export function portfolioLookup(rows) {
+  const byId = new Map();
+  const counts = new Map();
+  const uniqueNameToId = new Map();
+  for (const row of rows) {
+    const id = String(row.portfolio_id), name = String(row.name || "");
+    byId.set(id, name);
+    if (name) counts.set(name, (counts.get(name) || 0) + 1);
+  }
+  for (const row of rows) {
+    const name = String(row.name || "");
+    if (name && counts.get(name) === 1) uniqueNameToId.set(name, String(row.portfolio_id));
+  }
+  return { byId, uniqueNameToId };
+}
+
+/** Resolves a campaign's portfolio ID from its `details` JSON object and unique name map. */
+export function campaignPortfolioId(details, uniqueNameToId) {
+  if (details?.portfolioId) return String(details.portfolioId);
+  if (details?.portfolio) return uniqueNameToId.get(String(details.portfolio)) || "";
+  return "";
+}
+
+export async function campaignPerformance(db, { profileId, from, to, productSets, settings = ALL_CAMPAIGNS, page = 0, pageSize, overview = false, adProduct = "", portfolioId = "" }) {
   await migrate(db);
   const args = [profileId, from, to];
-  const [report, sp, sb, sd, catalog] = await db.batch([
+  const [report, sp, sb, sd, catalog, portfolios] = await db.batch([
     { sql: `WITH totals AS (
         SELECT ad_product, campaign_id, ${sums.map(key => `SUM(${key}) AS ${key}`).join(", ")}
         FROM ads_daily WHERE profile_id = ? AND date BETWEEN ? AND ? AND campaign_id <> ''
@@ -22,33 +82,31 @@ export async function campaignPerformance(db, { profileId, from, to, productSets
           ORDER BY a.date DESC, a.ad_group_id, a.target_id LIMIT 1), t.campaign_id) AS campaign
       FROM totals t LEFT JOIN ads_campaigns c ON c.profile_id = ? AND c.ad_product = t.ad_product AND c.campaign_id = t.campaign_id`,
     args: [...args, ...(adProduct ? [adProduct] : []), profileId, profileId] },
-    { sql: "SELECT DISTINCT campaign_id, asin FROM ads_daily WHERE profile_id = ? AND date BETWEEN ? AND ? AND ad_product = 'SP' AND asin <> ''", args },
-    { sql: "SELECT DISTINCT campaign_id, asins AS asin FROM ads_search_product_history WHERE profile_id = ? AND valid_to >= ? AND valid_from <= ? AND ad_product = 'SB_SEARCH'", args },
-    sdProductsQuery(profileId),
+    ...campaignProductsQueries(profileId, from, to),
     { sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] },
+    ...(portfolioId ? [{ sql: "SELECT portfolio_id, name FROM ads_portfolios WHERE profile_id = ?", args: [profileId] }] : []),
   ], "read");
 
-  const products = new Map();
-  for (const [product, data] of [["SP", sp], ["SB", sb], ["SD", sd]]) {
-    for (const row of data.rows) {
-      const key = JSON.stringify([product, row.campaign_id]);
-      products.set(key, [...(products.get(key) || []), row.asin]);
+  const { campaignProducts, matchesProducts } = buildCampaignProductMatcher(sp, sb, sd);
+  const { byId: portfolioById, uniqueNameToId } = portfolioLookup(portfolios?.rows || []);
+  let matchedPortfolioName = "";
+  const rows = report.rows.map(row => {
+    let parsed;
+    try { parsed = JSON.parse(row.details || "{}"); } catch { parsed = {}; }
+    return { row, details: parsed };
+  }).filter(({ row, details }) => {
+    if (portfolioId) {
+      const rowPid = campaignPortfolioId(details, uniqueNameToId);
+      if (rowPid !== portfolioId) return false;
+      if (!matchedPortfolioName && details.portfolio) matchedPortfolioName = String(details.portfolio);
     }
-  }
-  const campaignProducts = (product, id) => normalizeProductSet(products.get(JSON.stringify([product, id]))?.join(","));
-  const matchesProducts = row => {
-    if (!productSets?.length) return true;
-    const advertised = new Set(campaignProducts(row.ad_product, row.campaign_id).split(","));
-    return productSets.some(set => set.split(",").every(asin => advertised.has(asin)));
-  };
-  const rows = report.rows.filter(row =>
-    matchesProducts(row)
-    && !(settings.hidePaused && row.state === "paused")
-    && !(settings.hideEnabled && row.state === "enabled")
-    && !(settings.hideAuto && row.targeting === "auto")
-    && !(settings.hideManual && row.targeting === "manual")
-  ).map(({ campaign_id, ad_product, campaign, budget, details, state, targeting, ...counts }) => ({
-    ...metrics(counts), campaignId: campaign_id, adProduct: ad_product, campaign, budget, state, targeting, details: JSON.parse(details || "{}"), cost: counts.cost, sales: counts.sales,
+    return matchesProducts(row.ad_product, row.campaign_id, productSets)
+      && !(settings.hidePaused && row.state === "paused")
+      && !(settings.hideEnabled && row.state === "enabled")
+      && !(settings.hideAuto && row.targeting === "auto")
+      && !(settings.hideManual && row.targeting === "manual");
+  }).map(({ row: { campaign_id, ad_product, campaign, budget, state, targeting, ...counts }, details }) => ({
+    ...metrics(counts), campaignId: campaign_id, adProduct: ad_product, campaign, budget, state, targeting, details, cost: counts.cost, sales: counts.sales,
   })).filter(row => Object.entries(settings.filters).every(([key, limits]) => within(row[key], limits)));
 
   rows.sort((a, b) => {
@@ -64,6 +122,7 @@ export async function campaignPerformance(db, { profileId, from, to, productSets
   const totals = { ...metrics(counts), budget: budgets.length && budgets.length === visible.length ? cents(budgets.reduce((sum, row) => sum + row.budget, 0)) : null };
   const byAsin = new Map(catalog.rows.map(row => [row.asin, row]));
   return { from, to, settings, page: at, pageSize: size, total: rows.length, totals,
+    ...(portfolioId ? { portfolio: portfolioById.get(portfolioId) || matchedPortfolioName || "" } : {}),
     rows: visible.map(({ cost, ...row }) => {
       const asin = campaignProducts(row.adProduct, row.campaignId);
       const products = asin ? productList(byAsin, asin) : [];

@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 const sources = {
   SP: { path: "/sp/campaigns/list", media: "application/vnd.spCampaign.v3+json" },
   SB: { path: "/sb/v4/campaigns/list", media: "application/vnd.sbcampaignresource.v4+json" },
@@ -5,6 +7,18 @@ const sources = {
 };
 const PAGE = 100;
 const PORTFOLIO_MEDIA = "application/vnd.spPortfolio.v3+json";
+const PORTFOLIO_LEASE_MS = 10_000;
+const PORTFOLIO_STORE_ATTEMPTS = 3;
+const portfolioStoreError = reason => reason === "lease_lost" ? "Portfolio refresh lease lost"
+  : reason === "busy" ? "Portfolio snapshot kept changing during refresh" : "Stale portfolio snapshot";
+const CAMPAIGN_BACKFILL_MAX_AGE_MS = 5 * 60_000;
+const CAMPAIGN_BACKFILL_RETRY_MS = 60_000;
+const BACKFILL_PORTFOLIO_TIMEOUT_MS = 8000;
+const inflightPortfolios = new WeakMap();
+const inflightReadOnlyPortfolios = new WeakMap();
+// The clock time (ms) a read-only backfill lookup last failed, per database and profile, so later
+// requests wait CAMPAIGN_BACKFILL_RETRY_MS from the failure before asking Amazon again.
+const failedReadOnlyPortfolios = new WeakMap();
 // Bumping this re-reads stored campaign details once, so earlier rows pick up new fields.
 const DETAILS_VERSION = 4;
 // The v4 Sponsored Brands payload marks every audience cohort AUDIENCE_SEGMENT and names no
@@ -21,6 +35,18 @@ const PLACEMENT_ADJUSTMENT_KEYS = {
 };
 
 const isoDate = value => typeof value === "string" ? value.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3") : value;
+const parseStampMs = value => {
+  if (!value) return NaN;
+  const ms = Date.parse(String(value));
+  return Number.isFinite(ms) ? ms : NaN;
+};
+const isNewerStamp = (existingStamp, incomingStamp) => {
+  if (!existingStamp) return false;
+  const existingMs = parseStampMs(existingStamp);
+  const incomingMs = parseStampMs(incomingStamp);
+  if (Number.isFinite(existingMs) && Number.isFinite(incomingMs)) return existingMs > incomingMs;
+  return String(existingStamp) > String(incomingStamp);
+};
 
 function placementBiddingMap(row, bidding) {
   const list = row.dynamicBidding?.placementBidding ?? bidding.bidAdjustmentsByPlacement;
@@ -34,7 +60,22 @@ function placementBiddingMap(row, bidding) {
   return Object.keys(out).length ? out : null;
 }
 
-function campaignDetails(row, portfolios) {
+function awaitWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason || new DOMException("Aborted", "AbortError"));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason || new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      value => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      err => { signal.removeEventListener("abort", onAbort); reject(err); },
+    );
+  });
+}
+
+function campaignDetails(row, portfolioLookup) {
+  const portfolios = portfolioLookup instanceof Map ? portfolioLookup : portfolioLookup?.names || new Map();
+  const partial = Boolean(!(portfolioLookup instanceof Map) && portfolioLookup?.partial);
   const bidding = row.bidding || {};
   const cohorts = bidding.shopperCohortBidAdjustments || row.dynamicBidding?.shopperCohortBidding;
   const list = Array.isArray(cohorts) ? cohorts : [];
@@ -42,10 +83,15 @@ function campaignDetails(row, portfolios) {
   const segments = list.map(cohort => cohort.shopperCohortType).filter(type => type && !GENERIC_COHORTS.has(type));
   // A zero percentage is Amazon's "no adjustment", which the console shows as "Set".
   const adjustments = list.map(cohort => cohort.percentage).filter(percent => Number.isFinite(percent) && percent !== 0);
-  const portfolioName = portfolios.get(String(row.portfolioId ?? ""));
+  const portfolioId = row.portfolioId != null && row.portfolioId !== "" ? String(row.portfolioId) : null;
+  const cachedName = portfolioId ? portfolios.get(portfolioId) : undefined;
+  const hasStoredName = Boolean(cachedName);
+  const portfolioName = hasStoredName ? cachedName : undefined;
+  const missingBackfillName = Boolean(partial && portfolioId && !hasStoredName);
   const placementBidding = placementBiddingMap(row, bidding);
   return {
-    v: DETAILS_VERSION,
+    // Keep missing-name backfills below DETAILS_VERSION so a later list repairs the campaign name.
+    v: missingBackfillName ? DETAILS_VERSION - 1 : DETAILS_VERSION,
     budgetType: row.budget?.budgetType ?? row.budgetType,
     startDate: isoDate(row.startDate), endDate: isoDate(row.endDate),
     biddingStrategy: row.dynamicBidding?.strategy ?? bidding.strategy ?? bidding.bidOptimizationStrategy
@@ -54,31 +100,358 @@ function campaignDetails(row, portfolios) {
     audienceBidAdjustment: typeof row.audienceBidAdjustment === "number" ? row.audienceBidAdjustment
       : adjustments.length > 1 ? adjustments : adjustments[0] ?? null,
     ...(placementBidding ? { placementBidding } : {}),
-    portfolio: portfolioName || row.portfolioName || (row.portfolioId ? String(row.portfolioId) : null),
+    portfolioId,
+    portfolio: missingBackfillName ? (row.portfolioName || null) : (portfolioName || row.portfolioName || portfolioId),
+    ...(missingBackfillName ? { portfolioPending: true } : {}),
     ...(typeof row.isMultiAdGroupsEnabled === "boolean" ? { isMultiAdGroupsEnabled: row.isMultiAdGroupsEnabled } : {}),
   };
 }
 
-async function loadPortfolios(ads, profileId, signal) {
+// Why a portfolio snapshot stamped `syncStamp` can't replace the stored one described by `current`, or null.
+function portfolioStoreRefusal(current, syncStamp, { expectedGeneration, leaseOwner } = {}) {
+  if (leaseOwner != null) {
+    // Leased refreshes must still hold the DB lease when they write and never overwrite a newer timestamp.
+    if (!current || current.lease_owner !== leaseOwner) return "lease_lost";
+    return isNewerStamp(current.synced_at, syncStamp) ? "stale" : null;
+  }
+  // Unleased syncs reject older timestamps, allow strictly newer timestamps even if generation
+  // advanced after an older commit, and use expectedGeneration to break equal-stamp ties.
+  if (isNewerStamp(current?.synced_at, syncStamp)) return "stale";
+  const sameStamp = current?.synced_at != null && !isNewerStamp(syncStamp, current.synced_at);
+  if (sameStamp && expectedGeneration != null && Number(current?.generation || 0) !== expectedGeneration) return "stale";
+  return null;
+}
+
+async function storePortfolios(db, profileId, rows, stamp, { expectedGeneration, leaseOwner } = {}) {
+  const syncStamp = stamp || new Date().toISOString();
+  const readSync = async () => (await db.execute({
+    sql: "SELECT synced_at, generation, lease_owner FROM ads_portfolio_sync WHERE profile_id = ?",
+    args: [profileId],
+  })).rows[0];
+  // A guarded write that misses because the sync row changed (a lease claim, an older commit) is
+  // checked again against the new row and retried while that row still allows it.
+  for (let attempt = 0; attempt < PORTFOLIO_STORE_ATTEMPTS; attempt++) {
+    const current = await readSync();
+    const refusal = portfolioStoreRefusal(current, syncStamp, { expectedGeneration, leaseOwner });
+    if (refusal) return { stored: false, reason: refusal };
+    if (await writePortfolioSnapshot(db, profileId, rows, syncStamp, current, leaseOwner)) return { stored: true };
+  }
+  return { stored: false, reason: "busy" };
+}
+
+// Publishes the snapshot in one batch instead of an open transaction, so other work on a
+// single-connection client isn't blocked. Every statement applies only while the sync row is exactly
+// `current`, and the batch runs atomically, so either the whole snapshot is published or nothing changes.
+async function writePortfolioSnapshot(db, profileId, rows, syncStamp, current, leaseOwner) {
+  const unchanged = current
+    ? { sql: "EXISTS (SELECT 1 FROM ads_portfolio_sync WHERE profile_id = ? AND generation = ? AND synced_at IS ? AND lease_owner IS ?)",
+      args: [profileId, current.generation, current.synced_at, current.lease_owner] }
+    : { sql: "NOT EXISTS (SELECT 1 FROM ads_portfolio_sync WHERE profile_id = ?)", args: [profileId] };
+  const results = await db.batch([
+    { sql: `DELETE FROM ads_portfolios WHERE profile_id = ? AND ${unchanged.sql}`, args: [profileId, ...unchanged.args] },
+    ...rows.map(row => {
+      const policy = String(row.budget?.policy || "NO_CAP").toUpperCase();
+      const rawAmount = row.budget?.amount;
+      const amount = policy !== "NO_CAP" && rawAmount != null && rawAmount !== "" && Number.isFinite(Number(rawAmount))
+        ? Number(rawAmount) : null;
+      return {
+        sql: `INSERT INTO ads_portfolios
+              (profile_id, portfolio_id, name, state, in_budget, budget_amount, budget_policy, start_date, end_date, serving_status, synced_at)
+              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${unchanged.sql}`,
+        args: [
+          profileId,
+          String(row.portfolioId),
+          String(row.name || ""),
+          String(row.state || "").toLowerCase(),
+          typeof row.inBudget === "boolean" ? (row.inBudget ? 1 : 0) : null,
+          amount,
+          policy,
+          isoDate(row.budget?.startDate) || null,
+          isoDate(row.budget?.endDate) || null,
+          String(row.extendedData?.servingStatus || ""),
+          syncStamp,
+          ...unchanged.args,
+        ],
+      };
+    }),
+    leaseOwner != null
+      ? {
+        sql: `UPDATE ads_portfolio_sync
+              SET synced_at = ?, generation = generation + 1, failed_at = NULL, last_error = NULL,
+                  lease_owner = NULL, lease_until = NULL
+              WHERE profile_id = ? AND lease_owner = ? AND ${unchanged.sql}`,
+        args: [syncStamp, profileId, leaseOwner, ...unchanged.args],
+      }
+      // Preserve lease_owner and lease_until so unleased sync commits never strip an active refresh lease.
+      : {
+        sql: `INSERT INTO ads_portfolio_sync (profile_id, synced_at, generation, failed_at, last_error)
+              SELECT ?, ?, 1, NULL, NULL WHERE ${unchanged.sql}
+              ON CONFLICT (profile_id) DO UPDATE SET
+                synced_at = excluded.synced_at,
+                generation = ads_portfolio_sync.generation + 1,
+                failed_at = NULL,
+                last_error = NULL`,
+        args: [profileId, syncStamp, ...unchanged.args],
+      },
+  ], "write");
+  return Boolean(results.at(-1).rowsAffected);
+}
+
+async function fetchPortfolioList(ads, profileId, signal) {
   const names = new Map();
+  const rows = new Map();
   let nextToken;
   do {
     const result = await ads.request("POST", "/portfolios/list", { profileId, signal, accept: PORTFOLIO_MEDIA, contentType: PORTFOLIO_MEDIA,
-      body: { maxResults: PAGE, ...(nextToken ? { nextToken } : {}) } });
+      body: { maxResults: PAGE, includeExtendedDataFields: true, ...(nextToken ? { nextToken } : {}) } });
     if (result.status !== 200) throw new Error(`HTTP ${result.status}`);
     const page = result.data?.portfolios;
     if (!Array.isArray(page)) throw new Error("Invalid portfolio list response");
-    for (const row of page) if (row.portfolioId != null) names.set(String(row.portfolioId), String(row.name || ""));
+    for (const row of page) {
+      if (row.portfolioId == null) continue;
+      const id = String(row.portfolioId);
+      names.set(id, String(row.name || ""));
+      rows.set(id, row);
+    }
     nextToken = result.data.nextToken;
   } while (nextToken);
-  return names;
+  return { names, rows };
+}
+
+async function loadPortfolios(ads, profileId, signal, { db, stamp, expectedGeneration, leaseOwner, onStoreError } = {}) {
+  let expected = expectedGeneration;
+  let canStore = Boolean(db);
+  if (canStore && expected == null && leaseOwner == null) {
+    try {
+      const { rows: syncRows } = await db.execute({
+        sql: "SELECT generation FROM ads_portfolio_sync WHERE profile_id = ?",
+        args: [profileId],
+      });
+      expected = Number(syncRows[0]?.generation || 0);
+    } catch (err) {
+      if (!onStoreError) throw err;
+      onStoreError(err);
+      canStore = false;
+    }
+  }
+  const { names, rows } = await fetchPortfolioList(ads, profileId, signal);
+  let stored = false;
+  let reason = null;
+  let resolvedNames = names;
+  let partial = false;
+  if (canStore) {
+    try {
+      const outcome = await storePortfolios(db, profileId, [...rows.values()], stamp, { expectedGeneration: expected, leaseOwner });
+      stored = outcome.stored;
+      reason = outcome.reason || null;
+      if (!stored) {
+        resolvedNames = await loadStoredPortfolioNames(db, profileId);
+        partial = true;
+        if (onStoreError) onStoreError(new Error(portfolioStoreError(reason)));
+      }
+    } catch (err) {
+      if (!onStoreError) throw err;
+      onStoreError(err);
+    }
+  }
+  return { names: resolvedNames, stored, reason, partial };
+}
+
+async function loadStoredPortfolioNames(db, profileId) {
+  const { rows } = await db.execute({
+    sql: "SELECT portfolio_id, name FROM ads_portfolios WHERE profile_id = ?",
+    args: [profileId],
+  });
+  return new Map(rows.map(r => [String(r.portfolio_id), String(r.name || "")]));
+}
+
+async function resolveBackfillPortfolioNames(db, ads, profileId, signal, { stamp, now = Date.now } = {}) {
+  const syncStamp = stamp || new Date().toISOString();
+  const parsedStamp = parseStampMs(syncStamp);
+  const checkMs = Number.isFinite(parsedStamp) ? parsedStamp : now();
+  const leaseNowMs = now();
+  try {
+    const { rows } = await db.execute({
+      sql: "SELECT synced_at, failed_at, lease_owner, lease_until FROM ads_portfolio_sync WHERE profile_id = ?",
+      args: [profileId],
+    });
+    const current = rows[0];
+    const hasActiveLease = Boolean(current?.lease_owner) && Number(current.lease_until) > leaseNowMs;
+    if (syncFresh(current?.synced_at, checkMs, CAMPAIGN_BACKFILL_MAX_AGE_MS)
+      || syncInRetryCooldown(current, checkMs, CAMPAIGN_BACKFILL_RETRY_MS)
+      || hasActiveLease) {
+      return { names: await loadStoredPortfolioNames(db, profileId), partial: true };
+    }
+  } catch {
+    // Fall back to reading portfolio names from the API if sync state cannot be queried.
+  }
+  let failures = failedReadOnlyPortfolios.get(db);
+  if (!failures) failedReadOnlyPortfolios.set(db, failures = new Map());
+  const failedAt = failures.get(profileId);
+  if (failedAt != null && now() - failedAt < CAMPAIGN_BACKFILL_RETRY_MS) {
+    return { names: await loadStoredPortfolioNames(db, profileId), partial: true };
+  }
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason || new DOMException("Aborted", "AbortError"));
+  }
+  let perDb = inflightReadOnlyPortfolios.get(db);
+  if (!perDb) inflightReadOnlyPortfolios.set(db, perDb = new Map());
+  let shared = perDb.get(profileId);
+  if (!shared) {
+    // Give the shared lookup its own bounded deadline so an early caller's short remaining budget
+    // does not abort later concurrent callers.
+    shared = fetchPortfolioList(ads, profileId, AbortSignal.timeout(BACKFILL_PORTFOLIO_TIMEOUT_MS))
+      .then(({ names }) => {
+        failures.delete(profileId);
+        return { names, partial: false };
+      }, err => {
+        failures.set(profileId, now());
+        throw err;
+      })
+      .finally(() => {
+        if (perDb.get(profileId) === shared) perDb.delete(profileId);
+      });
+    perDb.set(profileId, shared);
+  }
+  try {
+    return await awaitWithSignal(shared, signal);
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    const timedOut = err?.name === "TimeoutError" || err?.name === "AbortError";
+    if (!timedOut) throw err;
+    // One retry of a timed-out lookup is shared like the first try, with its own bounded deadline,
+    // so the others wait for it instead of each asking Amazon again, and no caller's cancellation
+    // ends it for the rest. Each caller still waits only as long as its own budget allows.
+    let retry = perDb.get(profileId);
+    if (!retry) {
+      retry = fetchPortfolioList(ads, profileId, AbortSignal.timeout(BACKFILL_PORTFOLIO_TIMEOUT_MS))
+        .then(({ names }) => {
+          failures.delete(profileId);
+          return { names, partial: false };
+        }, retryErr => {
+          failures.set(profileId, now());
+          throw retryErr;
+        })
+        .finally(() => {
+          if (perDb.get(profileId) === retry) perDb.delete(profileId);
+        });
+      perDb.set(profileId, retry);
+    }
+    return awaitWithSignal(retry, signal);
+  }
 }
 
 // Portfolio names are read once per refresh, and only when there is a campaign to store.
-const portfolioNames = (ads, profileId, signal) => {
+const portfolioNames = (ads, profileId, signal, { db, stamp, missingOnly = false, onStoreError } = {}) => {
   let pending;
-  return () => (pending ??= loadPortfolios(ads, profileId, signal)).catch(() => new Map());
+  if (missingOnly) {
+    return () => (pending ??= resolveBackfillPortfolioNames(db, ads, profileId, signal, { stamp }))
+      .catch(() => ({ names: new Map(), partial: true }));
+  }
+  return () => (pending ??= loadPortfolios(ads, profileId, signal, { db, stamp, onStoreError })
+    .then(r => ({ names: r.names, partial: Boolean(r.partial) })))
+    .catch(() => ({ names: new Map(), partial: true }));
 };
+
+const syncFresh = (syncedAt, nowMs, maxAgeMs) => {
+  if (!(maxAgeMs > 0)) return false;
+  const latest = parseStampMs(syncedAt);
+  return Number.isFinite(latest) && nowMs - latest < maxAgeMs;
+};
+
+const syncInRetryCooldown = (row, nowMs, retryDelayMs) => {
+  if (!(retryDelayMs > 0)) return false;
+  const failedAt = parseStampMs(row?.failed_at);
+  return Number.isFinite(failedAt) && nowMs - failedAt < retryDelayMs;
+};
+
+/** Refreshes `ads_portfolios` from `/portfolios/list` unless a snapshot newer than `maxAgeMs` exists. */
+export async function refreshPortfolios(db, ads, profileId, stamp = new Date().toISOString(), { maxAgeMs = 0, retryDelayMs, now = Date.now } = {}) {
+  const syncStamp = stamp || new Date().toISOString();
+  const parsedStamp = parseStampMs(syncStamp);
+  const checkMs = Number.isFinite(parsedStamp) ? parsedStamp : now();
+  const cooldownMs = retryDelayMs ?? (maxAgeMs > 0 ? Math.min(maxAgeMs, 60_000) : 0);
+
+  let perDb = inflightPortfolios.get(db);
+  if (!perDb) inflightPortfolios.set(db, perDb = new Map());
+  const existing = perDb.get(profileId);
+  if (existing && maxAgeMs > 0) return existing;
+  if (existing) await existing.catch(() => {});
+
+  const task = (async () => {
+    let owner = null;
+    try {
+      const { rows } = await db.execute({
+        sql: "SELECT synced_at, failed_at, last_error, generation FROM ads_portfolio_sync WHERE profile_id = ?",
+        args: [profileId],
+      });
+      const current = rows[0];
+      if (syncFresh(current?.synced_at, checkMs, maxAgeMs)) return [];
+      if (syncInRetryCooldown(current, checkMs, cooldownMs)) return [current.last_error || "Portfolios: refresh recently failed"];
+
+      const claimOwner = randomUUID();
+      const acquiredAt = now();
+      const [, claim, afterClaim] = await db.batch([
+        { sql: "INSERT INTO ads_portfolio_sync (profile_id) VALUES (?) ON CONFLICT (profile_id) DO NOTHING", args: [profileId] },
+        {
+          sql: `UPDATE ads_portfolio_sync
+                SET lease_owner = ?, lease_until = ?, generation = generation + 1
+                WHERE profile_id = ? AND (lease_owner IS NULL OR lease_until <= ?)`,
+          args: [claimOwner, acquiredAt + PORTFOLIO_LEASE_MS, profileId, acquiredAt],
+        },
+        { sql: "SELECT synced_at, failed_at, last_error, generation FROM ads_portfolio_sync WHERE profile_id = ?", args: [profileId] },
+      ], "write");
+
+      const latest = afterClaim.rows[0];
+      if (!claim.rowsAffected) {
+        if (syncFresh(latest?.synced_at, checkMs, maxAgeMs)) return [];
+        if (syncInRetryCooldown(latest, checkMs, cooldownMs)) return [latest.last_error || "Portfolios: refresh recently failed"];
+        return [!latest?.synced_at ? "Portfolios: Initial refresh in progress" : "Portfolios: Refresh in progress; showing stored data"];
+      }
+      owner = claimOwner;
+
+      if (syncFresh(latest?.synced_at, checkMs, maxAgeMs)) return [];
+      if (syncInRetryCooldown(latest, checkMs, cooldownMs)) return [latest.last_error || "Portfolios: refresh recently failed"];
+
+      const { stored, reason } = await loadPortfolios(ads, profileId, AbortSignal.timeout(8000), {
+        db,
+        stamp: syncStamp,
+        expectedGeneration: Number(latest?.generation || 0),
+        leaseOwner: owner,
+      });
+      if (!stored) {
+        return [`Portfolios: ${reason === "lease_lost" ? "Refresh lease lost" : portfolioStoreError(reason)}`];
+      }
+      return [];
+    } catch (err) {
+      const message = `Portfolios: ${err.message}`;
+      if (owner) {
+        await db.execute({
+          sql: `UPDATE ads_portfolio_sync
+                SET failed_at = ?, last_error = ?, lease_owner = NULL, lease_until = NULL
+                WHERE profile_id = ? AND lease_owner = ?`,
+          args: [syncStamp, message, profileId, owner],
+        }).catch(() => {});
+        owner = null;
+      }
+      return [message];
+    } finally {
+      if (owner) {
+        await db.execute({
+          sql: "UPDATE ads_portfolio_sync SET lease_owner = NULL, lease_until = NULL WHERE profile_id = ? AND lease_owner = ?",
+          args: [profileId, owner],
+        }).catch(() => {});
+      }
+    }
+  })();
+
+  perDb.set(profileId, task);
+  try {
+    return await task;
+  } finally {
+    if (perDb.get(profileId) === task) perDb.delete(profileId);
+  }
+}
 
 async function storePage(db, profileId, product, page, stamp, portfolios) {
   if (!page.length) return;
@@ -159,13 +532,70 @@ async function refreshCampaigns(db, ads, profileId, product, signal, stamp, ids,
   } while (nextToken);
 }
 
+async function readPendingCampaigns(db, profileId, products) {
+  if (!products.length) return [];
+  const placeholders = products.map(() => "?").join(", ");
+  const { rows } = await db.execute({
+    sql: `SELECT ad_product, campaign_id, details FROM ads_campaigns
+          WHERE profile_id = ? AND ad_product IN (${placeholders})
+            AND details IS NOT NULL AND instr(details, '"portfolioPending":true') > 0`,
+    args: [profileId, ...products],
+  });
+  return rows;
+}
+
+async function repairPendingCampaigns(db, profileId, rows, portfolios) {
+  if (!rows.length) return;
+  const buildUpdate = (row, names, completeList) => {
+    let details;
+    try { details = JSON.parse(row.details); } catch { return null; }
+    if (!details?.portfolioPending) return null;
+    const pid = details.portfolioId != null && details.portfolioId !== "" ? String(details.portfolioId) : null;
+    const name = pid ? names.get(pid) : undefined;
+    if (!name && !completeList) return false;
+    const repaired = { ...details, v: DETAILS_VERSION, portfolio: name || details.portfolio || pid };
+    delete repaired.portfolioPending;
+    // Only replace the details this repair read, so a sync that wrote newer details meanwhile wins.
+    return {
+      sql: "UPDATE ads_campaigns SET details = ? WHERE profile_id = ? AND ad_product = ? AND campaign_id = ? AND details = ?",
+      args: [JSON.stringify(repaired), profileId, row.ad_product, row.campaign_id, row.details],
+    };
+  };
+  const stored = await loadStoredPortfolioNames(db, profileId);
+  const updates = [];
+  const needLookup = [];
+  for (const row of rows) {
+    const stmt = buildUpdate(row, stored, false);
+    if (stmt === false) needLookup.push(row);
+    else if (stmt) updates.push(stmt);
+  }
+  // Repairs from stored names stand even when the lookup for the rest fails or comes back partial.
+  if (needLookup.length) {
+    const lookup = await portfolios();
+    const names = lookup?.names || new Map();
+    const completeList = !lookup?.partial;
+    for (const row of needLookup) {
+      const stmt = buildUpdate(row, names, completeList);
+      if (stmt) updates.push(stmt);
+    }
+  }
+  if (updates.length) await db.batch(updates, "write");
+}
+
 async function refreshReportedCampaigns(db, ads, profileId, product, signal, stamp, { missingOnly = false, range, portfolios } = {}) {
   // Only campaigns with stored performance can appear in the report. Fetch missing or oldest
   // metadata first so repeated short syncs can make progress through a large account.
   const version = `"v":${DETAILS_VERSION}`;
   const rangeArgs = range ? [range.from, range.to] : [];
+  // Rows waiting only for a portfolio name are left to the name-only repair in missing-only
+  // passes, but a full refresh still reads them first.
+  const pendingCond = `instr(c.details, '"portfolioPending":true') > 0`;
+  // Details written before portfolio IDs were stored lack the key, whatever their version; an
+  // explicit null is a campaign in no portfolio and needs no fetch. These are read after the rows
+  // that are stale in any other way.
+  const noPortfolioIdCond = `(CASE WHEN json_valid(c.details) THEN json_type(c.details, '$.portfolioId') IS NULL ELSE 0 END) = 1`;
   const staleCond = `c.campaign_id IS NULL OR c.details IS NULL OR c.state = ''
-            OR (? <> 'SB' AND instr(c.details, ?) = 0)
+            OR (? <> 'SB' AND instr(c.details, ?) = 0 AND NOT (${pendingCond}))
             OR (? = 'SB' AND (CASE WHEN json_valid(c.details) THEN COALESCE(json_type(c.details, '$.isMultiAdGroupsEnabled'), '') NOT IN ('true', 'false') ELSE 1 END) = 1)`;
   const { rows } = await db.execute({
     sql: `WITH reported AS (
@@ -203,8 +633,8 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
           )
           SELECT g.campaign_id FROM grouped g
           LEFT JOIN ads_campaigns c ON c.profile_id = ? AND c.ad_product = ? AND c.campaign_id = g.campaign_id
-          WHERE (? = 0 OR ${staleCond})
-          ORDER BY (${staleCond}) DESC,
+          WHERE (? = 0 OR ${staleCond} OR ${noPortfolioIdCond})
+          ORDER BY CASE WHEN (${staleCond}) OR ${pendingCond} THEN 2 WHEN ${noPortfolioIdCond} THEN 1 ELSE 0 END DESC,
             c.synced_at ASC, g.cost DESC, g.campaign_id`,
     args: [
       profileId, product, ...rangeArgs,
@@ -231,9 +661,22 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
 export async function refreshCampaignMetadata(db, ads, profileId, products, stamp, { missingOnly = false, range, timeoutMs = 8000 } = {}) {
   const signal = AbortSignal.timeout(timeoutMs);
   const selected = Object.keys(sources).filter(product => products.includes(product) || products.includes(`${product}_PLACEMENT`));
-  const portfolios = portfolioNames(ads, profileId, signal);
+  const portfolioErrors = [];
+  const portfolios = portfolioNames(ads, profileId, signal, {
+    db,
+    stamp,
+    missingOnly,
+    onStoreError: err => portfolioErrors.push(`Portfolios: ${err.message}`),
+  });
+  // Pending rows are read first but repaired only after missing campaigns are fetched and stored,
+  // so the repair's portfolio lookup can't spend the shared budget before the campaign requests.
+  const pending = missingOnly ? await readPendingCampaigns(db, profileId, selected).catch(() => []) : [];
   const results = await Promise.allSettled(selected.map(product => product !== "SD" || missingOnly
     ? refreshReportedCampaigns(db, ads, profileId, product, signal, stamp, { missingOnly, range, portfolios })
     : refreshCampaigns(db, ads, profileId, product, signal, stamp, undefined, portfolios)));
-  return results.flatMap((result, i) => result.status === "rejected" ? [`${selected[i]} campaigns: ${result.reason.message}`] : []);
+  await repairPendingCampaigns(db, profileId, pending, portfolios).catch(() => {});
+  return [
+    ...results.flatMap((result, i) => result.status === "rejected" ? [`${selected[i]} campaigns: ${result.reason.message}`] : []),
+    ...portfolioErrors,
+  ];
 }

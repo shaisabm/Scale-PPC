@@ -1,9 +1,10 @@
 import { migrate } from "../db.js";
 import { addDays } from "../http.js";
 import { adTypeDailyQuery } from "./ad-types.js";
+import { buildCampaignProductMatcher, campaignPortfolioId, campaignProductsQueries, portfolioLookup } from "./campaigns.js";
 import { placementAliases } from "./placements.js";
 import { productDailyRows } from "./product-performance.js";
-import { PLACEMENT_PRODUCTS, REPORTS, TARGETING_PRODUCTS } from "./sync.js";
+import { CAMPAIGN_PRODUCTS, PLACEMENT_PRODUCTS, REPORTS, TARGETING_PRODUCTS } from "./sync.js";
 import { normalizeProductSet } from "./zero-sales.js";
 
 const money = v => Math.round(Number(v) * 100) / 100;
@@ -69,6 +70,103 @@ export async function adTypeTrend(db, { profileId, adProduct, from, to, productS
     },
   ], "read");
   return { from, to, days: trendDays(raw.rows, Number), synced: syncedRanges(stored.rows) };
+}
+
+/**
+ * Daily totals across SP, SB, and SD campaigns belonging to one portfolio over [from, to],
+ * optionally narrowed to the selected advertised product sets.
+ */
+export async function portfolioTrend(db, { profileId, portfolioId, from, to, productSets = [], asins = productSets }) {
+  await migrate(db);
+  const productFiltered = Boolean(asins?.length);
+  const placeholders = CAMPAIGN_PRODUCTS.map(() => "?").join(", ");
+  const batch = await db.batch([
+    {
+      sql: `SELECT ad_product, campaign_id, date, SUM(impressions) AS impressions, SUM(clicks) AS clicks, SUM(cost) AS cost,
+                   SUM(orders) AS orders, SUM(units) AS units, SUM(sales) AS sales
+            FROM ads_daily
+            WHERE profile_id = ? AND date BETWEEN ? AND ? AND campaign_id <> ''
+            GROUP BY ad_product, campaign_id, date
+            ORDER BY date, ad_product`,
+      args: [profileId, from, to],
+    },
+    { sql: "SELECT ad_product, campaign_id, details FROM ads_campaigns WHERE profile_id = ?", args: [profileId] },
+    { sql: "SELECT portfolio_id, name FROM ads_portfolios WHERE profile_id = ?", args: [profileId] },
+    ...(productFiltered ? campaignProductsQueries(profileId, from, to) : []),
+    {
+      sql: `SELECT ad_product, date, synced_at FROM ads_synced_days
+            WHERE profile_id = ? AND ad_product IN (${placeholders}) AND date BETWEEN ? AND ? ORDER BY ad_product, date`,
+      args: [profileId, ...CAMPAIGN_PRODUCTS, from, to],
+    },
+    {
+      sql: `SELECT DISTINCT ad_product FROM ads_synced_days WHERE profile_id = ? AND ad_product IN (${placeholders})`,
+      args: [profileId, ...CAMPAIGN_PRODUCTS],
+    },
+    {
+      sql: `SELECT DISTINCT ad_product FROM ads_report_requests
+            WHERE profile_id = ? AND ad_product IN (${placeholders}) AND time_unit <> 'SUMMARY' AND status IN ('PENDING', 'PROCESSING')`,
+      args: [profileId, ...CAMPAIGN_PRODUCTS],
+    },
+    {
+      sql: `SELECT ad_product FROM ads_unsupported WHERE profile_id = ? AND ad_product IN (${placeholders})`,
+      args: [profileId, ...CAMPAIGN_PRODUCTS],
+    },
+  ], "read");
+
+  let idx = 0;
+  const raw = batch[idx++];
+  const campaignMeta = batch[idx++];
+  const portfolioMeta = batch[idx++];
+  const sp = productFiltered ? batch[idx++] : null;
+  const sb = productFiltered ? batch[idx++] : null;
+  const sd = productFiltered ? batch[idx++] : null;
+  const stored = batch[idx++];
+  const everSyncedRows = batch[idx++];
+  const pendingRows = batch[idx++];
+  const refusedRows = batch[idx];
+
+  const { matchesProducts } = productFiltered ? buildCampaignProductMatcher(sp, sb, sd) : { matchesProducts: () => true };
+  const { uniqueNameToId } = portfolioLookup(portfolioMeta.rows);
+  const matchingCampaigns = new Set();
+  const portfolioProducts = new Set();
+  for (const camp of campaignMeta.rows) {
+    let details = {};
+    if (camp.details) {
+      try { details = JSON.parse(camp.details); } catch { details = {}; }
+    }
+    if (campaignPortfolioId(details, uniqueNameToId) !== portfolioId) continue;
+    if (!matchesProducts(camp.ad_product, camp.campaign_id, asins)) continue;
+    matchingCampaigns.add(`${camp.ad_product}|${camp.campaign_id}`);
+    portfolioProducts.add(camp.ad_product);
+  }
+
+  const byDateProduct = new Map();
+  for (const r of raw.rows) {
+    if (!matchingCampaigns.has(`${r.ad_product}|${r.campaign_id}`)) continue;
+    const key = `${r.ad_product}|${r.date}`;
+    let acc = byDateProduct.get(key);
+    if (!acc) {
+      acc = { ad_product: r.ad_product, date: r.date, impressions: 0, clicks: 0, cost: 0, orders: 0, units: 0, sales: 0 };
+      byDateProduct.set(key, acc);
+    }
+    for (const k of ["impressions", "clicks", "cost", "orders", "units", "sales"]) acc[k] += Number(r[k] || 0);
+  }
+
+  const synced = syncedRanges(stored.rows);
+  const everSynced = new Set(everSyncedRows.rows.map(r => r.ad_product));
+  const waiting = new Set(pendingRows.rows.map(r => r.ad_product));
+  const unsupported = new Set(refusedRows.rows.map(r => r.ad_product));
+  const adTypes = {};
+  // Only the ad types this portfolio's matching campaigns run on must be synced for a period to show.
+  // With no matching campaigns, every type that has synced (or that Amazon refuses) counts, so the
+  // trend shows zeros rather than gaps; a type still waiting on its first sync doesn't.
+  for (const k of CAMPAIGN_PRODUCTS) {
+    if (portfolioProducts.size ? !portfolioProducts.has(k)
+      : !synced[k] && !everSynced.has(k) && !unsupported.has(k)) continue;
+    adTypes[k] = { state: unsupported.has(k) ? "unsupported" : synced[k] ? "ok" : waiting.has(k) ? "pending" : "missing" };
+  }
+
+  return { from, to, days: trendDays([...byDateProduct.values()], Number), synced, adTypes };
 }
 
 /**

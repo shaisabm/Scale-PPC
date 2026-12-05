@@ -1,4 +1,4 @@
-import { adTypeTrend, adsTrend, productTrend, targetingTrend } from "../../server/ads/trend.js";
+import { adTypeTrend, adsTrend, portfolioTrend, productTrend, targetingTrend } from "../../server/ads/trend.js";
 import { CAMPAIGN_PRODUCTS, PLACEMENT_PRODUCTS, TARGETING_PRODUCTS } from "../../server/ads/sync.js";
 import { parseProductSetFilter } from "../../server/ads/zero-sales.js";
 import { requireUser } from "../../server/auth.js";
@@ -32,6 +32,17 @@ export async function GET(request) {
     if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
     const productSets = parseProductSetFilter(params.get("asin"));
     return json(await adTypeTrend(getDb(), { profileId, adProduct, from, to, productSets }));
+  }
+  if (view === "portfolio") {
+    const from = isoDate(params.get("from")), to = isoDate(params.get("to"));
+    const portfolioId = (params.get("portfolioId") || "").trim();
+    if (!portfolioId || !from || !to || from > to || to > addDays(from, 399)) {
+      return json({ error: "Choose a portfolio and a date range of at most 400 days." }, 400);
+    }
+    const profileId = process.env.AMAZON_ADS_PROFILE_ID;
+    if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
+    const productSets = parseProductSetFilter(params.get("asin"));
+    return json(await portfolioTrend(getDb(), { profileId, portfolioId, from, to, productSets }));
   }
   if (view === "campaign" || view === "ad-group" || view === "keyword" || view === "placement") {
     const from = isoDate(params.get("from")), to = isoDate(params.get("to"));

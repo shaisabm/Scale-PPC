@@ -8,6 +8,23 @@ const SCHEMA = [
     synced_at TEXT NOT NULL, details TEXT,
     PRIMARY KEY (profile_id, ad_product, campaign_id)
   )`,
+  `CREATE TABLE IF NOT EXISTS ads_portfolios (
+    profile_id TEXT NOT NULL, portfolio_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '', in_budget INTEGER,
+    budget_amount REAL, budget_policy TEXT NOT NULL DEFAULT 'NO_CAP',
+    start_date TEXT, end_date TEXT, serving_status TEXT NOT NULL DEFAULT '',
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, portfolio_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS ads_portfolio_sync (
+    profile_id TEXT PRIMARY KEY,
+    synced_at TEXT,
+    generation INTEGER NOT NULL DEFAULT 0,
+    failed_at TEXT,
+    last_error TEXT,
+    lease_owner TEXT,
+    lease_until INTEGER
+  )`,
   `CREATE TABLE IF NOT EXISTS ads_campaign_metadata_cursor (
     profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, start_index INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, ad_product)
@@ -634,6 +651,25 @@ export async function migrate(db) {
       const sets = await columns("mcp_change_sets");
       const setColumns = ["claimed_at TEXT", "approved_at TEXT", "approved_for TEXT", "claim_id TEXT"].filter(c => !sets.includes(c.split(" ")[0]));
       if (setColumns.length) await tx.batch(setColumns.map(c => `ALTER TABLE mcp_change_sets ADD COLUMN ${c}`));
+      const portfolioColumns = (await tx.execute("PRAGMA table_info(ads_portfolios)")).rows;
+      if (portfolioColumns.find(c => c.name === "in_budget")?.notnull === 1) {
+        // Older tables forced in_budget NOT NULL DEFAULT 1; rebuild so omitted inBudget persists as NULL.
+        await tx.batch([
+          `CREATE TABLE ads_portfolios_next (
+            profile_id TEXT NOT NULL, portfolio_id TEXT NOT NULL,
+            name TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '', in_budget INTEGER,
+            budget_amount REAL, budget_policy TEXT NOT NULL DEFAULT 'NO_CAP',
+            start_date TEXT, end_date TEXT, serving_status TEXT NOT NULL DEFAULT '',
+            synced_at TEXT NOT NULL,
+            PRIMARY KEY (profile_id, portfolio_id)
+          )`,
+          `INSERT INTO ads_portfolios_next
+           SELECT profile_id, portfolio_id, name, state, in_budget, budget_amount, budget_policy, start_date, end_date, serving_status, synced_at
+           FROM ads_portfolios`,
+          "DROP TABLE ads_portfolios",
+          "ALTER TABLE ads_portfolios_next RENAME TO ads_portfolios",
+        ]);
+      }
       await tx.commit();
     } finally {
       tx.close();

@@ -2,11 +2,12 @@ import { createAdsClient } from "../../server/amazon/ads.js";
 import { adsConfig } from "../../server/config.js";
 import { adTypePerformance } from "../../server/ads/ad-types.js";
 import { backfillAdGroupMetadata } from "../../server/ads/ad-group-metadata.js";
-import { refreshCampaignMetadata } from "../../server/ads/campaign-metadata.js";
-import { AD_GROUP_INSIGHT_DEFAULTS, AD_TYPE_INSIGHT_DEFAULTS, KEYWORD_INSIGHT_DEFAULTS, MATCH_TYPE_INSIGHT_DEFAULTS, PLACEMENT_INSIGHT_DEFAULTS, PRODUCT_AD_INSIGHT_DEFAULTS, PRODUCT_INSIGHT_DEFAULTS, customFilterId, listReportFilters, loadZeroSettings, reportFilterDeleted } from "../../server/ads/insight-settings.js";
+import { refreshCampaignMetadata, refreshPortfolios } from "../../server/ads/campaign-metadata.js";
+import { AD_GROUP_INSIGHT_DEFAULTS, AD_TYPE_INSIGHT_DEFAULTS, KEYWORD_INSIGHT_DEFAULTS, MATCH_TYPE_INSIGHT_DEFAULTS, PLACEMENT_INSIGHT_DEFAULTS, PORTFOLIO_INSIGHT_DEFAULTS, PRODUCT_AD_INSIGHT_DEFAULTS, PRODUCT_INSIGHT_DEFAULTS, customFilterId, listReportFilters, loadZeroSettings, reportFilterDeleted } from "../../server/ads/insight-settings.js";
 import { keywordInsight, keywordSearchTerms } from "../../server/ads/keywords.js";
 import { matchTypePerformance } from "../../server/ads/match-types.js";
 import { placementPerformance } from "../../server/ads/placements.js";
+import { portfolioPerformance } from "../../server/ads/portfolios.js";
 import { ALL_PRODUCT_ADS, productAdsPerformance, reconcileProductAdStates, updateProductAdStates } from "../../server/ads/product-ads.js";
 import { productPerformance } from "../../server/ads/product-performance.js";
 import { refreshProductAds, refreshProducts } from "../../server/ads/products.js";
@@ -58,16 +59,17 @@ export async function GET(request) {
   const matchTypes = view === "match-types";
   const placements = view === "placements";
   const productAds = view === "product-ads";
+  const portfolios = view === "portfolios";
   const groupByAdGroup = view === "ad-group-insight" || view === "ad-group-performance";
-  const performance = products || adTypes || matchTypes || placements || productAds || view === "performance" || view === "ad-group-performance";
-  const defaults = products ? PRODUCT_INSIGHT_DEFAULTS : adTypes ? AD_TYPE_INSIGHT_DEFAULTS : matchTypes ? MATCH_TYPE_INSIGHT_DEFAULTS : placements ? PLACEMENT_INSIGHT_DEFAULTS : productAds ? PRODUCT_AD_INSIGHT_DEFAULTS : groupByAdGroup ? AD_GROUP_INSIGHT_DEFAULTS : KEYWORD_INSIGHT_DEFAULTS;
-  const reportKind = products ? "products" : adTypes ? "ad-types" : matchTypes ? "match-types" : placements ? "placements" : productAds ? "product-ads" : groupByAdGroup ? "ad-groups" : "keywords";
+  const performance = products || adTypes || matchTypes || placements || productAds || portfolios || view === "performance" || view === "ad-group-performance";
+  const defaults = products ? PRODUCT_INSIGHT_DEFAULTS : adTypes ? AD_TYPE_INSIGHT_DEFAULTS : matchTypes ? MATCH_TYPE_INSIGHT_DEFAULTS : placements ? PLACEMENT_INSIGHT_DEFAULTS : productAds ? PRODUCT_AD_INSIGHT_DEFAULTS : portfolios ? PORTFOLIO_INSIGHT_DEFAULTS : groupByAdGroup ? AD_GROUP_INSIGHT_DEFAULTS : KEYWORD_INSIGHT_DEFAULTS;
+  const reportKind = products ? "products" : adTypes ? "ad-types" : matchTypes ? "match-types" : placements ? "placements" : productAds ? "product-ads" : portfolios ? "portfolios" : groupByAdGroup ? "ad-groups" : "keywords";
   const allowReportFilters = performance;
   let filterId = params.get("filterId") || (performance ? "" : groupByAdGroup ? "high-acos-ad-groups" : "zero-sales-keywords");
   const builtin = Object.hasOwn(defaults, filterId);
   const custom = allowReportFilters && customFilterId(filterId);
   if (!query || (filterId && !builtin && !custom)) {
-    return json({ error: products ? "Invalid product filters." : adTypes ? "Invalid ad type filters." : matchTypes ? "Invalid match type filters." : placements ? "Invalid placement filters." : productAds ? "Invalid product ad filters." : groupByAdGroup ? "Invalid ad group filters." : "Invalid keyword filters." }, 400);
+    return json({ error: products ? "Invalid product filters." : adTypes ? "Invalid ad type filters." : matchTypes ? "Invalid match type filters." : placements ? "Invalid placement filters." : productAds ? "Invalid product ad filters." : portfolios ? "Invalid portfolio filters." : groupByAdGroup ? "Invalid ad group filters." : "Invalid keyword filters." }, 400);
   }
   const sponsoredType = view === "performance" ? (params.get("sponsoredType") || "").trim() : "";
   if (sponsoredType && !Object.hasOwn(SPONSORED_AD_PRODUCT, sponsoredType)) return json({ error: "Invalid ad type." }, 400);
@@ -75,9 +77,10 @@ export async function GET(request) {
   const db = getDb(), profileId = process.env.AMAZON_ADS_PROFILE_ID;
   const defaultSettings = productAds ? ALL_PRODUCT_ADS : {
     filters: {},
-    sort: products || adTypes || matchTypes ? "spend" : placements ? "orders" : "clicks",
+    sort: products || adTypes || matchTypes || portfolios ? "spend" : placements ? "orders" : "clicks",
     dir: "desc",
     ...(placements ? { hideManual: false, hideAuto: false, hidePaused: false, hideEnabled: false } : {}),
+    ...(portfolios ? { hidePaused: false, hideEnabled: false } : {}),
   };
   const resolved = await resolveFilterSettings(db, profileId, { kind: reportKind, defaults, filterId, allowReportFilters, defaultSettings });
   filterId = resolved.filterId;
@@ -123,6 +126,17 @@ export async function GET(request) {
       if (errors.length) metadataWarning = "Campaign details could not be refreshed. Showing stored data.";
     }
     return json({ ...(metadataWarning ? { metadataWarning } : {}), ...await placementPerformance(db, { profileId, ...query, settings }), filterId });
+  }
+  if (portfolios) {
+    let metadataWarning;
+    if (hasAdsCreds()) {
+      await migrate(db);
+      const ads = createAdsClient(adsConfig());
+      const portfolioErrors = await refreshPortfolios(db, ads, profileId, new Date().toISOString(), { maxAgeMs: 5 * 60_000 });
+      const campaignErrors = await refreshCampaignMetadata(db, ads, profileId, ["SP", "SB", "SD"], new Date().toISOString(), { missingOnly: true, range: query });
+      if (campaignErrors.length || portfolioErrors.length) metadataWarning = "Portfolio details could not be refreshed. Showing stored data.";
+    }
+    return json({ ...(metadataWarning ? { metadataWarning } : {}), ...await portfolioPerformance(db, { profileId, ...query, settings }), filterId });
   }
   const backfillMetadata = performance && hasAdsCreds()
     ? groups => backfillAdGroupMetadata(db, createAdsClient(adsConfig()), profileId, groups) : undefined;

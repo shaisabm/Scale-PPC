@@ -86,7 +86,8 @@ describe("Performance report draggable columns", () => {
     selectTab("Products");
     await vi.waitFor(() => expect(labels().indexOf("Spend")).toBe(2));
     selectTab("Portfolios");
-    await vi.waitFor(() => expect(labels().slice(0, 2)).toEqual(["Clicks", "Portfolio"]));
+    // Portfolios starts with its fixed Actions and status columns.
+    await vi.waitFor(() => expect(labels().slice(2, 4)).toEqual(["Clicks", "Portfolio"]));
     selectTab("Product ads");
     await vi.waitFor(() => expect(labels().slice(9, 12)).toEqual(["Ad group state", "Spend", "Impressions"]));
   });

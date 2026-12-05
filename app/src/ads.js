@@ -301,20 +301,29 @@
   const campaignHidden = s => r => (s.hideManual && r.targeting === "manual") || (s.hideAuto && r.targeting === "auto")
     || (s.hidePaused && r.state === "paused") || (s.hideEnabled && r.state === "enabled");
   const sampleCampaignAdProduct = i => (i === 3 ? "SB" : "SP");
-  const sampleCampaigns = (settings = campaignDefaults(), page = 0, asins = [], adType = "") => {
+  const SAMPLE_PORTFOLIOS = [
+    { portfolioId: "182273272188425", portfolio: "Sample campaigns" },
+    { portfolioId: "249184710293841", portfolio: "Nab - Campaigns" },
+    { portfolioId: "182273272188425", portfolio: "Sample campaigns" },
+    { portfolioId: "391048271654321", portfolio: "Launch - Seasonal Cap" },
+  ];
+  const sampleCampaigns = (settings = campaignDefaults(), page = 0, asins = [], adType = "", portfolioId = "") => {
     const [first, second] = sampleProductCatalog();
     const rows = CAMPAIGNS.map(([campaign, budget, units, spend, sales, targeting, state], i) => {
       const products = i === 0 || i === 3 ? [first, second] : [i % 2 ? second : first];
+      const pf = SAMPLE_PORTFOLIOS[i];
       return { ...acosRow([campaign, 10000, 250, spend, sales, units], i), campaignId: String(i + 1), sampleSeed: i + 1,
         campaign, budget, targeting, state, products, adProduct: sampleCampaignAdProduct(i),
         details: { startDate: i % 2 === 0 ? "2026-09-25" : "2026-10-08",
-          biddingStrategy: i === 3 ? null : "LEGACY_FOR_SALES", portfolio: "Sample campaigns" } };
+          biddingStrategy: i === 3 ? null : "LEGACY_FOR_SALES", portfolioId: pf.portfolioId, portfolio: pf.portfolio } };
     });
     const hidden = campaignHidden(settings);
     const data = sampleInsight(rows, settings, page, r => hidden(r)
       || (adType && r.adProduct !== adType)
+      || (portfolioId && r.details?.portfolioId !== portfolioId)
       || (asins.length > 0 && !asins.some(set => set.split(",").every(asin => r.products.some(product => product.asin === asin)))));
-    return { ...data, totals: { ...data.totals, budget: data.rows.reduce((sum, row) => sum + row.budget, 0) } };
+    const portfolio = portfolioId ? SAMPLE_PORTFOLIOS.find(p => p.portfolioId === portfolioId)?.portfolio || "" : undefined;
+    return { ...data, ...(portfolio !== undefined ? { portfolio } : {}), totals: { ...data.totals, budget: data.rows.reduce((sum, row) => sum + row.budget, 0) } };
   };
   const saveSampleCampaignFilter = settings => {
     try {
@@ -1070,6 +1079,7 @@
 
   const productTab = PERF_DIMS.indexOf("Products");
   const adTypeTab = PERF_DIMS.indexOf("Ad types");
+  const portfolioTab = PERF_DIMS.indexOf("Portfolios");
   const campaignTab = PERF_DIMS.indexOf("Campaigns");
   const adGroupTab = PERF_DIMS.indexOf("Ad groups"), productAdTab = PERF_DIMS.indexOf("Product ads"), keywordTab = PERF_DIMS.indexOf("Keywords");
   const matchTypeTab = PERF_DIMS.indexOf("Match types");
@@ -1452,10 +1462,84 @@
     sortKey: data.settings.sort,
     dir: data.settings.dir === "asc" ? 1 : -1,
   });
-  const loadCampaignPerformance = (filterId, asins, range, adType = "") => {
+  const ALL_PORTFOLIOS = {
+    name: "All portfolios", description: "", showTracked: true,
+    hidePaused: false, hideEnabled: false,
+    sort: "spend", dir: "desc", filters: {}, track: [], order: [], pageSize: 7,
+  };
+  const portfolioFilters = {
+    "spend-10-portfolios": { ...ALL_PORTFOLIOS, name: "Spend ≥ $10", filters: { spend: { min: 10 } } },
+    "acos-100-portfolios": { ...ALL_PORTFOLIOS, name: "ACOS ≥ 100%", filters: { acos: { min: 100 } } },
+    "zero-orders-portfolios": { ...ALL_PORTFOLIOS, name: "Zero orders", filters: { orders: { max: 0 } } },
+  };
+  const PORTFOLIO_SPEC = {
+    metrics: [...WORD_METRICS, ["budget", "Budget cap", "Budget cap", money]],
+    hides: [["hidePaused", "Hide paused portfolios"], ["hideEnabled", "Hide enabled portfolios"]],
+  };
+  /** @type {[string, string, string, number | "duo", { startDate?: string | null, endDate?: string | null, budget?: number | null, budgetPolicy?: string | null, avgDailyUsagePct?: number | null, peakBudgetUsagePct?: number | null, overCapFrequencyPct?: number | null, allocatedPerDay?: number | null, daysToCap?: number | null }, number, number, number, number, number][]} */
+  const PORTFOLIO_SAMPLES = [
+    ["182273272188425", "Sample campaigns", "enabled", "duo", {}, 100000, 580, 12, 307.08, 570.00],
+    ["182273272188425", "Sample campaigns", "enabled", 0, {}, 62986, 365, 8, 204.72, 358.70],
+    ["249184710293841", "Nab - Campaigns", "enabled", 1, {}, 108388, 683, 18, 466.82, 615.82],
+    ["391048271654321", "Launch - Seasonal Cap", "paused", "duo", {
+      startDate: "2026-11-01", endDate: "2026-12-31", budget: 300, budgetPolicy: "Monthly Recurring",
+      avgDailyUsagePct: 21.5, peakBudgetUsagePct: 68.0, overCapFrequencyPct: 0, allocatedPerDay: 10, daysToCap: 20,
+    }, 2410, 24, 0, 0, 18.50],
+  ];
+  const samplePortfolios = (settings = ALL_PORTFOLIOS, asins = []) => {
+    const grouped = new Map();
+    for (const [portfolioId, portfolio, state, productKey, cap, impressions, clicks, orders, sales, spend] of PORTFOLIO_SAMPLES) {
+      const asin = productKey === "duo" ? `${P[0].asin},${P[1].asin}` : P[productKey].asin;
+      if (!matchesAdTypeSampleAsins("SB", asin, asins)) continue;
+      const acc = grouped.get(portfolioId) || {
+        portfolioId, portfolio, state,
+        startDate: cap.startDate ?? null, endDate: cap.endDate ?? null,
+        budget: cap.budget ?? null, budgetPolicy: cap.budgetPolicy ?? null,
+        avgDailyUsagePct: cap.avgDailyUsagePct ?? null, peakBudgetUsagePct: cap.peakBudgetUsagePct ?? null,
+        overCapFrequencyPct: cap.overCapFrequencyPct ?? null, allocatedPerDay: cap.allocatedPerDay ?? null,
+        daysToCap: cap.daysToCap ?? null,
+        impressions: 0, clicks: 0, orders: 0, units: 0, sales: 0, spend: 0,
+      };
+      acc.impressions += impressions;
+      acc.clicks += clicks;
+      acc.orders += orders;
+      acc.units += orders;
+      acc.sales += sales;
+      acc.spend += spend;
+      grouped.set(portfolioId, acc);
+    }
+    const rows = [...grouped.values()].map((acc, i) => ({
+      ...acc,
+      sampleSeed: i + 1,
+      ...searchSum([acc]),
+    }));
+    const data = sampleInsight(rows, { ...settings, pageSize: Math.max(1, rows.length) }, 0,
+      r => (settings.hidePaused && r.state === "paused") || (settings.hideEnabled && r.state === "enabled"));
+    return {
+      ...data,
+      totals: {
+        ...searchSum(data.rows),
+        startDate: null, endDate: null, budget: null, budgetPolicy: null,
+        avgDailyUsagePct: null, peakBudgetUsagePct: null, overCapFrequencyPct: null,
+        allocatedPerDay: null, daysToCap: null,
+      },
+    };
+  };
+  const loadPortfolioPerformance = (filterId, asins, range) => {
+    const asin = asins.join("|");
+    if (!SP.usesRealData()) {
+      const settings = sampleFilter("portfolios", filterId, portfolioFilters, ALL_PORTFOLIOS);
+      return Promise.resolve({ ...samplePortfolios(settings, asins),
+        ...(asin ? { asin } : {}),
+        filterId: settings === ALL_PORTFOLIOS ? "" : filterId });
+    }
+    const query = new URLSearchParams({ view: "portfolios", filterId, ...range, ...(asin ? { asin } : {}) });
+    return SP.api.get(`/api/ads/keywords?${query}`).then(data => (asin ? { ...data, asin } : data));
+  };
+  const loadCampaignPerformance = (filterId, asins, range, adType = "", portfolioId = "") => {
     if (!SP.usesRealData()) {
       const settings = sampleFilter("campaigns", filterId, campaignFilters, ALL_CAMPAIGNS);
-      return Promise.resolve({ ...sampleCampaigns({ ...settings, pageSize: CAMPAIGNS.length }, 0, asins, adType),
+      return Promise.resolve({ ...sampleCampaigns({ ...settings, pageSize: CAMPAIGNS.length }, 0, asins, adType, portfolioId),
         filterId: settings === ALL_CAMPAIGNS ? "" : filterId });
     }
     const query = new URLSearchParams({
@@ -1464,6 +1548,7 @@
       ...range,
       ...(asins.length ? { asin: asins.join("|") } : {}),
       ...(adType ? { adType } : {}),
+      ...(portfolioId ? { portfolioId } : {}),
     });
     return SP.api.get(`${CAMPAIGN_API}?${query}`);
   };
@@ -1523,6 +1608,52 @@
     sum: rows => ({ ...searchSum(rows), budget: rows.every(row => row.budget != null)
       ? rows.reduce((amount, row) => amount + row.budget, 0) : null }),
     sortKey: data.settings.sort, dir: data.settings.dir === "asc" ? 1 : -1,
+  });
+  const portfolioCampaignsLink = row => {
+    const query = new URLSearchParams({
+      ...(row.rangeFrom ? { from: row.rangeFrom } : {}),
+      ...(row.rangeTo ? { to: row.rangeTo } : {}),
+      ...(row.asinFilter ? { asin: row.asinFilter } : {}),
+      ...(row.portfolioId ? { portfolioId: row.portfolioId } : {}),
+    });
+    return `/Ads/Performance/Campaigns/Index?${query}`;
+  };
+  const portfolioPerformanceCols = [
+    { key: "actions", label: "Actions", muted: true, filterable: false, fmt: (_, row) => `<span class="portfolio-actions">
+      <button class="ad-group-trend-action" type="button" data-portfolio-trend="${row.trendIndex}" aria-label="PPC trends for ${SP.esc(row.portfolio)}" title="PPC trends">${svg(I.table)}</button>
+      <a class="portfolio-campaigns-action" href="${SP.esc(portfolioCampaignsLink(row))}" aria-label="View campaigns in this portfolio: ${SP.esc(row.portfolio)}" title="View campaigns in this portfolio">${svg(I.adBadge)}</a>
+    </span>` },
+    { key: "state", label: '<span class="entity-dot enabled" aria-hidden="true"></span>', ariaLabel: "Status", align: "c", w: 56, numeric: false,
+      fmt: v => entityStateDot(v, "Portfolio"), filterText: adGroupStateName },
+    { key: "portfolio", label: "Portfolio", w: 180, fmt: textCell, filterText: v => v || "Unavailable" },
+    { key: "startDate", label: "Start Date", numeric: false, fmt: campaignDate, filterText: campaignDateFilter },
+    { key: "endDate", label: "End Date", numeric: false, fmt: campaignDate, filterText: campaignDateFilter },
+    { key: "budget", label: "Budget cap", align: "r", fmt: v => v == null ? "" : money(v), filterText: v => v == null ? "Unavailable" : money(v) },
+    { key: "budgetPolicy", label: "Budget cap cycle", numeric: false, fmt: reportValue, filterText: v => v || "Unavailable" },
+    { key: "avgDailyUsagePct", label: "Avg daily usage %", align: "r", fmt: v => v == null ? "" : pct(v) },
+    { key: "peakBudgetUsagePct", label: "Peak budget usage %", align: "r", fmt: v => v == null ? "" : pct(v) },
+    { key: "overCapFrequencyPct", label: "Over-cap frequency %", align: "r", fmt: v => v == null ? "" : pct(v) },
+    { key: "allocatedPerDay", label: `Allocated per day<span class="i" title="Portfolio budget cap divided by the days in the budget cap cycle.">${svg(I.info)}</span>`, ariaLabel: "Allocated per day", align: "r", fmt: v => v == null ? "" : money(v) },
+    { key: "daysToCap", label: "Days to portfolio cap", align: "r", fmt: v => v == null ? "" : int(v) },
+  ];
+  const portfolioTotals = rows => ({
+    ...searchSum(rows),
+    startDate: null, endDate: null, budget: null, budgetPolicy: null,
+    avgDailyUsagePct: null, peakBudgetUsagePct: null, overCapFrequencyPct: null,
+    allocatedPerDay: null, daysToCap: null,
+  });
+  const portfolioPerformanceView = (data, range) => ({
+    cols: [...portfolioPerformanceCols, ...performanceMetrics()],
+    rows: (data.rows || []).map((row, trendIndex) => ({
+      ...row,
+      trendIndex,
+      asinFilter: data.asin || "",
+      rangeFrom: data.from || range?.from || "",
+      rangeTo: data.to || range?.to || "",
+    })),
+    sum: rows => rows.length === (data.rows || []).length && data.totals ? data.totals : portfolioTotals(rows),
+    sortKey: data.settings?.sort || "spend",
+    dir: data.settings?.dir === "asc" ? 1 : -1,
   });
   const placementPerformanceCols = [
     { key: "actions", label: "Actions", muted: true, filterable: false, fmt: (_, row) =>
@@ -1927,7 +2058,7 @@
     sortKey: data.settings?.sort || "spend",
     dir: data.settings?.dir === "asc" ? 1 : -1,
   });
-  /** @type {Record<number, { kind: string, spec: any, defaults: Record<string, any>, path: string, gridCols: () => any[], details?: (row: any) => string, load: (id: string, asins: string[], range: { from: string, to: string }, scope?: { campaignId?: string, adGroupId?: string, sponsoredType?: string, adType?: string, includeAllStates?: boolean }) => Promise<any>, view: (data: any, range: { from: string, to: string }, detailStates?: Map<string, any>) => any, loading: string }>} */
+  /** @type {Record<number, { kind: string, spec: any, defaults: Record<string, any>, path: string, gridCols: () => any[], details?: (row: any) => string, load: (id: string, asins: string[], range: { from: string, to: string }, scope?: { campaignId?: string, adGroupId?: string, sponsoredType?: string, adType?: string, portfolioId?: string, includeAllStates?: boolean }) => Promise<any>, view: (data: any, range: { from: string, to: string }, detailStates?: Map<string, any>) => any, loading: string }>} */
   const detailedPerformance = {
     [productTab]: { kind: "products", spec: PRODUCT_SPEC, defaults: productFilters, path: "/Ads/Performance",
       gridCols: () => [...productPerformanceCols, ...performanceMetrics(), productActionCol],
@@ -1935,6 +2066,9 @@
     [adTypeTab]: { kind: "ad-types", spec: AD_TYPE_SPEC, defaults: adTypeFilters, path: "/Ads/Performance/AdTypes",
       gridCols: () => [...adTypePerformanceCols, ...performanceMetrics(), adTypeActionCol],
       load: loadAdTypePerformance, view: adTypePerformanceView, loading: "Loading ad types…" },
+    [portfolioTab]: { kind: "portfolios", spec: PORTFOLIO_SPEC, defaults: portfolioFilters, path: "/Ads/Performance/Portfolios",
+      gridCols: () => [...portfolioPerformanceCols, ...performanceMetrics()],
+      load: loadPortfolioPerformance, view: portfolioPerformanceView, loading: "Loading portfolios…" },
     [adGroupTab]: { kind: "ad-groups", spec: AD_GROUP_SPEC, defaults: adGroupFilters, path: "/Ads/Performance/AdGroups",
       gridCols: () => [...adGroupPerformanceCols, ...performanceMetrics()],
       load: (id, asins, range, { campaignId = "" } = {}) => adGroupPerformance(id, asins, range, campaignId),
@@ -1945,7 +2079,7 @@
       view: productAdPerformanceView, loading: "Loading product ads…" },
     [campaignTab]: { kind: "campaigns", spec: CAMPAIGN_SPEC, defaults: campaignFilters, path: CAMPAIGN_PATH,
       gridCols: () => [...campaignPerformanceCols, ...performanceMetrics()],
-      load: (id, asins, range, { adType = "" } = {}) => loadCampaignPerformance(id, asins, range, adType),
+      load: (id, asins, range, { adType = "", portfolioId = "" } = {}) => loadCampaignPerformance(id, asins, range, adType, portfolioId),
       view: campaignPerformanceView, loading: "Loading campaigns…" },
     [keywordTab]: { kind: "keywords", spec: KEYWORD_SPEC, defaults: keywordFilters, path: "/Ads/Performance/Keywords",
       gridCols: () => [...keywordPerformanceCols, ...performanceMetrics(), ...keywordTrailingCols],
@@ -1968,11 +2102,12 @@
     const rawType = params.get("sponsoredType") || "";
     const sponsoredType = tab === keywordTab && KEYWORD_CATEGORIES.some(c => c.id === rawType) ? rawType : "";
     const adType = tab === campaignTab ? normalizeAdTypeParam(params.get("adType") || params.get("adProduct") || params.get("sponsoredType") || "") : "";
-    if (detail) return { asin: "", ...detailsQuery(detail.kind, detail.defaults), campaignId, adGroupId, sponsoredType, adType };
+    const portfolioId = tab === campaignTab ? (params.get("portfolioId") || "").trim() : "";
+    if (detail) return { asin: "", ...detailsQuery(detail.kind, detail.defaults), campaignId, adGroupId, sponsoredType, adType, portfolioId };
     const known = sampleFilter("performance", id, performanceFilters, null);
     return { filterId: known ? id : "",
       asin: params.get("asin") || "", from: params.get("from") || SP.iso(range.from), to: params.get("to") || SP.iso(range.to),
-      campaignId: "", adGroupId, sponsoredType, adType };
+      campaignId: "", adGroupId, sponsoredType, adType, portfolioId };
   };
 
   const PERF_ORDER_KEY = "sp-ads-performance-order";
@@ -2006,6 +2141,7 @@
       return `${learnFilters()}
         ${SP.panel(`<div class="frow">${ctl.range("", 30)}${ctl.products()}${reportFilterControl()}${ctl.apply("Update")}</div>`)}
         <p class="campaign-filter" data-ad-type-filter hidden></p>
+        <p class="campaign-filter" data-portfolio-filter hidden></p>
         <p class="campaign-filter" data-campaign-filter hidden></p>
         <p class="campaign-filter" data-ad-group-filter hidden></p>
         <div class="scrolltabs"><button class="st-arrow" data-st="-1" aria-label="Scroll tabs left">◂</button>${SP.tabs("perf", PERF_DIMS, tab)}<button class="st-arrow" data-st="1" aria-label="Scroll tabs right">▸</button></div>
@@ -2018,7 +2154,7 @@
     },
     wire(root) {
       const initial = performanceQuery(tab);
-      let activeTab = tab, { filterId, campaignId = "", adGroupId = "", sponsoredType = "", adType = "" } = initial, campaignName = "", adGroupName = "", latest = 0;
+      let activeTab = tab, { filterId, campaignId = "", adGroupId = "", sponsoredType = "", adType = "", portfolioId = "" } = initial, portfolioName = "", campaignName = "", adGroupName = "", latest = 0;
       let kwType = sponsoredType ? Math.max(0, KEYWORD_CATEGORIES.findIndex(c => c.id === sponsoredType)) : adGroupId ? -1 : 0;
       const AD_TYPE_PRODUCT_HELP = "Each choice is an advertised product set (one ASIN or several together). Sponsored Products requires an exact set, while Sponsored Brands and Sponsored Display require all selected ASINs to be present.";
       const PRODUCT_TAB_HELP = "Each choice is an advertised product (for Sponsored Products) or campaign product set (for Sponsored Brands and Display).";
@@ -2043,7 +2179,7 @@
         if (SP.usesRealData()) delete product._catalog;
         if (activeTab === campaignTab) saveQuery();
       });
-      const status = $("[data-perf-status]", root), notices = $("[data-perf-notices]", root), coverageEl = $("[data-perf-coverage]", root), adTypeFilter = $("[data-ad-type-filter]", root), campaignFilter = $("[data-campaign-filter]", root), adGroupFilter = $("[data-ad-group-filter]", root), kwSubtabs = $("[data-kw-subtabs]", root);
+      const status = $("[data-perf-status]", root), notices = $("[data-perf-notices]", root), coverageEl = $("[data-perf-coverage]", root), adTypeFilter = $("[data-ad-type-filter]", root), portfolioFilter = $("[data-portfolio-filter]", root), campaignFilter = $("[data-campaign-filter]", root), adGroupFilter = $("[data-ad-group-filter]", root), kwSubtabs = $("[data-kw-subtabs]", root);
       const bulkWrap = $("[data-bulk-wrap]", root), bulkBtn = $("[data-product-ads-bulk]", root), bulkLabel = $("[data-bulk-label]", root);
       const paintKwSubtabs = () => {
         kwSubtabs.hidden = activeTab !== keywordTab;
@@ -2054,6 +2190,13 @@
         adTypeFilter.hidden = !active;
         adTypeFilter.innerHTML = active
           ? `<span>Ad type: ${SP.esc(AD_TYPE_NAME[adType] || adType)}</span><button type="button" class="campaign-filter-clear" data-ad-type-clear aria-label="Remove ad type filter" title="Remove ad type filter"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M7.5 12h9"/></svg></button>`
+          : "";
+      };
+      const paintPortfolioFilter = () => {
+        const active = activeTab === campaignTab && Boolean(portfolioId);
+        portfolioFilter.hidden = !active;
+        portfolioFilter.innerHTML = active
+          ? `<span>Portfolio: ${SP.esc(portfolioName || portfolioId)}</span><button type="button" class="campaign-filter-clear" data-portfolio-clear aria-label="Remove portfolio filter" title="Remove portfolio filter"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M7.5 12h9"/></svg></button>`
           : "";
       };
       const paintCampaignFilter = () => {
@@ -2074,6 +2217,7 @@
         adGroupName = AD_GROUPS.find(g => g.adGroupId === adGroupId && (!sponsoredType || SPONSORED_TYPE[g.adProduct] === sponsoredType))?.adGroup || "";
       }
       paintAdTypeFilter();
+      paintPortfolioFilter();
       paintCampaignFilter();
       paintAdGroupFilter();
       paintKwSubtabs();
@@ -2356,10 +2500,14 @@
           const asked = filterId;
           const activeType = activeTab === keywordTab && kwType >= 0 ? KEYWORD_CATEGORIES[kwType].id : sponsoredType;
           const includeAllStates = activeTab === productAdTab && SP.usesRealData() && (confirmedAdStates.size > 0 || pendingReconcile.size > 0 || activeAdOps.size > 0);
-          const data = await detail.load(asked, asins, range, { campaignId, adGroupId, sponsoredType: activeType, adType, includeAllStates });
+          const data = await detail.load(asked, asins, range, { campaignId, adGroupId, sponsoredType: activeType, adType, portfolioId, includeAllStates });
           if (request !== latest || !root.isConnected) return;
           acceptFilter(asked, data.filterId, data.settings);
           if (filterId !== data.filterId) { filterId = data.filterId; writeQuery(); }
+          if (activeTab === campaignTab && portfolioId) {
+            portfolioName = data.portfolio || data.rows?.[0]?.details?.portfolio || data.rows?.[0]?.portfolio || portfolioName;
+            paintPortfolioFilter();
+          }
           if (activeTab === adGroupTab && campaignId) {
             campaignName = data.campaign || data.rows?.[0]?.campaign || campaignName;
             paintCampaignFilter();
@@ -2381,8 +2529,10 @@
             ? zeroStatus(data, { what: "placements", reports: "Placement reports" })
             : activeTab === adTypeTab && data.coverage
               ? zeroStatus(data, { what: "ad types", reports: "Ad reports", sbUnmatched: "Sponsored Brands ads can't be matched to products yet." })
-              : activeTab === productTab && data.coverage
-                ? zeroStatus(data, { what: "products", reports: "Ad reports", sbUnmatched: "Sponsored Brands ads can't be matched to products yet.", unattributedWhat: "those ads" })
+              : activeTab === portfolioTab && data.coverage
+                ? zeroStatus(data, { what: "portfolios", reports: "Ad reports", sbUnmatched: "Sponsored Brands ads can't be matched to products yet." })
+                : activeTab === productTab && data.coverage
+                  ? zeroStatus(data, { what: "products", reports: "Ad reports", sbUnmatched: "Sponsored Brands ads can't be matched to products yet.", unattributedWhat: "those ads" })
                 : "";
         } catch (err) {
           if (request === latest) {
@@ -2399,6 +2549,8 @@
         for (const [name, value] of Object.entries(product._catalogRange)) url.searchParams.set(name, value);
         if (activeTab === campaignTab && adType) url.searchParams.set("adType", AD_TYPE_NAME[adType] || adType);
         else { url.searchParams.delete("adType"); url.searchParams.delete("adProduct"); }
+        if (activeTab === campaignTab && portfolioId) url.searchParams.set("portfolioId", portfolioId);
+        else url.searchParams.delete("portfolioId");
         if (activeTab === adGroupTab && campaignId) url.searchParams.set("campaignId", campaignId);
         else url.searchParams.delete("campaignId");
         if (activeTab === keywordTab && adGroupId) {
@@ -2416,6 +2568,7 @@
         const preservePaths = {
           [productTab]: ["/ads/performance/products", "/ads/performance/products/index"],
           [adTypeTab]: ["/ads/performance/adtypes/index"],
+          [portfolioTab]: ["/ads/performance/portfolios/index"],
           [campaignTab]: ["/ads/performance/campaigns/index"],
           [adGroupTab]: ["/ads/performance/adgroups/index"],
           [productAdTab]: ["/ads/performance/productads/index"],
@@ -2457,7 +2610,7 @@
         if (prevCatalogKind !== (product.dataset.catalogKind || "") && SP.usesRealData()) {
           delete product._catalog;
         }
-        if (activeTab !== campaignTab) adType = "";
+        if (activeTab !== campaignTab) { adType = ""; portfolioId = ""; portfolioName = ""; }
         if (activeTab !== adGroupTab) { campaignId = ""; campaignName = ""; }
         if (activeTab !== keywordTab) { adGroupId = ""; sponsoredType = ""; adGroupName = ""; kwType = 0; }
         const nowIndividual = activeTab === productAdTab;
@@ -2487,6 +2640,7 @@
           else delete product._catalog;
         }
         paintAdTypeFilter();
+        paintPortfolioFilter();
         paintCampaignFilter();
         paintAdGroupFilter();
         paintKwSubtabs();
@@ -2977,6 +3131,13 @@
           saveQuery();
           return;
         }
+        if (e.target.closest("[data-portfolio-clear]")) {
+          portfolioId = "";
+          portfolioName = "";
+          paintPortfolioFilter();
+          saveQuery();
+          return;
+        }
         if (e.target.closest("[data-campaign-clear]")) {
           campaignId = "";
           campaignName = "";
@@ -3004,6 +3165,12 @@
         if (adTypeAction) {
           const row = grid.rows[Number(adTypeAction.dataset.adTypeTrend)];
           if (row) openPpcTrend(row, row.rangeTo || reportRange.to, adTypeAction, "ad-type", { asins: [...product._applied] });
+          return;
+        }
+        const portfolioAction = e.target.closest("[data-portfolio-trend]");
+        if (portfolioAction) {
+          const row = grid.rows[Number(portfolioAction.dataset.portfolioTrend)];
+          if (row) openPpcTrend(row, row.rangeTo || reportRange.to, portfolioAction, "portfolio", { asins: [...product._applied] });
           return;
         }
         const campaignAction = e.target.closest("[data-campaign-trend]");
@@ -3048,6 +3215,8 @@
 
   SP.pages[CAMPAIGN_PATH] = { ...performancePage(campaignTab), icon: "table", iconColor: "#9b84d6" };
   SP.pages["/Ads/Performance/Campaigns/Index"] = SP.pages[CAMPAIGN_PATH];
+  SP.pages["/Ads/Performance/Portfolios"] = { ...performancePage(portfolioTab), icon: "table", iconColor: "#9b84d6" };
+  SP.pages["/Ads/Performance/Portfolios/Index"] = SP.pages["/Ads/Performance/Portfolios"];
   SP.pages["/Ads/Performance/AdTypes"] = { ...performancePage(adTypeTab), icon: "table", iconColor: "#9b84d6" };
   SP.pages["/Ads/Performance/AdTypes/Index"] = SP.pages["/Ads/Performance/AdTypes"];
   SP.pages["/Ads/Performance/AdGroups"] = { ...performancePage(adGroupTab), icon: "table", iconColor: "#9b84d6" };
@@ -3542,7 +3711,7 @@
   function sampleAdGroupTrend(row, st, from, to, adProduct) {
     const days = Array.from({ length: st.cols * st.days }, (_, i) => {
       const date = SP.addDays(st.last, i - st.cols * st.days + 1);
-      const p = SP.period(Math.floor(date / 864e5) + (row.sampleSeed || SP.esc(row.campaign || row.adType || "").length + 7) * 31, 1);
+      const p = SP.period(Math.floor(date / 864e5) + (row.sampleSeed || SP.esc(row.campaign || row.portfolio || row.adType || "").length + 7) * 31, 1);
       return { adProduct, date: SP.iso(date), impressions: p.impressions, clicks: p.clicks, cost: p.ppcCost,
         orders: p.ppcOrders, units: p.ppcUnits, sales: p.ppcSales };
     });
@@ -3551,14 +3720,18 @@
   function openPpcTrend(row, reportEnd, trigger, scope = "ad-group", { asins = [] } = {}) {
     const real = SP.usesRealData();
     const adProduct = !real ? "sample"
-      : scope === "placement"
-        ? (String(row.adProduct || "").endsWith("_PLACEMENT") ? row.adProduct : `${row.adProduct}_PLACEMENT`)
-        : row.adProduct;
+      : scope === "portfolio"
+        ? "ALL"
+        : scope === "placement"
+          ? (String(row.adProduct || "").endsWith("_PLACEMENT") ? row.adProduct : `${row.adProduct}_PLACEMENT`)
+          : row.adProduct;
     const last = reportEnd ? new Date(`${reportEnd}T12:00:00`) : SP.lastDate;
     const nameLine = scope === "product"
       ? `${SP.esc(row.title ? `${row.title} (${row.asin})` : row.asin)} <span aria-hidden="true">›</span> <strong>${SP.esc(row.sponsored)}</strong>`
       : scope === "ad-type"
         ? `<strong>${SP.esc(row.adType)}</strong>`
+        : scope === "portfolio"
+          ? `<strong>${SP.esc(row.portfolio)}</strong>`
         : scope === "campaign"
           ? `<strong>${SP.esc(row.campaign)}</strong>`
           : scope === "placement"
@@ -3587,9 +3760,11 @@
       status.textContent = "Loading PPC trends…";
       content.innerHTML = "";
       try {
-        const params = new URLSearchParams({ view: scope, adProduct,
-          ...(scope === "product" ? { asin: row.asin } : scope !== "ad-type" ? { campaignId: row.campaignId } : {}),
-          ...(scope === "ad-type" && asins.length ? { asin: asins.join("|") } : {}),
+        const params = new URLSearchParams({ view: scope,
+          ...(scope !== "portfolio" ? { adProduct } : {}),
+          ...(scope === "portfolio" ? { portfolioId: row.portfolioId } : {}),
+          ...(scope === "product" ? { asin: row.asin } : scope !== "ad-type" && scope !== "portfolio" ? { campaignId: row.campaignId } : {}),
+          ...((scope === "ad-type" || scope === "portfolio") && asins.length ? { asin: asins.join("|") } : {}),
           ...(scope === "ad-group" || scope === "keyword" ? { adGroupId: row.adGroupId } : {}),
           ...(scope === "keyword" ? { targetId: row.keywordId } : {}),
           ...(scope === "placement" ? { placement: row.rawPlacement || row.placement } : {}),

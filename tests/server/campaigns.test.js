@@ -145,6 +145,7 @@ it("backfills a reported Sponsored Brands video campaign through the v4 list", a
     await storeWindow(db, { profileId, product: "SB", start: date, end: date, syncedAt: date,
       rows: [row("video", "", 200, 100)] });
     const ads = { request: vi.fn(async (method, path, options) => {
+      if (path === "/portfolios/list") return { status: 200, data: { portfolios: [] } };
       expect([method, path, options.contentType]).toEqual(["POST", "/sb/v4/campaigns/list", "application/vnd.sbcampaignresource.v4+json"]);
       expect(options.body.campaignIdFilter.include).toEqual(["video"]);
       return { status: 200, data: { campaigns: [{ campaignId: "video", state: "PAUSED", startDate: "20260925",

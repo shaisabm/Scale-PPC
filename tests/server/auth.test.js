@@ -1,7 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { POST as login } from "../../api/login.js";
-import { POST as logout } from "../../api/logout.js";
-import { GET as session } from "../../api/session.js";
+import { GET as session, POST as login, POST as logout } from "../../api/[route].js";
 import { SESSION_COOKIE, createSessionToken, requireUser, secretMatches, verifySessionToken } from "../../server/auth.js";
 import { parseCookies } from "../../server/http.js";
 
@@ -88,13 +86,21 @@ describe("POST /api/login", () => {
 });
 
 describe("logout and session", () => {
-  it("logout clears the cookie", () => {
-    expect(logout().headers.get("set-cookie")).toMatch(new RegExp(`^${SESSION_COOKIE}=;.*Max-Age=0`));
+  const sessionRequest = token => new Request("https://app.test/api/session", { headers: { cookie: `${SESSION_COOKIE}=${token}` } });
+
+  it("logout clears the cookie", async () => {
+    const res = await logout(new Request("https://app.test/api/logout", { method: "POST" }));
+    expect(res.headers.get("set-cookie")).toMatch(new RegExp(`^${SESSION_COOKIE}=;.*Max-Age=0`));
   });
 
   it("session reports whether the cookie is valid", async () => {
     vi.stubEnv("SESSION_SECRET", SECRET);
-    expect(await session(withCookie(createSessionToken(SECRET))).json()).toEqual({ signedIn: true });
-    expect(await session(withCookie("v1.1.bad")).json()).toEqual({ signedIn: false });
+    expect(await (await session(sessionRequest(createSessionToken(SECRET)))).json()).toEqual({ signedIn: true });
+    expect(await (await session(sessionRequest("v1.1.bad"))).json()).toEqual({ signedIn: false });
+  });
+
+  it("answers unknown routes and methods with 404 and 405", async () => {
+    expect((await session(new Request("https://app.test/api/nothing"))).status).toBe(404);
+    expect((await session(new Request("https://app.test/api/login"))).status).toBe(405);
   });
 });

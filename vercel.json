@@ -4,10 +4,31 @@
   "buildCommand": "cd app && npm run build",
   "outputDirectory": "app/dist",
   "functions": {
-    "api/sync/ads.js": { "maxDuration": 60 }
+    "api/sync/ads.js": {
+      "maxDuration": 60
+    },
+    "api/[route].js": {
+      "maxDuration": 60
+    }
   },
   "crons": [
-    { "path": "/api/sync/ads?run=request", "schedule": "0 13 * * *" },
-    { "path": "/api/sync/ads?run=collect", "schedule": "0 14 * * *" }
+    {
+      "path": "/api/sync/ads?run=request",
+      "schedule": "0 13 * * *"
+    },
+    {
+      "path": "/api/sync/ads?run=collect",
+      "schedule": "0 14 * * *"
+    }
+  ],
+  "rewrites": [
+    {
+      "source": "/.well-known/:doc",
+      "destination": "/api/well-known?doc=:doc"
+    },
+    {
+      "source": "/.well-known/:doc/:rest*",
+      "destination": "/api/well-known?doc=:doc"
+    }
   ]
 }

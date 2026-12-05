@@ -144,7 +144,7 @@ describe("listAdsProductCatalog", () => {
   it("excludes legacy-only SP ASINs from the individual Product Ads picker", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     await db.batch([
-      { sql: "INSERT INTO ads_daily VALUES (?, 'SP', '2026-11-15', 'c1', 'g1', 'B0LEGACYSP', 10, 1, 1, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SP', '2026-11-15', 'c1', 'g1', 'B0LEGACYSP', 10, 1, 1, 0, 0, 0)", args: [profileId] },
       { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'pa-1', 'c1', 'g1', 'B0ACTIVES1', 'S1', 'enabled', '2026-11-15T00:00:00Z')", args: [profileId] },
     ], "write");
     const cat = await listAdsProductCatalog(db, profileId, { from: "2026-11-01", to: "2026-11-20", individual: true });

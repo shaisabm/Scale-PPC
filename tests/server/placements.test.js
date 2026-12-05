@@ -39,7 +39,7 @@ describe("placement sync and metadata", () => {
       { date: "2026-11-01", campaignId: 10, campaignName: "Camp A", campaignStatus: "ENABLED", placementClassification: "Other on-Amazon", impressions: 100, clicks: 5, cost: 4, purchases7d: 1, unitsSoldClicks7d: 1, sales7d: 25 },
       { date: "2026-11-01", campaignId: 10, campaignName: "Camp A", campaignStatus: "ENABLED", placementClassification: "Other on-Amazon", impressions: 50, clicks: 2, cost: 1.5, purchases7d: 0, unitsSoldClicks7d: 0, sales7d: 0 },
     ])).toEqual([
-      { date: "2026-11-01", campaignId: "10", placement: "Other on-Amazon", campaignName: "Camp A", campaignStatus: "enabled", impressions: 150, clicks: 7, cost: 5.5, orders: 1, units: 1, sales: 25 },
+      { date: "2026-11-01", campaignId: "10", placement: "Other on-Amazon", campaignName: "Camp A", campaignStatus: "enabled", impressions: 150, clicks: 7, cost: 5.5, orders: 1, units: 1, sales: 25, orders14: null, units14: null, sales14: null },
     ]);
 
     expect(normalizePlacements("SB_PLACEMENT", [

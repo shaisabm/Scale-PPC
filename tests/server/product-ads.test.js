@@ -1481,8 +1481,8 @@ describe("productAdsPerformance", () => {
     await db.batch([
       { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-stale', 'Old SB', 'enabled', 'manual', 10, '2026-11-26T00:00:00Z', '{\"v\":3,\"portfolio\":\"P\"}')", args: [profileId] },
       { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-explicit-false', 'Explicit Legacy', 'enabled', 'manual', 10, '2026-11-26T00:00:00Z', '{\"v\":3,\"isMultiAdGroupsEnabled\":false}')", args: [profileId] },
-      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', '2026-11-21', 'sb-stale', 'g-new', '', 50, 2, 2, 0, 0, 0)", args: [profileId] },
-      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', '2026-11-21', 'sb-explicit-false', 'g-old', '', 10, 1, 1, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', '2026-11-21', 'sb-stale', 'g-new', '', 50, 2, 2, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', '2026-11-21', 'sb-explicit-false', 'g-old', '', 10, 1, 1, 0, 0, 0)", args: [profileId] },
     ], "write");
     await storeWindow(db, {
       profileId, product: "SB_PRODUCT_ADS", start: "2026-11-21", end: "2026-11-21", syncedAt: "2026-11-22T00:00:00Z",
@@ -1764,10 +1764,10 @@ describe("productAdsPerformance", () => {
       { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-nonbool', 'StrFlag', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{\"v\":4,\"isMultiAdGroupsEnabled\":\"false\"}')", args: [profileId] },
       { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-explicit-false', 'LegFlag', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{\"v\":3,\"isMultiAdGroupsEnabled\":false}')", args: [profileId] },
       { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-high-spend', 'HighDaily', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{\"v\":4}')", args: [profileId] },
-      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', '2026-11-21', 'sb-high-spend', 'g1', '', 100, 5, 50, 0, 0, 0)", args: [profileId] },
-      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', '2026-11-21', 'sb-missing-v4', 'g2', '', 100, 5, 10, 0, 0, 0)", args: [profileId] },
-      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', '2026-11-21', 'sb-nonbool', 'g3', '', 100, 5, 5, 0, 0, 0)", args: [profileId] },
-      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', '2026-11-21', 'sb-explicit-false', 'g4', '', 100, 5, 100, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', '2026-11-21', 'sb-high-spend', 'g1', '', 100, 5, 50, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', '2026-11-21', 'sb-missing-v4', 'g2', '', 100, 5, 10, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', '2026-11-21', 'sb-nonbool', 'g3', '', 100, 5, 5, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', '2026-11-21', 'sb-explicit-false', 'g4', '', 100, 5, 100, 0, 0, 0)", args: [profileId] },
       // Campaign present ONLY in ads_product_ads_daily (absent from ads_product_ads & ads_daily), plus high product-ad spend that must not inflate priority above sb-high-spend
       { sql: "INSERT INTO ads_product_ads_daily VALUES (?, 'SB', '2026-11-21', 'sb-pad-only', 'g5', 'ad-hist', '', '', 50, 2, 999, 0, 0, 0)", args: [profileId] },
       { sql: "INSERT INTO ads_product_ads_daily VALUES (?, 'SB', '2026-11-21', 'sb-nonbool', 'g3', 'ad-nb', '', '', 50, 2, 999, 0, 0, 0)", args: [profileId] },
@@ -2107,7 +2107,7 @@ describe("productAdsPerformance", () => {
     const pendingDay = "2026-11-22";
     await db.batch([
       { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-malformed', 'Bad JSON', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{bad-json')", args: [profileId] },
-      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', '2026-10-01', 'sb-malformed', 'g-old', 'B01', 10, 1, 1, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', '2026-10-01', 'sb-malformed', 'g-old', 'B01', 10, 1, 1, 0, 0, 0)", args: [profileId] },
       { sql: "INSERT INTO ads_product_ad_sync VALUES (?, 'SB', '2026-11-26T00:05:00Z') ON CONFLICT (profile_id, ad_product) DO UPDATE SET synced_at = excluded.synced_at", args: [profileId] },
       { sql: "INSERT INTO ads_synced_days VALUES (?, 'SB_PRODUCT_ADS', ?, '2026-11-26T00:05:00Z')", args: [profileId, pendingDay] },
       { sql: "INSERT INTO ads_sb_coverage_pending VALUES (?, ?, '2026-11-26T00:05:00Z', '[]')", args: [profileId, pendingDay] },
@@ -2155,8 +2155,8 @@ describe("productAdsPerformance", () => {
     await db.batch([
       { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-ok-flag', 'OK Flag', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{\"v\":4,\"isMultiAdGroupsEnabled\":false}')", args: [profileId] },
       { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-no-flag', 'No Flag', 'enabled', 'manual', 10, '2026-11-20T00:00:00Z', '{\"v\":4}')", args: [profileId] },
-      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', ?, 'sb-ok-flag', 'g1', 'B01', 10, 1, 1, 0, 0, 0)", args: [profileId, samePendDay] },
-      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', ?, 'sb-no-flag', 'g1', 'B01', 10, 1, 1, 0, 0, 0)", args: [profileId, missingFlagDay] },
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', ?, 'sb-ok-flag', 'g1', 'B01', 10, 1, 1, 0, 0, 0)", args: [profileId, samePendDay] },
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', ?, 'sb-no-flag', 'g1', 'B01', 10, 1, 1, 0, 0, 0)", args: [profileId, missingFlagDay] },
       { sql: "INSERT INTO ads_sb_coverage_pending VALUES (?, ?, '2026-11-26T00:06:00Z', '[\"sb-ok-flag\"]')", args: [profileId, samePendDay] },
       { sql: "INSERT INTO ads_sb_coverage_pending VALUES (?, ?, '2026-11-26T00:06:00Z', '[]')", args: [profileId, missingFlagDay] },
       { sql: "INSERT INTO ads_product_ad_sync VALUES (?, 'SB', '2026-11-26T00:06:00Z') ON CONFLICT (profile_id, ad_product) DO UPDATE SET synced_at = excluded.synced_at", args: [profileId] },
@@ -2295,9 +2295,9 @@ describe("productAdsPerformance", () => {
         if (!injectedDaily && mode === "write" && Array.isArray(stmts) && stmts.some(s => String(s?.sql).includes("DELETE FROM ads_sb_coverage_pending"))) {
           injectedDaily = true;
           await origEvBatch([
-            { sql: "INSERT INTO ads_daily VALUES (?, 'SB', ?, 'sb-leg-race', 'g1', 'B01', 10, 1, 1, 0, 0, 0)", args: [profileId, evDay] },
+            { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', ?, 'sb-leg-race', 'g1', 'B01', 10, 1, 1, 0, 0, 0)", args: [profileId, evDay] },
             { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-race-noflag', 'Race NoFlag', 'enabled', 'manual', 10, '2026-11-23T00:00:00Z', '{\"v\":4}')", args: [profileId] },
-            { sql: "INSERT INTO ads_daily VALUES (?, 'SB', ?, 'sb-race-noflag', 'g1', 'B01', 10, 1, 1, 0, 0, 0)", args: [profileId, missingMetaEvDay] },
+            { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', ?, 'sb-race-noflag', 'g1', 'B01', 10, 1, 1, 0, 0, 0)", args: [profileId, missingMetaEvDay] },
           ], "write");
           const res = await origEvBatch(stmts, mode);
           pass1Pending = (await evDb.execute("SELECT date FROM ads_sb_coverage_pending ORDER BY date")).rows.map(r => r.date);
@@ -2579,8 +2579,8 @@ describe("productAdsPerformance", () => {
     const partMetaDb = await migrate(createClient({ url: ":memory:" }));
     await partMetaDb.batch([
       { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-complete', 'Complete', 'enabled', 'manual', 10, '2026-11-26T00:00:00Z', '{\"v\":4,\"isMultiAdGroupsEnabled\":true}')", args: [profileId] },
-      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', '2026-11-24', 'sb-complete', '', '', 10, 1, 1, 0, 0, 0)", args: [profileId] },
-      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', '2026-11-25', 'sb-missing-meta', '', '', 10, 1, 1, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', '2026-11-24', 'sb-complete', '', '', 10, 1, 1, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', '2026-11-25', 'sb-missing-meta', '', '', 10, 1, 1, 0, 0, 0)", args: [profileId] },
       { sql: "INSERT INTO ads_synced_days VALUES (?, 'SB_PRODUCT_ADS', '2026-11-24', '2026-11-26T00:05:00Z')", args: [profileId] },
       { sql: "INSERT INTO ads_synced_days VALUES (?, 'SB_PRODUCT_ADS', '2026-11-25', '2026-11-26T00:05:00Z')", args: [profileId] },
       { sql: "INSERT INTO ads_sb_coverage_pending VALUES (?, '2026-11-24', '2026-11-26T00:05:00Z', '[\"sb-complete\"]')", args: [profileId] },
@@ -3014,7 +3014,7 @@ describe("productAdsPerformance", () => {
     // 17. Observation-only SB campaign gets metadata refreshed + certified SB day re-evaluated once isMultiAdGroupsEnabled=false arrives
     const metaRecheckDb = await migrate(createClient({ url: ":memory:" }));
     await metaRecheckDb.batch([
-      { sql: "INSERT INTO ads_daily VALUES (?, 'SB', '2026-11-24', 'sb-late-flag', '', '', 50, 2, 1, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', '2026-11-24', 'sb-late-flag', '', '', 50, 2, 1, 0, 0, 0)", args: [profileId] },
       { sql: "INSERT INTO ads_product_ad_days VALUES (?, 'SB', '2026-11-24', '2026-11-26T00:05:00Z')", args: [profileId] },
       { sql: "INSERT INTO ads_synced_days VALUES (?, 'SB', '2026-11-24', '2026-11-26T00:05:00Z')", args: [profileId] },
       { sql: "INSERT INTO ads_sb_ad_observation VALUES (?, 'obs-only-ad', 'sb-obs-only', 'PRODUCT_COLLECTION', 'B0P', '2026-11-24', '2026-11-25', '2026-11-25', '2026-11-26T00:00:00Z')", args: [profileId] },

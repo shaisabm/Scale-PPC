@@ -1,8 +1,4 @@
 import { createClient } from "@libsql/client";
-import { rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GET as keywordsRoute } from "../../api/ads/keywords.js";
 import { GET as searchTermsRoute, PUT as saveFilter, DELETE as deleteFilter } from "../../api/ads/search-terms.js";
@@ -272,9 +268,8 @@ describe("ads_portfolios metadata sync and refreshPortfolios", () => {
   });
 
   it("publishes newer authorized loads after older commits, verifies lease ownership in tx, and keeps backfill read-only", async () => {
-    const dbPath = join(tmpdir(), `portfolios-race-${randomUUID()}.db`);
-    const db1 = await migrate(createClient({ url: `file:${dbPath}` }));
-    const db2 = await migrate(createClient({ url: `file:${dbPath}` }));
+    const db1 = await migrate(createClient({ url: "file::memory:?cache=shared" }));
+    const db2 = await migrate(createClient({ url: "file::memory:?cache=shared" }));
     try {
       await storeWindow(db1, {
         profileId, product: "SP", start: "2026-11-20", end: "2026-11-20", syncedAt: "2026-11-21T12:00:00Z",
@@ -370,22 +365,154 @@ describe("ads_portfolios metadata sync and refreshPortfolios", () => {
       expect((await db1.execute({ sql: "SELECT name FROM ads_portfolios WHERE profile_id = ?", args: [profileId] })).rows)
         .toEqual([{ name: "New Lease Owner" }]);
 
-      // 4) missingOnly backfill reads stored names cleanly when fresh without replacing ads_portfolios.
+      // 4) missingOnly backfill reads stored names cleanly when fresh without replacing ads_portfolios,
+      //    and keeps campaigns whose portfolio name is missing below v4 without saving raw IDs as names.
+      await storeWindow(db1, {
+        profileId, product: "SP", start: "2026-11-20", end: "2026-11-20", syncedAt: "2026-11-21T12:00:00Z",
+        rows: [
+          spRow("2026-11-20", "c1", "g1", "B0PRODUCTA"),
+          spRow("2026-11-20", "c2", "g2", "B0PRODUCTB"),
+        ],
+      });
       const backfillAds = {
         request: vi.fn(async (_method, path) => {
           if (path === "/portfolios/list") throw new Error("should not call /portfolios/list when fresh");
-          return { status: 200, data: { campaigns: [{ campaignId: "c1", name: "SP 1", state: "ENABLED", portfolioId: "p1" }] } };
+          return {
+            status: 200,
+            data: {
+              campaigns: [
+                { campaignId: "c1", name: "SP 1", state: "ENABLED", portfolioId: "p1" },
+                { campaignId: "c2", name: "SP 2", state: "ENABLED", portfolioId: "p-missing" },
+              ],
+            },
+          };
         }),
       };
       await db1.execute({ sql: "UPDATE ads_campaigns SET details = NULL WHERE profile_id = ? AND campaign_id = 'c1'", args: [profileId] });
       expect(await refreshCampaignMetadata(db1, backfillAds, profileId, ["SP"], "2026-11-21T12:21:00Z", { missingOnly: true })).toEqual([]);
       expect(backfillAds.request.mock.calls.filter(([, p]) => p === "/portfolios/list")).toHaveLength(0);
-      const backfilledCamp = (await db1.execute({ sql: "SELECT details FROM ads_campaigns WHERE profile_id = ? AND campaign_id = 'c1'", args: [profileId] })).rows[0];
-      expect(JSON.parse(backfilledCamp.details)).toMatchObject({ portfolioId: "p1", portfolio: "New Lease Owner" });
+      const c1Row = (await db1.execute({ sql: "SELECT details FROM ads_campaigns WHERE profile_id = ? AND campaign_id = 'c1'", args: [profileId] })).rows[0];
+      const c2Row = (await db1.execute({ sql: "SELECT details FROM ads_campaigns WHERE profile_id = ? AND campaign_id = 'c2'", args: [profileId] })).rows[0];
+      expect(JSON.parse(c1Row.details)).toMatchObject({ v: 4, portfolioId: "p1", portfolio: "New Lease Owner" });
+      expect(JSON.parse(c2Row.details)).toMatchObject({ v: 3, portfolioId: "p-missing", portfolio: null });
+
+      // Once the missing portfolio is stored later, another missingOnly pass repairs c2 to v4.
+      await db1.execute({
+        sql: "INSERT INTO ads_portfolios VALUES (?, 'p-missing', 'Repaired Name', 'enabled', 1, NULL, 'NO_CAP', NULL, NULL, 'PORTFOLIO_STATUS_ENABLED', '2026-11-21T12:22:00Z')",
+        args: [profileId],
+      });
+      await db1.execute({
+        sql: "UPDATE ads_campaigns SET synced_at = '2026-11-21T12:21:00Z' WHERE profile_id = ? AND campaign_id = 'c2'",
+        args: [profileId],
+      });
+      expect(await refreshCampaignMetadata(db1, backfillAds, profileId, ["SP"], "2026-11-21T12:22:00Z", { missingOnly: true })).toEqual([]);
+      const repairedC2 = (await db1.execute({ sql: "SELECT details FROM ads_campaigns WHERE profile_id = ? AND campaign_id = 'c2'", args: [profileId] })).rows[0];
+      expect(JSON.parse(repairedC2.details)).toMatchObject({ v: 4, portfolioId: "p-missing", portfolio: "Repaired Name" });
+
+      // 5) Shared backfill /portfolios/list uses its own bounded deadline, isolates caller aborts,
+      //    and retries within a waiting caller's budget when the shared lookup times out.
+      await db1.execute({
+        sql: "UPDATE ads_portfolio_sync SET synced_at = '2020-01-01T00:00:00Z', failed_at = NULL, lease_owner = NULL, lease_until = NULL WHERE profile_id = ?",
+        args: [profileId],
+      });
+      await db1.execute({
+        sql: "UPDATE ads_campaigns SET details = NULL, synced_at = '2020-01-01T00:00:00Z' WHERE profile_id = ? AND campaign_id IN ('c1', 'c2')",
+        args: [profileId],
+      });
+      const origTimeout = AbortSignal.timeout.bind(AbortSignal);
+      // First verify an expired single caller leaves missing names at v3 instead of saving raw IDs as v4.
+      const singleTimeoutSpy = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => origTimeout(ms === 8000 ? 15 : ms));
+      const hungPortfolioAds = {
+        request: vi.fn(async (_method, path, { signal } = {}) => {
+          if (path === "/portfolios/list") {
+            return new Promise((_resolve, reject) => {
+              signal?.addEventListener("abort", () => reject(signal.reason || new DOMException("Timed out", "TimeoutError")), { once: true });
+            });
+          }
+          return {
+            status: 200,
+            data: {
+              campaigns: [
+                { campaignId: "c1", name: "SP 1", state: "ENABLED", portfolioId: "p1" },
+                { campaignId: "c2", name: "SP 2", state: "ENABLED", portfolioId: "p-missing" },
+              ],
+            },
+          };
+        }),
+      };
+      expect(await refreshCampaignMetadata(db1, hungPortfolioAds, profileId, ["SP"], "2026-11-21T12:39:00Z", { missingOnly: true })).toEqual([]);
+      singleTimeoutSpy.mockRestore();
+      const timedOutC1 = (await db1.execute({ sql: "SELECT details FROM ads_campaigns WHERE profile_id = ? AND campaign_id = 'c1'", args: [profileId] })).rows[0];
+      expect(JSON.parse(timedOutC1.details)).toMatchObject({ v: 3, portfolioId: "p1", portfolio: null });
+
+      // Next verify shared lookup isolates caller1's short budget and lets caller2 retry when shared times out.
+      let portfolioAttempt = 0;
+      const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+        // Call order: caller1 campaign(15ms), caller2 campaign(5000ms), shared portfolio(25ms).
+        if (ms === 8000) {
+          timeoutSpy.count = (timeoutSpy.count || 0) + 1;
+          if (timeoutSpy.count === 1) return origTimeout(15);
+          if (timeoutSpy.count === 2) return origTimeout(5000);
+          return origTimeout(25);
+        }
+        return origTimeout(ms);
+      });
+      const timeoutAds = {
+        request: vi.fn(async (_method, path, { signal } = {}) => {
+          if (path === "/portfolios/list") {
+            portfolioAttempt++;
+            if (portfolioAttempt === 1) {
+              // Hang until the shared lookup's 25ms signal aborts so TimeoutError triggers caller2 retry.
+              return new Promise((_resolve, reject) => {
+                signal?.addEventListener("abort", () => reject(signal.reason || new DOMException("Timed out", "TimeoutError")), { once: true });
+              });
+            }
+            return {
+              status: 200,
+              data: {
+                portfolios: [
+                  { portfolioId: "p1", name: "Recovered Name", state: "ENABLED", budget: { policy: "NO_CAP" } },
+                  { portfolioId: "p-missing", name: "Recovered Missing", state: "ENABLED", budget: { policy: "NO_CAP" } },
+                ],
+              },
+            };
+          }
+          return {
+            status: 200,
+            data: {
+              campaigns: [
+                { campaignId: "c1", name: "SP 1", state: "ENABLED", portfolioId: "p1" },
+                { campaignId: "c2", name: "SP 2", state: "ENABLED", portfolioId: "p-missing" },
+              ],
+            },
+          };
+        }),
+      };
+      const [firstCall, secondCall] = await Promise.all([
+        refreshCampaignMetadata(db1, timeoutAds, profileId, ["SP"], "2026-11-21T12:40:00Z", { missingOnly: true }),
+        refreshCampaignMetadata(db1, timeoutAds, profileId, ["SP"], "2026-11-21T12:40:01Z", { missingOnly: true }),
+      ]);
+      timeoutSpy.mockRestore();
+      expect([firstCall, secondCall]).toEqual([[], []]);
+      expect(portfolioAttempt).toBe(2);
+      const afterTimeoutC1 = (await db1.execute({ sql: "SELECT details FROM ads_campaigns WHERE profile_id = ? AND campaign_id = 'c1'", args: [profileId] })).rows[0];
+      expect(JSON.parse(afterTimeoutC1.details)).toMatchObject({ v: 4, portfolioId: "p1", portfolio: "Recovered Name" });
+
+      // 6) On first refresh (!synced_at), losing the DB lease returns a warning instead of [] so
+      //    callers warn when no stored portfolio snapshot exists yet.
+      await db1.execute({
+        sql: "UPDATE ads_portfolio_sync SET synced_at = NULL, failed_at = NULL, lease_owner = 'other-worker', lease_until = ? WHERE profile_id = ?",
+        args: [Date.parse("2026-11-21T12:50:10Z"), profileId],
+      });
+      const firstLeaseAds = { request: vi.fn(async () => ({ status: 200, data: { portfolios: [] } })) };
+      expect(await refreshPortfolios(db1, firstLeaseAds, profileId, "2026-11-21T12:50:00Z", {
+        maxAgeMs: 5 * 60_000,
+        now: () => Date.parse("2026-11-21T12:50:00Z"),
+      })).toEqual(["Portfolios: Initial refresh in progress"]);
+      expect(firstLeaseAds.request).not.toHaveBeenCalled();
     } finally {
       db1.close();
       db2.close();
-      rmSync(dbPath, { force: true });
     }
   });
 });
@@ -563,6 +690,18 @@ describe("portfolioPerformance", () => {
       expect(res.rows[0].overCapFrequencyPct).toBeCloseTo(50);
       expect(res.rows[0].peakBudgetUsagePct).toBeCloseTo(100);
       expect(res.rows[0].daysToCap).toBe(30);
+
+      // Portfolio referenced in campaigns without a row in ads_portfolios reports unknown inBudget (null).
+      await db.execute({
+        sql: "INSERT INTO ads_campaigns VALUES (?, 'SP', 'c-unknown', 'SP Unknown', 'enabled', 'manual', 10, 'now', ?)",
+        args: [profileId, JSON.stringify({ v: 3, portfolioId: "p-unknown", portfolio: null })],
+      });
+      await storeWindow(db, {
+        profileId, product: "SP", start: "2026-11-30", end: "2026-11-30", syncedAt: "2026-12-02T12:00:00Z",
+        rows: [spRow("2026-11-30", "c-unknown", "g2", "B0PRODUCTA", { cost: 5, orders: 0, sales: 0 })],
+      });
+      const withUnknown = await portfolioPerformance(db, { profileId, from: "2026-11-30", to: "2026-12-01", today: "2026-12-02" });
+      expect(withUnknown.rows.find(r => r.portfolioId === "p-unknown")).toMatchObject({ state: "unknown", inBudget: null, budget: null });
     } finally {
       db.close();
     }
@@ -721,7 +860,7 @@ describe("portfolio API routes and portfolioTrend", () => {
       vi.spyOn(await import("../../server/amazon/ads.js"), "createAdsClient").mockReturnValue(fakeAds);
       fakeAds.request.mockClear();
       await db.execute({ sql: "UPDATE ads_portfolio_sync SET synced_at = '2020-01-01T00:00:00Z' WHERE profile_id = ?", args: [profileId] });
-      await db.execute({ sql: "UPDATE ads_campaigns SET details = NULL WHERE profile_id = ? AND campaign_id = 'c1'", args: [profileId] });
+      await db.execute({ sql: "UPDATE ads_campaigns SET details = NULL, synced_at = '2020-01-01T00:00:00Z' WHERE profile_id = ? AND campaign_id = 'c1'", args: [profileId] });
       fakeAds.request.mockImplementation(async (_method, path) => {
         if (path === "/portfolios/list") {
           return { status: 200, data: { portfolios: [{ portfolioId: "p1", name: "Ordered Refresh", state: "ENABLED", budget: { policy: "NO_CAP" } }] } };
@@ -731,7 +870,7 @@ describe("portfolio API routes and portfolioTrend", () => {
       const orderedRes = await keywordsRoute(signedIn("https://app.test/api/ads/keywords?view=portfolios&from=2026-11-20&to=2026-11-20"));
       expect(orderedRes.status).toBe(200);
       expect(fakeAds.request.mock.calls.filter(([, p]) => p === "/portfolios/list")).toHaveLength(1);
-      expect((await orderedRes.json()).rows[0].portfolio).toBe("Ordered Refresh");
+      expect((await orderedRes.json()).rows.map(r => [r.portfolioId, r.portfolio, r.spend])).toEqual([["p1", "Ordered Refresh", 25]]);
 
       // During retry cooldown with a missing campaign, neither refreshPortfolios nor backfill calls /portfolios/list.
       fakeAds.request.mockClear();

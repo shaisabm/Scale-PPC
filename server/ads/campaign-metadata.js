@@ -10,6 +10,7 @@ const PORTFOLIO_MEDIA = "application/vnd.spPortfolio.v3+json";
 const PORTFOLIO_LEASE_MS = 10_000;
 const CAMPAIGN_BACKFILL_MAX_AGE_MS = 5 * 60_000;
 const CAMPAIGN_BACKFILL_RETRY_MS = 60_000;
+const BACKFILL_PORTFOLIO_TIMEOUT_MS = 8000;
 const inflightPortfolios = new WeakMap();
 const inflightReadOnlyPortfolios = new WeakMap();
 // Bumping this re-reads stored campaign details once, so earlier rows pick up new fields.
@@ -53,7 +54,22 @@ function placementBiddingMap(row, bidding) {
   return Object.keys(out).length ? out : null;
 }
 
-function campaignDetails(row, portfolios) {
+function awaitWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason || new DOMException("Aborted", "AbortError"));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason || new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      value => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      err => { signal.removeEventListener("abort", onAbort); reject(err); },
+    );
+  });
+}
+
+function campaignDetails(row, portfolioLookup) {
+  const portfolios = portfolioLookup instanceof Map ? portfolioLookup : portfolioLookup?.names || new Map();
+  const partial = Boolean(!(portfolioLookup instanceof Map) && portfolioLookup?.partial);
   const bidding = row.bidding || {};
   const cohorts = bidding.shopperCohortBidAdjustments || row.dynamicBidding?.shopperCohortBidding;
   const list = Array.isArray(cohorts) ? cohorts : [];
@@ -62,10 +78,13 @@ function campaignDetails(row, portfolios) {
   // A zero percentage is Amazon's "no adjustment", which the console shows as "Set".
   const adjustments = list.map(cohort => cohort.percentage).filter(percent => Number.isFinite(percent) && percent !== 0);
   const portfolioId = row.portfolioId != null && row.portfolioId !== "" ? String(row.portfolioId) : null;
-  const portfolioName = portfolioId ? portfolios.get(portfolioId) : undefined;
+  const hasStoredName = portfolioId ? portfolios.has(portfolioId) : false;
+  const portfolioName = hasStoredName ? portfolios.get(portfolioId) : undefined;
+  const missingBackfillName = Boolean(partial && portfolioId && !hasStoredName);
   const placementBidding = placementBiddingMap(row, bidding);
   return {
-    v: DETAILS_VERSION,
+    // Keep missing-name backfills below DETAILS_VERSION so a later list repairs the campaign name.
+    v: missingBackfillName ? DETAILS_VERSION - 1 : DETAILS_VERSION,
     budgetType: row.budget?.budgetType ?? row.budgetType,
     startDate: isoDate(row.startDate), endDate: isoDate(row.endDate),
     biddingStrategy: row.dynamicBidding?.strategy ?? bidding.strategy ?? bidding.bidOptimizationStrategy
@@ -75,7 +94,7 @@ function campaignDetails(row, portfolios) {
       : adjustments.length > 1 ? adjustments : adjustments[0] ?? null,
     ...(placementBidding ? { placementBidding } : {}),
     portfolioId,
-    portfolio: portfolioName || row.portfolioName || portfolioId,
+    portfolio: missingBackfillName ? (row.portfolioName || null) : (portfolioName || row.portfolioName || portfolioId),
   };
 }
 
@@ -248,31 +267,46 @@ async function resolveBackfillPortfolioNames(db, ads, profileId, signal, { stamp
     if (syncFresh(current?.synced_at, checkMs, CAMPAIGN_BACKFILL_MAX_AGE_MS)
       || syncInRetryCooldown(current, checkMs, CAMPAIGN_BACKFILL_RETRY_MS)
       || hasActiveLease) {
-      return await loadStoredPortfolioNames(db, profileId);
+      return { names: await loadStoredPortfolioNames(db, profileId), partial: true };
     }
   } catch {
     // Fall back to reading portfolio names from the API if sync state cannot be queried.
   }
   let perDb = inflightReadOnlyPortfolios.get(db);
   if (!perDb) inflightReadOnlyPortfolios.set(db, perDb = new Map());
-  const existing = perDb.get(profileId);
-  if (existing) return existing;
-  const task = fetchPortfolioList(ads, profileId, signal).then(({ names }) => names);
-  perDb.set(profileId, task);
+  let shared = perDb.get(profileId);
+  if (!shared) {
+    // Give the shared lookup its own bounded deadline so an early caller's short remaining budget
+    // does not abort later concurrent callers.
+    shared = fetchPortfolioList(ads, profileId, AbortSignal.timeout(BACKFILL_PORTFOLIO_TIMEOUT_MS))
+      .then(({ names }) => ({ names, partial: false }))
+      .finally(() => {
+        if (perDb.get(profileId) === shared) perDb.delete(profileId);
+      });
+    perDb.set(profileId, shared);
+  }
   try {
-    return await task;
-  } finally {
-    if (perDb.get(profileId) === task) perDb.delete(profileId);
+    return await awaitWithSignal(shared, signal);
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    const timedOut = err?.name === "TimeoutError" || err?.name === "AbortError";
+    if (!timedOut) throw err;
+    const { names } = await fetchPortfolioList(ads, profileId, signal);
+    return { names, partial: false };
   }
 }
 
 // Portfolio names are read once per refresh, and only when there is a campaign to store.
+const isTimeoutErr = err => err?.name === "TimeoutError" || err?.name === "AbortError";
 const portfolioNames = (ads, profileId, signal, { db, stamp, missingOnly = false, onStoreError } = {}) => {
   let pending;
   if (missingOnly) {
-    return () => (pending ??= resolveBackfillPortfolioNames(db, ads, profileId, signal, { stamp })).catch(() => new Map());
+    return () => (pending ??= resolveBackfillPortfolioNames(db, ads, profileId, signal, { stamp }))
+      .catch(err => ({ names: new Map(), partial: isTimeoutErr(err) }));
   }
-  return () => (pending ??= loadPortfolios(ads, profileId, signal, { db, stamp, onStoreError }).then(r => r.names)).catch(() => new Map());
+  return () => (pending ??= loadPortfolios(ads, profileId, signal, { db, stamp, onStoreError })
+    .then(r => ({ names: r.names, partial: false })))
+    .catch(err => ({ names: new Map(), partial: isTimeoutErr(err) }));
 };
 
 const syncFresh = (syncedAt, nowMs, maxAgeMs) => {
@@ -327,6 +361,7 @@ export async function refreshPortfolios(db, ads, profileId, stamp = new Date().t
       const latest = afterClaim.rows[0];
       if (!claim.rowsAffected) {
         if (syncInRetryCooldown(latest, checkMs, cooldownMs)) return [latest.last_error || "Portfolios: refresh recently failed"];
+        if (!latest?.synced_at) return ["Portfolios: Initial refresh in progress"];
         return [];
       }
       owner = claimOwner;

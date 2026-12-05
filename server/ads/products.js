@@ -343,6 +343,14 @@ export async function refreshSbProductAds(db, ads, profileId, { now = Date.now, 
       )
     ), '') = ?
   )`;
+  // The history check runs once, in the batch's first statement, which makes this refresh's
+  // generation the active one. Every later statement checks for that claim instead: the history
+  // writes in the same batch change the history, so re-checking it there would fail.
+  const claimed = `EXISTS (
+    SELECT 1 FROM ads_product_ad_sync_gen
+    WHERE profile_id = ? AND ad_product = 'SB' AND active_gen = ? AND synced_at = ?
+  )`;
+  const claimedArgs = [profileId, syncGen, startedAt];
   const maxAttempts = 5;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const [existingHistory, existingObservations] = await db.batch([
@@ -387,7 +395,7 @@ export async function refreshSbProductAds(db, ads, profileId, { now = Date.now, 
       let start = !hasDates ? undatedStart : changedOn === createdDay ? changedOn : addDays(changedOn, 1);
       historyStmts.push({
         sql: `INSERT INTO ads_sb_ad_observation (profile_id, ad_id, campaign_id, ad_format, asins, existed_from, existed_to, creative_since, synced_at)
-              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${latestProductAdSnapshot} AND ${sbHistoryUnchanged}
+              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${latestProductAdSnapshot} AND ${claimed}
               ON CONFLICT (profile_id, ad_id) DO UPDATE SET
                 campaign_id = excluded.campaign_id,
                 ad_format = excluded.ad_format,
@@ -401,14 +409,14 @@ export async function refreshSbProductAds(db, ads, profileId, { now = Date.now, 
                 END,
                 synced_at = excluded.synced_at
               WHERE ${isOlderSnapshot("ads_sb_ad_observation.synced_at", "excluded.synced_at")}`,
-        args: [profileId, adId, campaignId, format, asins, obsFrom, obsTo, start, startedAt, ...latestSnapshotArgs(profileId, "SB", startedAt, syncGen), ...historyGuardArgs],
+        args: [profileId, adId, campaignId, format, asins, obsFrom, obsTo, start, startedAt, ...latestSnapshotArgs(profileId, "SB", startedAt, syncGen), ...claimedArgs],
       });
       if (prev && prev.asins === asins && prev.ad_format === format && updatedMs < Date.parse(prev.observed_at)) {
         if (prev.valid_to <= through) {
           historyStmts.push({
             sql: `UPDATE ads_sb_ad_product_history SET valid_to = ?, observed_at = ?
-                  WHERE profile_id = ? AND ad_id = ? AND valid_from = ? AND ${latestProductAdSnapshot} AND ${sbHistoryUnchanged}`,
-            args: [through, startedAt, profileId, adId, prev.valid_from, ...latestSnapshotArgs(profileId, "SB", startedAt, syncGen), ...historyGuardArgs],
+                  WHERE profile_id = ? AND ad_id = ? AND valid_from = ? AND ${latestProductAdSnapshot} AND ${claimed}`,
+            args: [through, startedAt, profileId, adId, prev.valid_from, ...latestSnapshotArgs(profileId, "SB", startedAt, syncGen), ...claimedArgs],
           });
         }
         continue;
@@ -417,13 +425,17 @@ export async function refreshSbProductAds(db, ads, profileId, { now = Date.now, 
       if (start > through) continue;
       historyStmts.push({
         sql: `INSERT OR REPLACE INTO ads_sb_ad_product_history (profile_id, ad_id, campaign_id, ad_group_id, ad_format, asins, valid_from, valid_to, observed_at)
-              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${latestProductAdSnapshot} AND ${sbHistoryUnchanged}`,
-        args: [profileId, adId, campaignId, String(ad.adGroupId), format, asins, start, through, startedAt, ...latestSnapshotArgs(profileId, "SB", startedAt, syncGen), ...historyGuardArgs],
+              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${latestProductAdSnapshot} AND ${claimed}`,
+        args: [profileId, adId, campaignId, String(ad.adGroupId), format, asins, start, through, startedAt, ...latestSnapshotArgs(profileId, "SB", startedAt, syncGen), ...claimedArgs],
       });
     }
     const applied = await commitProductAdSnapshot(
       db,
-      [...historyStmts, ...replaceProductAdsStatements(profileId, "SB", valid, startedAt, syncGen, sbHistoryUnchanged, historyGuardArgs)],
+      [
+        productAdSyncGenCommit(profileId, "SB", startedAt, syncGen, sbHistoryUnchanged, historyGuardArgs),
+        ...historyStmts,
+        ...replaceProductAdsStatements(profileId, "SB", valid, startedAt, syncGen, claimed, claimedArgs),
+      ],
       listed,
       { listedAdIds, snapshot, syncGen },
     );

@@ -2698,6 +2698,8 @@ describe("productAdsPerformance", () => {
     expect(finalSp.rows).toEqual([{ asin: "B0LATE", sales: 99 }]);
     const finalSynced = await overlapDb.execute("SELECT synced_at FROM ads_synced_days WHERE ad_product = 'SP' AND date = '2026-11-25'");
     expect(finalSynced.rows[0].synced_at).toBe("2026-11-27T00:05:10.000Z");
+    expect((await overlapDb.execute("SELECT synced_at FROM ads_product_ad_days WHERE ad_product = 'SP' AND date = '2026-11-25'")).rows)
+      .toEqual([{ synced_at: "2026-11-27T00:05:10.000Z" }]);
 
     // 10. Same-ms SB pending delete does not remove a newer request_seq pending row with identical campaigns_json
     const pendRaceDb = await migrate(createClient({ url: ":memory:" }));
@@ -3154,5 +3156,28 @@ describe("productAdsPerformance", () => {
     });
     expect(accUnknown.acceptedDays).toBe(1);
     expect((await migDb.execute("SELECT asin FROM ads_daily WHERE date = '2026-11-21'")).rows).toEqual([{ asin: "B0FRESH" }]);
+  });
+
+  it("applies an SB list whose ads all need new history rows in one refresh", async () => {
+    const { refreshSbProductAds } = await import("../../server/ads/products.js");
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const madeAt = Date.UTC(2026, 10, 20, 16);
+    // More ads than the refresh's retry limit, so a guard that each history write trips for the
+    // next one can't get them all through.
+    const listed = Array.from({ length: 8 }, (_, i) => ({
+      adId: `sbv-${i}`, campaignId: `sb-c${i}`, adGroupId: `g${i}`, state: "ENABLED",
+      adType: "video", creative: { asins: [`B0HIST${i}`] },
+      extendedData: { creationDate: madeAt, lastUpdateDate: madeAt },
+    }));
+    const snapshot = {};
+    await refreshSbProductAds(db, {
+      async request() { return { status: 200, data: { ads: listed } }; },
+    }, profileId, { now: () => Date.UTC(2026, 10, 27, 16), timeZone: "America/Los_Angeles", snapshot });
+    expect(snapshot.applied).toBe(true);
+    expect((await db.execute("SELECT ad_id FROM ads_product_ads WHERE ad_product = 'SB' ORDER BY ad_id")).rows.map(r => r.ad_id))
+      .toEqual(listed.map(a => a.adId));
+    expect((await db.execute("SELECT ad_id, valid_from, valid_to FROM ads_sb_ad_product_history ORDER BY ad_id")).rows)
+      .toEqual(listed.map(a => ({ ad_id: a.adId, valid_from: "2026-11-20", valid_to: "2026-11-26" })));
+    expect((await db.execute("SELECT COUNT(*) AS n FROM ads_sb_ad_observation")).rows[0].n).toBe(8);
   });
 });

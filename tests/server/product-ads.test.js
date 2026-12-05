@@ -3278,4 +3278,55 @@ describe("productAdsPerformance", () => {
     expect(calls.slice(sdList + 1)).toEqual([]);
     expect(summary.errors).toEqual(expect.arrayContaining(["Campaigns: Timed out", "Ad groups: Timed out", "Product details: Timed out"]));
   });
+
+  it("bounds product-ad listing and SB coverage work by the sync budget when no report is pending", async () => {
+    const started = Date.parse("2026-11-27T12:00:00Z");
+    // Report requests fail, so nothing is pending and no polling runs.
+    const run = async (db, { spListMs = 0, sbListMs = 0 }) => {
+      let clock = started;
+      const paths = [];
+      const summary = await syncAds({
+        db, profileId, products: ["SB_PRODUCT_ADS"], budgetMs: 45_000, now: () => clock, sleep: async ms => { clock += ms; },
+        ads: {
+          async createReport() { throw new Error("Report request failed: HTTP 500"); },
+          async getReport() { return { status: "PENDING" }; },
+          async downloadReport() { return []; },
+          async request(_method, path) {
+            paths.push(path);
+            if (path === "/sp/productAds/list") {
+              clock += spListMs;
+              return { status: 200, data: { productAds: [] } };
+            }
+            if (path === "/sb/v4/ads/list") {
+              clock += sbListMs;
+              return { status: 200, data: { ads: [] } };
+            }
+            return { status: 200, data: {} };
+          },
+        },
+      });
+      return { summary, paths };
+    };
+
+    // 1. The listing stops at the budget less POST_POLL_MS (37 seconds): the SP list ends at 40, so the SB list waits.
+    const listDb = await migrate(createClient({ url: ":memory:" }));
+    const listed = await run(listDb, { spListMs: 40_000 });
+    expect(listed.paths).not.toContain("/sb/v4/ads/list");
+    expect(listed.summary.errors).toContain("SB product ads: Timed out");
+
+    // 2. The SB list ends past the budget: finalizing coverage and clearing stale SB markers wait for the next run.
+    const coverageDb = await migrate(createClient({ url: ":memory:" }));
+    await coverageDb.batch([
+      { sql: "INSERT INTO ads_campaigns VALUES (?, 'SB', 'sb-legacy', 'SB | Legacy', 'enabled', 'manual', 10, '2026-11-26T00:00:00Z', '{\"v\":3,\"isMultiAdGroupsEnabled\":false}')", args: [profileId] },
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SB', '2026-11-20', 'sb-legacy', '', '', 10, 1, 1, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ad_days VALUES (?, 'SB', '2026-11-20', '2026-11-26T00:00:00Z')", args: [profileId] },
+    ], "write");
+    const late = await run(coverageDb, { sbListMs: 46_000 });
+    expect(late.paths).toContain("/sb/v4/ads/list");
+    expect(late.summary.errors).toContain("SB coverage: Timed out");
+    expect((await coverageDb.execute("SELECT date FROM ads_product_ad_days WHERE ad_product = 'SB'")).rows).toEqual([{ date: "2026-11-20" }]);
+    // With time left, the same marker is cleared: the legacy campaign spent that day with no product-ad rows.
+    await run(coverageDb, {});
+    expect((await coverageDb.execute("SELECT date FROM ads_product_ad_days WHERE ad_product = 'SB'")).rows).toEqual([]);
+  });
 });

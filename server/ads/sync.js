@@ -1419,12 +1419,13 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
   if (products.some(p => SEARCH_PRODUCTS.includes(p) || TARGETING_PRODUCTS.includes(p)) && typeof ads.request === "function") {
     summary.errors.push(...await refreshKeywordStates(db, ads, profileId, { now, products }));
   }
-  // Product ad states (SP and SB) for Product Ads; they leave at least one polling cycle, and the work after it.
+  // Product ad states (SP and SB) for Product Ads. They leave the work after polling its time, and a
+  // polling cycle too when reports are pending; only a budget of 0 or less leaves them unlimited.
   let sbRefreshFailed = false;
   if ((listSpProductAds || listSbProductAds) && typeof ads.request === "function") {
     const adProductsToList = [...(listSpProductAds ? ["SP"] : []), ...(listSbProductAds ? ["SB"] : [])];
     const hasPending = (await pendingRequests()).length > 0;
-    const listingDeadline = hasPending && budgetMs > POLL_MS + POST_POLL_MS ? started + budgetMs - POLL_MS - POST_POLL_MS - 1000 : null;
+    const listingDeadline = budgetMs > 0 ? started + budgetMs - POST_POLL_MS - (hasPending ? POLL_MS + 1000 : 0) : null;
     const adErrors = await refreshProductAds(db, ads, profileId, { now, deadline: listingDeadline, products: adProductsToList, timeZone });
     sbRefreshFailed = adErrors.some(e => e.startsWith("SB product ads:"));
     summary.errors.push(...adErrors);
@@ -1486,10 +1487,17 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
     summary.errors.push(...await postPollStep("Campaigns", 8000, ms => refreshCampaignMetadata(db, ads, profileId, products, iso(), { missingOnly: true, timeoutMs: ms })));
   }
   await ensureSbCampaignMeta();
+  // Finalizing SB coverage and clearing stale SB coverage markers only use the database, but once
+  // the budget is spent they too wait for the next run.
+  const hasTime = () => runDeadline == null || now() < runDeadline;
+  let sbCoverageDeferred = false;
   if (listSbProductAds && !sbRefreshFailed) {
-    await finalizeSbCoverage();
+    if (hasTime()) await finalizeSbCoverage();
+    else sbCoverageDeferred = true;
   }
-  if ((products.includes("SB") || listSbProductAds) && !sbRefreshFailed) {
+  const clearSbMarkers = (products.includes("SB") || listSbProductAds) && !sbRefreshFailed;
+  if (clearSbMarkers && !hasTime()) sbCoverageDeferred = true;
+  else if (clearSbMarkers) {
     await db.execute({
       sql: `DELETE FROM ads_product_ad_days
             WHERE profile_id = ? AND ad_product = 'SB'
@@ -1518,6 +1526,7 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
       args: [profileId],
     });
   }
+  if (sbCoverageDeferred) summary.errors.push("SB coverage: Timed out");
   summary.pending = (await pendingRequests()).length;
 
   if ((products.some(p => TARGETING_PRODUCTS.includes(p)) || products.some(p => PRODUCT_AD_PRODUCTS.includes(p))) && typeof ads.request === "function") {

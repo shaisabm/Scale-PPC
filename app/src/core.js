@@ -436,8 +436,9 @@
 
   // ---------- Data grid ----------
   // cols: {key,label,align('l'|'r'|'c'),muted,sort,filter,fmt(v,row),w,group}
-  // With `reorder`, headers can be dragged left or right; a drop fires a bubbling "gridreorder"
-  // event with { id, keys } (the visible column keys in their new order) for the page to apply.
+  // With `reorder`, headers can be dragged left or right, or moved with Shift+Left/Right when focused;
+  // a move fires a bubbling "gridreorder" event with { id, keys } (the visible column keys in their
+  // new order) for the page to apply.
   // `instantSearch: false` leaves out the search box but keeps the other tools; `rowsPager` pages
   // `pageSize` rows with the insight cards' pager (rows per page, the range shown, Previous and Next).
   const grids = (SP._grids = {});
@@ -460,7 +461,10 @@
     const tools = cfg.search === false ? "" : `<div class="grid-tools">${cfg.toolsBefore || ""}${search}${cfg.columns ? `<div class="anchor"><button class="plain-btn" data-gcols="${id}">${SP.svg(I.columns)}Columns</button></div>` : ""}${cfg.tools || ""}</div>`;
     const width = gridTableWidth(g);
     if (cfg.check) queueMicrotask(() => { const t = SP.$(`[data-grid="${id}"]`); if (t && grids[id] === g) syncGridSelectAll(g, t); });
-    return `${tools}<div class="grid-wrap ${cfg.cls || ""}"><table class="grid${g.colWidths.size ? " is-resized" : ""}" data-grid="${id}"${width ? ` style="width:${width}"` : ""}>${gridTableMarkup(g)}</table></div><div class="grid-foot" data-gfoot="${id}">${gridFoot(g)}</div>`;
+    const reorderA11y = cfg.reorder
+      ? `<p id="grid-reorder-hint-${SP.esc(id)}" class="sr-only">Press Shift plus Left or Right arrow to move column.</p><p class="sr-only" data-greorder-status="${SP.esc(id)}" role="status" aria-live="polite" aria-atomic="true"></p>`
+      : "";
+    return `${tools}<div class="grid-wrap ${cfg.cls || ""}"><table class="grid${g.colWidths.size ? " is-resized" : ""}" data-grid="${id}"${width ? ` style="width:${width}"` : ""}>${gridTableMarkup(g)}</table></div><div class="grid-foot" data-gfoot="${id}">${gridFoot(g)}</div>${reorderA11y}`;
   };
   const visCols = g => g.cols.filter(c => !g.hidden.has(c.key));
   const columnFilterValue = (column, row) => String(column.filterText ? column.filterText(row[column.key], row) : row[column.key] ?? "Unavailable");
@@ -547,7 +551,7 @@
         : c.filter && !c.muted ? SP.svg(I.funnel, "fun") : "";
       const tools = c.muted && !filter ? "" : `<span class="th-tools">${c.sort === false || c.muted ? "" : `<span class="arr ${sorted ? "on" : ""}">${sorted && g.dir > 0 ? "↑" : "↓"}</span>`}${filter}</span>`;
       const resizer = g.resize === false ? "" : `<span class="col-resizer" data-gresize="${SP.esc(c.key)}" role="separator" aria-orientation="vertical" aria-label="Resize ${SP.esc(plainLabel)} column"></span>`;
-      return `<th class="${c.align || "l"} ${c.muted ? "muted" : ""} ${sorted ? "sorted" : ""}" ${c.sort === false || c.muted ? "" : `data-gsort="${c.key}"`}${g.reorder ? ` draggable="true" data-gcol="${c.key}"` : ""} style="${!g.colWidths?.size && c.w ? `min-width:${c.w}px` : ""}">${c.label}${tools}${resizer}</th>`;
+      return `<th class="${c.align || "l"} ${c.muted ? "muted" : ""} ${sorted ? "sorted" : ""}" ${c.sort === false || c.muted ? "" : `data-gsort="${c.key}"`}${g.reorder ? ` draggable="true" data-gcol="${SP.esc(c.key)}" tabindex="0" aria-label="${SP.esc(plainLabel)}" aria-describedby="grid-reorder-hint-${SP.esc(g.id)}"` : ""} style="${!g.colWidths?.size && c.w ? `min-width:${c.w}px` : ""}">${c.label}${tools}${resizer}</th>`;
     };
     const { allChecked } = gridSelectionState(g);
     return `<thead>${top}<tr>${g.check ? `<th class="c"><input type="checkbox" data-gall ${allChecked ? "checked" : ""} aria-label="Select all"></th>` : ""}${g.details ? `<th class="l muted">Details</th>` : ""}${cols.map(th).join("")}</tr></thead>`;
@@ -771,12 +775,14 @@
     if (filter && t.contains(filterButtons.get(filter))) SP.closePops();
     const active = document.activeElement;
     const focusSelectAll = Boolean(active && t.contains(active) && active.matches("[data-gall]"));
+    const focusCol = active && t.contains(active) && active.matches("th[data-gcol]") ? active.dataset.gcol : null;
     g.page = Math.max(0, Math.min(g.page, Math.ceil(gridRows(g).length / (g.pageSize || 1e9)) - 1));
     t.classList.toggle("is-resized", Boolean(g.colWidths?.size));
     t.style.width = gridTableWidth(g);
     t.innerHTML = gridTableMarkup(g);
     syncGridSelectAll(g, t);
     if (focusSelectAll) SP.$("[data-gall]", t)?.focus();
+    if (focusCol) SP.$$("th[data-gcol]", t).find(el => el.dataset.gcol === focusCol)?.focus();
     SP.$(`[data-gfoot="${id}"]`).innerHTML = gridFoot(g);
     t.dispatchEvent(new CustomEvent("gridrefresh", { bubbles: true, detail: { id } }));
   };
@@ -984,14 +990,30 @@
       document.addEventListener("mousemove", onMove);
       document.addEventListener("mouseup", onUp);
     });
-    // Dragging a header of a `reorder` grid onto another moves its column there: before the target
-    // when dragged left, after it when dragged right.
+    // Dragging a header of a `reorder` grid onto another (or pressing Shift+Left/Right while
+    // focused on it) moves its column there: before the target when moved left, after it when moved right.
     let dragged = null;
     const dropOn = e => {
       const th = e.target.closest?.("th[data-gcol]");
       return dragged && th && th !== dragged && th.closest("[data-grid]") === dragged.closest("[data-grid]") ? th : null;
     };
     const clearMarks = () => SP.$$(".gcol-before, .gcol-after", root).forEach(th => th.classList.remove("gcol-before", "gcol-after"));
+    const reorderStatus = id => SP.$$("[data-greorder-status]", root).find(el => el.dataset.greorderStatus === id);
+    const moveGridColumn = (table, fromKey, toKey, direction = "") => {
+      const g = table && grids[table.dataset.grid];
+      if (!g || !fromKey || !toKey || fromKey === toKey) return;
+      const cols = visCols(g), keys = cols.map(c => c.key);
+      const from = keys.indexOf(fromKey), to = keys.indexOf(toKey);
+      if (from < 0 || to < 0) return;
+      const label = plainColumnLabel(cols[from]);
+      keys.splice(to, 0, ...keys.splice(from, 1));
+      table.dispatchEvent(new CustomEvent("gridreorder", { bubbles: true, detail: { id: g.id, keys } }));
+      const status = reorderStatus(g.id);
+      if (status) {
+        const dir = direction || (to < from ? "left" : "right");
+        status.textContent = `Moved ${label} ${dir} to column ${to + 1} of ${keys.length}.`;
+      }
+    };
     root.addEventListener("dragstart", e => {
       if (resizing || e.target.closest?.("[data-gresize]")) { e.preventDefault(); return; }
       const th = e.target.closest?.("th[data-gcol]");
@@ -1012,14 +1034,30 @@
       const th = dropOn(e);
       if (!th) return;
       e.preventDefault();
-      const table = th.closest("[data-grid]"), g = grids[table.dataset.grid];
-      const keys = visCols(g).map(c => c.key), from = keys.indexOf(dragged.dataset.gcol);
-      keys.splice(keys.indexOf(th.dataset.gcol), 0, ...keys.splice(from, 1));
+      const fromKey = dragged.dataset.gcol, toKey = th.dataset.gcol, table = th.closest("[data-grid]");
       dragged = null;
       clearMarks();
-      table.dispatchEvent(new CustomEvent("gridreorder", { bubbles: true, detail: { id: g.id, keys } }));
+      moveGridColumn(table, fromKey, toKey);
     });
     root.addEventListener("dragend", () => { dragged = null; clearMarks(); });
+    root.addEventListener("keydown", e => {
+      if (!e.shiftKey || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      const th = e.target;
+      if (!th?.matches?.("th[data-gcol]")) return;
+      const table = th.closest("[data-grid]"), g = table && grids[table.dataset.grid];
+      if (!g) return;
+      e.preventDefault();
+      const cols = visCols(g), keys = cols.map(c => c.key), from = keys.indexOf(th.dataset.gcol);
+      if (from < 0) return;
+      const dir = e.key === "ArrowLeft" ? -1 : 1, to = from + dir;
+      if (to < 0 || to >= keys.length) {
+        const status = reorderStatus(g.id);
+        if (status) status.textContent = `${plainColumnLabel(cols[from])} is already the ${dir < 0 ? "first" : "last"} column.`;
+        return;
+      }
+      moveGridColumn(table, keys[from], keys[to], dir < 0 ? "left" : "right");
+    });
     const placeMultiPop = e => {
       const multi = e.target.closest?.("[data-zero-multi]"), panel = multi && SP.$(".zero-pop", multi);
       if (!panel) return;

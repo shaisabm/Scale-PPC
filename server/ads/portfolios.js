@@ -215,7 +215,7 @@ export async function portfolioPerformance(db, { profileId, from, to, today, set
       portfolioId,
       portfolio: pf?.name ? String(pf.name) : fallbackName,
       state: pf?.state ? normalizeState(pf.state) : "unknown",
-      inBudget: pf ? Boolean(pf.in_budget) : null,
+      inBudget: pf?.in_budget == null ? null : Boolean(pf.in_budget),
       servingStatus: pf?.serving_status ? String(pf.serving_status) : "",
       meta: pf || null,
       dailySpend: new Map(),

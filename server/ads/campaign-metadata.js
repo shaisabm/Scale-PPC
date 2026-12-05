@@ -78,8 +78,9 @@ function campaignDetails(row, portfolioLookup) {
   // A zero percentage is Amazon's "no adjustment", which the console shows as "Set".
   const adjustments = list.map(cohort => cohort.percentage).filter(percent => Number.isFinite(percent) && percent !== 0);
   const portfolioId = row.portfolioId != null && row.portfolioId !== "" ? String(row.portfolioId) : null;
-  const hasStoredName = portfolioId ? portfolios.has(portfolioId) : false;
-  const portfolioName = hasStoredName ? portfolios.get(portfolioId) : undefined;
+  const cachedName = portfolioId ? portfolios.get(portfolioId) : undefined;
+  const hasStoredName = Boolean(cachedName);
+  const portfolioName = hasStoredName ? cachedName : undefined;
   const missingBackfillName = Boolean(partial && portfolioId && !hasStoredName);
   const placementBidding = placementBiddingMap(row, bidding);
   return {
@@ -95,6 +96,7 @@ function campaignDetails(row, portfolioLookup) {
     ...(placementBidding ? { placementBidding } : {}),
     portfolioId,
     portfolio: missingBackfillName ? (row.portfolioName || null) : (portfolioName || row.portfolioName || portfolioId),
+    ...(missingBackfillName ? { portfolioPending: true } : {}),
   };
 }
 
@@ -149,7 +151,7 @@ async function storePortfolios(db, profileId, rows, stamp, { expectedGeneration,
             String(row.portfolioId),
             String(row.name || ""),
             String(row.state || "").toLowerCase(),
-            row.inBudget === false ? 0 : 1,
+            typeof row.inBudget === "boolean" ? (row.inBudget ? 1 : 0) : null,
             amount,
             policy,
             isoDate(row.budget?.startDate) || null,
@@ -230,18 +232,24 @@ async function loadPortfolios(ads, profileId, signal, { db, stamp, expectedGener
   const { names, rows } = await fetchPortfolioList(ads, profileId, signal);
   let stored = false;
   let reason = null;
+  let resolvedNames = names;
+  let partial = false;
   if (canStore) {
     try {
       const outcome = await storePortfolios(db, profileId, [...rows.values()], stamp, { expectedGeneration: expected, leaseOwner });
       stored = outcome.stored;
       reason = outcome.reason || null;
-      if (!stored && onStoreError) onStoreError(new Error(reason === "lease_lost" ? "Portfolio refresh lease lost" : "Stale portfolio snapshot"));
+      if (!stored) {
+        resolvedNames = await loadStoredPortfolioNames(db, profileId);
+        partial = true;
+        if (onStoreError) onStoreError(new Error(reason === "lease_lost" ? "Portfolio refresh lease lost" : "Stale portfolio snapshot"));
+      }
     } catch (err) {
       if (!onStoreError) throw err;
       onStoreError(err);
     }
   }
-  return { names, stored, reason };
+  return { names: resolvedNames, stored, reason, partial };
 }
 
 async function loadStoredPortfolioNames(db, profileId) {
@@ -272,6 +280,9 @@ async function resolveBackfillPortfolioNames(db, ads, profileId, signal, { stamp
   } catch {
     // Fall back to reading portfolio names from the API if sync state cannot be queried.
   }
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason || new DOMException("Aborted", "AbortError"));
+  }
   let perDb = inflightReadOnlyPortfolios.get(db);
   if (!perDb) inflightReadOnlyPortfolios.set(db, perDb = new Map());
   let shared = perDb.get(profileId);
@@ -297,16 +308,15 @@ async function resolveBackfillPortfolioNames(db, ads, profileId, signal, { stamp
 }
 
 // Portfolio names are read once per refresh, and only when there is a campaign to store.
-const isTimeoutErr = err => err?.name === "TimeoutError" || err?.name === "AbortError";
 const portfolioNames = (ads, profileId, signal, { db, stamp, missingOnly = false, onStoreError } = {}) => {
   let pending;
   if (missingOnly) {
     return () => (pending ??= resolveBackfillPortfolioNames(db, ads, profileId, signal, { stamp }))
-      .catch(err => ({ names: new Map(), partial: isTimeoutErr(err) }));
+      .catch(() => ({ names: new Map(), partial: true }));
   }
   return () => (pending ??= loadPortfolios(ads, profileId, signal, { db, stamp, onStoreError })
-    .then(r => ({ names: r.names, partial: false })))
-    .catch(err => ({ names: new Map(), partial: isTimeoutErr(err) }));
+    .then(r => ({ names: r.names, partial: Boolean(r.partial) })))
+    .catch(() => ({ names: new Map(), partial: true }));
 };
 
 const syncFresh = (syncedAt, nowMs, maxAgeMs) => {
@@ -360,9 +370,9 @@ export async function refreshPortfolios(db, ads, profileId, stamp = new Date().t
 
       const latest = afterClaim.rows[0];
       if (!claim.rowsAffected) {
+        if (syncFresh(latest?.synced_at, checkMs, maxAgeMs)) return [];
         if (syncInRetryCooldown(latest, checkMs, cooldownMs)) return [latest.last_error || "Portfolios: refresh recently failed"];
-        if (!latest?.synced_at) return ["Portfolios: Initial refresh in progress"];
-        return [];
+        return [!latest?.synced_at ? "Portfolios: Initial refresh in progress" : "Portfolios: Refresh in progress; showing stored data"];
       }
       owner = claimOwner;
 
@@ -488,6 +498,51 @@ async function refreshCampaigns(db, ads, profileId, product, signal, stamp, ids,
   } while (nextToken);
 }
 
+async function repairPendingCampaigns(db, profileId, products, portfolios) {
+  if (!products.length) return;
+  const placeholders = products.map(() => "?").join(", ");
+  const { rows } = await db.execute({
+    sql: `SELECT ad_product, campaign_id, details FROM ads_campaigns
+          WHERE profile_id = ? AND ad_product IN (${placeholders})
+            AND details IS NOT NULL AND instr(details, '"portfolioPending":true') > 0`,
+    args: [profileId, ...products],
+  });
+  if (!rows.length) return;
+  const buildUpdate = (row, names, completeList) => {
+    let details;
+    try { details = JSON.parse(row.details); } catch { return null; }
+    if (!details?.portfolioPending) return null;
+    const pid = details.portfolioId != null && details.portfolioId !== "" ? String(details.portfolioId) : null;
+    const name = pid ? names.get(pid) : undefined;
+    if (!name && !completeList) return false;
+    const repaired = { ...details, v: DETAILS_VERSION, portfolio: name || details.portfolio || pid };
+    delete repaired.portfolioPending;
+    return {
+      sql: "UPDATE ads_campaigns SET details = ? WHERE profile_id = ? AND ad_product = ? AND campaign_id = ?",
+      args: [JSON.stringify(repaired), profileId, row.ad_product, row.campaign_id],
+    };
+  };
+  const stored = await loadStoredPortfolioNames(db, profileId);
+  const updates = [];
+  let needsLookup = false;
+  for (const row of rows) {
+    const stmt = buildUpdate(row, stored, false);
+    if (stmt === false) needsLookup = true;
+    else if (stmt) updates.push(stmt);
+  }
+  if (needsLookup) {
+    const lookup = await portfolios();
+    const names = lookup?.names || new Map();
+    const completeList = !lookup?.partial;
+    updates.length = 0;
+    for (const row of rows) {
+      const stmt = buildUpdate(row, names, completeList);
+      if (stmt) updates.push(stmt);
+    }
+  }
+  if (updates.length) await db.batch(updates, "write");
+}
+
 async function refreshReportedCampaigns(db, ads, profileId, product, signal, stamp, { missingOnly = false, range, portfolios } = {}) {
   // Only campaigns with stored performance can appear in the report. Fetch missing or oldest
   // metadata first so repeated short syncs can make progress through a large account.
@@ -503,7 +558,8 @@ async function refreshReportedCampaigns(db, ads, profileId, product, signal, sta
           )
           SELECT d.campaign_id FROM reported d
           LEFT JOIN ads_campaigns c ON c.profile_id = d.profile_id AND c.ad_product = d.ad_product AND c.campaign_id = d.campaign_id
-          WHERE (? = 0 OR c.campaign_id IS NULL OR c.details IS NULL OR c.state = '' OR instr(c.details, ?) = 0)
+          WHERE (? = 0 OR c.campaign_id IS NULL OR c.details IS NULL OR c.state = ''
+            OR (instr(c.details, ?) = 0 AND instr(c.details, '"portfolioPending":true') = 0))
           GROUP BY d.campaign_id
           ORDER BY (c.campaign_id IS NULL OR c.details IS NULL OR c.state = '' OR instr(c.details, ?) = 0) DESC,
             c.synced_at ASC, SUM(d.cost) DESC, d.campaign_id`,
@@ -529,6 +585,9 @@ export async function refreshCampaignMetadata(db, ads, profileId, products, stam
     missingOnly,
     onStoreError: err => portfolioErrors.push(`Portfolios: ${err.message}`),
   });
+  if (missingOnly && selected.length) {
+    await repairPendingCampaigns(db, profileId, selected, portfolios).catch(() => {});
+  }
   const results = await Promise.allSettled(selected.map(product => product !== "SD" || missingOnly
     ? refreshReportedCampaigns(db, ads, profileId, product, signal, stamp, { missingOnly, range, portfolios })
     : refreshCampaigns(db, ads, profileId, product, signal, stamp, undefined, portfolios)));

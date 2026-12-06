@@ -207,7 +207,7 @@ describe("Search terms report", () => {
     }
   });
 
-  it("uses Ad Groups style table controls (column filters, instant search, rows pager, column toggle) on /Ads/SearchTerms while keeping current columns", async () => {
+  it("uses Ad Groups style table controls (column filters, instant search, rows pager, column toggle) on /Ads/SearchTerms and includes the Keyword column", async () => {
     const productC = { asin: "B0PRODUCTC", title: "Jump Mat", image: null };
     const extraProducts = Array.from({ length: 8 }, (_, i) => ({
       asin: `B0PROD000${i}`,
@@ -270,7 +270,7 @@ describe("Search terms report", () => {
     const nestedGrid = document.querySelector('[data-grid="search-product-0"]');
     expect(nestedGrid).not.toBeNull();
     const nestedHeaders = [...nestedGrid.querySelectorAll("thead th")].map(th => th.firstChild.textContent.trim());
-    expect(nestedHeaders).toEqual(["Details", "Sponsored", "Search term", "Impressions", "Clicks", "Orders", "Units", "Spend", "Sales", "CTR", "CPC", "Cost / order", "Conversion", "ACOS", "ROAS", "P&L", "Break even bid"]);
+    expect(nestedHeaders).toEqual(["Details", "Sponsored", "Search term", "Keyword", "Impressions", "Clicks", "Orders", "Units", "Spend", "Sales", "CTR", "CPC", "Cost / order", "Conversion", "ACOS", "ROAS", "P&L", "Break even bid"]);
     expect(nestedGrid.querySelectorAll("thead th [data-gfilter]")).toHaveLength(nestedHeaders.length - 1);
     const nestedSearch = document.querySelector('[data-gsearch="search-product-0"]');
     nestedSearch.value = "beta";
@@ -296,10 +296,10 @@ describe("Search terms report", () => {
     document.querySelector("[data-gfilter-remove]").click();
     expect(document.querySelectorAll('[data-grid="search-products"] > tbody > tr[data-k]')).toHaveLength(7);
 
-    // Search terms tab keeps its current columns, uses rowsPager, supports column filters + instant search + nested details filters, and preserves them on Update.
+    // Search terms tab includes the Keyword column, uses rowsPager, supports column filters + instant search + nested details filters, and preserves them on Update.
     document.querySelector('[data-tabs="search-report"] [data-i="1"]').click();
     const flatHeaders = [...document.querySelectorAll('[data-grid="search-flat"] thead th')].map(th => th.firstChild.textContent.trim());
-    expect(flatHeaders).toEqual(["Details", "Products", "Sponsored", "Search term", "Impressions", "Clicks", "Orders", "Units", "Spend", "Sales", "CTR", "CPC", "Cost / order", "Conversion", "ACOS", "ROAS", "P&L", "Break even bid"]);
+    expect(flatHeaders).toEqual(["Details", "Products", "Sponsored", "Search term", "Keyword", "Impressions", "Clicks", "Orders", "Units", "Spend", "Sales", "CTR", "CPC", "Cost / order", "Conversion", "ACOS", "ROAS", "P&L", "Break even bid"]);
     expect(document.querySelector('[data-gfoot="search-flat"] .zero-pager').textContent).toContain("1–7 of 9");
     expect(document.querySelectorAll('[data-grid="search-flat"] thead th [data-gfilter]')).toHaveLength(flatHeaders.length - 1);
 
@@ -501,5 +501,239 @@ describe("Search terms report", () => {
     expect(flatTerms()).toEqual(["zeta term", "alpha term"]);
     expect(document.querySelector('[data-grid="search-flat"] th.sorted').dataset.gsort).toBe("acos");
     expect(document.querySelector('[data-grid="search-flat"] th.sorted .arr').textContent).toBe("↑");
+  });
+
+  it("populates, deduplicates, escapes, filters, searches, and sorts the Keyword column from search-term details", async () => {
+    const rows = [
+      {
+        ...counts, products: [productA], asin: productA.asin, title: productA.title, sponsored: "Products", term: "ropeless battle ropes", clicks: 12, spend: 14,
+        details: [
+          { ...counts, campaignName: "Camp Auto", adGroupName: "Auto", keyword: "loose-match", state: "enabled", matchType: "AUTO", impressions: 125, clicks: 2, lastSeen: to, detailed: true },
+          { ...counts, campaignName: "Camp Broad", adGroupName: "Broad", keyword: "battle ropes ropeless", state: "enabled", matchType: "BROAD", impressions: 661, clicks: 7, lastSeen: to, detailed: true },
+          { ...counts, campaignName: "Camp Phrase", adGroupName: "Phrase", keyword: "ropeless battle ropes", state: "enabled", matchType: "PHRASE", impressions: 99, clicks: 3, lastSeen: to, detailed: true },
+          { ...counts, campaignName: "Camp Exact", adGroupName: "Exact", keyword: "battle ropes ropeless", state: "enabled", matchType: "EXACT", impressions: 10, clicks: 0, lastSeen: to, detailed: true },
+        ],
+      },
+      {
+        ...counts, products: [productB], asin: productB.asin, title: productB.title, sponsored: "Products", term: "jump rope", clicks: 8, spend: 6,
+        details: [
+          { ...counts, campaignName: "Camp XSS", adGroupName: "Broad", keyword: '<script>bad()</script>', state: "enabled", matchType: "BROAD", impressions: 50, clicks: 8, lastSeen: to, detailed: true },
+        ],
+      },
+      {
+        ...counts, products: [productA], asin: productA.asin, title: productA.title, sponsored: "Brands", term: "legacy term", clicks: 3, spend: 3,
+        details: [
+          { ...counts, campaignName: "", adGroupName: "", keyword: "", state: "unknown", matchType: "", impressions: 20, clicks: 3, lastSeen: to, detailed: false },
+        ],
+      },
+    ];
+    stubFetch({
+      "GET /api/ads/search-terms": {
+        from, to, filterId: "", settings: { name: "All search terms", filters: {}, sort: "clicks", dir: "desc" },
+        rows, products: [{ ...productA, products: [productA], ...counts, terms: [rows[0], rows[2]] }],
+        totals: counts, coverage: { SP_SEARCH: { days: 30, expectedDays: 30 } }, detailComplete: false,
+      },
+    });
+
+    openApp(`/Ads/SearchTerms?tab=search-terms&from=${from}&to=${to}`);
+    await loaded();
+
+    const flat = () => document.querySelector('[data-grid="search-flat"]');
+    const flatKeywords = () => [...flat().querySelectorAll(":scope > tbody > tr[data-k]")].map(tr => tr.children[4].textContent);
+    expect(flatKeywords()).toEqual([
+      "battle ropes ropeless, ropeless battle ropes, loose-match",
+      "<script>bad()</script>",
+      "",
+    ]);
+    expect(flat().querySelector("script")).toBeNull();
+    expect(flat().querySelector(":scope > tbody > tr[data-k] td:nth-child(5) span").getAttribute("title")).toBe(
+      "battle ropes ropeless, ropeless battle ropes, loose-match",
+    );
+
+    // Nested table under Products also displays Keyword.
+    document.querySelector('[data-tabs="search-report"] [data-i="0"]').click();
+    document.querySelector('[data-grid="search-products"] [data-gdet="0"]').click();
+    const nestedKeywords = [...document.querySelectorAll('[data-grid="search-product-0"] > tbody > tr[data-k]')].map(tr => tr.children[3].textContent);
+    expect(nestedKeywords).toEqual(["battle ropes ropeless, ropeless battle ropes, loose-match", ""]);
+
+    // Switch back to Search terms: column filter includes "Unavailable" for blank keyword details, instant search matches keywords, and sorting works.
+    document.querySelector('[data-tabs="search-report"] [data-i="1"]').click();
+    flat().querySelector('[data-gfilter="keyword"]').click();
+    const filterItems = [...document.querySelectorAll(".grid-filter-list label")].map(l => l.textContent.trim());
+    expect(filterItems).toContain("Unavailable");
+    const unavailable = [...document.querySelectorAll(".grid-filter-list label")].find(l => l.textContent.trim() === "Unavailable");
+    unavailable.querySelector("input").click();
+    document.querySelector("[data-gfilter-apply]").click();
+    expect(flatKeywords()).toEqual([""]);
+    expect(flat().querySelector(".sumrow").textContent).toContain("$3.00");
+    flat().querySelector('[data-gfilter="keyword"]').click();
+    document.querySelector("[data-gfilter-remove]").click();
+
+    const searchInput = document.querySelector('[data-gsearch="search-flat"]');
+    searchInput.value = "loose-match";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(flatKeywords()).toEqual(["battle ropes ropeless, ropeless battle ropes, loose-match"]);
+    searchInput.value = "";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+
+    flat().querySelector('[data-gsort="keyword"]').click();
+    flat().querySelector('[data-gsort="keyword"]').click();
+    expect(flatKeywords()).toEqual([
+      "",
+      "<script>bad()</script>",
+      "battle ropes ropeless, ropeless battle ropes, loose-match",
+    ]);
+  });
+
+  it("supports moveable columns across Search Terms tables (drag, keyboard, persistence, hidden slots, widths, and storage fallback)", async () => {
+    const rows = Array.from({ length: 9 }, (_, i) => ({
+      ...counts,
+      products: [i % 2 ? productB : productA],
+      asin: i % 2 ? productB.asin : productA.asin,
+      title: i % 2 ? productB.title : productA.title,
+      sponsored: "Products",
+      term: `term ${i}`,
+      clicks: 50 - i,
+      spend: 10 + i,
+      details: [
+        { ...counts, campaignName: `Campaign ${i}`, adGroupName: `Group ${i}`, keyword: `kw ${i}`, state: "enabled", matchType: "BROAD", lastSeen: to, detailed: true },
+      ],
+    }));
+    const fetch = stubFetch({
+      "GET /api/ads/search-terms": {
+        from, to, filterId: "", settings: { name: "All search terms", filters: {}, sort: "clicks", dir: "desc" },
+        rows,
+        products: [
+          { ...productA, products: [productA], ...counts, terms: rows.filter((_, i) => i % 2 === 0) },
+          { ...productB, products: [productB], ...counts, terms: rows.filter((_, i) => i % 2 === 1) },
+        ],
+        totals: counts, coverage: { SP_SEARCH: { days: 30, expectedDays: 30 } }, detailComplete: true,
+      },
+    });
+
+    const grid = id => document.querySelector(`[data-grid="${id}"]`);
+    const headers = id => [...document.querySelectorAll(`[data-grid="${id}"] > thead > tr:last-child > th`)];
+    const labelOf = th => th.querySelector(".sr-only")?.textContent.trim() || th.firstChild?.textContent?.trim() || "";
+    const labels = id => headers(id).map(labelOf);
+    const header = (id, label) => headers(id).find(th => labelOf(th) === label);
+    const drag = (id, fromLabel, toLabel, { onOver } = {}) => {
+      const store = new Map();
+      const dataTransfer = { setData: (k, v) => store.set(k, v), getData: k => store.get(k), effectAllowed: "", dropEffect: "" };
+      const fire = (el, type) => el.dispatchEvent(Object.assign(new Event(type, { bubbles: true, cancelable: true }), { dataTransfer }));
+      const source = header(id, fromLabel), target = header(id, toLabel);
+      fire(source, "dragstart");
+      fire(target, "dragover");
+      if (onOver) onOver(target);
+      fire(target, "drop");
+      fire(source, "dragend");
+    };
+
+    openApp(`/Ads/SearchTerms?tab=search-terms&from=${from}&to=${to}`);
+    await loaded();
+
+    // Fixed Details column is not draggable; all data/metric columns are draggable with keyboard instructions.
+    expect(header("search-flat", "Details").hasAttribute("draggable")).toBe(false);
+    expect(header("search-flat", "Details").getAttribute("tabindex")).toBeNull();
+    expect(header("search-flat", "Keyword").getAttribute("draggable")).toBe("true");
+    expect(header("search-flat", "Keyword").getAttribute("tabindex")).toBe("0");
+    expect(header("search-flat", "Keyword").getAttribute("aria-describedby")).toBe("grid-reorder-hint-search-flat");
+
+    // Resize Keyword to 240px and hide CTR, then drag Keyword before Sponsored and Spend before Search term.
+    const handle = grid("search-flat").querySelector('[data-gresize="keyword"]');
+    handle.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, clientX: 100 }));
+    document.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 160 }));
+    document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: 160 }));
+    expect(grid("search-flat").querySelector('col[data-gcol-w="keyword"]').style.width).toBe("240px");
+
+    document.querySelector('[data-gcols="search-flat"]').click();
+    [...document.querySelectorAll(".popover label")].find(l => l.textContent.trim() === "CTR").querySelector("input").click();
+    expect(labels("search-flat")).not.toContain("CTR");
+
+    const beforeFirstKwCell = grid("search-flat").querySelector("tbody tr[data-k]").children[4].textContent;
+    const beforeSumSpend = grid("search-flat").querySelector(".sumrow").children[labels("search-flat").indexOf("Spend")].textContent;
+    drag("search-flat", "Keyword", "Sponsored", {
+      onOver: target => expect(target.classList.contains("gcol-before")).toBe(true),
+    });
+    expect(document.querySelector(".popover")).toBeNull();
+    expect(labels("search-flat").slice(0, 5)).toEqual(["Details", "Products", "Keyword", "Sponsored", "Search term"]);
+    expect(grid("search-flat").querySelector("tbody tr[data-k]").children[2].textContent).toBe(beforeFirstKwCell);
+    expect(grid("search-flat").querySelector('col[data-gcol-w="keyword"]').style.width).toBe("240px");
+
+    drag("search-flat", "Spend", "Search term", {
+      onOver: target => expect(target.classList.contains("gcol-before")).toBe(true),
+    });
+    const spendIdx = labels("search-flat").indexOf("Spend");
+    expect(grid("search-flat").querySelector(".sumrow").children[spendIdx].textContent).toBe(beforeSumSpend);
+
+    // Re-enabling CTR keeps its relative slot after Sales instead of pushing it to the very end.
+    document.querySelector('[data-gcols="search-flat"]').click();
+    [...document.querySelectorAll(".popover label")].find(l => l.textContent.trim() === "CTR").querySelector("input").click();
+    const ctrIdx = labels("search-flat").indexOf("CTR");
+    expect(labels("search-flat")[ctrIdx - 1]).toBe("Sales");
+
+    // Keyboard Shift+ArrowLeft / Shift+ArrowRight preserves focus and announces moves and boundaries.
+    const press = (id, label, key, shiftKey = true) => {
+      const th = header(id, label);
+      th.focus();
+      th.dispatchEvent(new KeyboardEvent("keydown", { key, shiftKey, bubbles: true, cancelable: true }));
+    };
+    const status = document.querySelector('[data-greorder-status="search-flat"]');
+    press("search-flat", "Keyword", "ArrowLeft", false);
+    expect(labels("search-flat").slice(0, 4)).toEqual(["Details", "Products", "Keyword", "Sponsored"]);
+    press("search-flat", "Keyword", "ArrowLeft", true);
+    expect(labels("search-flat").slice(0, 4)).toEqual(["Details", "Keyword", "Products", "Sponsored"]);
+    expect(document.activeElement).toBe(header("search-flat", "Keyword"));
+    expect(status.textContent).toBe("Moved Keyword left to column 1 of 18.");
+    press("search-flat", "Keyword", "ArrowLeft", true);
+    expect(status.textContent).toBe("Keyword is already the first column.");
+
+    // Nested detail grid inside Search terms also supports moveable columns independently.
+    grid("search-flat").querySelector('[data-gdet="0"]').click();
+    drag("search-flat-detail-0", "Keyword / target", "Campaign");
+    expect(labels("search-flat-detail-0").slice(0, 3)).toEqual(["Keyword / target", "Campaign", "Ad group"]);
+
+    // Products tab and its nested search-terms grid keep independent saved orders.
+    document.querySelector('[data-tabs="search-report"] [data-i="0"]').click();
+    drag("search-products", "Spend", "ASIN");
+    expect(labels("search-products").slice(0, 4)).toEqual(["Details", "Product", "Spend", "ASIN"]);
+    grid("search-products").querySelector('[data-gdet="0"]').click();
+    drag("search-product-0", "Keyword", "Sponsored");
+    expect(labels("search-product-0").slice(0, 4)).toEqual(["Details", "Keyword", "Sponsored", "Search term"]);
+
+    // Update retains search-flat order and re-opened detail/nested grid orders.
+    document.querySelector("[data-apply]").click();
+    await vi.waitFor(() => expect(document.querySelector(".page-ads").hasAttribute("aria-busy")).toBe(false));
+    expect(labels("search-products").slice(0, 4)).toEqual(["Details", "Product", "Spend", "ASIN"]);
+    grid("search-products").querySelector('[data-gdet="0"]').click();
+    expect(labels("search-product-0").slice(0, 4)).toEqual(["Details", "Keyword", "Sponsored", "Search term"]);
+    document.querySelector('[data-tabs="search-report"] [data-i="1"]').click();
+    expect(labels("search-flat").slice(0, 4)).toEqual(["Details", "Keyword", "Products", "Sponsored"]);
+    grid("search-flat").querySelector('[data-gdet="0"]').click();
+    expect(labels("search-flat-detail-0").slice(0, 3)).toEqual(["Keyword / target", "Campaign", "Ad group"]);
+
+    // Reloading restores all 4 saved orders from localStorage.
+    openApp(`/Ads/SearchTerms?tab=search-terms&from=${from}&to=${to}`);
+    await loaded();
+    expect(labels("search-flat").slice(0, 4)).toEqual(["Details", "Keyword", "Products", "Sponsored"]);
+    expect(labels("search-products").slice(0, 4)).toEqual(["Details", "Product", "Spend", "ASIN"]);
+    expect(fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
+
+    // Malformed localStorage is ignored safely, and blocked writes fall back to in-memory order + toast.
+    localStorage.setItem("sp-ads-search-terms-order", "{bad json");
+    openApp(`/Ads/SearchTerms?tab=search-terms&from=${from}&to=${to}`);
+    await loaded();
+    expect(labels("search-flat").slice(0, 5)).toEqual(["Details", "Products", "Sponsored", "Search term", "Keyword"]);
+
+    const setItem = vi.spyOn(localStorage, "setItem").mockImplementation(() => { throw new Error("blocked"); });
+    try {
+      drag("search-flat", "Keyword", "Sponsored");
+      expect(labels("search-flat").slice(0, 5)).toEqual(["Details", "Products", "Keyword", "Sponsored", "Search term"]);
+      expect(document.querySelector("#toast").textContent).toBe("Could not save the column order in this browser, so it won't be remembered after you leave or reload this page.");
+      document.querySelector("[data-apply]").click();
+      await vi.waitFor(() => expect(document.querySelector(".page-ads").hasAttribute("aria-busy")).toBe(false));
+      expect(labels("search-flat").slice(0, 5)).toEqual(["Details", "Products", "Keyword", "Sponsored", "Search term"]);
+    } finally {
+      setItem.mockRestore();
+    }
   });
 });

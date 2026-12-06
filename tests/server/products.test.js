@@ -184,6 +184,33 @@ describe("listAdsProductCatalog", () => {
       "B0AAAAAAAA", "B0AAAAAAAA,B0BBBBBBBB", "B0BBBBBBBB", "B0DDDDDDDD,B0EEEEEEEE", "B0GGGGGGGG,B0HHHHHHHH",
     ]);
   });
+
+  it("includes SP/SB sets with SKUs and excludes SD-only products when searchTerms is true", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, 'B0AAAAAAAA', 'Cordless Jump Rope', 'https://m.media-amazon.com/images/I/a.jpg', 't')", args: [profileId] },
+      { sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, 'B0BBBBBBBB', 'Battle Rope', '', 't')", args: [profileId] },
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SP', '2026-11-01', 'c1', 'g1', 'B0AAAAAAAA', 10, 1, 1, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SP', '2026-11-02', 'c1', 'g1', 'B0AAAAAAAA', 10, 1, 1, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SP', '2026-11-02', 'c1', 'g1', 'B0BBBBBBBB', 10, 1, 1, 0, 0, 0)", args: [profileId] },
+      // Empty ad_group_id rows combine per date+campaign instead of splitting per ASIN.
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SP', '2026-11-03', 'c_empty', '', 'B0DDDDDDDD', 10, 1, 1, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SP', '2026-11-03', 'c_empty', '', 'B0EEEEEEEE', 10, 1, 1, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_search_product_history VALUES (?, 'SB_SEARCH', 'sb1', 'sbg1', 'B0CCCCCCCC', '2026-11-01', '2026-11-10', 't')", args: [profileId] },
+      { sql: "INSERT INTO ads_sd_product_ads VALUES (?, 'sd1', 'sdc1', 'sdg1', 'B0SDONLY01', 'enabled', 't')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'pa1', 'c1', 'g1', 'B0AAAAAAAA', 'SLX-HGS-02', 'enabled', 't')", args: [profileId] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, updated_at) VALUES (?, 'B0AAAAAAAA', 'SP-API-IGNORED', 'Jump Rope', 't')", args: [profileId] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, updated_at) VALUES (?, 'B0CCCCCCCC', 'SLX-SB-03', 'SB Rope', 't')", args: [profileId] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, updated_at) VALUES (?, 'B0CCCCCCCC', 'SLX-SB-03-FBM', 'SB Rope', 't')", args: [profileId] },
+    ], "write");
+    const rows = await listAdsProductCatalog(db, profileId, { from: "2026-11-01", to: "2026-11-05", searchTerms: true });
+    expect(rows.map(r => [r.asin, r.sku])).toEqual([
+      ["B0AAAAAAAA", "SLX-HGS-02"],
+      ["B0AAAAAAAA,B0BBBBBBBB", ""],
+      ["B0CCCCCCCC", "SLX-SB-03, SLX-SB-03-FBM"],
+      ["B0DDDDDDDD,B0EEEEEEEE", ""],
+    ]);
+  });
 });
 
 describe("GET /api/ads/search-terms?view=catalog", () => {

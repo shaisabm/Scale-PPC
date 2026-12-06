@@ -528,21 +528,34 @@ function addSbCampaignIntervalSets(sets, historyRows, from, to) {
 }
 
 /** Advertised product sets (one or more ASINs) for pickers, optionally limited to a date range. */
-export async function listAdsProductCatalog(db, profileId, { from, to, individual = false, dailySp = false, singleSp = false } = {}) {
+export async function listAdsProductCatalog(db, profileId, { from, to, individual = false, dailySp = false, singleSp = false, searchTerms = false } = {}) {
   const sets = new Set();
   const dated = from && to;
   const skus = new Map();
+  const addSku = (rawAsin, rawSku = "") => {
+    const sku = String(rawSku || "").trim();
+    if (!sku) return;
+    for (const part of String(rawAsin || "").split(",")) {
+      const asin = normalizeProductSet(part);
+      if (!asin) continue;
+      if (!skus.has(asin)) skus.set(asin, new Set());
+      skus.get(asin).add(sku);
+    }
+  };
+  const skuQueries = [
+    {
+      sql: `SELECT DISTINCT asin, sku FROM ads_product_ads_daily
+            WHERE profile_id = ? AND asin <> ''${dated ? " AND date BETWEEN ? AND ?" : ""}`,
+      args: dated ? [profileId, from, to] : [profileId],
+    },
+    {
+      sql: "SELECT DISTINCT asin, sku FROM ads_product_ads WHERE profile_id = ? AND asin <> '' AND state IN ('enabled', 'paused')",
+      args: [profileId],
+    },
+  ];
   if (individual) {
     const [dailyAds, entityAds, sbHistAds, sdAds] = await db.batch([
-      {
-        sql: `SELECT DISTINCT asin, sku FROM ads_product_ads_daily
-              WHERE profile_id = ? AND asin <> ''${dated ? " AND date BETWEEN ? AND ?" : ""}`,
-        args: dated ? [profileId, from, to] : [profileId],
-      },
-      {
-        sql: "SELECT DISTINCT asin, sku FROM ads_product_ads WHERE profile_id = ? AND asin <> '' AND state IN ('enabled', 'paused')",
-        args: [profileId],
-      },
+      ...skuQueries,
       {
         sql: `SELECT DISTINCT asins AS asin FROM ads_sb_ad_product_history
               WHERE profile_id = ? AND ad_format = 'video' AND asins <> '' AND instr(asins, ',') = 0${dated ? " AND valid_to >= ? AND valid_from <= ?" : ""}`,
@@ -558,11 +571,7 @@ export async function listAdsProductCatalog(db, profileId, { from, to, individua
         const asin = normalizeProductSet(part);
         if (!asin) continue;
         sets.add(asin);
-        const sku = String(rawSku || "").trim();
-        if (sku) {
-          if (!skus.has(asin)) skus.set(asin, new Set());
-          skus.get(asin).add(sku);
-        }
+        addSku(asin, rawSku);
       }
     };
     for (const row of dailyAds.rows) addSingle(row.asin, row.sku);
@@ -570,24 +579,31 @@ export async function listAdsProductCatalog(db, profileId, { from, to, individua
     for (const row of sbHistAds.rows) addSingle(row.asin);
     for (const row of sdAds.rows) addSingle(row.asin);
   } else {
+    const spGroupBy = dailySp
+      ? "date, campaign_id, CASE WHEN ad_group_id = '' THEN 'asin:' || UPPER(TRIM(asin)) ELSE 'ag:' || ad_group_id END"
+      : searchTerms
+        ? "date, campaign_id, ad_group_id"
+        : "campaign_id, ad_group_id";
     const spSql = singleSp
       ? `SELECT DISTINCT UPPER(TRIM(asin)) AS asins FROM ads_daily
          WHERE profile_id = ? AND ad_product = 'SP' AND TRIM(asin) <> ''${dated ? " AND date BETWEEN ? AND ?" : ""}`
       : `SELECT GROUP_CONCAT(DISTINCT asin) AS asins FROM ads_daily
          WHERE profile_id = ? AND ad_product = 'SP' AND asin <> ''${dated ? " AND date BETWEEN ? AND ?" : ""}
-         GROUP BY ${dailySp
-           ? "date, campaign_id, CASE WHEN ad_group_id = '' THEN 'asin:' || UPPER(TRIM(asin)) ELSE 'ag:' || ad_group_id END"
-           : "campaign_id, ad_group_id"}`;
-    const historySql = singleSp
+         GROUP BY ${spGroupBy}`;
+    const historySql = singleSp || searchTerms
       ? `SELECT ad_product, campaign_id, ad_group_id, asins, valid_from, valid_to FROM ads_search_product_history
          WHERE profile_id = ? AND ad_product = 'SB_SEARCH' AND asins <> ''${dated ? " AND valid_from <= ? AND valid_to >= ?" : ""}`
       : `SELECT ad_product, campaign_id, ad_group_id, asins FROM ads_search_product_history
          WHERE profile_id = ? AND asins <> ''${dated ? " AND valid_from <= ? AND valid_to >= ?" : ""}`;
-    const [history, sp, sd] = await db.batch([
+    const results = await db.batch([
       { sql: historySql, args: dated ? [profileId, to, from] : [profileId] },
       { sql: spSql, args: dated ? [profileId, from, to] : [profileId] },
-      sdProductsQuery(profileId),
+      ...(searchTerms ? [
+        ...skuQueries,
+        { sql: "SELECT asin, sku FROM sp_products WHERE profile_id = ? AND asin <> '' AND TRIM(sku) <> ''", args: [profileId] },
+      ] : [sdProductsQuery(profileId)]),
     ], "read");
+    const [history, sp] = results;
     const addGroupedSets = (rows, column, keyOf) => {
       const groups = new Map();
       for (const row of rows) {
@@ -601,13 +617,22 @@ export async function listAdsProductCatalog(db, profileId, { from, to, individua
     if (singleSp) {
       // Products rows aggregate SP per individual ASIN, SB per campaign+date union, and SD per campaign union.
       addSbCampaignIntervalSets(sets, history.rows, from, to);
-      addGroupedSets(sd.rows, "asin", row => String(row.campaign_id));
+      addGroupedSets(results[2].rows, "asin", row => String(row.campaign_id));
+    } else if (searchTerms) {
+      for (const row of history.rows) sets.add(normalizeProductSet(row.asins));
+      for (const row of results[2].rows) addSku(row.asin, row.sku);
+      for (const row of results[3].rows) addSku(row.asin, row.sku);
+      const adSkus = new Set(skus.keys());
+      for (const row of results[4].rows) {
+        const asin = normalizeProductSet(row.asin);
+        if (asin && !adSkus.has(asin)) addSku(asin, row.sku);
+      }
     } else {
       // Search terms use historical sets, while keyword rows use the union for the ad group.
       for (const row of history.rows) sets.add(normalizeProductSet(row.asins));
       const byAdGroup = row => JSON.stringify([row.campaign_id, row.ad_group_id]);
       addGroupedSets(history.rows.filter(row => row.ad_product === "SB_SEARCH"), "asins", byAdGroup);
-      addGroupedSets(sd.rows, "asin", byAdGroup);
+      addGroupedSets(results[2].rows, "asin", byAdGroup);
     }
   }
   const { rows: productRows } = await db.execute({ sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] });
@@ -616,7 +641,7 @@ export async function listAdsProductCatalog(db, profileId, { from, to, individua
   return [...sets].filter(Boolean).sort().map(asin => {
     const list = productList(products, asin);
     const title = list.map(p => p.title).filter(Boolean).join(" + ") || asin.replaceAll(",", " + ");
-    const skuList = individual && skus.has(asin) ? [...skus.get(asin)].sort() : [];
+    const skuList = (individual || searchTerms) && skus.has(asin) ? [...skus.get(asin)].sort() : [];
     return {
       asin,
       sku: skuList.join(", "),

@@ -31,7 +31,7 @@ export async function GET(request) {
     const individual = params.get("individual") === "1";
     const db = getDb();
     await migrate(db);
-    return json({ products: await listAdsProductCatalog(db, process.env.AMAZON_ADS_PROFILE_ID, { from: query.from, to: query.to, individual, dailySp: kind === "ad-types", singleSp: kind === "products" }) });
+    return json({ products: await listAdsProductCatalog(db, process.env.AMAZON_ADS_PROFILE_ID, { from: query.from, to: query.to, individual, dailySp: kind === "ad-types", singleSp: kind === "products", searchTerms: kind === "search-terms" }) });
   }
   if (view === "filters") {
     const kind = params.get("kind");

@@ -57,6 +57,7 @@ body:not(.has-sub) .shell:has(.page:not(.page-dashboard)) { padding: 0 24px; }
 .ctl-btn { cursor: pointer; white-space: nowrap; }
 .ctl-btn .cal { width: 16px; height: 16px; }
 .ctl-btn.sel { width: 300px; justify-content: space-between; color: var(--faint); height: 38px; }
+.ctl-btn.sel .plabel, .ctl-btn.sel .slabel { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; text-align: left; }
 .ctl-btn.sel.has { color: var(--body); }
 .ctl-btn.sel.short { width: 150px; }
 .ctl-btn .caret { color: var(--body); margin-left: 6px; }
@@ -189,7 +190,7 @@ small.sub { display: block; font-size: .75rem; color: var(--muted); }
 .btn-outline.metrics { display: inline-flex; align-items: center; gap: 8px; height: 40px; border-color: var(--ink); color: var(--ink); font-size: 1rem; }
 .btn-outline.metrics svg { width: 18px; height: 18px; }
 .trend-wrap { overflow-x: auto; margin-right: -24px; }
-#adt .trend-wrap { margin-right: 0; }
+#adt .trend-wrap, #stt-out .trend-wrap { margin-right: 0; }
 table.trend { border-collapse: collapse; font-size: 1rem; min-width: 100%; }
 .trend th, .trend td { padding: 0 8px; height: 52px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 .trend thead th { height: 54px; font-weight: 400; border-bottom: 1px solid #c9ced6; vertical-align: middle; line-height: 1.25; }
@@ -206,7 +207,7 @@ table.trend { border-collapse: collapse; font-size: 1rem; min-width: 100%; }
 .trend .neg { color: var(--loss); }
 .trend .i svg, .grid .i svg, .part .i svg { width: 14px; height: 14px; color: var(--faint); vertical-align: -2px; margin-left: 4px; }
 .spark { display: inline-block; vertical-align: middle; }
-#adt .spark rect[data-col]:hover { fill: #008000; }
+#adt .spark rect[data-col]:hover, #stt-out .spark rect[data-col]:hover { fill: #008000; }
 .spark-tooltip { position: fixed; z-index: 20; transform: translate(-50%, -100%); padding: 4px 8px; background: #666; color: #fff; font-size: 20px; line-height: 1.25; white-space: nowrap; pointer-events: none; }
 table.part { border-collapse: collapse; font-size: .9375rem; }
 .part th, .part td { padding: 12px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
@@ -380,6 +381,7 @@ body.hero .topbar { padding: 0 24px; }
 .products-pop .info-ico svg { width: 16px; height: 16px; }
 .product-pick-list { overflow-y: auto; margin: 0 -4px; padding: 0 4px; flex: 1; min-height: 0; }
 .product-pick-row { align-items: flex-start !important; gap: 10px !important; padding: 10px 8px !important; border-top: 1px solid var(--line); white-space: normal !important; }
+.product-pick-row.on { background: #eef3fb; }
 .product-pick-row:first-child { border-top: 0; }
 .product-pick-row input { margin-top: 6px; flex: 0 0 auto; }
 .product-pick-visual { width: 48px; height: 48px; flex: 0 0 auto; margin-top: 2px; }

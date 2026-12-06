@@ -3673,24 +3673,12 @@
   };
 
   // ---------- Advertising trend ----------
-  const AD_METRICS = [["PPC Sales", "ppcSales", money, null], ["PPC Cost", "ppcCost", money, null], ["Profits", "profits", money, "up", { link: true, negRed: true }], ["Profit Margin", "margin", v => `${v.toFixed(1)}%`, "up"], ["ACOS", "acos", v => pct(v), "down"], ["Orders", "ppcOrders", int, null], ["Units", "ppcUnits", int, null], ["Conversion", "ppcConversion", v => pct(v), "up"], ["CPC", "cpc", money, "down"], ["Impressions", "impressions", int, null], ["Clicks", "clicks", int, null], ["CTR", "ctr", v => pct(v), null], ["Cost Per Order", "costPerOrder", money, null], ["Avg Sales Price", "asp", money, null, { hl: 19.5 }]];
-  function adTrend(st, scale, seedOff) {
-    const cols = [];
-    for (let i = st.cols - 1; i >= 0; i--) {
-      const end = SP.addDays(st.last, -i * st.days), start = SP.addDays(end, -st.days + 1);
-      const p = SP.period(Math.floor(start / 864e5) + seedOff, st.days);
-      for (const k of ["ppcSales", "ppcCost", "ppcOrders", "ppcUnits", "impressions", "clicks"]) p[k] *= scale;
-      p.profits = p.ppcSales * 0.35 - p.ppcCost; p.margin = p.ppcSales ? (p.profits / p.ppcSales) * 100 : 0;
-      cols.push({ start, end, p });
-    }
-    const sum = SP.sumPeriods(cols.map(c => c.p));
-    return SP.trend({ corner: "Metrics", heads: cols.map(c => ({ top: SP.dd(c.start), bottom: SP.dd(c.end) })), rows: AD_METRICS.map(([label, key, fmt, heat, o = {}]) => ({ label, key, fmt, heat, ...o, summary: sum[key], values: cols.map(c => c.p[key]) })) });
-  }
   // The Advertising trend page shows live Amazon Ads data: daily totals per ad product from
   // /api/ads/trend, summed into columns here. Profit needs product costs, which aren't
   // connected yet, so those rows are left out.
   const LIVE_METRICS = [["PPC Sales", "ppcSales", money, null], ["PPC Cost", "ppcCost", money, null], ["ACOS", "acos", v => pct(v), "down"], ["Orders", "ppcOrders", int, null], ["Units", "ppcUnits", int, null], ["Conversion", "ppcConversion", v => pct(v), "up"], ["CPC", "cpc", money, "down"], ["Impressions", "impressions", int, null], ["Clicks", "clicks", int, null], ["CTR", "ctr", v => pct(v), null], ["Cost Per Order", "costPerOrder", money, null], ["Avg Sales Price", "asp", money, null]];
   const AD_PRODUCTS = [["SP", "Sponsored Products"], ["SB", "Sponsored Brands"], ["SD", "Sponsored Display"]];
+  const SEARCH_TREND_PRODUCTS = [["SP_SEARCH", "Sponsored Products"], ["SB_SEARCH", "Sponsored Brands"]];
   // Totals for one ad product ("ALL" adds up every ad type, like the Ads console's Performance
   // chart) between two "YYYY-MM-DD" dates, with the ratios worked out from them.
   SP.adTotals = (days, adProduct, from, to) => {
@@ -3751,9 +3739,10 @@
     const sum = shown.length ? total(days.filter(d => shown.some(c => d.date >= c.from && d.date <= c.to)), adProduct, "", "9999-12-31") : null;
     return { cols, sum };
   }
-  const trendTable = ({ cols, sum }, { nullText } = /** @type {{ nullText?: string }} */ ({})) => SP.trend({
+  const trendTable = ({ cols, sum }, { nullText, unknownText } = /** @type {{ nullText?: string, unknownText?: string }} */ ({})) => SP.trend({
     corner: "Metrics", analysis: { width: 104, height: 36 }, heads: cols.map(c => ({ top: SP.dd(c.start), bottom: SP.dd(c.end) })),
     ...(nullText !== undefined ? { nullText } : {}),
+    ...(unknownText !== undefined ? { unknownText } : {}),
     rows: LIVE_METRICS.map(([label, key, fmt, heat]) => ({ label, key, fmt, heat, summary: sum?.[key], values: cols.map(c => c.p?.[key]) })),
   });
   const liveTrend = (st, data, adProduct) => trendTable(trendColumns(st, data, adProduct));
@@ -3763,6 +3752,14 @@
     for (const [metric, denominator] of Object.entries({ acos: "ppcSales", ppcConversion: "clicks", cpc: "clicks",
       ctr: "impressions", costPerOrder: "ppcOrders", asp: "ppcUnits" })) {
       if (!totals[denominator]) totals[metric] = null;
+    }
+    return totals;
+  };
+  const NULL_TREND_METRICS = Object.fromEntries(LIVE_METRICS.map(([, key]) => [key, null]));
+  const searchTermTrendTotals = (...args) => {
+    const totals = adGroupTrendTotals(...args);
+    if (!totals.impressions && !totals.clicks && !totals.ppcCost && !totals.ppcOrders && !totals.ppcUnits && !totals.ppcSales) {
+      return { ...NULL_TREND_METRICS };
     }
     return totals;
   };
@@ -3876,9 +3873,35 @@
   };
   const syncedNote = data => {
     if (data.sample) return "Sample data. Turn on Real data at the top to see your Amazon Ads numbers.";
-    const last = Object.values(data.synced || {}).map(s => s.syncedAt).sort().pop();
+    const last = data.lastSyncedAt || Object.values(data.synced || {}).map(s => s.syncedAt).sort().pop();
     return last ? `Amazon Ads data, last synced ${new Date(last).toLocaleString("en-US")}.` : "Amazon Ads data hasn't synced yet.";
   };
+  const readTrendControls = (root, st) => $$("[data-k]", root).forEach(i => {
+    if (i.dataset.k === "cols") st.cols = Math.min(16, Math.max(1, +i.value || 1));
+    if (i.dataset.k === "days") st.days = Math.max(1, +i.value || 1);
+    if (i.dataset.k === "last" && i.value) st.last = new Date(i.value + "T00:00:00");
+  });
+  function wireSparkTooltip(root) {
+    const tooltip = document.createElement("div");
+    tooltip.className = "spark-tooltip";
+    tooltip.hidden = true;
+    root.append(tooltip);
+    root.addEventListener("mouseover", e => {
+      const bar = e.target.closest(".spark rect[data-col]");
+      if (!bar) return;
+      const cell = bar.closest("tr").querySelectorAll("td.heat")[Number(bar.dataset.col)];
+      const text = cell?.textContent.trim();
+      if (!text) return;
+      tooltip.textContent = text;
+      tooltip.hidden = false;
+      const bounds = bar.getBoundingClientRect(), half = tooltip.offsetWidth / 2;
+      tooltip.style.left = `${Math.max(half + 8, Math.min(bounds.left + bounds.width / 2, innerWidth - half - 8))}px`;
+      tooltip.style.top = `${bounds.top - 4}px`;
+    });
+    root.addEventListener("mouseout", e => { if (e.target.closest(".spark rect[data-col]")) tooltip.hidden = true; });
+    root.addEventListener("scroll", () => { tooltip.hidden = true; }, true);
+    return () => { tooltip.hidden = true; };
+  }
   // Invented days in the /api/ads/trend shape, shown while the Real data switch is off.
   function sampleAdsTrend() {
     const days = [];
@@ -3902,12 +3925,9 @@
     wire(root, data) {
       const st = { cols: 8, days: 7, last: SP.lastDate };
       let current = data;
-      const tooltip = document.createElement("div");
-      tooltip.className = "spark-tooltip";
-      tooltip.hidden = true;
-      root.append(tooltip);
+      const hideTooltip = wireSparkTooltip(root);
       const draw = () => {
-        tooltip.hidden = true;
+        hideTooltip();
         // All campaign types first, then each ad type the account has data for.
         const tables = [["ALL", "all campaign types"], ...AD_PRODUCTS.filter(([k]) => current.days.some(d => d.adProduct === k))];
         $("#adt", root).innerHTML = current.days.length
@@ -3915,21 +3935,8 @@
           : `<p class="lead">No Amazon Ads data yet. It syncs every morning, or use Sync now.</p>`;
         SP.paintHeat(root);
       };
-      const readControls = () => $$("[data-k]", root).forEach(i => { if (i.dataset.k === "cols") st.cols = Math.min(16, Math.max(1, +i.value || 1)); if (i.dataset.k === "days") st.days = Math.max(1, +i.value || 1); if (i.dataset.k === "last" && i.value) st.last = new Date(i.value + "T00:00:00"); });
+      const readControls = () => readTrendControls(root, st);
       draw();
-      root.addEventListener("mouseover", e => {
-        const bar = e.target.closest(".spark rect[data-col]");
-        if (!bar) return;
-        const cell = bar.closest("tr").querySelectorAll("td.heat")[Number(bar.dataset.col)];
-        if (!cell) return;
-        tooltip.textContent = cell.textContent.trim();
-        tooltip.hidden = false;
-        const bounds = bar.getBoundingClientRect(), half = tooltip.offsetWidth / 2;
-        tooltip.style.left = `${Math.max(half + 8, Math.min(bounds.left + bounds.width / 2, innerWidth - half - 8))}px`;
-        tooltip.style.top = `${bounds.top - 4}px`;
-      });
-      root.addEventListener("mouseout", e => { if (e.target.closest(".spark rect[data-col]")) tooltip.hidden = true; });
-      root.addEventListener("scroll", () => { tooltip.hidden = true; }, true);
       // The columns are worked out here from data already loaded, so redraw as soon as a control changes.
       root.addEventListener("change", e => { if (e.target.closest("[data-k]")) { readControls(); draw(); } });
       root.addEventListener("click", async e => {
@@ -3954,21 +3961,223 @@
   };
 
   // ---------- Search term trend ----------
+  function sampleSearchTermTrend({ asin, term, from, to }) {
+    const cleanTerm = String(term || "").trim(), cleanAsin = SP.productSetKey(asin);
+    const seedBase = [...`${cleanAsin}|${cleanTerm.toLowerCase()}`].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 1000003, 7);
+    const hasSb = cleanAsin !== P[2].asin;
+    /** @type {[string, number, number][]} */
+    const products = hasSb ? [["SP_SEARCH", 0.12, 0], ["SB_SEARCH", 0.08, 77]] : [["SP_SEARCH", 0.12, 0]];
+    const days = [];
+    const end = new Date(`${to}T12:00:00`);
+    for (let cursor = new Date(`${from}T12:00:00`), i = 0; SP.iso(cursor) <= to; cursor = SP.addDays(cursor, 1), i++) {
+      const iso = SP.iso(cursor), week = Math.floor(Math.round((end.getTime() - cursor.getTime()) / 864e5) / 7);
+      for (const [adProduct, scale, off] of products) {
+        // Leave one middle week empty so blank zero-activity columns work like live data.
+        if (week === 4) continue;
+        const r = SP.rng(seedBase + i + off)();
+        if (r < 0.25) continue;
+        const p = SP.period(Math.floor(cursor.getTime() / 864e5) + (seedBase % 97) + off, 1);
+        const clicks = Math.max(0, Math.round(p.clicks * scale));
+        const impressions = Math.max(clicks ? clicks * 10 : 1, Math.round(p.impressions * scale));
+        const cost = clicks ? Math.round(p.ppcCost * scale * 100) / 100 : 0;
+        const orders = clicks && week !== 1 && week !== 2 ? Math.round(p.ppcOrders * scale * 0.5) : 0;
+        const units = orders;
+        const sales = orders ? Math.round(orders * (p.asp || 21.99) * 100) / 100 : 0;
+        days.push({ adProduct, date: iso, impressions, clicks, cost, orders, units, sales });
+      }
+    }
+    const synced = Object.fromEntries(products.map(([k]) => [k, { ranges: [[from, to]] }]));
+    return { from, to, term: cleanTerm, asin: cleanAsin, days, synced, sample: true };
+  }
+  const searchTermCatalogRange = (from, to) => {
+    const todayIso = SP.iso(SP.today);
+    const catTo = to <= todayIso ? to : todayIso;
+    const minFrom = SP.iso(SP.addDays(new Date(`${catTo}T12:00:00`), -399));
+    const catFrom = from < minFrom ? minFrom : from;
+    return catFrom <= catTo ? { from: catFrom, to: catTo } : { from: SP.iso(SP.addDays(SP.lastDate, -89)), to: SP.iso(SP.lastDate) };
+  };
+  const searchTermTrendNote = data => {
+    if (data.sample || !data.coverage || !Object.keys(data.coverage).length) return "";
+    return zeroStatus(data, {
+      what: "search terms",
+      reports: "Search term reports",
+      sbUnmatched: "Sponsored Brands search terms can't be matched to products yet.",
+    });
+  };
   SP.pages["/Ads/SearchTermTrend"] = {
     title: "Search term trend",
     render() {
-      return `${SP.panel(`<div class="frow">${ctl.num("Columns:", 8, "cols")}${ctl.num("Days per column:", 7, "days")}${ctl.date("Last date:", SP.today)}${ctl.select("Select product", P.map(p => p.short))}</div><div class="frow">${ctl.text("Enter search term", "term")}${ctl.apply()}</div>`)}
-        <div id="stt-out"><p class="lead">Choose a product and enter a search term to see its trend.</p></div>`;
+      const real = SP.usesRealData();
+      const sync = real ? `<button type="button" class="btn-outline add" data-sync>${svg(I.refresh)}Sync now</button>` : "";
+      return `${SP.panel(`<div class="frow">${ctl.num("Columns:", 8, "cols")}${ctl.num("Days per column:", 7, "days")}${ctl.date("Last date:", SP.lastDate)}${ctl.products("Select product")}${ctl.text("Enter search term", "term")}${ctl.apply()}${sync}</div>`)}
+        <div id="stt-out"><p class="lead">Choose a product and enter a search term to see its trend.</p></div>
+        ${SP.meta(real ? "" : syncedNote({ sample: true }))}<p class="lead" data-stt-cost-note${real ? " hidden" : ""}>Profit and profit margin need product costs, which aren't connected yet.</p>`;
     },
     wire(root) {
-      root.addEventListener("click", e => {
-        if (!e.target.closest("[data-apply]")) return;
-        const term = $("[data-k=term]", root).value.trim(), prod = $("[data-select]", root).dataset.value;
-        if (!term || !prod) { $("#stt-out", root).innerHTML = `<p class="lead">Choose a product and enter a search term to see its trend.</p>`; return; }
-        const st = { cols: +$("[data-k=cols]", root).value || 8, days: +$("[data-k=days]", root).value || 7, last: new Date(($("[data-k=last]", root).value || SP.iso(SP.today)) + "T00:00:00") };
-        $("#stt-out", root).innerHTML = `<h4 class="ttl">"${SP.esc(term)}" — ${SP.esc(prod)}</h4>${adTrend(st, 0.12, term.length * 13)}`;
+      const real = SP.usesRealData();
+      const params = new URLSearchParams(location.search);
+      const colsInput = $("[data-k=cols]", root), daysInput = $("[data-k=days]", root), dateInput = $("[data-k=last]", root);
+      const termInput = $("[data-k=term]", root), productBtn = $("[data-products]", root);
+      const out = $("#stt-out", root), meta = $(".meta", root), costNote = $("[data-stt-cost-note]", root);
+      colsInput.max = "16";
+      for (const input of [colsInput, daysInput, dateInput]) input.required = true;
+
+      const initCols = Math.min(16, Math.max(1, Number(params.get("cols")) || 8));
+      const initDays = Math.max(1, Number(params.get("days")) || 7);
+      const rawLast = params.get("last") || "";
+      const initLast = /^\d{4}-\d{2}-\d{2}$/.test(rawLast) ? new Date(`${rawLast}T00:00:00`) : SP.lastDate;
+      const st = { cols: initCols, days: initDays, last: initLast };
+      colsInput.value = String(st.cols);
+      daysInput.value = String(st.days);
+      dateInput.value = SP.iso(st.last);
+
+      const initAsin = SP.productSetKey(params.get("asin") || "");
+      const initTerm = (params.get("term") || "").trim();
+      termInput.value = initTerm;
+
+      productBtn._single = true;
+      productBtn.dataset.placeholder = "Select product";
+      productBtn.dataset.catalogKind = "search-terms";
+      if (!real) productBtn._catalog = sampleProductCatalog();
+      productBtn._applied = new Set(initAsin ? [initAsin] : []);
+      productBtn._sel = new Set(productBtn._applied);
+      const syncRange = () => {
+        const to = SP.iso(st.last), from = SP.iso(SP.addDays(st.last, 1 - st.cols * st.days));
+        productBtn._catalogRange = searchTermCatalogRange(from, to);
+        if (real) delete productBtn._catalog;
+        return { from, to };
+      };
+      syncRange();
+      SP.syncProductLabel(productBtn);
+      if (real && initAsin) {
+        SP.loadProductCatalog(productBtn).then(c => { if (c && root.isConnected) SP.syncProductLabel(productBtn); });
+      }
+
+      const hideTooltip = wireSparkTooltip(root);
+      let current = null, active = null, latest = 0;
+
+      const selectedAsin = () => productBtn.dataset.value || [...(productBtn._applied || [])][0] || "";
+      const selectedTerm = () => termInput.value.trim();
+      const writeUrl = (asin, term) => {
+        const next = new URLSearchParams();
+        if (asin) next.set("asin", asin);
+        if (term) next.set("term", term);
+        if (asin && term) {
+          next.set("cols", String(st.cols));
+          next.set("days", String(st.days));
+          next.set("last", SP.iso(st.last));
+        }
+        const qs = next.toString();
+        history.replaceState(null, "", qs ? `${location.pathname}?${qs}` : location.pathname);
+      };
+      const draw = () => {
+        hideTooltip();
+        if (!current) return;
+        const tables = SEARCH_TREND_PRODUCTS.filter(([k]) => current.days.some(d => d.adProduct === k));
+        const note = searchTermTrendNote(current);
+        if (tables.length) {
+          out.innerHTML = note + tables.map(([k, name]) => {
+            const trendData = !current.sample && current.synced && !current.synced[k]
+              ? { ...current, synced: { ...current.synced, [k]: { ranges: [] } } }
+              : current;
+            const cols = trendColumns(st, trendData, k, searchTermTrendTotals);
+            return `<h4 class="ttl">Search term trend for ${name}</h4>${trendTable(cols, { nullText: "", unknownText: '<span title="No data for these dates">—</span>' })}`;
+          }).join("");
+        } else {
+          const anySynced = current.sample || Object.values(current.adTypes || {}).some(t => t.state === "ok");
+          out.innerHTML = note + (anySynced
+            ? `<p class="lead">No search term data found for “${SP.esc(current.term || selectedTerm())}” and this product in these dates.</p>`
+            : `<p class="lead">No search term data yet. It syncs every morning, or use Sync now.</p>`);
+        }
+        meta.textContent = syncedNote(current);
+        costNote.hidden = !tables.length && real;
         SP.paintHeat(root);
+      };
+      const loadTrend = async ({ updateHistory = true } = {}) => {
+        readTrendControls(root, st);
+        const asin = selectedAsin(), term = selectedTerm();
+        if (!asin || !term) {
+          latest++;
+          active = null;
+          current = null;
+          out.innerHTML = `<p class="lead">Choose a product and enter a search term to see its trend.</p>`;
+          meta.textContent = real ? "" : syncedNote({ sample: true });
+          costNote.hidden = real;
+          if (updateHistory) writeUrl("", "");
+          return;
+        }
+        if (st.cols * st.days > 400) {
+          latest++;
+          active = null;
+          out.innerHTML = `<p class="lead" role="alert">Use a date range of at most 400 days.</p>`;
+          return;
+        }
+        const to = SP.iso(st.last), from = SP.iso(SP.addDays(st.last, 1 - st.cols * st.days));
+        const request = ++latest;
+        active = { asin, term };
+        if (updateHistory) writeUrl(asin, term);
+        if (!real) {
+          current = sampleSearchTermTrend({ asin, term, from, to });
+          draw();
+          return;
+        }
+        out.innerHTML = `<p class="lead" role="status">Loading search term trends…</p>`;
+        try {
+          const query = new URLSearchParams({ view: "search-term", asin, term, from, to });
+          const data = await SP.api.get(`/api/ads/trend?${query}`);
+          if (!root.isConnected || request !== latest) return;
+          current = data;
+          draw();
+        } catch (err) {
+          if (!root.isConnected || request !== latest) return;
+          current = null;
+          out.innerHTML = `<p class="lead" role="alert">${SP.esc(err.message)}</p>`;
+        }
+      };
+
+      const runSync = async () => {
+        SP.toast("Syncing with Amazon Ads…");
+        try {
+          const summary = await SP.api.post("/api/sync/ads");
+          delete productBtn._catalog;
+          SP._adsCatalog = null;
+          SP._adsCatalogKey = null;
+          if (active) await loadTrend({ updateHistory: false });
+          SP.toast(syncMessage(summary));
+        } catch (err) {
+          SP.toast(err.message);
+        }
+      };
+
+      root.addEventListener("change", e => {
+        if (!e.target.closest("[data-k=cols], [data-k=days], [data-k=last]")) return;
+        readTrendControls(root, st);
+        const { from, to } = syncRange();
+        const asin = selectedAsin(), term = selectedTerm();
+        if (!active || active.asin !== asin || active.term.toLowerCase() !== term.toLowerCase()) return;
+        if (st.cols * st.days > 400) {
+          out.innerHTML = `<p class="lead" role="alert">Use a date range of at most 400 days.</p>`;
+          return;
+        }
+        if (current && current.from <= from && to <= current.to) {
+          writeUrl(asin, term);
+          draw();
+        } else {
+          loadTrend();
+        }
       });
+      root.addEventListener("keydown", e => {
+        if (e.key === "Enter" && e.target.closest("[data-k]")) {
+          e.preventDefault();
+          loadTrend();
+        }
+      });
+      root.addEventListener("click", e => {
+        if (e.target.closest("[data-sync]") || e.target.closest("[data-zero-sync]")) { runSync(); return; }
+        if (e.target.closest("[data-apply]")) loadTrend();
+      });
+
+      if (initAsin && initTerm) loadTrend({ updateHistory: false });
     },
   };
 

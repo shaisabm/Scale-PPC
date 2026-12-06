@@ -2,10 +2,11 @@ import { migrate } from "../db.js";
 import { addDays } from "../http.js";
 import { adTypeDailyQuery } from "./ad-types.js";
 import { buildCampaignProductMatcher, campaignPortfolioId, campaignProductsQueries, portfolioLookup } from "./campaigns.js";
+import { buildTargetingCoverage, targetingCoverageQueries } from "./keywords.js";
 import { placementAliases } from "./placements.js";
 import { productDailyRows } from "./product-performance.js";
-import { CAMPAIGN_PRODUCTS, PLACEMENT_PRODUCTS, REPORTS, TARGETING_PRODUCTS } from "./sync.js";
-import { normalizeProductSet } from "./zero-sales.js";
+import { CAMPAIGN_PRODUCTS, PLACEMENT_PRODUCTS, REPORTS, SEARCH_PRODUCTS, TARGETING_PRODUCTS } from "./sync.js";
+import { cents, normalizeProductSet } from "./zero-sales.js";
 
 const money = v => Math.round(Number(v) * 100) / 100;
 
@@ -228,5 +229,188 @@ export async function adsTrend(db, { profileId, from, to }) {
     days: trendDays(days.rows),
     synced,
     adTypes: Object.fromEntries(["SP", "SB", "SD"].filter(k => REPORTS[k]).map(k => [k, { state: state(k) }])),
+  };
+}
+
+function buildSpSearchAsinMaps(rows) {
+  const byDateGroup = new Map();
+  for (const r of rows) {
+    const k = `${r.date}|${r.campaign_id}|${r.ad_group_id}`;
+    if (!byDateGroup.has(k)) byDateGroup.set(k, new Set());
+    byDateGroup.get(k).add(String(r.asin));
+  }
+  const dailySets = new Map();
+  const groupHistory = new Map();
+  for (const [k, set] of byDateGroup) {
+    const normalized = normalizeProductSet([...set].join(","));
+    if (!normalized) continue;
+    dailySets.set(k, normalized);
+    const [, campaignId, adGroupId] = k.split("|");
+    const gk = `${campaignId}|${adGroupId}`;
+    if (!groupHistory.has(gk)) groupHistory.set(gk, new Set());
+    groupHistory.get(gk).add(normalized);
+  }
+  const uniqueGroupSets = new Map();
+  for (const [gk, sets] of groupHistory) {
+    if (sets.size === 1) uniqueGroupSets.set(gk, [...sets][0]);
+  }
+  return { dailySets, uniqueGroupSets };
+}
+
+/**
+ * Daily search term totals per ad product (SP_SEARCH, SB_SEARCH) for one search term and
+ * advertised product set over [from, to], along with attributed sync ranges and report coverage.
+ */
+export async function searchTermTrend(db, { profileId, asin, term, from, to, today = null }) {
+  await migrate(db);
+  const target = normalizeProductSet(asin);
+  const cleanTerm = String(term || "").trim();
+  if (!target || !cleanTerm) {
+    return { from, to, term: cleanTerm, asin: target || "", days: [], synced: {}, adTypes: {}, coverage: {}, lastSyncedAt: null };
+  }
+
+  const batch = await db.batch([
+    {
+      sql: `SELECT ad_product, date, campaign_id, ad_group_id,
+                   impressions, clicks, cost, orders, units, sales
+            FROM ads_search_terms_daily
+            WHERE profile_id = ? AND ad_product IN ('SP_SEARCH', 'SB_SEARCH')
+              AND date BETWEEN ? AND ?
+              AND LOWER(TRIM(search_term)) = LOWER(?)
+            ORDER BY date, ad_product`,
+      args: [profileId, from, to, cleanTerm],
+    },
+    {
+      sql: `SELECT date, campaign_id, ad_group_id, UPPER(TRIM(asin)) AS asin
+            FROM ads_daily
+            WHERE profile_id = ? AND ad_product = 'SP' AND TRIM(asin) <> '' AND date BETWEEN ? AND ?
+            GROUP BY date, campaign_id, ad_group_id, UPPER(TRIM(asin))`,
+      args: [profileId, from, to],
+    },
+    {
+      sql: `SELECT campaign_id, ad_group_id, asins, valid_from, valid_to
+            FROM ads_search_product_history
+            WHERE profile_id = ? AND ad_product = 'SB_SEARCH' AND asins <> '' AND valid_from <= ? AND valid_to >= ?`,
+      args: [profileId, to, from],
+    },
+    {
+      sql: `SELECT s.ad_product, s.date, s.synced_at
+            FROM ads_synced_days s
+            WHERE s.profile_id = ? AND s.ad_product = 'SP_SEARCH' AND s.date BETWEEN ? AND ?
+              AND EXISTS (
+                SELECT 1 FROM ads_synced_days sp
+                WHERE sp.profile_id = s.profile_id AND sp.ad_product = 'SP' AND sp.date = s.date
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM ads_daily d
+                WHERE d.profile_id = s.profile_id AND d.ad_product = 'SP' AND d.date = s.date AND TRIM(d.asin) = ''
+              )
+            ORDER BY s.date`,
+      args: [profileId, from, to],
+    },
+    {
+      sql: `SELECT s.ad_product, s.date, s.synced_at
+            FROM ads_synced_days s
+            WHERE s.profile_id = ? AND s.ad_product = 'SB_SEARCH' AND s.date BETWEEN ? AND ?
+              AND EXISTS (
+                SELECT 1 FROM ads_product_map_status m
+                WHERE m.profile_id = s.profile_id AND m.ad_product = 'SB_SEARCH'
+                  AND m.ready_through IS NOT NULL AND m.ready_through >= s.date
+              )
+            ORDER BY s.date`,
+      args: [profileId, from, to],
+    },
+    ...targetingCoverageQueries(profileId, from, to, SEARCH_PRODUCTS),
+    { sql: "SELECT ready_through FROM ads_product_map_status WHERE profile_id = ? AND ad_product = 'SB_SEARCH'", args: [profileId] },
+    {
+      sql: "SELECT ad_product, MAX(synced_at) AS synced_at FROM ads_synced_days WHERE profile_id = ? AND ad_product IN ('SP_SEARCH', 'SB_SEARCH') GROUP BY ad_product",
+      args: [profileId],
+    },
+  ], "read");
+
+  const [searchRows, spDailyProducts, sbHistory, syncedSp, syncedSb, rawSynced, pending, refused, retention, sbMap, everSyncedRows] = batch;
+  const { dailySets: spDailySets, uniqueGroupSets: spUniqueGroupSets } = buildSpSearchAsinMaps(spDailyProducts.rows);
+
+  const sbHistByGroup = new Map();
+  for (const h of sbHistory.rows) {
+    const gk = `${h.campaign_id}|${h.ad_group_id}`;
+    if (!sbHistByGroup.has(gk)) sbHistByGroup.set(gk, []);
+    sbHistByGroup.get(gk).push({
+      asins: String(h.asins),
+      validFrom: String(h.valid_from),
+      validTo: String(h.valid_to),
+    });
+  }
+
+  const byDateProduct = new Map();
+  const unattributed = { SP_SEARCH: 0, SB_SEARCH: 0 };
+  for (const r of searchRows.rows) {
+    const adProduct = String(r.ad_product);
+    const gk = `${r.campaign_id}|${r.ad_group_id}`;
+    let rowAsin;
+    if (adProduct === "SP_SEARCH") {
+      rowAsin = spDailySets.get(`${r.date}|${gk}`) ?? spUniqueGroupSets.get(gk) ?? null;
+    } else {
+      const entries = sbHistByGroup.get(gk) || [];
+      const matching = entries.filter(h => h.validFrom <= r.date && r.date <= h.validTo);
+      rowAsin = normalizeProductSet(matching.map(m => m.asins).join(",")) || null;
+    }
+    if (!rowAsin) {
+      unattributed[adProduct] += Number(r.cost || 0);
+      continue;
+    }
+    if (rowAsin !== target) continue;
+    const key = `${adProduct}|${r.date}`;
+    let acc = byDateProduct.get(key);
+    if (!acc) {
+      acc = { ad_product: adProduct, date: r.date, impressions: 0, clicks: 0, cost: 0, orders: 0, units: 0, sales: 0 };
+      byDateProduct.set(key, acc);
+    }
+    for (const k of ["impressions", "clicks", "cost", "orders", "units", "sales"]) acc[k] += Number(r[k] || 0);
+  }
+
+  const synced = syncedRanges([...syncedSp.rows, ...syncedSb.rows]);
+  const everSynced = new Map(everSyncedRows.rows.map(r => [String(r.ad_product), String(r.synced_at || "")]));
+  const waiting = new Set(pending.rows.map(r => String(r.ad_product)));
+  const unsupported = new Set(refused.rows.map(r => String(r.ad_product)));
+  const sbThrough = sbMap.rows[0]?.ready_through || null;
+  const coverage = buildTargetingCoverage({ from, to, today, synced: rawSynced, pending, refused, retention }, SEARCH_PRODUCTS);
+  for (const k of SEARCH_PRODUCTS) {
+    if (!coverage[k]) continue;
+    coverage[k].unattributedSpend = cents(unattributed[k]);
+    if (k === "SP_SEARCH") {
+      const start = from > coverage[k].availableFrom ? from : coverage[k].availableFrom;
+      const end = to < coverage[k].reportedThrough ? to : coverage[k].reportedThrough;
+      coverage[k].days = syncedSp.rows.filter(r => r.date >= start && r.date <= end).length;
+    }
+    if (k === "SB_SEARCH") {
+      const start = from > coverage[k].availableFrom ? from : coverage[k].availableFrom;
+      const end = to < coverage[k].reportedThrough ? to : coverage[k].reportedThrough;
+      coverage[k].mapReady = Boolean(sbThrough) && (start > end || sbThrough >= end);
+      coverage[k].days = syncedSb.rows.filter(r => r.date >= start && r.date <= end).length;
+      if (sbThrough) coverage[k].readyThrough = sbThrough;
+    }
+  }
+
+  const adTypes = Object.fromEntries(SEARCH_PRODUCTS.map(k => {
+    const state = unsupported.has(k) ? "unsupported"
+      : synced[k] || everSynced.has(k) ? "ok"
+      : waiting.has(k) ? "pending"
+      : "missing";
+    return [k, { state }];
+  }));
+
+  const lastSyncedAt = [...everSynced.values()].filter(Boolean).sort().pop() || null;
+
+  return {
+    from,
+    to,
+    term: cleanTerm,
+    asin: target,
+    days: trendDays([...byDateProduct.values()], Number),
+    synced,
+    adTypes,
+    coverage,
+    lastSyncedAt,
   };
 }

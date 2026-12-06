@@ -260,10 +260,10 @@
     // Picking a range fires a bubbling "rangechange" event with { preset, from, to } as "YYYY-MM-DD".
     range: (label, days = 30, preset = "") => {
       const { from, to } = SP.rangeFor(preset || `Last ${days} Days`);
-      return `<div class="anchor"><button class="ctl ctl-btn" data-range="${days}" data-preset="${preset || `Last ${days} Days`}" data-from="${SP.iso(from)}" data-to="${SP.iso(to)}">${SP.svg('<rect x="4" y="5" width="16" height="15" rx="2" class="fill"/><path d="M8 3v4M16 3v4"/>', "cal")}<span class="rlabel">${label || SP.rangeLabel(preset, from, to)}</span>${SP.caret}</button></div>`;
+      return `<div class="anchor"><button type="button" class="ctl ctl-btn" data-range="${days}" data-preset="${preset || `Last ${days} Days`}" data-from="${SP.iso(from)}" data-to="${SP.iso(to)}">${SP.svg('<rect x="4" y="5" width="16" height="15" rx="2" class="fill"/><path d="M8 3v4M16 3v4"/>', "cal")}<span class="rlabel">${label || SP.rangeLabel(preset, from, to)}</span>${SP.caret}</button></div>`;
     },
-    products: (ph = "Select products") => `<div class="anchor"><button class="ctl ctl-btn sel" data-products><span class="plabel">${ph}</span>${SP.caret}</button></div>`,
-    select: (ph, opts, cls = "") => `<div class="anchor"><button class="ctl ctl-btn sel ${cls}" data-select='${SP.esc(JSON.stringify(opts))}'><span class="slabel">${ph}</span>${SP.caret}</button></div>`,
+    products: (ph = "Select products") => `<div class="anchor"><button type="button" class="ctl ctl-btn sel" data-products><span class="plabel">${ph}</span>${SP.caret}</button></div>`,
+    select: (ph, opts, cls = "") => `<div class="anchor"><button type="button" class="ctl ctl-btn sel ${cls}" data-select='${SP.esc(JSON.stringify(opts))}'><span class="slabel">${ph}</span>${SP.caret}</button></div>`,
     text: (ph, name) => `<input class="ctl ctl-text" placeholder="${ph}" data-k="${name}">`,
     apply: (label = "Apply filter") => `<button class="btn-dark" data-apply>${label}</button>`,
     toggle: (label, on = true) => `<label class="switch"><input type="checkbox" ${on ? "checked" : ""} data-toggle><span class="track"></span>${label}</label>`,
@@ -327,9 +327,24 @@
   };
 
   const PRODUCT_PICK_LIMIT = 170;
+  const productButtonText = p => {
+    const list = p.products?.length ? p.products : [p];
+    if (list.length > 1) return list.map(x => `[${x.asin}] ${x.title || x.asin}`).join(" + ");
+    return `[${p.asin}]${p.sku ? ` [${p.sku}]` : ""} ${p.title || ""}`.trim();
+  };
   const syncProductLabel = pb => {
     const applied = pb._applied || new Set();
     const lab = SP.$(".plabel", pb);
+    if (pb._single) {
+      const key = [...applied][0] || "";
+      const item = key && pb._catalog?.find(p => SP.productSetKey(p.asin) === key);
+      const text = item ? productButtonText(item) : (key ? key.replaceAll(",", " + ") : (pb.dataset.placeholder || "Select product"));
+      lab.textContent = text;
+      pb.classList.toggle("has", Boolean(key));
+      pb.dataset.value = key;
+      pb.title = key ? text : "";
+      return;
+    }
     lab.textContent = applied.size ? `${applied.size} product${applied.size > 1 ? "s" : ""} selected` : "Select products";
     pb.classList.toggle("has", applied.size > 0);
   };
@@ -372,6 +387,7 @@
       return (pb._catalog = SP._adsCatalog = d.products || []);
     }, () => current() ? [] : undefined);
   };
+  SP.loadProductCatalog = loadProductCatalog;
   SP.placeProductDetails = e => {
     const multi = e.target.closest?.("[data-zero-multi]"), pop = multi && SP.$(".zero-pop", multi);
     if (!pop) return;
@@ -383,14 +399,16 @@
     SP.closePops();
     const pb = anchor.matches("[data-products]") ? anchor : anchor.closest("[data-products]");
     if (!pb) return null;
+    const single = Boolean(pb._single);
     pb._sel ||= new Set(pb._applied || []);
     const pop = document.createElement("div");
     pop.className = "popover multi products-pop";
     const help = pb.dataset.productHelp || (pb._individual
       ? "Each choice is an individual product (ASIN). Selecting a product isolates that product's ad rows and metrics."
       : "Each choice is an advertised product set (one ASIN or several together). Rows must match a selected set exactly.");
+    const heading = single ? "Select product:" : `Select products (up to ${PRODUCT_PICK_LIMIT}):`;
     pop.innerHTML = `<label class="instant product-search">${SP.svg(I.search)}<input type="search" placeholder="Instant search" data-product-search aria-label="Instant search"></label>`
-      + `<p class="product-pick-hd">Select products (up to ${PRODUCT_PICK_LIMIT}): <span class="info-ico" title="${SP.esc(help)}">${SP.svg(I.info)}</span></p>`
+      + `<p class="product-pick-hd">${heading} <span class="info-ico" title="${SP.esc(help)}">${SP.svg(I.info)}</span></p>`
       + `<button type="button" data-product-clear>Clear product selection</button><div class="product-pick-list"></div>`;
     const host = anchor.parentElement || anchor;
     host.appendChild(pop);
@@ -403,26 +421,56 @@
     const clear = SP.$("[data-product-clear]", pop);
     clear.hidden = !pb._sel.size;
     let catalog = pb._catalog || (SP.usesRealData() ? [] : SP.PRODUCTS);
+    const inputType = single ? "radio" : "checkbox";
+    const inputName = single ? ' name="product-pick"' : "";
     const paint = q => {
       const query = q.trim().toLowerCase();
       const items = catalog.filter(p => !query || [p.asin, p.sku, p.title, p.short].some(v => v && String(v).toLowerCase().includes(query)));
-      list.innerHTML = items.length ? items.map(p => `<label class="product-pick-row"><input type="checkbox" data-asin="${SP.esc(SP.productSetKey(p.asin))}" ${pb._sel.has(SP.productSetKey(p.asin)) ? "checked" : ""}>${productPickThumb(p)}<span class="product-pick-txt"><span class="clamp2">${productPickLabel(p)}</span></span></label>`).join("")
+      list.innerHTML = items.length ? items.map(p => {
+        const key = SP.productSetKey(p.asin);
+        const on = pb._sel.has(key);
+        return `<label class="product-pick-row${single && on ? " on" : ""}"><input type="${inputType}"${inputName} data-asin="${SP.esc(key)}" ${on ? "checked" : ""}>${productPickThumb(p)}<span class="product-pick-txt"><span class="clamp2">${productPickLabel(p)}</span></span></label>`;
+      }).join("")
         : `<p class="product-pick-empty">${SP.usesRealData() && !catalog.length ? "No advertised products yet. Run an Ads sync first." : "No products match."}</p>`;
     };
     const show = () => paint(SP.$("[data-product-search]", pop)?.value || "");
-    clear.addEventListener("click", () => { pb._sel.clear(); clear.hidden = true; show(); });
+    const applySingle = asin => {
+      pb._sel = asin ? new Set([asin]) : new Set();
+      pb._applied = new Set(pb._sel);
+      syncProductLabel(pb);
+      SP.closePops();
+      pb.dispatchEvent(new CustomEvent("productselect", { bubbles: true, detail: { asin } }));
+      pb.focus();
+    };
+    clear.addEventListener("click", () => {
+      if (single) { applySingle(""); return; }
+      pb._sel.clear();
+      clear.hidden = true;
+      show();
+    });
     if (pb._catalog || !SP.usesRealData()) show();
     else {
       list.innerHTML = `<p class="product-pick-empty">Loading products…</p>`;
       loadProductCatalog(pb).then(c => { if (c && pop.isConnected) { catalog = c; show(); } });
     }
-    pop.addEventListener("click", e => { e.stopPropagation(); if (e.target.closest("[data-zero-multi]")) e.preventDefault(); });
+    pop.addEventListener("click", e => {
+      e.stopPropagation();
+      if (e.target.closest("[data-zero-multi]")) { e.preventDefault(); return; }
+      if (single) {
+        const input = e.target.closest(".product-pick-row")?.querySelector("input[data-asin]");
+        if (input && input.checked && pb._sel.has(input.dataset.asin)) applySingle(input.dataset.asin);
+      }
+    });
     list.addEventListener("mouseover", SP.placeProductDetails);
     list.addEventListener("focusin", SP.placeProductDetails);
     list.addEventListener("change", e => {
-      const c = e.target.closest("input[type=checkbox][data-asin]");
+      const c = e.target.closest(`input[type=${inputType}][data-asin]`);
       if (!c) return;
       const asin = c.dataset.asin;
+      if (single) {
+        applySingle(asin);
+        return;
+      }
       if (c.checked) {
         if (pb._sel.size >= PRODUCT_PICK_LIMIT && !pb._sel.has(asin)) { c.checked = false; SP.toast(`Select up to ${PRODUCT_PICK_LIMIT} products.`); return; }
         pb._sel.add(asin);
@@ -805,7 +853,11 @@
         const t = (v - lo) / (hi - lo); const bad = r.heat === "down" ? t : 1 - t;
         return bad > 0.85 ? 4 : bad > 0.6 ? 3 : bad > 0.4 ? 2 : bad > 0.25 ? 1 : 0;
       };
-      const f = v => (v == null ? (cfg.nullText ?? '<span title="No data for these dates">—</span>') : r.fmt ? r.fmt(v) : SP.int(v));
+      const f = v => {
+        if (v === undefined) return cfg.unknownText ?? cfg.nullText ?? '<span title="No data for these dates">—</span>';
+        if (v === null) return cfg.nullText ?? '<span title="No data for these dates">—</span>';
+        return r.fmt ? r.fmt(v) : SP.int(v);
+      };
       const neg = v => (r.negRed && v < 0 ? " neg" : "");
       const spark = cfg.analysis ? `<td class="c">${sparkBars(vals, cfg.analysis)}</td>` : "";
       const cl = r.hl ? (v => (v >= (r.hl) ? ' style="background:#f6ee3f"' : "")) : (() => "");

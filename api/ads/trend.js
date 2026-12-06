@@ -1,4 +1,4 @@
-import { adTypeTrend, adsTrend, portfolioTrend, productTrend, targetingTrend } from "../../server/ads/trend.js";
+import { adTypeTrend, adsTrend, portfolioTrend, productTrend, searchTermTrend, targetingTrend } from "../../server/ads/trend.js";
 import { CAMPAIGN_PRODUCTS, PLACEMENT_PRODUCTS, TARGETING_PRODUCTS } from "../../server/ads/sync.js";
 import { parseProductSetFilter } from "../../server/ads/zero-sales.js";
 import { requireUser } from "../../server/auth.js";
@@ -43,6 +43,18 @@ export async function GET(request) {
     if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
     const productSets = parseProductSetFilter(params.get("asin"));
     return json(await portfolioTrend(getDb(), { profileId, portfolioId, from, to, productSets }));
+  }
+  if (view === "search-term") {
+    const from = isoDate(params.get("from")), to = isoDate(params.get("to"));
+    const term = (params.get("term") || "").trim();
+    const productSets = parseProductSetFilter(params.get("asin"));
+    if (!term || productSets.length !== 1 || !from || !to || from > to || to > addDays(from, 399)) {
+      return json({ error: "Choose a product, a search term, and a date range of at most 400 days." }, 400);
+    }
+    const profileId = process.env.AMAZON_ADS_PROFILE_ID;
+    if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
+    const today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles");
+    return json(await searchTermTrend(getDb(), { profileId, asin: productSets[0], term, from, to, today }));
   }
   if (view === "campaign" || view === "ad-group" || view === "keyword" || view === "placement") {
     const from = isoDate(params.get("from")), to = isoDate(params.get("to"));

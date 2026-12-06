@@ -2110,33 +2110,45 @@
       campaignId: "", adGroupId, sponsoredType, adType, portfolioId };
   };
 
-  const PERF_ORDER_KEY = "sp-ads-performance-order";
-  const perfOrderMemory = {};
-  const perfTabKey = tab => (PERF_DIMS[tab] || String(tab)).toLowerCase().replace(/\s+/g, "-");
   const validOrder = order => (Array.isArray(order) && order.every(k => typeof k === "string") ? order : []);
-  const readStoredPerfOrders = () => {
-    try {
-      const saved = JSON.parse(localStorage.getItem(PERF_ORDER_KEY) || "{}");
-      return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
-    } catch {
-      return {};
-    }
-  };
-  const readPerfOrders = () => ({ ...readStoredPerfOrders(), ...perfOrderMemory });
-  const readPerfOrder = key => validOrder(readPerfOrders()[key]);
-  const savePerfOrder = (key, order) => {
-    try {
-      localStorage.setItem(PERF_ORDER_KEY, JSON.stringify({ ...readStoredPerfOrders(), [key]: order }));
-      delete perfOrderMemory[key];
-    } catch {
-      perfOrderMemory[key] = order;
-      SP.toast("Could not save the column order in this browser, so it won't be remembered after you leave or reload this page.");
-    }
-  };
   const mergeColumnOrder = (cols, hidden, visibleKeys) => {
     let index = 0;
     return cols.map(c => (hidden?.has(c.key) ? c.key : visibleKeys[index++])).filter(Boolean);
   };
+  const createColumnOrderStore = storageKey => {
+    const memory = {};
+    const readStored = () => {
+      try {
+        const saved = JSON.parse(localStorage.getItem(storageKey) || "{}");
+        return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+      } catch {
+        return {};
+      }
+    };
+    const readAll = () => ({ ...readStored(), ...memory });
+    return {
+      get: key => validOrder(readAll()[key]),
+      save(key, order) {
+        const next = validOrder(order);
+        memory[key] = next;
+        try {
+          localStorage.setItem(storageKey, JSON.stringify({ ...readStored(), [key]: next }));
+          delete memory[key];
+        } catch {
+          SP.toast("Could not save the column order in this browser, so it won't be remembered after you leave or reload this page.");
+        }
+        return next;
+      },
+    };
+  };
+  const applyGridReorder = (grid, order) => {
+    if (!grid) return;
+    grid.cols = orderCols(grid.cols, order);
+    SP.refreshGrid(grid.id);
+  };
+
+  const perfOrders = createColumnOrderStore("sp-ads-performance-order");
+  const perfTabKey = tab => (PERF_DIMS[tab] || String(tab)).toLowerCase().replace(/\s+/g, "-");
 
   // The report opens on the tab its address names (/Ads/Performance/Keywords opens Keywords), and a
   // filterId (as the keyword cards link with) picks the filter.
@@ -2147,7 +2159,7 @@
       const detail = detailedPerformance[tab];
       const kwType = sponsoredType ? Math.max(0, KEYWORD_CATEGORIES.findIndex(c => c.id === sponsoredType)) : adGroupId ? -1 : 0;
       const view = detail ? { cols: detail.gridCols(), rows: [], ...(detail.details ? { details: detail.details } : {}) } : perfView(tab, filterId, SP.productSetSelection(asin));
-      const orderedView = { ...view, cols: orderCols(view.cols, validOrder(readPerfOrders()[perfTabKey(tab)])) };
+      const orderedView = { ...view, cols: orderCols(view.cols, perfOrders.get(perfTabKey(tab))) };
       return `${learnFilters()}
         ${SP.panel(`<div class="frow">${ctl.range("", 30)}${ctl.products()}${reportFilterControl()}${ctl.apply("Update")}</div>`)}
         <p class="campaign-filter" data-ad-type-filter hidden></p>
@@ -2234,13 +2246,6 @@
       const grid = SP._grids.perf, viewButton = $("[data-view]", root);
       const keywordSearchCache = new Map(), keywordDetailStates = new Map();
       let reportRange = { ...product._catalogRange }, searchGen = 0;
-      const colOrders = readPerfOrders();
-      const tabOrder = index => validOrder(colOrders[perfTabKey(index)]);
-      const saveTabOrder = (index, order) => {
-        const key = perfTabKey(index);
-        colOrders[key] = order;
-        savePerfOrder(key, order);
-      };
       const tabPrefs = PERF_DIMS.map((_, index) => {
         const detail = detailedPerformance[index];
         if (!detail) return { check: false, rowCheckable: null, hidden: new Set(), pageSize: 50, columnFilters: null, colWidths: new Map(), open: new Set(), details: null };
@@ -2449,7 +2454,7 @@
           mergeConfirmedRows(view.rows, reportOrder);
           liveProductAdRows = view.rows;
         }
-        const cols = orderCols(view.cols, tabOrder(activeTab));
+        const cols = orderCols(view.cols, perfOrders.get(perfTabKey(activeTab)));
         Object.assign(SP._grids.perf, { sum: sumPerf }, view, { cols, page: 0 });
         refilterLiveProductAds();
         SP.refreshGrid("perf");
@@ -2662,11 +2667,9 @@
       });
       root.addEventListener("gridreorder", e => {
         if (e.detail.id !== "perf") return;
-        const nextOrder = mergeColumnOrder(grid.cols, grid.hidden, e.detail.keys);
-        saveTabOrder(activeTab, nextOrder);
-        grid.cols = orderCols(grid.cols, nextOrder);
+        const nextOrder = perfOrders.save(perfTabKey(activeTab), mergeColumnOrder(grid.cols, grid.hidden, e.detail.keys));
         SP.closePops();
-        SP.refreshGrid("perf");
+        applyGridReorder(grid, nextOrder);
       });
       const BULK_AD_LIMIT = 200;
       const applyProductAdState = async (targetRows, targetState, clearChecked = false) => {
@@ -3338,39 +3341,76 @@
     detailStates.set(stateKey, state);
     return state;
   };
+  const searchOrders = createColumnOrderStore("sp-ads-search-terms-order");
+  const searchOrderScope = id => {
+    if (id === "search-products") return "products";
+    if (id === "search-flat") return "search-terms";
+    if (/^search-product-\d+$/.test(id)) return "product-terms";
+    if (/^search-(?:flat|product-\d+)-detail-\d+$/.test(id)) return "term-details";
+    return null;
+  };
+  const searchTermKeyword = r => {
+    if (r.keyword != null && String(r.keyword).trim()) return String(r.keyword).trim();
+    const byKeyword = new Map();
+    for (const d of r.details || []) {
+      const kw = String(d?.keyword ?? "").trim();
+      if (!kw) continue;
+      const entry = byKeyword.get(kw) || { kw, clicks: 0, impressions: 0 };
+      entry.clicks += Number(d.clicks || 0);
+      entry.impressions += Number(d.impressions || 0);
+      byKeyword.set(kw, entry);
+    }
+    return [...byKeyword.values()]
+      .sort((a, b) => b.clicks - a.clicks || b.impressions - a.impressions || a.kw.localeCompare(b.kw))
+      .map(x => x.kw)
+      .join(", ");
+  };
+  const keywordListCell = v => (v ? `<span class="clamp2" title="${SP.esc(v)}">${SP.esc(v)}</span>` : "");
   const searchProductRows = products => products.map((p, i) => ({ ...p, _k: String(i) }));
-  const searchTermRows = rows => rows.map((r, i) => ({ ...r, _k: String(i) }));
+  const searchTermRows = rows => rows.map((r, i) => ({ ...r, _k: String(i), keyword: searchTermKeyword(r) }));
+  const searchProductCols = () => [
+    { key: "p", label: "Product", muted: true, filterText: productFilterText, fmt: (v, r) => `<span class="search-photos">${r.products.map(p => zeroPhoto(p, "zero-thumb")).join("")}</span>` },
+    { key: "asin", label: "ASIN", w: 240, fmt: searchProductLabel, filterText: productFilterText },
+    ...searchMetricCols(["impressions", "clicks", "orders", "sales", "conversion", "spend", "cpc", "ctr", "acos", "roas"]),
+  ];
+  const searchTermCols = withProduct => [
+    ...(withProduct ? [{ key: "asin", label: "Products", w: 200, fmt: searchProductLabel, filterText: productFilterText }] : []),
+    { key: "sponsored", label: "Sponsored" },
+    { key: "term", label: "Search term", w: 180, fmt: searchText },
+    { key: "keyword", label: "Keyword", w: 180, numeric: false, fmt: keywordListCell, filterText: v => v || "Unavailable" },
+    ...searchMetricCols(["impressions", "clicks", "orders", "units", "spend", "sales", "ctr", "cpc", "costPerOrder", "conversion", "acos", "roas", "pl", "breakEvenBid"]),
+  ];
+  const searchDetailCols = () => [
+    { key: "campaignName", label: "Campaign", w: 190, fmt: (v, d) => withStateDot(d.campaignState, "Campaign", searchText(v || d.campaignId)), filterText: (v, d) => v || d.campaignId || "Unavailable" },
+    { key: "adGroupName", label: "Ad group", w: 140, fmt: (v, d) => withStateDot(d.adGroupState, "Ad group", searchText(v || d.adGroupId)), filterText: (v, d) => v || d.adGroupId || "Unavailable" },
+    { key: "keyword", label: "Keyword / target", w: 160, fmt: searchText, filterText: v => v || "Unavailable" },
+    { key: "state", label: "State", fmt: keywordState, filterText: keywordStateName },
+    { key: "matchType", label: "Match", fmt: v => searchText(v?.toLowerCase()), filterText: v => v ? v.toLowerCase() : "Unavailable" },
+    ...searchMetricCols(["impressions", "clicks", "orders", "units", "sales", "conversion", "spend", "cpc", "acos", "roas"]),
+    { key: "lastSeen", label: "Last activity", fmt: searchText, filterText: v => v || "Unavailable" },
+  ];
   const detailGrid = (r, id, detailStates = null, stateKey = id) => {
     const state = nestedGridState(detailStates, id, stateKey, null, -1);
     return `<div class="detpanel search-detail">${r.details.some(d => !d.detailed) ? '<p class="muted">Keyword and match details for some dates are awaiting a report refresh. Their ad-group totals are included below.</p>' : ""}${SP.grid({
-      id, columns: true, rowsPager: true,
+      id, columns: true, reorder: true, rowsPager: true,
       pageSize: state.pageSize, page: state.page, q: state.q, sortKey: state.sortKey, dir: state.dir,
       columnFilters: state.columnFilters, colWidths: state.colWidths, hidden: state.hidden, open: state.open,
       ...(detailStates ? { _detailState: state } : {}),
-      cols: [
-        { key: "campaignName", label: "Campaign", w: 190, fmt: (v, d) => withStateDot(d.campaignState, "Campaign", searchText(v || d.campaignId)), filterText: (v, d) => v || d.campaignId || "Unavailable" },
-        { key: "adGroupName", label: "Ad group", w: 140, fmt: (v, d) => withStateDot(d.adGroupState, "Ad group", searchText(v || d.adGroupId)), filterText: (v, d) => v || d.adGroupId || "Unavailable" },
-        { key: "keyword", label: "Keyword / target", w: 160, fmt: searchText, filterText: v => v || "Unavailable" },
-        { key: "state", label: "State", fmt: keywordState, filterText: keywordStateName },
-        { key: "matchType", label: "Match", fmt: v => searchText(v?.toLowerCase()), filterText: v => v ? v.toLowerCase() : "Unavailable" },
-        ...searchMetricCols(["impressions", "clicks", "orders", "units", "sales", "conversion", "spend", "cpc", "acos", "roas"]),
-        { key: "lastSeen", label: "Last activity", fmt: searchText, filterText: v => v || "Unavailable" },
-      ],
+      cols: orderCols(searchDetailCols(), searchOrders.get("term-details")),
       rows: r.details, sum: searchSum,
     })}</div>`;
   };
   const searchTermGrid = (rows, id, withProduct = false, settings = {}, { detailStates = null, ownState = false, stateKey = id, parentAsin = "" } = {}) => {
     const state = nestedGridState(ownState ? detailStates : null, id, stateKey, settings.sort || "clicks", settings.dir === "asc" ? 1 : -1);
     const detailScope = ownState ? "product" : "flat";
+    const scope = withProduct ? "search-terms" : "product-terms";
     return SP.grid({
-      id, columns: true, rowsPager: true,
+      id, columns: true, reorder: true, rowsPager: true,
       pageSize: state.pageSize, page: state.page, q: state.q, sortKey: state.sortKey, dir: state.dir,
       columnFilters: state.columnFilters, colWidths: state.colWidths, hidden: state.hidden, open: state.open,
       ...(ownState && detailStates ? { _detailState: state } : {}),
       details: r => detailGrid(r, `${id}-detail-${r._k}`, detailStates, searchDetailStateKey(detailScope, r, parentAsin)),
-      cols: [...(withProduct ? [{ key: "asin", label: "Products", w: 200, fmt: searchProductLabel, filterText: productFilterText }] : []),
-        { key: "sponsored", label: "Sponsored" }, { key: "term", label: "Search term", w: 180, fmt: searchText },
-        ...searchMetricCols(["impressions", "clicks", "orders", "units", "spend", "sales", "ctr", "cpc", "costPerOrder", "conversion", "acos", "roas", "pl", "breakEvenBid"])],
+      cols: orderCols(searchTermCols(withProduct), searchOrders.get(scope)),
       rows: searchTermRows(rows), sum: searchSum,
     });
   };
@@ -3378,12 +3418,10 @@
   const searchPanels = (data, tab = 0, detailStates = null) => {
     const { products, rows: terms } = data;
     return `${SP.tabs("search-report", ["Products", "Search terms"], tab)}${SP.panels("search-report", [
-      SP.grid({ id: "search-products", columns: true, rowsPager: true, pageSize: 7, columnFilters: new Map(), colWidths: new Map(), cols: [
-        { key: "p", label: "Product", muted: true, filterText: productFilterText, fmt: (v, r) => `<span class="search-photos">${r.products.map(p => zeroPhoto(p, "zero-thumb")).join("")}</span>` },
-        { key: "asin", label: "ASIN", w: 240, fmt: searchProductLabel, filterText: productFilterText },
-        ...searchMetricCols(["impressions", "clicks", "orders", "sales", "conversion", "spend", "cpc", "ctr", "acos", "roas"])],
-      rows: searchProductRows(products), sum: searchSum,
-      details: p => `<div class="detpanel">${searchTermGrid(p.terms, `search-product-${p._k}`, false, data.settings, { detailStates, ownState: true, stateKey: searchProductStateKey(p), parentAsin: p.asin })}</div>` }),
+      SP.grid({ id: "search-products", columns: true, reorder: true, rowsPager: true, pageSize: 7, columnFilters: new Map(), colWidths: new Map(),
+        cols: orderCols(searchProductCols(), searchOrders.get("products")),
+        rows: searchProductRows(products), sum: searchSum,
+        details: p => `<div class="detpanel">${searchTermGrid(p.terms, `search-product-${p._k}`, false, data.settings, { detailStates, ownState: true, stateKey: searchProductStateKey(p), parentAsin: p.asin })}</div>` }),
       searchTermGrid(terms, "search-flat", true, data.settings, { detailStates, ownState: false }),
     ], tab)}`;
   };
@@ -3418,6 +3456,7 @@
     }
     productsGrid.open.clear();
     Object.assign(productsGrid, {
+      cols: orderCols(searchProductCols(), searchOrders.get("products")),
       rows: searchProductRows(data.products),
       details: p => `<div class="detpanel">${searchTermGrid(p.terms, `search-product-${p._k}`, false, data.settings, { detailStates, ownState: true, stateKey: searchProductStateKey(p), parentAsin: p.asin })}</div>`,
       page: 0,
@@ -3425,6 +3464,7 @@
     SP.refreshGrid("search-products");
     flatGrid.open.clear();
     Object.assign(flatGrid, {
+      cols: orderCols(searchTermCols(true), searchOrders.get("search-terms")),
       rows: searchTermRows(data.rows),
       details: r => detailGrid(r, `search-flat-detail-${r._k}`, detailStates, searchDetailStateKey("flat", r)),
       ...(filterChanged ? {
@@ -3482,6 +3522,20 @@
     wire(root, initial) {
       const detailStates = initial._detailStates || new Map();
       const filterState = { id: initial.filterId || "" };
+      root.addEventListener("gridreorder", e => {
+        const id = e.detail.id;
+        const scope = searchOrderScope(id);
+        const grid = scope && SP._grids[id];
+        if (!grid) return;
+        const nextOrder = searchOrders.save(scope, mergeColumnOrder(grid.cols, grid.hidden, e.detail.keys));
+        SP.closePops();
+        applyGridReorder(grid, nextOrder);
+        if (scope === "product-terms" || scope === "term-details") {
+          for (const other of Object.values(SP._grids || {})) {
+            if (other && other !== grid && searchOrderScope(other.id) === scope) applyGridReorder(other, nextOrder);
+          }
+        }
+      });
       wireDetailsReport(root, initial, { kind: "search", path: "/Ads/SearchTerms", defaults: searchFilters, spec: SEARCH_SPEC,
         load: loadSearch, results: searchPanels, paint: (next, tab, el) => paintSearchResults(next, tab, el, detailStates, filterState), status: searchStatus });
     },
@@ -3693,7 +3747,7 @@
   SP.pages["/Ads/CompetingKeywords"] = {
     title: "Competing keywords",
     render() {
-      const cols = orderCols(competingKeywordCols, readPerfOrder(COMPETING_ORDER_KEY));
+      const cols = orderCols(competingKeywordCols, perfOrders.get(COMPETING_ORDER_KEY));
       return `${SP.panel(`<div class="frow">${ctl.range("", 30)}${ctl.products()}${ctl.apply()}</div>`)}
         <p data-competing-status role="status" hidden></p>
         <div data-competing-coverage></div>
@@ -3740,7 +3794,7 @@
       const paint = (data, range) => {
         grid.open.clear();
         clearDetailStates();
-        const cols = orderCols(competingKeywordCols, readPerfOrder(COMPETING_ORDER_KEY));
+        const cols = orderCols(competingKeywordCols, perfOrders.get(COMPETING_ORDER_KEY));
         const rows = (data.rows || []).map((row, i) => ({
           ...row,
           _k: String(i),
@@ -3791,11 +3845,9 @@
       });
       root.addEventListener("gridreorder", e => {
         if (e.detail.id !== "ck") return;
-        const nextOrder = mergeColumnOrder(grid.cols, grid.hidden, e.detail.keys);
-        savePerfOrder(COMPETING_ORDER_KEY, nextOrder);
-        grid.cols = orderCols(grid.cols, nextOrder);
+        const nextOrder = perfOrders.save(COMPETING_ORDER_KEY, mergeColumnOrder(grid.cols, grid.hidden, e.detail.keys));
         SP.closePops();
-        SP.refreshGrid("ck");
+        applyGridReorder(grid, nextOrder);
       });
       root.addEventListener("click", e => {
         if (e.target.closest("[data-apply]")) {

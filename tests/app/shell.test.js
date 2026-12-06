@@ -8,6 +8,20 @@ it("has no floating help or chat buttons", () => {
   expect(document.querySelector(".fab, [aria-label='Help'], [aria-label='Chat']")).toBeNull();
 });
 
+it("does not expose Ads/LinkAdsWithAsin in the Ads menu or router", () => {
+  stubFetch({});
+  const SP = openApp("/Ads/SearchTermTrend");
+  expect(SP.pages["/Ads/LinkAdsWithAsin"]).toBeUndefined();
+  expect(document.querySelector('#subnav a[href="/Ads/LinkAdsWithAsin"]')).toBeNull();
+  expect([...document.querySelectorAll("#subnav h5")].map(h => h.textContent)).not.toContain("Settings");
+  document.querySelector("#page-title").click();
+  expect(document.querySelector(".popover").textContent).not.toContain("Link ads with ASINs");
+
+  openApp("/Ads/LinkAdsWithAsin");
+  expect(document.querySelector("#page-title-text").textContent).toBe("Page not found");
+  expect(document.querySelector("#view").textContent).toContain("Page not found");
+});
+
 it("uses the shared searchable product picker to filter Dashboard rows", async () => {
   stubFetch({});
   openApp("/");

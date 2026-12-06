@@ -4504,19 +4504,4 @@
       if (initAsin && initTerm) loadTrend({ updateHistory: false });
     },
   };
-
-  // ---------- Link ads with ASINs ----------
-  SP.pages["/Ads/LinkAdsWithAsin"] = {
-    title: "Link ads with ASINs",
-    render() {
-      const rows = [[1, 8], [0, 6]].map(([i, ads]) => ({ _k: P[i].asin, status: "Active", auto: "Not automated", p: P[i], sku: P[i].sku, asin: P[i].asin, title: P[i].title, ads }));
-      const linked = SP.grid({ id: "la", details: r => `<div class="detpanel">${Array.from({ length: Math.min(r.ads, 4) }, (_, i) => `<span class="chip-s">${["SP-AUTO", "SP-EXACT", "SB-VIDEO", "SD-BROAD"][i]} · ${r.sku}</span>`).join("")}</div>`, cols: [{ key: "status", label: "Status", filter: true }, { key: "auto", label: "Automation", filter: true }, thumbCol, { key: "sku", label: "SKU", filter: true, sort: false }, { key: "asin", label: "ASIN", filter: true, sort: false }, { key: "title", label: "Title", sort: false, w: 160, fmt: v => `<span class="clamp4">${SP.esc(v)}</span>` }, { key: "ads", label: "Ads", align: "r" }], rows });
-      const adsGrid = SP.grid({ id: "la2", cols: [{ key: "camp", label: "Campaign" }, { key: "ag", label: "Ad group" }, { key: "sku", label: "SKU" }, { key: "asin", label: "Linked ASIN" }], rows: P.slice(0, 2).flatMap(p => ["SP-AUTO", "SP-EXACT", "SB-VIDEO"].map(c => ({ camp: `${c} - ${p.asin}`, ag: c.split("-")[1], sku: p.sku, asin: p.asin }))) });
-      const unlinked = id => SP.grid({ id, cols: [{ key: "camp", label: "Campaign" }, { key: "ad", label: "Ad" }, { key: "x", label: "Link to", muted: true, fmt: () => `<button class="link-btn" data-link>Link ASIN</button>` }], rows: [], empty: "Every ad is linked to an ASIN." });
-      const bulk = `${SP.step(1, "Download the link template")}<button class="btn-dark sm" data-act="csv">Download</button><hr class="sep">${SP.step(2, "Upload your file")}${SP.fileInput()}<div><button class="btn-dark sm" data-upl>Upload</button></div>`;
-      return `${SP.tabs("lk", ["Linked ads", "Unlinked Sponsored Product", "Unlinked Sponsored Display", "Bulk operations"])}
-        ${SP.panels("lk", [`${SP.tabs("lk2", ["Products", "Ads"], 0, "sub")}${SP.panels("lk2", [linked, adsGrid])}`, unlinked("lu1"), unlinked("lu2"), bulk])}`;
-    },
-    wire(root) { root.addEventListener("click", e => { if (e.target.closest("[data-upl]")) SP.toast("Choose a file to upload."); }); },
-  };
 })();

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,5 +39,10 @@ describe("app/build.mjs", () => {
 
   it("defaults to development outside Vercel", () => {
     expect(build()("index.html")).toContain('window.SP_ENV = "development";');
+  });
+
+  it("does not build a page for the removed Ads/LinkAdsWithAsin route", () => {
+    build();
+    expect(existsSync(join(dir, "dist", "Ads/LinkAdsWithAsin/index.html"))).toBe(false);
   });
 });

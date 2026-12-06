@@ -290,6 +290,48 @@ describe("competingKeywords", () => {
     expect(bundle.rows.map(r => [r.asin, r.keyword])).toEqual([["B0PRODUCTA,B0PRODUCTB", "bundle rope"]]);
     expect(bundle.metadataWarning).toBe("Ad group details could not be refreshed. Showing stored data.");
   });
+
+  it("keeps multi-ASIN ad groups on a single row with product images and only their matching ad groups under details", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, 'B0GV9B5Z8H', 'Pink Jump Rope', 'https://img.test/pink.jpg', 'now')", args: [profileId] },
+      { sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, 'B0GWFSPMYQ', 'Black Jump Rope', 'https://img.test/black.jpg', 'now')", args: [profileId] },
+    ], "write");
+    await storeWindow(db, {
+      profileId, product: "SP", start: from, end: to, syncedAt: "now",
+      rows: [
+        spAd("c1", "g1", "B0GV9B5Z8H"),
+        spAd("c1", "g1", "B0GWFSPMYQ"),
+        spAd("c2", "g2", "B0GV9B5Z8H"),
+        spAd("c2", "g2", "B0GWFSPMYQ"),
+        spAd("c3", "g3", "B0GV9B5Z8H"),
+      ],
+    });
+    await storeWindow(db, {
+      profileId, product: "SP_TARGETING", start: from, end: to, syncedAt: "now",
+      rows: [
+        target("c1", "g1", "k1", { text: "multi asin rope", matchType: "exact", cost: 14, clicks: 14, impressions: 140 }),
+        target("c2", "g2", "k2", { text: "multi asin rope", matchType: "exact", cost: 9, clicks: 9, impressions: 90 }),
+        target("c3", "g3", "k3", { text: "multi asin rope", matchType: "exact", cost: 4, clicks: 4, impressions: 40 }),
+      ],
+    });
+
+    const res = await competingKeywords(db, { profileId, from, to, today: "2026-12-05" });
+    expect(res.rows).toHaveLength(1);
+    expect(res.rows[0]).toMatchObject({
+      asin: "B0GV9B5Z8H,B0GWFSPMYQ",
+      keyword: "multi asin rope",
+      found: 2,
+      spend: 23,
+      clicks: 23,
+      impressions: 230,
+      products: [
+        { asin: "B0GV9B5Z8H", title: "Pink Jump Rope", image: "/api/ads/product-image?asin=B0GV9B5Z8H" },
+        { asin: "B0GWFSPMYQ", title: "Black Jump Rope", image: "/api/ads/product-image?asin=B0GWFSPMYQ" },
+      ],
+    });
+    expect(res.rows[0].details.map(d => d.adGroupId)).toEqual(["g1", "g2"]);
+  });
 });
 
 describe("GET /api/ads/keywords?view=competing", () => {

@@ -31,19 +31,24 @@ describe("/Ads/CompetingKeywords", () => {
 
     expect(document.querySelector("#page-title-text").textContent).toBe("Competing keywords");
     expect(labels()).toEqual([
-      "Details", "ASIN", "Sponsored", "Keyword", "Match", "Found",
+      "Details", "Product", "Sponsored", "Keyword", "Match", "Found",
       "Impressions", "Clicks", "Orders", "Units", "Sales", "Conversion", "Spend", "CPC", "CTR", "ACOS", "ROAS", "Last activity",
     ]);
     expect(document.querySelector('[data-grid="ck"] thead th.sorted').firstChild.textContent.trim()).toBe("Found");
     expect(document.querySelector('[data-gfoot="ck"] .zero-pager').textContent).toContain("1–10 of 12");
     expect(document.querySelector('[data-gcols="ck"]')).not.toBeNull();
-    expect(document.querySelector('[data-gfilter="asin"]')).not.toBeNull();
+    expect(document.querySelector('[data-gfilter="p"]')).not.toBeNull();
     expect(document.querySelector('[data-gfilter="found"]')).not.toBeNull();
     expect(document.querySelector('[data-gfilter="lastDate"]')).not.toBeNull();
     expect(grid().querySelector(".sumrow")).not.toBeNull();
     expect(fetch).not.toHaveBeenCalled();
 
-    // First row has Found=5; expand Details to inspect the nested ad-group table.
+    // First row (single ASIN) renders a product thumbnail and Found=5; fourth row (duo) stacks +1.
+    expect(rows()[0].children[1].querySelector(".thumb.sm")).not.toBeNull();
+    expect(rows()[0].querySelector("[data-zero-multi]")).toBeNull();
+    const duoRow = rows().find(r => r.textContent.includes("cordless battle rope"));
+    expect(duoRow.querySelector("[data-zero-multi] .zero-count")?.textContent).toBe("+1");
+    expect(duoRow.querySelectorAll("[data-zero-multi] figure")).toHaveLength(2);
     expect(rows()[0].children[5].textContent).toBe("5");
     rows()[0].querySelector("[data-gdet]").click();
     const detailGrid = document.querySelector('[data-grid="ck-detail-0"]');
@@ -74,26 +79,28 @@ describe("/Ads/CompetingKeywords", () => {
     document.querySelector('.product-pick-row input[data-asin="DEMO1001AA"]').click();
     document.querySelector("[data-apply]").click();
     await vi.waitFor(() => expect(rows()).toHaveLength(6));
-    expect(rows().every(r => r.children[1].textContent === "DEMO1001AA")).toBe(true);
+    expect(rows().every(r => r.children[1].querySelector(".thumb.sm")?.getAttribute("style")?.includes("--h:212"))).toBe(true);
     expect(fetch).not.toHaveBeenCalled();
 
-    // Selecting the combined product set matches only the combined ASIN row.
+    // Selecting the combined product set matches only the single combined row with stacked +1 images.
     document.querySelector("[data-products]").click();
     document.querySelector("[data-product-clear]").click();
     document.querySelector('.product-pick-row input[data-asin="DEMO1001AA,DEMO1002BB"]').click();
     document.querySelector("[data-apply]").click();
     await vi.waitFor(() => expect(rows()).toHaveLength(1));
-    expect(rows()[0].children[1].textContent).toBe("DEMO1001AA + DEMO1002BB");
+    expect(rows()[0].querySelector("[data-zero-multi] .zero-count")?.textContent).toBe("+1");
+    expect(rows()[0].querySelector("[data-zero-multi]").getAttribute("aria-label")).toContain("DEMO1001AA");
+    expect(rows()[0].querySelector("[data-zero-multi]").getAttribute("aria-label")).toContain("DEMO1002BB");
     expect(fetch).not.toHaveBeenCalled();
   });
 
   it("loads live competing keywords, supports search, filters, column visibility/resize/reorder, nested state preservation, and sync", async () => {
     stubNavigation();
-    const prodA = { asin: "B0GV9B5Z8H", title: "Pink Jump Rope", image: null };
-    const prodB = { asin: "B0GWFSPMYQ", title: "Black Jump Rope", image: null };
+    const prodA = { asin: "B0GV9B5Z8H", title: "Pink Jump Rope", image: "/api/ads/product-image?asin=B0GV9B5Z8H" };
+    const prodB = { asin: "B0GWFSPMYQ", title: "Black Jump Rope", image: "/api/ads/product-image?asin=B0GWFSPMYQ" };
     const apiRows = [
       {
-        adProduct: "SB_TARGETING", sponsored: "Brands", asin: "B0GV9B5Z8H", title: prodA.title, image: null, products: [prodA],
+        adProduct: "SB_TARGETING", sponsored: "Brands", asin: "B0GV9B5Z8H", title: prodA.title, image: prodA.image, products: [prodA],
         keyword: "jump rope for women", matchType: "broad", found: 2,
         impressions: 4190, clicks: 37, orders: 1, units: 1, sales: 25.99, conversion: 2.7027, spend: 36.6, cpc: 0.989, ctr: 0.883, acos: 140.823, roas: 0.71, lastDate: "2026-12-04",
         details: [
@@ -102,7 +109,7 @@ describe("/Ads/CompetingKeywords", () => {
         ],
       },
       {
-        adProduct: "SP_TARGETING", sponsored: "Products", asin: "B0GWFSPMYQ", title: prodB.title, image: null, products: [prodB],
+        adProduct: "SP_TARGETING", sponsored: "Products", asin: "B0GWFSPMYQ", title: prodB.title, image: prodB.image, products: [prodB],
         keyword: "battle ropes for home gym", matchType: "exact", found: 3,
         impressions: 200, clicks: 0, orders: 0, units: 0, sales: 0, conversion: null, spend: 0, cpc: null, ctr: 0, acos: null, roas: null, lastDate: "2026-12-03",
         details: [
@@ -159,15 +166,15 @@ describe("/Ads/CompetingKeywords", () => {
     document.querySelector(`[data-grid="${detailId}"] [data-gsort="spend"]`).click();
     expect(document.querySelector(`[data-grid="${detailId}"] tbody tr[data-k]`).textContent).toContain("34");
 
-    // Drag Spend before ASIN; nested table stays open and keeps its Cost sort!
-    drag("Spend", "ASIN");
-    expect(labels().slice(0, 3)).toEqual(["Details", "Spend", "ASIN"]);
+    // Drag Spend before Product; nested table stays open and keeps its Cost sort!
+    drag("Spend", "Product");
+    expect(labels().slice(0, 3)).toEqual(["Details", "Spend", "Product"]);
     expect(document.querySelector(`[data-grid="${detailId}"] thead th.sorted`).firstChild.textContent.trim()).toBe("Cost");
 
     // Reloading restores the dragged column order immediately.
     openApp("/Ads/CompetingKeywords?from=2026-11-21&to=2026-12-04", { env: "production", realData: true });
     await vi.waitFor(() => expect(rows()).toHaveLength(2));
-    expect(labels().slice(0, 3)).toEqual(["Details", "Spend", "ASIN"]);
+    expect(labels().slice(0, 3)).toEqual(["Details", "Spend", "Product"]);
 
     // Instant search matches product title and recalculates totals.
     const search = document.querySelector('[data-gsearch="ck"]');
@@ -249,19 +256,68 @@ describe("/Ads/CompetingKeywords", () => {
     await vi.waitFor(() => expect(rows()).toHaveLength(10));
     const setItem = vi.spyOn(localStorage, "setItem").mockImplementation(() => { throw new Error("blocked"); });
     try {
-      drag("Keyword", "ASIN");
-      expect(labels().slice(0, 3)).toEqual(["Details", "Keyword", "ASIN"]);
+      drag("Keyword", "Product");
+      expect(labels().slice(0, 3)).toEqual(["Details", "Keyword", "Product"]);
       expect(document.querySelector("#toast").textContent).toContain("Could not save the column order");
 
       // Keyboard Shift+ArrowRight moves Keyword back right and announces move.
       const kwHeader = header("Keyword");
       kwHeader.focus();
       kwHeader.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", shiftKey: true, bubbles: true, cancelable: true }));
-      expect(labels().slice(0, 3)).toEqual(["Details", "ASIN", "Keyword"]);
+      expect(labels().slice(0, 3)).toEqual(["Details", "Product", "Keyword"]);
       expect(document.querySelector('[data-greorder-status="ck"]').textContent).toContain("Moved Keyword right");
     } finally {
       setItem.mockRestore();
     }
+  });
+
+  it("renders a single-ASIN product image and a single stacked +1 row for multi-ASIN ad groups", async () => {
+    stubNavigation();
+    const prodA = { asin: "B0GV9B5Z8H", title: "Pink Jump Rope", image: "/api/ads/product-image?asin=B0GV9B5Z8H" };
+    const prodB = { asin: "B0GWFSPMYQ", title: "Black Jump Rope", image: "/api/ads/product-image?asin=B0GWFSPMYQ" };
+    const duoRows = [
+      {
+        adProduct: "SP_TARGETING", sponsored: "Products", asin: "B0GV9B5Z8H,B0GWFSPMYQ", title: prodA.title, image: prodA.image,
+        products: [prodA, prodB], keyword: "bundle jump rope", matchType: "exact", found: 2,
+        impressions: 500, clicks: 20, orders: 2, units: 2, sales: 49.98, conversion: 10, spend: 18, cpc: 0.9, ctr: 4, acos: 36.01, roas: 2.78, lastDate: "2026-12-04",
+        details: [
+          { adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c1", campaign: "SP-BUNDLE-1", campaignState: "enabled", adGroupId: "g1", adGroup: "Bundle G1", adGroupState: "enabled", impressions: 300, clicks: 12, orders: 2, units: 2, sales: 49.98, conversion: 16.67, spend: 10.8, cpc: 0.9, ctr: 4, acos: 21.61, roas: 4.63, currentBid: 0.85, lastDate: "2026-12-04" },
+          { adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c2", campaign: "SP-BUNDLE-2", campaignState: "enabled", adGroupId: "g2", adGroup: "Bundle G2", adGroupState: "enabled", impressions: 200, clicks: 8, orders: 0, units: 0, sales: 0, conversion: 0, spend: 7.2, cpc: 0.9, ctr: 4, acos: null, roas: 0, currentBid: 0.75, lastDate: "2026-12-03" },
+        ],
+      },
+      {
+        adProduct: "SP_TARGETING", sponsored: "Products", asin: "B0GV9B5Z8H", title: prodA.title, image: prodA.image,
+        products: [prodA], keyword: "pink jump rope", matchType: "phrase", found: 2,
+        impressions: 300, clicks: 10, orders: 0, units: 0, sales: 0, conversion: 0, spend: 9, cpc: 0.9, ctr: 3.33, acos: null, roas: 0, lastDate: "2026-12-04",
+        details: [
+          { adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c3", campaign: "SP-PINK-1", campaignState: "enabled", adGroupId: "g3", adGroup: "Pink G3", adGroupState: "enabled", impressions: 180, clicks: 6, orders: 0, units: 0, sales: 0, conversion: 0, spend: 5.4, cpc: 0.9, ctr: 3.33, acos: null, roas: 0, currentBid: 0.7, lastDate: "2026-12-04" },
+          { adProduct: "SP_TARGETING", sponsored: "Products", campaignId: "c4", campaign: "SP-PINK-2", campaignState: "enabled", adGroupId: "g4", adGroup: "Pink G4", adGroupState: "enabled", impressions: 120, clicks: 4, orders: 0, units: 0, sales: 0, conversion: 0, spend: 3.6, cpc: 0.9, ctr: 3.33, acos: null, roas: 0, currentBid: 0.65, lastDate: "2026-12-02" },
+        ],
+      },
+    ];
+    stubFetch({
+      "GET /api/ads/keywords": {
+        from: "2026-11-21", to: "2026-12-04", total: 2, rows: duoRows,
+        totals: { impressions: 800, clicks: 30, orders: 2, units: 2, sales: 49.98, conversion: 6.67, spend: 27, cpc: 0.9, ctr: 3.75, acos: 54.02, roas: 1.85, found: null, lastDate: null },
+        coverage: { SP_TARGETING: { days: 14, expectedDays: 14, pending: false }, SB_TARGETING: { days: 14, expectedDays: 14, pending: false } },
+      },
+    });
+    openApp("/Ads/CompetingKeywords?from=2026-11-21&to=2026-12-04", { env: "production", realData: true });
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+
+    const bundleRow = rows().find(r => r.textContent.includes("bundle jump rope"));
+    expect(bundleRow.querySelectorAll("[data-zero-multi]")).toHaveLength(1);
+    expect(bundleRow.querySelector("[data-zero-multi] .zero-count")?.textContent).toBe("+1");
+    expect([...bundleRow.querySelectorAll("[data-zero-multi] figure img")].map(img => img.getAttribute("src"))).toEqual([prodA.image, prodB.image]);
+
+    const singleRow = rows().find(r => r.textContent.includes("pink jump rope"));
+    expect(singleRow.querySelector("[data-zero-multi]")).toBeNull();
+    expect(singleRow.querySelector("img.zero-thumb")?.getAttribute("src")).toBe(prodA.image);
+
+    bundleRow.querySelector("[data-gdet]").click();
+    const detailRows = [...document.querySelectorAll("tr.detrow table.grid tbody tr[data-k]")];
+    expect(detailRows).toHaveLength(2);
+    expect(detailRows.map(r => r.children[1].textContent)).toEqual(["Bundle G1", "Bundle G2"]);
   });
 
   it("falls back to the default range for malformed URL dates and populates Custom Range inputs via DOM properties", async () => {

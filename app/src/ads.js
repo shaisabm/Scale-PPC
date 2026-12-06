@@ -3564,7 +3564,7 @@
     row.matchType || "",
   ]);
   const competingKeywordCols = [
-    { key: "asin", label: "ASIN", fmt: v => (v ? SP.esc(String(v).replaceAll(",", " + ")) : ""), filterText: v => (v ? String(v).replaceAll(",", " + ") : "Unavailable") },
+    performanceProductCol,
     { key: "sponsored", label: "Sponsored", fmt: textCell, filterText: v => v || "Unavailable" },
     { key: "keyword", label: "Keyword", w: 140, fmt: textCell, filterText: v => v || "Unavailable" },
     { key: "matchType", label: "Match", fmt: v => (v ? SP.esc(v) : ""), filterText: v => v || "Unavailable" },
@@ -3691,6 +3691,7 @@
       return {
         adProduct,
         sponsored,
+        p: products.length === 1 ? products[0] : null,
         asin,
         title: products[0]?.title || "",
         image: null,
@@ -3795,7 +3796,7 @@
         grid.open.clear();
         clearDetailStates();
         const cols = orderCols(competingKeywordCols, perfOrders.get(COMPETING_ORDER_KEY));
-        const rows = (data.rows || []).map((row, i) => ({
+        const rows = zeroRows({ rows: data.rows || [] }).map((row, i) => ({
           ...row,
           _k: String(i),
           rangeFrom: data.from || range?.from || "",

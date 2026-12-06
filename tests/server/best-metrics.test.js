@@ -142,12 +142,25 @@ describe("bestMetrics", () => {
     expect(hideAuto.rows.map(r => r.keyword)).toEqual(["training rope for home"]);
   });
 
-  it("backfills missing SB formats and missing ad group names when callbacks are provided", async () => {
+  it("backfills missing SB formats and empty or missing ad group names only for surviving rows", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     await storeWindow(db, {
       profileId, product: "SB_TARGETING", start: from, end: to, syncedAt: "now",
-      rows: [target("sb1", "sbg1", "sbk1", { date: to, adGroupName: "", text: "jump rope", matchType: "broad", orders: 2, sales: 50 })],
+      rows: [
+        target("sb1", "sbg1", "sbk1", { date: to, adGroupName: "", text: "jump rope", matchType: "broad", cost: 10, orders: 2, sales: 50 }),
+        target("sb2", "sbg2", "sbk2", { date: to, adGroupName: "", text: "populated group kw", matchType: "exact", cost: 10, orders: 2, sales: 50 }),
+        // Filtered out by ACOS <= 30% -> must not trigger SB format or metadata backfills.
+        target("sb3", "sbg3", "sbk3", { date: to, adGroupName: "", text: "filtered out kw", matchType: "broad", cost: 45, orders: 2, sales: 50 }),
+      ],
     });
+    await db.batch([
+      // Existing metadata row with empty name ('') must still be backfilled.
+      { sql: "INSERT INTO ads_ad_group_metadata VALUES (?, 'SB_TARGETING', 'sb1', 'sbg1', '', 'enabled', 0.5, '2026-12-01T00:00:00.000Z')", args: [profileId] },
+      // Existing metadata row with nonblank name stays on the no-request path.
+      { sql: "INSERT INTO ads_ad_group_metadata VALUES (?, 'SB_TARGETING', 'sb2', 'sbg2', 'Stored Group Name', 'enabled', 0.5, '2026-12-01T00:00:00.000Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_sb_ad_formats VALUES (?, 'sb2', 'sbg2', 'video', 'now')", args: [profileId] },
+    ], "write");
+
     const backfillSbFormats = vi.fn(async groups => {
       for (const g of groups) {
         await db.execute({ sql: "INSERT INTO ads_sb_ad_formats VALUES (?, ?, ?, 'other', 'now')", args: [profileId, g.campaignId, g.adGroupId] });
@@ -156,14 +169,26 @@ describe("bestMetrics", () => {
     });
     const backfillMetadata = vi.fn(async groups => {
       for (const g of groups) {
-        await db.execute({ sql: "INSERT INTO ads_ad_group_metadata VALUES (?, ?, ?, ?, 'Backfilled Group', 'enabled', 0.5, 'now')", args: [profileId, g.adProduct, g.campaignId, g.adGroupId] });
+        await db.execute({
+          sql: `INSERT INTO ads_ad_group_metadata VALUES (?, ?, ?, ?, 'Backfilled Group', 'enabled', 0.5, 'now')
+                ON CONFLICT (profile_id, ad_product, campaign_id, ad_group_id)
+                DO UPDATE SET name = excluded.name, state = excluded.state, synced_at = excluded.synced_at`,
+          args: [profileId, g.adProduct, g.campaignId, g.adGroupId],
+        });
       }
       return [];
     });
-    const res = await bestMetrics(db, { profileId, from, to, backfillMetadata, backfillSbFormats });
+    const res = await bestMetrics(db, {
+      profileId, from, to,
+      settings: BEST_METRICS_INSIGHT_DEFAULTS["low-acos-best-metrics"],
+      backfillMetadata, backfillSbFormats,
+    });
     expect(backfillSbFormats).toHaveBeenCalledWith([{ campaignId: "sb1", adGroupId: "sbg1" }]);
     expect(backfillMetadata).toHaveBeenCalledWith([{ adProduct: "SB_TARGETING", campaignId: "sb1", adGroupId: "sbg1" }]);
-    expect(res.rows[0]).toMatchObject({ type: "SB", adGroup: "Backfilled Group" });
+    expect(res.rows.map(r => [r.keyword, r.type, r.adGroup])).toEqual([
+      ["jump rope", "SB", "Backfilled Group"],
+      ["populated group kw", "SB Video", "Stored Group Name"],
+    ]);
   });
 });
 

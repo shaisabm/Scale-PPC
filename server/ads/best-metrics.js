@@ -124,47 +124,6 @@ export async function bestMetrics(db, { profileId, from, to, today, settings = A
   let metadata = new Map(groupMeta.rows.map(row => [adGroupKey(row.ad_product, row.campaign_id, row.ad_group_id), row]));
   const formats = new Map(formatRows.rows.map(r => [`${r.campaign_id}|${r.ad_group_id}`, String(r.ad_format)]));
 
-  const warnings = [];
-  if (backfillSbFormats) {
-    const missingSb = new Map();
-    for (const r of raw.rows) {
-      if (r.ad_product !== "SB_TARGETING") continue;
-      const k = `${r.campaign_id}|${r.ad_group_id}`;
-      if (!formats.has(k) && !missingSb.has(k)) missingSb.set(k, { campaignId: String(r.campaign_id), adGroupId: String(r.ad_group_id) });
-    }
-    if (missingSb.size) {
-      try {
-        const errors = await backfillSbFormats([...missingSb.values()]);
-        if (errors?.length) warnings.push("Sponsored Brands ad formats could not be refreshed. Showing stored data.");
-        const refreshed = await db.execute({ sql: "SELECT campaign_id, ad_group_id, ad_format FROM ads_sb_ad_formats WHERE profile_id = ?", args: [profileId] });
-        for (const r of refreshed.rows) formats.set(`${r.campaign_id}|${r.ad_group_id}`, String(r.ad_format));
-      } catch {
-        warnings.push("Sponsored Brands ad formats could not be refreshed. Showing stored data.");
-      }
-    }
-  }
-
-  if (backfillMetadata) {
-    const missingGroups = new Map();
-    for (const r of raw.rows) {
-      if (String(r.ad_group_name || "").trim()) continue;
-      const k = adGroupKey(r.ad_product, r.campaign_id, r.ad_group_id);
-      if (!metadata.has(k) && !missingGroups.has(k)) {
-        missingGroups.set(k, { adProduct: r.ad_product, campaignId: String(r.campaign_id), adGroupId: String(r.ad_group_id) });
-      }
-    }
-    if (missingGroups.size) {
-      try {
-        const errors = await backfillMetadata([...missingGroups.values()]);
-        if (errors?.length) warnings.push("Ad group details could not be refreshed. Showing stored data.");
-        const refreshed = await db.execute({ sql: "SELECT ad_product, campaign_id, ad_group_id, name, state FROM ads_ad_group_metadata WHERE profile_id = ?", args: [profileId] });
-        metadata = new Map(refreshed.rows.map(row => [adGroupKey(row.ad_product, row.campaign_id, row.ad_group_id), row]));
-      } catch {
-        warnings.push("Ad group details could not be refreshed. Showing stored data.");
-      }
-    }
-  }
-
   const byTarget = new Map();
   for (const r of raw.rows) {
     const adProduct = String(r.ad_product);
@@ -179,6 +138,7 @@ export async function bestMetrics(db, { profileId, from, to, today, settings = A
     const sbFormat = adProduct === "SB_TARGETING" ? formats.get(`${campaignId}|${adGroupId}`) || "" : "";
     const reportedCampaign = String(r.campaign_name || "").trim();
     const reportedAdGroup = String(r.ad_group_name || "").trim();
+    const storedAdGroup = String(agMeta?.name || "").trim() ? agMeta.name : "";
     const m = metrics({
       impressions: Number(r.impressions),
       clicks: Number(r.clicks),
@@ -195,8 +155,9 @@ export async function bestMetrics(db, { profileId, from, to, today, settings = A
       campaign: reportedCampaign || camp?.name || campaignId,
       campaignState: camp?.state || "unknown",
       adGroupId,
-      adGroup: reportedAdGroup || agMeta?.name || adGroupId,
+      adGroup: reportedAdGroup || storedAdGroup || adGroupId,
       adGroupState: agMeta?.state || "unknown",
+      _hasReportedAdGroup: Boolean(reportedAdGroup),
       keywordId,
       keyword: String(r.target || ""),
       kind,
@@ -230,6 +191,60 @@ export async function bestMetrics(db, { profileId, from, to, today, settings = A
       rows.push(row);
     }
   }
+
+  const warnings = [];
+  if (backfillSbFormats && rows.length) {
+    const missingSb = new Map();
+    for (const row of rows) {
+      if (row.adProduct !== "SB_TARGETING") continue;
+      const k = `${row.campaignId}|${row.adGroupId}`;
+      if (!formats.has(k) && !missingSb.has(k)) missingSb.set(k, { campaignId: row.campaignId, adGroupId: row.adGroupId });
+    }
+    if (missingSb.size) {
+      try {
+        const errors = await backfillSbFormats([...missingSb.values()]);
+        if (errors?.length) warnings.push("Sponsored Brands ad formats could not be refreshed. Showing stored data.");
+        const refreshed = await db.execute({ sql: "SELECT campaign_id, ad_group_id, ad_format FROM ads_sb_ad_formats WHERE profile_id = ?", args: [profileId] });
+        for (const r of refreshed.rows) formats.set(`${r.campaign_id}|${r.ad_group_id}`, String(r.ad_format));
+        for (const row of rows) {
+          if (row.adProduct !== "SB_TARGETING") continue;
+          const sbFormat = formats.get(`${row.campaignId}|${row.adGroupId}`) || "";
+          row.type = bestTypeLabel(row.adProduct, row.kind, null, sbFormat);
+        }
+      } catch {
+        warnings.push("Sponsored Brands ad formats could not be refreshed. Showing stored data.");
+      }
+    }
+  }
+
+  if (backfillMetadata && rows.length) {
+    const missingGroups = new Map();
+    for (const row of rows) {
+      if (row._hasReportedAdGroup) continue;
+      const k = adGroupKey(row.adProduct, row.campaignId, row.adGroupId);
+      if (!String(metadata.get(k)?.name || "").trim() && !missingGroups.has(k)) {
+        missingGroups.set(k, { adProduct: row.adProduct, campaignId: row.campaignId, adGroupId: row.adGroupId });
+      }
+    }
+    if (missingGroups.size) {
+      try {
+        const errors = await backfillMetadata([...missingGroups.values()]);
+        if (errors?.length) warnings.push("Ad group details could not be refreshed. Showing stored data.");
+        const refreshed = await db.execute({ sql: "SELECT ad_product, campaign_id, ad_group_id, name, state FROM ads_ad_group_metadata WHERE profile_id = ?", args: [profileId] });
+        metadata = new Map(refreshed.rows.map(row => [adGroupKey(row.ad_product, row.campaign_id, row.ad_group_id), row]));
+        for (const row of rows) {
+          const agMeta = metadata.get(adGroupKey(row.adProduct, row.campaignId, row.adGroupId));
+          if (!agMeta) continue;
+          if (!row._hasReportedAdGroup && String(agMeta.name || "").trim()) row.adGroup = agMeta.name;
+          row.adGroupState = agMeta.state || row.adGroupState;
+        }
+      } catch {
+        warnings.push("Ad group details could not be refreshed. Showing stored data.");
+      }
+    }
+  }
+
+  for (const row of rows) delete row._hasReportedAdGroup;
 
   const sort = settings.sort || "keyword";
   const sign = settings.dir === "desc" ? -1 : 1;

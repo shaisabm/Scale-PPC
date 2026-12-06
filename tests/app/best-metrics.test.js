@@ -244,4 +244,75 @@ describe("/Ads/BestMetrics", () => {
     expect(rows()).toHaveLength(1);
     expect(rows()[0].textContent).toContain("battle rope");
   });
+
+  it("displays zero ACOS while leaving null ACOS blank, and neutralizes formula-like text in CSV exports", async () => {
+    stubNavigation();
+    const apiRows = [
+      {
+        adProduct: "SP_TARGETING", type: "SP Manual", campaignId: "c1", campaign: "=CMD('calc')",
+        campaignState: "enabled", adGroupId: "g1", adGroup: "+SUM(A1:A2)", adGroupState: "enabled",
+        keywordId: "k1", keyword: "@HYPERLINK", kind: "keyword", state: "enabled", matchType: "exact",
+        bestMetrics: "Conversion, CTR, Orders, ACOS", date: "2026-11-27",
+        cpc: 0, impressions: 500, clicks: 10, orders: 2, sales: 50, conversion: 20, spend: 0, ctr: 2, acos: 0, roas: null,
+      },
+      {
+        adProduct: "SP_TARGETING", type: "SP Auto", campaignId: "c2", campaign: " -1+1",
+        campaignState: "enabled", adGroupId: "g2", adGroup: "\t=2+2", adGroupState: "enabled",
+        keywordId: "a2", keyword: "close-match", kind: "auto", state: "enabled", matchType: "",
+        bestMetrics: "Orders", date: "2026-11-26",
+        cpc: 0.5, impressions: 100, clicks: 4, orders: 2, sales: 0, conversion: 50, spend: 2, ctr: 4, acos: null, roas: 0,
+      },
+    ];
+    stubFetch({
+      "GET /api/ads/keywords": {
+        from: "2026-11-05", to: "2026-12-04", filterId: "",
+        settings: { name: "All best metrics", sort: "keyword", dir: "asc", filters: {} },
+        total: apiRows.length, rows: apiRows, coverage: {},
+      },
+    });
+
+    openApp("/Ads/BestMetrics?from=2026-11-05&to=2026-12-04", { env: "production", realData: true });
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+
+    const acosIdx = labels().indexOf("ACOS");
+    const zeroAcosRow = rows().find(r => r.textContent.includes("@HYPERLINK"));
+    const nullAcosRow = rows().find(r => r.textContent.includes("close-match"));
+    expect(zeroAcosRow.children[acosIdx].textContent).toBe("0.00%");
+    expect(nullAcosRow.children[acosIdx].textContent).toBe("");
+
+    // Numeric ACOS "Has value" filter keeps 0.00% ACOS and excludes null ACOS.
+    document.querySelector('[data-gfilter="acos"]').click();
+    const opSel = document.querySelector('.grid-num-filter-pop [data-gfilter-op="0"]');
+    opSel.value = "has";
+    opSel.dispatchEvent(new Event("change", { bubbles: true }));
+    document.querySelector("[data-gfilter-apply]").click();
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].textContent).toContain("@HYPERLINK");
+
+    // Reset filter and verify CSV formula neutralization alongside safe literal text.
+    document.querySelector('[data-gfilter="acos"]').click();
+    document.querySelector("[data-gfilter-remove]").click();
+    expect(rows()).toHaveLength(2);
+
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    let downloadedBlob = null;
+    URL.createObjectURL = vi.fn(blob => { downloadedBlob = blob; return "blob:bm-safe"; });
+    URL.revokeObjectURL = vi.fn();
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      document.querySelector('[data-act="bmcsv"]').click();
+      const csvText = await downloadedBlob.text();
+      expect(csvText).toContain("'=CMD('calc')");
+      expect(csvText).toContain("'+SUM(A1:A2)");
+      expect(csvText).toContain("'@HYPERLINK");
+      expect(csvText).toContain("' -1+1");
+      expect(csvText).toContain("'\t=2+2");
+      expect(csvText).toContain(",close-match,");
+      expect(csvText).toContain(",0.00%,");
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
 });

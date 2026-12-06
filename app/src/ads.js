@@ -3649,8 +3649,13 @@
     { key: "bestMetrics", label: "Best metrics", w: 150, numeric: false,
       fmt: v => `<span class="ellip best-metrics-cell" title="${SP.esc(v ?? "")}">${SP.esc(v ?? "")}</span>`, filterText: v => v || "Unavailable" },
     { key: "date", label: "Date", numeric: false, fmt: campaignDate, filterText: campaignDateFilter },
-    ...searchMetricCols(["cpc", "impressions", "clicks", "orders", "sales", "conversion", "spend", "ctr", "acos", "roas"]),
+    ...searchMetricCols(["cpc", "impressions", "clicks", "orders", "sales", "conversion", "spend", "ctr", "acos", "roas"])
+      .map(col => (col.key === "acos" ? { ...col, blankZero: false, fmt: v => (v == null ? "" : pct(v)) } : col)),
   ];
+  const bestMetricsCsvText = value => {
+    const text = String(value ?? "");
+    return /^[\s\u00a0]*[=+\-@]|^[\t\r]/.test(text) ? `'${text}` : text;
+  };
   const bestMetricsCsvCell = (col, row) => {
     const v = row[col.key];
     if (col.key === "state") return adGroupStateName(v);
@@ -3658,7 +3663,7 @@
     if (v == null) return "";
     if (["cpc", "sales", "spend", "roas"].includes(col.key)) return Number(v).toFixed(2);
     if (["conversion", "ctr", "acos"].includes(col.key)) return `${Number(v).toFixed(2)}%`;
-    return v;
+    return bestMetricsCsvText(v);
   };
   const bestMetricsLabel = col => (col.ariaLabel || String(col.label || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() || col.key);
   SP.pages["/Ads/BestMetrics"] = {

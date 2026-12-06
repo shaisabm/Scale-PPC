@@ -579,15 +579,17 @@ export async function listAdsProductCatalog(db, profileId, { from, to, individua
     for (const row of sbHistAds.rows) addSingle(row.asin);
     for (const row of sdAds.rows) addSingle(row.asin);
   } else {
-    const useDailySp = dailySp || searchTerms;
+    const spGroupBy = dailySp
+      ? "date, campaign_id, CASE WHEN ad_group_id = '' THEN 'asin:' || UPPER(TRIM(asin)) ELSE 'ag:' || ad_group_id END"
+      : searchTerms
+        ? "date, campaign_id, ad_group_id"
+        : "campaign_id, ad_group_id";
     const spSql = singleSp
       ? `SELECT DISTINCT UPPER(TRIM(asin)) AS asins FROM ads_daily
          WHERE profile_id = ? AND ad_product = 'SP' AND TRIM(asin) <> ''${dated ? " AND date BETWEEN ? AND ?" : ""}`
       : `SELECT GROUP_CONCAT(DISTINCT asin) AS asins FROM ads_daily
          WHERE profile_id = ? AND ad_product = 'SP' AND asin <> ''${dated ? " AND date BETWEEN ? AND ?" : ""}
-         GROUP BY ${useDailySp
-           ? "date, campaign_id, CASE WHEN ad_group_id = '' THEN 'asin:' || UPPER(TRIM(asin)) ELSE 'ag:' || ad_group_id END"
-           : "campaign_id, ad_group_id"}`;
+         GROUP BY ${spGroupBy}`;
     const historySql = singleSp || searchTerms
       ? `SELECT ad_product, campaign_id, ad_group_id, asins, valid_from, valid_to FROM ads_search_product_history
          WHERE profile_id = ? AND ad_product = 'SB_SEARCH' AND asins <> ''${dated ? " AND valid_from <= ? AND valid_to >= ?" : ""}`
@@ -620,9 +622,10 @@ export async function listAdsProductCatalog(db, profileId, { from, to, individua
       for (const row of history.rows) sets.add(normalizeProductSet(row.asins));
       for (const row of results[2].rows) addSku(row.asin, row.sku);
       for (const row of results[3].rows) addSku(row.asin, row.sku);
+      const adSkus = new Set(skus.keys());
       for (const row of results[4].rows) {
         const asin = normalizeProductSet(row.asin);
-        if (asin && !skus.has(asin)) addSku(asin, row.sku);
+        if (asin && !adSkus.has(asin)) addSku(asin, row.sku);
       }
     } else {
       // Search terms use historical sets, while keyword rows use the union for the ad group.

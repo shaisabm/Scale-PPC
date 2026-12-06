@@ -232,29 +232,29 @@ export async function adsTrend(db, { profileId, from, to }) {
   };
 }
 
+const spGroupKey = (date, campaignId, adGroupId) => JSON.stringify([String(date), String(campaignId), String(adGroupId)]);
+const sbGroupKey = (campaignId, adGroupId) => JSON.stringify([String(campaignId), String(adGroupId)]);
+const KEY_CHUNK = 200;
+
+const chunked = (items, size = KEY_CHUNK) => {
+  const out = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+};
+
 function buildSpSearchAsinMaps(rows) {
   const byDateGroup = new Map();
   for (const r of rows) {
-    const k = `${r.date}|${r.campaign_id}|${r.ad_group_id}`;
+    const k = spGroupKey(r.date, r.campaign_id, r.ad_group_id);
     if (!byDateGroup.has(k)) byDateGroup.set(k, new Set());
     byDateGroup.get(k).add(String(r.asin));
   }
   const dailySets = new Map();
-  const groupHistory = new Map();
   for (const [k, set] of byDateGroup) {
     const normalized = normalizeProductSet([...set].join(","));
-    if (!normalized) continue;
-    dailySets.set(k, normalized);
-    const [, campaignId, adGroupId] = k.split("|");
-    const gk = `${campaignId}|${adGroupId}`;
-    if (!groupHistory.has(gk)) groupHistory.set(gk, new Set());
-    groupHistory.get(gk).add(normalized);
+    if (normalized) dailySets.set(k, normalized);
   }
-  const uniqueGroupSets = new Map();
-  for (const [gk, sets] of groupHistory) {
-    if (sets.size === 1) uniqueGroupSets.set(gk, [...sets][0]);
-  }
-  return { dailySets, uniqueGroupSets };
+  return dailySets;
 }
 
 /**
@@ -269,71 +269,116 @@ export async function searchTermTrend(db, { profileId, asin, term, from, to, tod
     return { from, to, term: cleanTerm, asin: target || "", days: [], synced: {}, adTypes: {}, coverage: {}, lastSyncedAt: null };
   }
 
-  const batch = await db.batch([
-    {
-      sql: `SELECT ad_product, date, campaign_id, ad_group_id,
-                   impressions, clicks, cost, orders, units, sales
-            FROM ads_search_terms_daily
-            WHERE profile_id = ? AND ad_product IN ('SP_SEARCH', 'SB_SEARCH')
-              AND date BETWEEN ? AND ?
-              AND LOWER(TRIM(search_term)) = LOWER(?)
-            ORDER BY date, ad_product`,
-      args: [profileId, from, to, cleanTerm],
-    },
-    {
-      sql: `SELECT date, campaign_id, ad_group_id, UPPER(TRIM(asin)) AS asin
-            FROM ads_daily
-            WHERE profile_id = ? AND ad_product = 'SP' AND TRIM(asin) <> '' AND date BETWEEN ? AND ?
-            GROUP BY date, campaign_id, ad_group_id, UPPER(TRIM(asin))`,
-      args: [profileId, from, to],
-    },
-    {
-      sql: `SELECT campaign_id, ad_group_id, asins, valid_from, valid_to
-            FROM ads_search_product_history
-            WHERE profile_id = ? AND ad_product = 'SB_SEARCH' AND asins <> '' AND valid_from <= ? AND valid_to >= ?`,
-      args: [profileId, to, from],
-    },
-    {
-      sql: `SELECT s.ad_product, s.date, s.synced_at
-            FROM ads_synced_days s
-            WHERE s.profile_id = ? AND s.ad_product = 'SP_SEARCH' AND s.date BETWEEN ? AND ?
-              AND EXISTS (
-                SELECT 1 FROM ads_synced_days sp
-                WHERE sp.profile_id = s.profile_id AND sp.ad_product = 'SP' AND sp.date = s.date
-              )
-              AND NOT EXISTS (
-                SELECT 1 FROM ads_daily d
-                WHERE d.profile_id = s.profile_id AND d.ad_product = 'SP' AND d.date = s.date AND TRIM(d.asin) = ''
-              )
-            ORDER BY s.date`,
-      args: [profileId, from, to],
-    },
-    {
-      sql: `SELECT s.ad_product, s.date, s.synced_at
-            FROM ads_synced_days s
-            WHERE s.profile_id = ? AND s.ad_product = 'SB_SEARCH' AND s.date BETWEEN ? AND ?
-              AND EXISTS (
-                SELECT 1 FROM ads_product_map_status m
-                WHERE m.profile_id = s.profile_id AND m.ad_product = 'SB_SEARCH'
-                  AND m.ready_through IS NOT NULL AND m.ready_through >= s.date
-              )
-            ORDER BY s.date`,
-      args: [profileId, from, to],
-    },
-    ...targetingCoverageQueries(profileId, from, to, SEARCH_PRODUCTS),
-    { sql: "SELECT ready_through FROM ads_product_map_status WHERE profile_id = ? AND ad_product = 'SB_SEARCH'", args: [profileId] },
-    {
-      sql: "SELECT ad_product, MAX(synced_at) AS synced_at FROM ads_synced_days WHERE profile_id = ? AND ad_product IN ('SP_SEARCH', 'SB_SEARCH') GROUP BY ad_product",
-      args: [profileId],
-    },
-  ], "read");
+  let searchRows, syncedSp, syncedSb, rawSynced, pending, refused, retention, sbMap, everSyncedRows;
+  const spProductRows = [];
+  const sbHistoryRows = [];
+  const tx = await db.transaction("read");
+  try {
+    const batch = await tx.batch([
+      {
+        sql: `SELECT ad_product, date, campaign_id, ad_group_id,
+                     impressions, clicks, cost, orders, units, sales
+              FROM ads_search_terms_daily
+              WHERE profile_id = ? AND ad_product IN ('SP_SEARCH', 'SB_SEARCH')
+                AND date BETWEEN ? AND ?
+                AND LOWER(TRIM(search_term)) = LOWER(?)
+              ORDER BY date, ad_product`,
+        args: [profileId, from, to, cleanTerm],
+      },
+      {
+        sql: `SELECT s.ad_product, s.date, s.synced_at
+              FROM ads_synced_days s
+              WHERE s.profile_id = ? AND s.ad_product = 'SP_SEARCH' AND s.date BETWEEN ? AND ?
+                AND EXISTS (
+                  SELECT 1 FROM ads_synced_days sp
+                  WHERE sp.profile_id = s.profile_id AND sp.ad_product = 'SP' AND sp.date = s.date
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM ads_daily d
+                  WHERE d.profile_id = s.profile_id AND d.ad_product = 'SP' AND d.date = s.date AND TRIM(d.asin) = ''
+                )
+              ORDER BY s.date`,
+        args: [profileId, from, to],
+      },
+      {
+        sql: `SELECT s.ad_product, s.date, s.synced_at
+              FROM ads_synced_days s
+              WHERE s.profile_id = ? AND s.ad_product = 'SB_SEARCH' AND s.date BETWEEN ? AND ?
+                AND EXISTS (
+                  SELECT 1 FROM ads_product_map_status m
+                  WHERE m.profile_id = s.profile_id AND m.ad_product = 'SB_SEARCH'
+                    AND m.ready_through IS NOT NULL AND m.ready_through >= s.date
+                )
+              ORDER BY s.date`,
+        args: [profileId, from, to],
+      },
+      ...targetingCoverageQueries(profileId, from, to, SEARCH_PRODUCTS),
+      { sql: "SELECT ready_through FROM ads_product_map_status WHERE profile_id = ? AND ad_product = 'SB_SEARCH'", args: [profileId] },
+      {
+        sql: "SELECT ad_product, MAX(synced_at) AS synced_at FROM ads_synced_days WHERE profile_id = ? AND ad_product IN ('SP_SEARCH', 'SB_SEARCH') GROUP BY ad_product",
+        args: [profileId],
+      },
+    ]);
 
-  const [searchRows, spDailyProducts, sbHistory, syncedSp, syncedSb, rawSynced, pending, refused, retention, sbMap, everSyncedRows] = batch;
-  const { dailySets: spDailySets, uniqueGroupSets: spUniqueGroupSets } = buildSpSearchAsinMaps(spDailyProducts.rows);
+    [searchRows, syncedSp, syncedSb, rawSynced, pending, refused, retention, sbMap, everSyncedRows] = batch;
+
+    const spGroups = new Map();
+    const sbGroups = new Map();
+    let sbMinDate = "", sbMaxDate = "";
+    for (const r of searchRows.rows) {
+      const adProduct = String(r.ad_product);
+      if (adProduct === "SP_SEARCH") {
+        const k = spGroupKey(r.date, r.campaign_id, r.ad_group_id);
+        if (!spGroups.has(k)) spGroups.set(k, [String(r.date), String(r.campaign_id), String(r.ad_group_id)]);
+      } else {
+        const k = sbGroupKey(r.campaign_id, r.ad_group_id);
+        if (!sbGroups.has(k)) sbGroups.set(k, [String(r.campaign_id), String(r.ad_group_id)]);
+        const date = String(r.date);
+        if (!sbMinDate || date < sbMinDate) sbMinDate = date;
+        if (!sbMaxDate || date > sbMaxDate) sbMaxDate = date;
+      }
+    }
+
+    const spChunks = chunked([...spGroups.values()]);
+    const sbChunks = chunked([...sbGroups.values()]);
+    if (spChunks.length || sbChunks.length) {
+      const mapStmts = [
+        ...spChunks.map(chunk => ({
+          sql: `WITH keys(date, campaign_id, ad_group_id) AS (VALUES ${chunk.map(() => "(?, ?, ?)").join(", ")})
+                SELECT d.date, d.campaign_id, d.ad_group_id, UPPER(TRIM(d.asin)) AS asin
+                FROM keys k
+                CROSS JOIN ads_daily d
+                  ON d.profile_id = ? AND d.ad_product = 'SP'
+                 AND d.date = k.date AND d.campaign_id = k.campaign_id AND d.ad_group_id = k.ad_group_id
+                WHERE TRIM(d.asin) <> ''
+                GROUP BY d.date, d.campaign_id, d.ad_group_id, UPPER(TRIM(d.asin))`,
+          args: [...chunk.flat(), profileId],
+        })),
+        ...sbChunks.map(chunk => ({
+          sql: `WITH keys(campaign_id, ad_group_id) AS (VALUES ${chunk.map(() => "(?, ?)").join(", ")})
+                SELECT h.campaign_id, h.ad_group_id, h.asins, h.valid_from, h.valid_to
+                FROM keys k
+                CROSS JOIN ads_search_product_history h
+                  ON h.profile_id = ? AND h.ad_product = 'SB_SEARCH'
+                 AND h.campaign_id = k.campaign_id AND h.ad_group_id = k.ad_group_id
+                WHERE h.asins <> '' AND h.valid_from <= ? AND h.valid_to >= ?`,
+          args: [...chunk.flat(), profileId, sbMaxDate, sbMinDate],
+        })),
+      ];
+      const mapResults = await tx.batch(mapStmts);
+      for (let i = 0; i < spChunks.length; i++) spProductRows.push(...mapResults[i].rows);
+      for (let i = 0; i < sbChunks.length; i++) sbHistoryRows.push(...mapResults[spChunks.length + i].rows);
+    }
+    await tx.commit();
+  } finally {
+    tx.close();
+  }
+
+  const spDailySets = buildSpSearchAsinMaps(spProductRows);
 
   const sbHistByGroup = new Map();
-  for (const h of sbHistory.rows) {
-    const gk = `${h.campaign_id}|${h.ad_group_id}`;
+  for (const h of sbHistoryRows) {
+    const gk = sbGroupKey(h.campaign_id, h.ad_group_id);
     if (!sbHistByGroup.has(gk)) sbHistByGroup.set(gk, []);
     sbHistByGroup.get(gk).push({
       asins: String(h.asins),
@@ -346,12 +391,12 @@ export async function searchTermTrend(db, { profileId, asin, term, from, to, tod
   const unattributed = { SP_SEARCH: 0, SB_SEARCH: 0 };
   for (const r of searchRows.rows) {
     const adProduct = String(r.ad_product);
-    const gk = `${r.campaign_id}|${r.ad_group_id}`;
     let rowAsin;
     if (adProduct === "SP_SEARCH") {
-      rowAsin = spDailySets.get(`${r.date}|${gk}`) ?? spUniqueGroupSets.get(gk) ?? null;
+      // Attribute SP search terms strictly by same-date advertised products so attribution never shifts with [from, to].
+      rowAsin = spDailySets.get(spGroupKey(r.date, r.campaign_id, r.ad_group_id)) ?? null;
     } else {
-      const entries = sbHistByGroup.get(gk) || [];
+      const entries = sbHistByGroup.get(sbGroupKey(r.campaign_id, r.ad_group_id)) || [];
       const matching = entries.filter(h => h.validFrom <= r.date && r.date <= h.validTo);
       rowAsin = normalizeProductSet(matching.map(m => m.asins).join(",")) || null;
     }

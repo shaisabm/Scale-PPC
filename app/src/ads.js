@@ -4054,7 +4054,10 @@
       }
 
       const hideTooltip = wireSparkTooltip(root);
-      let current = null, active = null, latest = 0;
+      let current = null, active = null, latest = 0, syncing = false;
+      const syncSyncButtons = () => {
+        for (const btn of $$("[data-sync], [data-zero-sync]", root)) btn.disabled = syncing;
+      };
 
       const selectedAsin = () => productBtn.dataset.value || [...(productBtn._applied || [])][0] || "";
       const selectedTerm = () => termInput.value.trim();
@@ -4091,6 +4094,7 @@
         }
         meta.textContent = syncedNote(current);
         costNote.hidden = !tables.length && real;
+        syncSyncButtons();
         SP.paintHeat(root);
       };
       const loadTrend = async ({ updateHistory = true } = {}) => {
@@ -4115,6 +4119,7 @@
         const to = SP.iso(st.last), from = SP.iso(SP.addDays(st.last, 1 - st.cols * st.days));
         const request = ++latest;
         active = { asin, term };
+        current = null;
         if (updateHistory) writeUrl(asin, term);
         if (!real) {
           current = sampleSearchTermTrend({ asin, term, from, to });
@@ -4136,6 +4141,9 @@
       };
 
       const runSync = async () => {
+        if (syncing) return;
+        syncing = true;
+        syncSyncButtons();
         SP.toast("Syncing with Amazon Ads…");
         try {
           const summary = await SP.api.post("/api/sync/ads");
@@ -4146,6 +4154,9 @@
           SP.toast(syncMessage(summary));
         } catch (err) {
           SP.toast(err.message);
+        } finally {
+          syncing = false;
+          if (root.isConnected) syncSyncButtons();
         }
       };
 
@@ -4156,10 +4167,12 @@
         const asin = selectedAsin(), term = selectedTerm();
         if (!active || active.asin !== asin || active.term.toLowerCase() !== term.toLowerCase()) return;
         if (st.cols * st.days > 400) {
+          latest++;
           out.innerHTML = `<p class="lead" role="alert">Use a date range of at most 400 days.</p>`;
           return;
         }
         if (current && current.from <= from && to <= current.to) {
+          latest++;
           writeUrl(asin, term);
           draw();
         } else {

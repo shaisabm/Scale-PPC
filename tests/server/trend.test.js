@@ -199,12 +199,14 @@ describe("searchTermTrend", () => {
       { sql: "INSERT INTO ads_search_product_history VALUES (?, 'SB_SEARCH', 'sb2', 'sbg2', 'B0PRODUCTA,B0PRODUCTB', '2026-11-01', '2026-11-05', 'now')", args: [PROFILE] },
     ], "write");
 
-    const batchSpy = vi.spyOn(d, "batch");
+    const txSpy = vi.spyOn(d, "transaction");
     const executeSpy = vi.spyOn(d, "execute");
+    const batchSpy = vi.spyOn(d, "batch");
     const res = await searchTermTrend(d, { profileId: PROFILE, asin: "b0producta", term: "  Jump Rope  ", from, to, today: "2026-11-05" });
     expect(executeSpy).not.toHaveBeenCalled();
-    expect(batchSpy).toHaveBeenCalledTimes(1);
-    expect(batchSpy.mock.calls[0][1]).toBe("read");
+    expect(batchSpy).not.toHaveBeenCalled();
+    expect(txSpy).toHaveBeenCalledTimes(1);
+    expect(txSpy).toHaveBeenCalledWith("read");
 
     expect(res.asin).toBe("B0PRODUCTA");
     expect(res.term).toBe("Jump Rope");
@@ -217,6 +219,63 @@ describe("searchTermTrend", () => {
     expect(res.synced.SB_SEARCH.ranges).toEqual([["2026-11-01", "2026-11-02"]]);
     expect(res.coverage.SB_SEARCH.mapReady).toBe(false);
     expect(res.adTypes).toEqual({ SP_SEARCH: { state: "ok" }, SB_SEARCH: { state: "ok" } });
+  });
+
+  it("keeps day attribution invariant across narrow and wider ranges when an SP day lacks same-date SP rows", async () => {
+    const d = await db();
+    // On Nov 2, c1/g1 has an SP_SEARCH row but no same-date ads_daily SP row; in a wider range it also advertises B0PRODUCTB on Nov 1.
+    await storeWindow(d, {
+      profileId: PROFILE, product: "SP", start: "2026-11-01", end: "2026-11-03", syncedAt: "t",
+      rows: [
+        { ...row("2026-11-01", 10), campaignId: "c1", adGroupId: "g1", asin: "B0PRODUCTB" },
+        { ...row("2026-11-03", 10), campaignId: "c1", adGroupId: "g1", asin: "B0PRODUCTA" },
+      ],
+    });
+    await storeWindow(d, {
+      profileId: PROFILE, product: "SP_SEARCH", start: "2026-11-01", end: "2026-11-03", syncedAt: "t",
+      rows: [
+        searchRow("2026-11-02", "jump rope", { cost: 4.25, sales: 10 }),
+        searchRow("2026-11-03", "jump rope", { cost: 3.0, sales: 20 }),
+      ],
+    });
+    const narrow = await searchTermTrend(d, { profileId: PROFILE, asin: "B0PRODUCTA", term: "jump rope", from: "2026-11-02", to: "2026-11-03", today: "2026-11-04" });
+    const wider = await searchTermTrend(d, { profileId: PROFILE, asin: "B0PRODUCTA", term: "jump rope", from: "2026-11-01", to: "2026-11-03", today: "2026-11-04" });
+    expect(narrow.days).toEqual([{ adProduct: "SP_SEARCH", date: "2026-11-03", impressions: 100, clicks: 4, cost: 3, orders: 1, units: 1, sales: 20 }]);
+    expect(wider.days).toEqual(narrow.days);
+    expect(narrow.coverage.SP_SEARCH.unattributedSpend).toBe(4.25);
+    expect(wider.coverage.SP_SEARCH.unattributedSpend).toBe(4.25);
+  });
+
+  it("attributes empty ad_group_id SP rows as combined product sets and skips mapping queries when no search terms match", async () => {
+    const d = await db();
+    await storeWindow(d, {
+      profileId: PROFILE, product: "SP", start: "2026-11-01", end: "2026-11-01", syncedAt: "t",
+      rows: [
+        { ...row("2026-11-01", 10), campaignId: "c_empty", adGroupId: "", asin: "B0PRODUCTA" },
+        { ...row("2026-11-01", 10), campaignId: "c_empty", adGroupId: "", asin: "B0PRODUCTB" },
+      ],
+    });
+    await storeWindow(d, {
+      profileId: PROFILE, product: "SP_SEARCH", start: "2026-11-01", end: "2026-11-01", syncedAt: "t",
+      rows: [searchRow("2026-11-01", "jump rope", { campaignId: "c_empty", adGroupId: "", cost: 6.5, sales: 25 })],
+    });
+    const combined = await searchTermTrend(d, { profileId: PROFILE, asin: "B0PRODUCTA,B0PRODUCTB", term: "jump rope", from: "2026-11-01", to: "2026-11-01", today: "2026-11-02" });
+    const single = await searchTermTrend(d, { profileId: PROFILE, asin: "B0PRODUCTA", term: "jump rope", from: "2026-11-01", to: "2026-11-01", today: "2026-11-02" });
+    expect(combined.days).toHaveLength(1);
+    expect(combined.days[0].cost).toBe(6.5);
+    expect(single.days).toEqual([]);
+
+    const origTx = d.transaction.bind(d);
+    let txBatches = 0;
+    vi.spyOn(d, "transaction").mockImplementation(async mode => {
+      const tx = await origTx(mode);
+      const origBatch = tx.batch.bind(tx);
+      tx.batch = (...args) => { txBatches++; return origBatch(...args); };
+      return tx;
+    });
+    const none = await searchTermTrend(d, { profileId: PROFILE, asin: "B0PRODUCTA", term: "missing term", from: "2026-11-01", to: "2026-11-01", today: "2026-11-02" });
+    expect(none.days).toEqual([]);
+    expect(txBatches).toBe(1);
   });
 
   it("requires SP synced days for SP_SEARCH attribution and tracks unattributed spend", async () => {

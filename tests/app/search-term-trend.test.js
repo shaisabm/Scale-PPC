@@ -200,13 +200,12 @@ describe("Search term trend page", () => {
     await vi.waitFor(() => expect(document.querySelector("[data-products]").textContent).toContain("SLX-HGS-02"));
     expect(document.querySelector("[data-k=term]").value).toBe("jump rope");
 
-    // Request >400 days cancels the in-flight older request and shows validation error.
+    // Change handler advancing cols/days past 400 days must advance latest so an in-flight response cannot overwrite the alert.
     const cols = document.querySelector("[data-k=cols]");
     const days = document.querySelector("[data-k=days]");
     cols.value = "16";
     days.value = "30";
     days.dispatchEvent(new Event("change", { bubbles: true }));
-    document.querySelector("[data-apply]").click();
     expect(document.querySelector("#stt-out").textContent).toContain("at most 400 days");
 
     resolveSlow({ from: "2026-11-15", to: "2026-11-28", term: "jump rope", asin: "B0GV9B5Z8H", days: [{ adProduct: "SP_SEARCH", date: "2026-11-20", impressions: 10, clicks: 1, cost: 1, orders: 0, units: 0, sales: 0 }], synced: { SP_SEARCH: { ranges: [["2026-11-15", "2026-11-28"]] } } });
@@ -220,5 +219,75 @@ describe("Search term trend page", () => {
     });
     openApp("/Ads/SearchTermTrend?asin=B0GV9B5Z8H&term=jump+rope", { env: "production" });
     await vi.waitFor(() => expect(assign).toHaveBeenCalledWith("/Identity/Login?next=%2FAds%2FSearchTermTrend"));
+  });
+
+  it("clears previous report when starting a new search-term load and ignores duplicate Sync now clicks while in flight", async () => {
+    const firstReport = {
+      from: "2026-11-01",
+      to: "2026-11-28",
+      term: "jump rope",
+      asin: "B0GV9B5Z8H",
+      days: [{ adProduct: "SP_SEARCH", date: "2026-11-20", impressions: 100, clicks: 5, cost: 5, orders: 1, units: 1, sales: 25 }],
+      synced: { SP_SEARCH: { ranges: [["2026-11-01", "2026-11-28"]] } },
+      adTypes: { SP_SEARCH: { state: "ok" } },
+      lastSyncedAt: "2026-11-29T10:00:00Z",
+    };
+    const secondReport = {
+      ...firstReport,
+      from: "2026-11-15",
+      term: "battle rope",
+      days: [{ adProduct: "SP_SEARCH", date: "2026-11-22", impressions: 40, clicks: 2, cost: 1.5, orders: 0, units: 0, sales: 0 }],
+    };
+    let resolveSecond, resolveSync;
+    let trendCall = 0;
+    let syncCalls = 0;
+    stubFetch({
+      "GET /api/ads/search-terms": { products: catalogProducts },
+      "GET /api/ads/trend": () => {
+        trendCall++;
+        if (trendCall === 1) return firstReport;
+        if (trendCall <= 3) return new Promise(resolve => (resolveSecond = resolve));
+        return secondReport;
+      },
+      "POST /api/sync/ads": () => {
+        syncCalls++;
+        return new Promise(resolve => (resolveSync = resolve));
+      },
+    });
+
+    openApp("/Ads/SearchTermTrend?asin=B0GV9B5Z8H&term=jump+rope&cols=4&days=7&last=2026-11-28", { env: "production" });
+    await vi.waitFor(() => expect(document.querySelectorAll("#stt-out table.trend")).toHaveLength(1));
+
+    // Change search term and submit: while pending, narrowing cols must not reuse firstReport.
+    const termInput = document.querySelector("[data-k=term]");
+    const colsInput = document.querySelector("[data-k=cols]");
+    termInput.value = "battle rope";
+    document.querySelector("[data-apply]").click();
+    expect(trendCall).toBe(2);
+    colsInput.value = "2";
+    colsInput.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(trendCall).toBe(3);
+    expect(document.querySelector("#stt-out table.trend")).toBeNull();
+
+    resolveSecond(secondReport);
+    await vi.waitFor(() => expect(document.querySelectorAll("#stt-out table.trend")).toHaveLength(1));
+    expect(document.querySelector("#stt-out").textContent).toContain("$1.50");
+
+    // Date-only narrowing after the new report loads reuses current without another fetch.
+    colsInput.value = "1";
+    colsInput.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(trendCall).toBe(3);
+
+    // Repeat clicks on Sync now while a sync request is in flight are ignored.
+    const syncBtn = document.querySelector("[data-sync]");
+    syncBtn.click();
+    expect(syncBtn.disabled).toBe(true);
+    syncBtn.click();
+    syncBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(syncCalls).toBe(1);
+
+    resolveSync({ requested: 1, stored: 1, failed: 0, pending: 0, rows: 1, errors: [] });
+    await vi.waitFor(() => expect(syncBtn.disabled).toBe(false));
+    await vi.waitFor(() => expect(trendCall).toBe(4));
   });
 });

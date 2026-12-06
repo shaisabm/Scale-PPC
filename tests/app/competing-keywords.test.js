@@ -148,7 +148,9 @@ describe("/Ads/CompetingKeywords", () => {
       view: "competing", from: "2026-11-21", to: "2026-12-04",
     });
     expect(document.querySelector("[data-zero-status]").textContent).toContain("Keyword reports are not fully synced.");
-    expect(grid().querySelector(".sumrow").textContent).toContain("$36.60");
+    const fullSum = grid().querySelector(".sumrow").textContent;
+    expect(fullSum).toContain("$36.60");
+    expect(fullSum).toContain("4,390");
 
     // Expand Found=2 row (index 0 in apiRows, second after sort Found desc), sort nested table by Cost asc.
     const sbRow = rows().find(r => r.textContent.includes("jump rope for women"));
@@ -172,7 +174,10 @@ describe("/Ads/CompetingKeywords", () => {
     search.value = "Pink Jump Rope";
     search.dispatchEvent(new Event("input", { bubbles: true }));
     expect(rows()).toHaveLength(1);
-    expect(grid().querySelector(".sumrow").textContent).toContain("$36.60");
+    const filteredSum = grid().querySelector(".sumrow").textContent;
+    expect(filteredSum).toContain("4,190");
+    expect(filteredSum).not.toContain("4,390");
+    expect(filteredSum).toContain("$36.60");
     search.value = "";
     search.dispatchEvent(new Event("input", { bubbles: true }));
 
@@ -203,8 +208,20 @@ describe("/Ads/CompetingKeywords", () => {
     expect(grid().querySelector('col[data-gcol-w="keyword"]').style.width).toBe("220px");
 
     // Sync now calls POST /api/sync/ads and refreshes coverage.
+    const callsBeforeSync = fetch.mock.calls.length;
     document.querySelector("[data-zero-sync]").click();
-    await vi.waitFor(() => expect(document.querySelector("[data-zero-status]")).toBeNull());
+    await vi.waitFor(() => {
+      const sinceSync = fetch.mock.calls.slice(callsBeforeSync).map(([u, init]) => {
+        const parsed = new URL(u, location.origin);
+        return { path: parsed.pathname, view: parsed.searchParams.get("view"), method: (init?.method || "GET").toUpperCase() };
+      });
+      const postIdx = sinceSync.findIndex(c => c.path === "/api/sync/ads" && c.method === "POST");
+      expect(postIdx).toBeGreaterThanOrEqual(0);
+      expect(sinceSync.slice(postIdx + 1).some(c => c.path === "/api/ads/keywords" && c.view === "competing" && c.method === "GET")).toBe(true);
+      expect(document.querySelector("[data-competing-status]").hidden).toBe(true);
+      expect(rows()).toHaveLength(2);
+    });
+    expect(document.querySelector("[data-zero-status]")).toBeNull();
 
     // Product selection + Apply filter updates URL and reloads filtered results.
     document.querySelector("[data-products]").click();
@@ -245,5 +262,39 @@ describe("/Ads/CompetingKeywords", () => {
     } finally {
       setItem.mockRestore();
     }
+  });
+
+  it("falls back to the default range for malformed URL dates and populates Custom Range inputs via DOM properties", async () => {
+    stubNavigation();
+    for (const badQuery of [
+      "from=not-a-date&to=2026-12-04",
+      "from=2026-02-31&to=2026-12-04",
+      "from=2026-12-05&to=2026-12-01",
+      'from=2026-11-21&to="><img src=x>',
+    ]) {
+      stubFetch({});
+      const SP = openApp(`/Ads/CompetingKeywords?${badQuery}`, { env: "preview", realData: false });
+      await vi.waitFor(() => expect(rows()).toHaveLength(10));
+      const def = SP.rangeFor("Last 30 Days");
+      const btn = document.querySelector("[data-range]");
+      expect(btn.dataset.from).toBe(SP.iso(def.from));
+      expect(btn.dataset.to).toBe(SP.iso(def.to));
+      expect(btn.dataset.preset).toBe("Last 30 Days");
+    }
+
+    // Valid deep links remain preserved and Custom Range modal reads/writes DOM properties safely.
+    const SP = openApp("/Ads/CompetingKeywords?from=2026-11-21&to=2026-12-04", { env: "preview", realData: false });
+    await vi.waitFor(() => expect(rows()).toHaveLength(10));
+    const rng = document.querySelector("[data-range]");
+    expect(rng.dataset.from).toBe("2026-11-21");
+    expect(rng.dataset.to).toBe("2026-12-04");
+
+    rng.dataset.to = '2026-12-04"><img src=x data-injected>';
+    rng.click();
+    [...document.querySelectorAll(".popover button")].find(b => b.textContent === "Custom Range").click();
+    const modal = document.querySelector(".modal-wrap");
+    expect(modal.querySelector("[data-injected]")).toBeNull();
+    expect(modal.querySelector("[name=from]").value).toBe("2026-11-21");
+    expect(modal.querySelector("[name=from]").max).toBe(SP.iso(SP.today));
   });
 });

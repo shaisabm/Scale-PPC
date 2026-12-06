@@ -181,6 +181,62 @@ describe("competingKeywords", () => {
     expect(g1).toMatchObject({ impressions: 100, clicks: 10, spend: 10, state: "enabled", currentBid: 1.25, lastDate: "2026-12-03" });
   });
 
+  it("keeps selected keyword state, bid, and activity date decoupled from archived or rejected keywords in the same ad group", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await storeWindow(db, {
+      profileId, product: "SP", start: from, end: to, syncedAt: "now",
+      rows: [
+        spAd("c1", "g1", "B0GV9B5Z8H"),
+        spAd("c2", "g2", "B0GV9B5Z8H"),
+        spAd("c3", "g3", "B0GWFSPMYQ"),
+        spAd("c4", "g4", "B0GWFSPMYQ"),
+      ],
+    });
+    await storeWindow(db, {
+      profileId, product: "SP_TARGETING", start: from, end: to, syncedAt: "now",
+      rows: [
+        // g1: earlier enabled (1-early), newer archived (2-arch), intermediate enabled (3-late).
+        // 2-arch updates lastDate to 2026-12-04, but 3-late must still beat 1-early using selectedLastDate.
+        target("c1", "g1", "1-early", { text: "selected rope", matchType: "exact", bid: 0.45, date: "2026-12-01" }),
+        target("c1", "g1", "2-arch", { text: "selected rope", matchType: "exact", bid: 0.99, date: "2026-12-04" }),
+        target("c1", "g1", "3-late", { text: "selected rope", matchType: "exact", bid: 0.65, date: "2026-12-03" }),
+        target("c2", "g2", "4-other", { text: "selected rope", matchType: "exact", bid: 0.55, date: "2026-12-02" }),
+
+        // g3 & g4: enabled keyword has bid=null and must not inherit a paused keyword's bid either before or after it.
+        target("c3", "g3", "1-paused", { text: "null bid rope", matchType: "exact", bid: 0.9, date: "2026-12-02" }),
+        target("c3", "g3", "2-enabled", { text: "null bid rope", matchType: "exact", bid: null, date: "2026-12-01" }),
+        target("c4", "g4", "1-enabled", { text: "null bid rope", matchType: "exact", bid: null, date: "2026-12-01" }),
+        target("c4", "g4", "2-paused", { text: "null bid rope", matchType: "exact", bid: 0.85, date: "2026-12-04" }),
+      ],
+    });
+    await db.batch([
+      { sql: "INSERT INTO ads_keyword_states VALUES (?, 'SP_SEARCH', 'keyword', 'c1', 'g1', '1-early', 'enabled', 'now')", args: [profileId] },
+      { sql: "INSERT INTO ads_keyword_states VALUES (?, 'SP_SEARCH', 'keyword', 'c1', 'g1', '2-arch', 'archived', 'now')", args: [profileId] },
+      { sql: "INSERT INTO ads_keyword_states VALUES (?, 'SP_SEARCH', 'keyword', 'c1', 'g1', '3-late', 'enabled', 'now')", args: [profileId] },
+      { sql: "INSERT INTO ads_keyword_bids VALUES (?, 'SP_SEARCH', 'keyword', 'c1', 'g1', '1-early', 0.45, 'now')", args: [profileId] },
+      { sql: "INSERT INTO ads_keyword_bids VALUES (?, 'SP_SEARCH', 'keyword', 'c1', 'g1', '2-arch', 0.99, 'now')", args: [profileId] },
+      { sql: "INSERT INTO ads_keyword_bids VALUES (?, 'SP_SEARCH', 'keyword', 'c1', 'g1', '3-late', 0.65, 'now')", args: [profileId] },
+
+      { sql: "INSERT INTO ads_keyword_states VALUES (?, 'SP_SEARCH', 'keyword', 'c3', 'g3', '1-paused', 'paused', 'now')", args: [profileId] },
+      { sql: "INSERT INTO ads_keyword_states VALUES (?, 'SP_SEARCH', 'keyword', 'c3', 'g3', '2-enabled', 'enabled', 'now')", args: [profileId] },
+      { sql: "INSERT INTO ads_keyword_bids VALUES (?, 'SP_SEARCH', 'keyword', 'c3', 'g3', '1-paused', 0.9, 'now')", args: [profileId] },
+      { sql: "INSERT INTO ads_keyword_states VALUES (?, 'SP_SEARCH', 'keyword', 'c4', 'g4', '1-enabled', 'enabled', 'now')", args: [profileId] },
+      { sql: "INSERT INTO ads_keyword_states VALUES (?, 'SP_SEARCH', 'keyword', 'c4', 'g4', '2-paused', 'paused', 'now')", args: [profileId] },
+      { sql: "INSERT INTO ads_keyword_bids VALUES (?, 'SP_SEARCH', 'keyword', 'c4', 'g4', '2-paused', 0.85, 'now')", args: [profileId] },
+    ], "write");
+
+    const res = await competingKeywords(db, { profileId, from, to, today: "2026-12-05" });
+    const selectedRow = res.rows.find(r => r.keyword === "selected rope");
+    const g1 = selectedRow.details.find(d => d.adGroupId === "g1");
+    expect(g1).toMatchObject({ keywordId: "3-late", state: "enabled", currentBid: 0.65, lastDate: "2026-12-04" });
+
+    const nullBidRow = res.rows.find(r => r.keyword === "null bid rope");
+    const g3 = nullBidRow.details.find(d => d.adGroupId === "g3");
+    const g4 = nullBidRow.details.find(d => d.adGroupId === "g4");
+    expect(g3).toMatchObject({ keywordId: "2-enabled", state: "enabled", currentBid: null, lastDate: "2026-12-02" });
+    expect(g4).toMatchObject({ keywordId: "1-enabled", state: "enabled", currentBid: null, lastDate: "2026-12-04" });
+  });
+
   it("filters by exact advertised product set, reports unattributed spend, and backfills missing ad group metadata", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     await storeWindow(db, {
@@ -241,38 +297,44 @@ describe("GET /api/ads/keywords?view=competing", () => {
     vi.stubEnv("SESSION_SECRET", "secret");
     vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
     vi.stubEnv("AMAZON_ADS_PROFILE_ID", profileId);
+    vi.stubEnv("AMAZON_ADS_CLIENT_ID", "");
+    vi.stubEnv("AMAZON_ADS_CLIENT_SECRET", "");
+    vi.stubEnv("AMAZON_ADS_REFRESH_TOKEN", "");
+    try {
+      expect((await keywordsRoute(new Request("https://app.test/api/ads/keywords?view=competing"))).status).toBe(401);
+      expect((await keywordsRoute(signedIn("https://app.test/api/ads/keywords?view=competing&from=2026-12-05&to=2026-12-01"))).status).toBe(400);
 
-    expect((await keywordsRoute(new Request("https://app.test/api/ads/keywords?view=competing"))).status).toBe(401);
-    expect((await keywordsRoute(signedIn("https://app.test/api/ads/keywords?view=competing&from=2026-12-05&to=2026-12-01"))).status).toBe(400);
+      const db = await migrate((await import("../../server/db.js")).getDb());
+      await storeWindow(db, {
+        profileId, product: "SP", start: from, end: to, syncedAt: "now",
+        rows: [spAd("c1", "g1", "B0GV9B5Z8H"), spAd("c2", "g2", "B0GV9B5Z8H"), spAd("c9", "g9", "B0OTHER")],
+      });
+      await storeWindow(db, {
+        profileId, product: "SP_TARGETING", start: from, end: to, syncedAt: "now",
+        rows: [
+          target("c1", "g1", "k1", { text: "route keyword", matchType: "exact", cost: 11, impressions: 100, clicks: 10 }),
+          target("c2", "g2", "k2", { text: "route keyword", matchType: "exact", cost: 9, impressions: 80, clicks: 8 }),
+        ],
+      });
+      await storeWindow(db, {
+        profileId: "other-profile", product: "SP", start: from, end: to, syncedAt: "now",
+        rows: [spAd("c1", "g1", "B0OTHER"), spAd("c2", "g2", "B0OTHER")],
+      });
+      await storeWindow(db, {
+        profileId: "other-profile", product: "SP_TARGETING", start: from, end: to, syncedAt: "now",
+        rows: [
+          target("c1", "g1", "k1", { text: "secret keyword", matchType: "exact", cost: 99 }),
+          target("c2", "g2", "k2", { text: "secret keyword", matchType: "exact", cost: 99 }),
+        ],
+      });
 
-    const db = await migrate((await import("../../server/db.js")).getDb());
-    await storeWindow(db, {
-      profileId, product: "SP", start: from, end: to, syncedAt: "now",
-      rows: [spAd("c1", "g1", "B0GV9B5Z8H"), spAd("c2", "g2", "B0GV9B5Z8H"), spAd("c9", "g9", "B0OTHER")],
-    });
-    await storeWindow(db, {
-      profileId, product: "SP_TARGETING", start: from, end: to, syncedAt: "now",
-      rows: [
-        target("c1", "g1", "k1", { text: "route keyword", matchType: "exact", cost: 11, impressions: 100, clicks: 10 }),
-        target("c2", "g2", "k2", { text: "route keyword", matchType: "exact", cost: 9, impressions: 80, clicks: 8 }),
-      ],
-    });
-    await storeWindow(db, {
-      profileId: "other-profile", product: "SP", start: from, end: to, syncedAt: "now",
-      rows: [spAd("c1", "g1", "B0OTHER"), spAd("c2", "g2", "B0OTHER")],
-    });
-    await storeWindow(db, {
-      profileId: "other-profile", product: "SP_TARGETING", start: from, end: to, syncedAt: "now",
-      rows: [
-        target("c1", "g1", "k1", { text: "secret keyword", matchType: "exact", cost: 99 }),
-        target("c2", "g2", "k2", { text: "secret keyword", matchType: "exact", cost: 99 }),
-      ],
-    });
-
-    const res = await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=competing&from=${from}&to=${to}`));
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.rows.map(r => r.keyword)).toEqual(["route keyword"]);
-    expect(body.totals).toMatchObject({ spend: 20, clicks: 18, impressions: 180 });
+      const res = await keywordsRoute(signedIn(`https://app.test/api/ads/keywords?view=competing&from=${from}&to=${to}`));
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.rows.map(r => r.keyword)).toEqual(["route keyword"]);
+      expect(body.totals).toMatchObject({ spend: 20, clicks: 18, impressions: 180 });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

@@ -918,12 +918,18 @@
         };
         SP.popover(rng, SP.RANGE_PRESETS.map(label => ({ label, on: label === rng.dataset.preset })), it => {
           if (it.label !== "Custom Range") { const r = SP.rangeFor(it.label); set(it.label, r.from, r.to); return; }
-          const day = name => `<label class="field"><span>${name === "from" ? "Start date" : "End date"}</span><input type="date" name="${name}" value="${rng.dataset[name] || ""}" max="${SP.iso(SP.today)}"></label>`;
-          SP.modal("Custom range", day("from") + day("to"), m => {
-            const from = SP.$("[name=from]", m).value, to = SP.$("[name=to]", m).value;
+          const day = name => `<label class="field"><span>${name === "from" ? "Start date" : "End date"}</span><input type="date" name="${name}"></label>`;
+          const m = SP.modal("Custom range", day("from") + day("to"), modal => {
+            const from = SP.$("[name=from]", modal).value, to = SP.$("[name=to]", modal).value;
             if (!from || !to || from > to) { SP.toast("Choose a start date on or before the end date."); return false; }
             set("Custom Range", new Date(`${from}T00:00:00`), new Date(`${to}T00:00:00`));
           }, "Apply");
+          const max = SP.iso(SP.today);
+          for (const name of ["from", "to"]) {
+            const input = SP.$(`[name=${name}]`, m);
+            input.value = rng.dataset[name] || "";
+            input.max = max;
+          }
         });
         return;
       }

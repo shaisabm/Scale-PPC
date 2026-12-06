@@ -18,7 +18,7 @@ function preferEntity(prev, next) {
   const prevEnabled = prev.state === "enabled";
   const nextEnabled = next.state === "enabled";
   if (prevEnabled !== nextEnabled) return nextEnabled;
-  if (next.lastDate !== prev.lastDate) return next.lastDate > prev.lastDate;
+  if (next.selectedLastDate !== prev.selectedLastDate) return next.selectedLastDate > prev.selectedLastDate;
   return prev.currentBid == null && next.currentBid != null;
 }
 
@@ -131,18 +131,18 @@ export async function competingKeywords(db, { profileId, from, to, today, produc
         keywordId,
         state,
         currentBid,
+        selectedLastDate: lastDate,
         lastDate,
         counts,
       });
     } else {
       addCounts(existing.counts, r);
-      const candidate = { state, lastDate, currentBid };
+      const candidate = { state, selectedLastDate: lastDate, currentBid };
       if (preferEntity(existing, candidate)) {
         existing.keywordId = keywordId;
         existing.state = state;
-        if (currentBid != null) existing.currentBid = currentBid;
-      } else if (existing.currentBid == null && currentBid != null) {
         existing.currentBid = currentBid;
+        existing.selectedLastDate = lastDate;
       }
       if (lastDate > existing.lastDate) {
         existing.lastDate = lastDate;

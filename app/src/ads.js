@@ -3661,12 +3661,23 @@
       coverage: { SP_TARGETING: { days: 30, expectedDays: 30 }, SB_TARGETING: { days: 30, expectedDays: 30 } },
     };
   };
+  const isIsoDate = value => {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const [y, m, d] = value.split("-").map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  };
   const competingQuery = () => {
     const params = new URLSearchParams(location.search), range = SP.rangeFor("Last 30 Days");
     const asin = params.get("asin") || params.get("asinList") || "";
+    const defaultFrom = SP.iso(range.from), defaultTo = SP.iso(range.to);
+    const rawFrom = params.get("from"), rawTo = params.get("to");
+    const from = rawFrom === null ? defaultFrom : rawFrom;
+    const to = rawTo === null ? defaultTo : rawTo;
+    const valid = isIsoDate(from) && isIsoDate(to) && from <= to;
     return {
-      from: params.get("from") || SP.iso(range.from),
-      to: params.get("to") || SP.iso(range.to),
+      from: valid ? from : defaultFrom,
+      to: valid ? to : defaultTo,
       ...(asin ? { asin } : {}),
     };
   };

@@ -3327,8 +3327,8 @@
   const searchDetailStateKey = (scope, r, parentAsin = "") => JSON.stringify([
     "term-details", scope, r.asin || parentAsin || "", r.adProduct || r.sponsored || "", r.term || "",
   ]);
-  const nestedGridState = (detailStates, gridId, stateKey, sortKey, dir) => {
-    if (!detailStates) return { q: "", sortKey, dir, page: 0, pageSize: 7, columnFilters: new Map(), colWidths: new Map(), hidden: new Set(), open: new Set() };
+  const nestedGridState = (detailStates, gridId, stateKey, sortKey, dir, pageSize = 7) => {
+    if (!detailStates) return { q: "", sortKey, dir, page: 0, pageSize, columnFilters: new Map(), colWidths: new Map(), hidden: new Set(), open: new Set() };
     const prev = detailStates.get(stateKey);
     const existing = SP._grids?.[gridId];
     if (prev) {
@@ -3337,7 +3337,7 @@
       }
       return prev;
     }
-    const state = { key: stateKey, q: "", sortKey, dir, page: 0, pageSize: 7, columnFilters: new Map(), colWidths: new Map(), hidden: new Set(), open: new Set() };
+    const state = { key: stateKey, q: "", sortKey, dir, page: 0, pageSize, columnFilters: new Map(), colWidths: new Map(), hidden: new Set(), open: new Set() };
     detailStates.set(stateKey, state);
     return state;
   };
@@ -3555,17 +3555,328 @@
   };
 
   // ---------- Competing keywords ----------
+  const COMPETING_ORDER_KEY = "competing-keywords";
+  const competingSum = rows => ({ ...searchSum(rows), found: null, lastDate: null });
+  const competingDetailKey = row => JSON.stringify([
+    row.adProduct || "",
+    row.asin || "",
+    String(row.keyword || "").toLowerCase(),
+    row.matchType || "",
+  ]);
+  const competingKeywordCols = [
+    performanceProductCol,
+    { key: "sponsored", label: "Sponsored", fmt: textCell, filterText: v => v || "Unavailable" },
+    { key: "keyword", label: "Keyword", w: 140, fmt: textCell, filterText: v => v || "Unavailable" },
+    { key: "matchType", label: "Match", fmt: v => (v ? SP.esc(v) : ""), filterText: v => v || "Unavailable" },
+    { key: "found", label: "Found", align: "r", fmt: int },
+    ...performanceMetrics(),
+    { key: "lastDate", label: "Last activity", numeric: false, fmt: campaignDate, filterText: campaignDateFilter },
+  ];
+  const competingDetailCols = [
+    { key: "campaign", label: "Campaign", w: 210, fmt: (v, d) => withStateDot(d.campaignState, "Campaign", d.campaignId
+      ? `<a class="campaign-link clamp2" href="${SP.esc(campaignAdGroupsLink(d))}">${SP.esc(v ?? "")}</a>`
+      : textCell(v)), filterText: (v, d) => v || d.campaignId || "Unavailable" },
+    { key: "adGroup", label: "Ad group", w: 180, fmt: (v, d) => withStateDot(d.adGroupState, "Ad group", d.adGroupId
+      ? `<a class="campaign-link ad-group-link" href="${SP.esc(adGroupKeywordsLink(d))}">${SP.esc(v ?? "")}</a>`
+      : `<span class="ad-group-name">${SP.esc(v ?? "")}</span>`), filterText: (v, d) => v || d.adGroupId || "Unavailable" },
+    ...searchMetricCols(["impressions", "clicks", "orders", "units", "sales", "conversion"]),
+    { ...searchMetricCols(["spend"])[0], label: "Cost" },
+    ...searchMetricCols(["cpc", "ctr", "acos", "roas"]),
+    { key: "currentBid", label: "Current bid", align: "r", filterText: bid => (bid == null ? "Unavailable" : money(bid)), fmt: bid => (bid == null ? "" : money(bid)) },
+    { key: "lastDate", label: "Last activity", numeric: false, fmt: campaignDate, filterText: campaignDateFilter },
+  ];
+  const competingDetailGrid = (row, id, detailStates = null) => {
+    const state = nestedGridState(detailStates, id, competingDetailKey(row), "orders", -1, 10);
+    return `<div class="detpanel competing-detail">${SP.grid({
+      id,
+      search: false,
+      rowsPager: true,
+      pageSize: state.pageSize,
+      page: state.page,
+      columnFilters: state.columnFilters,
+      colWidths: state.colWidths,
+      hidden: state.hidden,
+      open: state.open,
+      sortKey: state.sortKey,
+      dir: state.dir,
+      ...(detailStates ? { _detailState: state } : {}),
+      empty: "No ad groups found for this keyword.",
+      cols: competingDetailCols,
+      rows: (row.details || []).map((d, i) => ({
+        ...d,
+        _k: String(i),
+        rangeFrom: row.rangeFrom || "",
+        rangeTo: row.rangeTo || "",
+      })),
+    })}</div>`;
+  };
+  /** @type {[number | "duo", string, string, string, [string, string, number, number, number, number, number, number | null, number, string, string][]][]} */
+  const COMPETING_SAMPLE_SEED = [
+    [0, "Brands", "jump rope for women", "broad", [
+      ["SB-BROAD-BUNDLE-VIDEO", "Broad", 2831, 34, 1, 25.99, 33.69, 0.75, 0, "enabled", "enabled"],
+      ["SB-BROAD-JUMP-ROPE-VIDEO", "Broad", 1359, 3, 0, 0, 2.91, 0.8, 0, "enabled", "enabled"],
+    ]],
+    [0, "Products", "training rope with handles", "exact", [
+      ["SP-EXACT-RANK", "Exact", 4200, 48, 3, 74.97, 38.4, 0.95, 0, "enabled", "enabled"],
+      ["SP-EXACT-CORE", "Exact - Core", 2150, 19, 1, 24.99, 16.72, 0.85, 1, "enabled", "enabled"],
+      ["SP-EXACT-SCALE", "Exact - Scale", 1640, 12, 0, 0, 10.2, 0.75, 2, "paused", "enabled"],
+      ["SP-EXACT-LAUNCH", "Exact - Launch", 980, 7, 0, 0, 5.6, 0.7, 3, "enabled", "paused"],
+      ["SP-EXACT-TEST", "Exact - Test", 510, 4, 0, 0, 3.4, null, 4, "enabled", "enabled"],
+    ]],
+    [1, "Products", "weighted jump rope", "phrase", [
+      ["SP-PHRASE-CORE", "Phrase", 3100, 28, 2, 49.98, 23.8, 0.9, 0, "enabled", "enabled"],
+      ["SP-PHRASE-DISCOVERY", "Phrase - Discovery", 1820, 14, 0, 0, 11.9, 0.78, 1, "enabled", "enabled"],
+      ["SP-PHRASE-TEST", "Phrase - Test", 840, 6, 0, 0, 4.92, 0.65, 2, "paused", "paused"],
+    ]],
+    [0, "Brands", "battle ropes for home gym", "broad", [
+      ["SBV-TRAINING-ROPE", "Video Broad", 920, 10, 0, 0, 8.5, 1.05, 3, "enabled", "enabled"],
+      ["SB-HEADLINE-ROPE", "Headline Broad", 410, 5, 0, 0, 4.22, 0.92, 3, "enabled", "enabled"],
+    ]],
+    [0, "Brands", "ropeless battle ropes", "broad", [
+      ["SBV-ROPELESS-MAIN", "Video Broad", 309, 6, 0, 0, 5.28, 0.88, 3, "enabled", "enabled"],
+      ["SB-HEADLINE-ROPELESS", "Headline Broad", 140, 2, 0, 0, 1.8, 0.79, 4, "enabled", "enabled"],
+    ]],
+    [0, "Brands", "battle ropes for home", "broad", [
+      ["SBV-HOME-ROPE-1", "Broad A", 112, 1, 0, 0, 1.1, 0.95, 3, "enabled", "enabled"],
+      ["SBV-HOME-ROPE-2", "Broad B", 65, 1, 0, 0, 1.01, 0.9, 4, "enabled", "enabled"],
+    ]],
+    [1, "Brands", "jump rope for women", "broad", [
+      ["SB-BROAD-GREY-1", "Broad", 120, 1, 0, 0, 0.95, 0.82, 0, "enabled", "enabled"],
+      ["SB-BROAD-GREY-2", "Broad Alt", 56, 1, 0, 0, 0.83, 0.74, 1, "enabled", "enabled"],
+    ]],
+    [1, "Brands", "weighted jump rope", "broad", [
+      ["SB-BROAD-WEIGHTED-1", "Broad", 160, 1, 0, 0, 0.86, 0.8, 0, "enabled", "enabled"],
+      ["SB-BROAD-WEIGHTED-2", "Broad Alt", 74, 0, 0, 0, 0, 0.72, 2, "paused", "enabled"],
+    ]],
+    [1, "Brands", "ropeless battle ropes", "broad", [
+      ["SBV-GREY-ROPELESS", "Video", 24, 1, 1, 24.99, 0.61, 0.65, 1, "enabled", "enabled"],
+      ["SB-GREY-ROPELESS-2", "Headline", 13, 0, 0, 0, 0, 0.6, 2, "enabled", "enabled"],
+    ]],
+    [1, "Products", "battle ropes for home gym", "exact", [
+      ["SP-GREY-EXACT-1", "Exact", 42, 0, 0, 0, 0, 0.75, 1, "enabled", "enabled"],
+      ["SP-GREY-EXACT-2", "Exact - Rank", 22, 0, 0, 0, 0, 0.7, 2, "enabled", "enabled"],
+    ]],
+    [0, "Products", "battle ropes for home gym", "phrase", [
+      ["SP-BLUE-PHRASE-1", "Phrase", 30, 0, 0, 0, 0, 0.72, 0, "enabled", "enabled"],
+      ["SP-BLUE-PHRASE-2", "Phrase - Rank", 17, 0, 0, 0, 0, 0.68, 1, "enabled", "enabled"],
+    ]],
+    ["duo", "Brands", "cordless battle rope", "broad", [
+      ["SB-BUNDLE-CORDLESS-1", "Video", 1450, 18, 1, 24.99, 15.84, 0.9, 0, "enabled", "enabled"],
+      ["SB-BUNDLE-CORDLESS-2", "Headline", 890, 9, 0, 0, 7.65, 0.85, 1, "enabled", "enabled"],
+    ]],
+  ];
+  const sampleCompetingKeywords = (asins = [], range = null) => {
+    const end = range?.to || SP.iso(SP.lastDate);
+    const from = range?.from && range.from <= end ? range.from : end;
+    const all = COMPETING_SAMPLE_SEED.map(([productKey, sponsored, keyword, matchType, entries], i) => {
+      const products = productKey === "duo" ? P.slice(0, 2) : [P[productKey]];
+      const asin = products.map(p => p.asin).sort().join(",");
+      const adProduct = sponsored === "Brands" ? "SB_TARGETING" : "SP_TARGETING";
+      const details = entries.map(([campaign, adGroup, impressions, clicks, orders, sales, spend, currentBid, offset, campaignState, adGroupState], j) => ({
+        adProduct,
+        sponsored,
+        campaignId: `ck-c-${i}-${j}`,
+        campaign,
+        campaignState,
+        adGroupId: `ck-g-${i}-${j}`,
+        adGroup,
+        adGroupState,
+        keywordId: `ck-k-${i}-${j}`,
+        state: campaignState === "paused" || adGroupState === "paused" ? "paused" : "enabled",
+        currentBid,
+        lastDate: clampRangeDate(offset, { from, to: end }),
+        ...searchSum([{ impressions, clicks, orders, units: orders, sales, spend }]),
+      })).sort((a, b) => (b.orders - a.orders) || (b.clicks - a.clicks) || (b.spend - a.spend));
+      const lastDate = details.reduce((latest, d) => (!latest || d.lastDate > latest ? d.lastDate : latest), "");
+      return {
+        adProduct,
+        sponsored,
+        p: products.length === 1 ? products[0] : null,
+        asin,
+        title: products[0]?.title || "",
+        image: null,
+        products: products.map(p => ({ asin: p.asin, title: p.title, image: null })),
+        keyword,
+        matchType,
+        found: details.length,
+        lastDate,
+        ...searchSum(details),
+        details,
+      };
+    });
+    const rows = all
+      .filter(r => matchesSampleAsins(r, asins))
+      .sort((a, b) => (b.found - a.found) || (b.spend - a.spend) || (b.clicks - a.clicks) || (b.impressions - a.impressions));
+    return {
+      from,
+      to: end,
+      total: rows.length,
+      rows,
+      totals: competingSum(rows),
+      coverage: { SP_TARGETING: { days: 30, expectedDays: 30 }, SB_TARGETING: { days: 30, expectedDays: 30 } },
+    };
+  };
+  const isIsoDate = value => {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const [y, m, d] = value.split("-").map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  };
+  const competingQuery = () => {
+    const params = new URLSearchParams(location.search), range = SP.rangeFor("Last 30 Days");
+    const asin = params.get("asin") || params.get("asinList") || "";
+    const defaultFrom = SP.iso(range.from), defaultTo = SP.iso(range.to);
+    const rawFrom = params.get("from"), rawTo = params.get("to");
+    const from = rawFrom === null ? defaultFrom : rawFrom;
+    const to = rawTo === null ? defaultTo : rawTo;
+    const valid = isIsoDate(from) && isIsoDate(to) && from <= to;
+    return {
+      from: valid ? from : defaultFrom,
+      to: valid ? to : defaultTo,
+      ...(asin ? { asin } : {}),
+    };
+  };
+  const loadCompetingKeywords = (asins, range) => {
+    if (!SP.usesRealData()) return Promise.resolve(sampleCompetingKeywords(asins, range));
+    const query = new URLSearchParams({
+      view: "competing",
+      ...range,
+      ...(asins.length ? { asin: asins.join("|") } : {}),
+    });
+    return SP.api.get(`/api/ads/keywords?${query}`);
+  };
   SP.pages["/Ads/CompetingKeywords"] = {
     title: "Competing keywords",
     render() {
-      const kws = ["training rope with handles", "training rope with handles", "weighted training rope", "weighted training rope", "cordless battle rope", "ropeless jump rope", "ropeless jump rope", "cordless battle rope", "training rope for home gym", "weighted jump rope", "home gym rope", "battle rope 30 ft", "heavy jump rope", "rope workout", "fitness rope", "gym rope", "battle ropes for exercise", "jump rope adult", "skipping rope", "rope trainer", "anchor rope"];
-      const r = SP.rng(9);
-      const rows = kws.map((kw, i) => { const imp = Math.round(13000 / (i + 1) + r() * 400), clicks = Math.round(imp * (0.004 + r() * 0.004)), orders = r() < 0.6 ? Math.round(r() * 3) : 0; return { _k: `${i}`, asin: P[i % 2 ? 0 : 1].asin, sp: "Brands", kw, match: "broad", found: i < 8 ? 5 : 2, imp, clicks, orders: orders || null, units: orders || null }; });
+      const cols = orderCols(competingKeywordCols, perfOrders.get(COMPETING_ORDER_KEY));
       return `${SP.panel(`<div class="frow">${ctl.range("", 30)}${ctl.products()}${ctl.apply()}</div>`)}
-        ${SP.grid({ id: "ck", columns: true, pageSize: 10, details: r => `<div class="detpanel">Found in ${r.found} campaigns: ${["SB-VIDEO", "SB-HEADLINE", "SP-AUTO", "SP-BROAD", "SP-EXACT"].slice(0, r.found).map(c => `<span class="chip-s">${c}</span>`).join("")}</div>`, cols: [{ key: "asin", label: "ASIN", filter: true }, { key: "sp", label: "Sponsored", filter: true }, { key: "kw", label: "Keyword", filter: true, w: 120, fmt: v => `<span class="clamp2">${v}</span>` }, { key: "match", label: "Match", filter: true }, { key: "found", label: "Found", align: "r" }, { key: "imp", label: "Impressions", align: "r", filter: true, fmt: int }, { key: "clicks", label: "Clicks", align: "r", filter: true }, { key: "orders", label: "Orders", align: "r", filter: true, fmt: v => v || "" }, { key: "units", label: "Units", align: "r", filter: true, fmt: v => v || "" }], rows, sortKey: "found" })}
+        <p data-competing-status role="status" hidden></p>
+        <div data-competing-coverage></div>
+        <div data-competing-results>${SP.grid({
+          id: "ck",
+          columns: true,
+          reorder: true,
+          rowsPager: true,
+          pageSize: 10,
+          columnFilters: new Map(),
+          colWidths: new Map(),
+          sortKey: "found",
+          dir: -1,
+          empty: "No competing keywords found for these dates.",
+          cols,
+          rows: [],
+          sum: competingSum,
+          details: row => competingDetailGrid(row, `ck-detail-${row._k}`),
+        })}</div>
         ${SP.meta("Updated just now")}`;
     },
+    wire(root) {
+      const initial = competingQuery();
+      const product = wireReportProducts(root, initial);
+      showRange($("[data-range]", root), initial.from, initial.to);
+      const grid = SP._grids.ck;
+      const status = $("[data-competing-status]", root);
+      const coverageEl = $("[data-competing-coverage]", root);
+      const detailStates = new Map();
+      let latest = 0, loadedOnce = false;
+      const clearDetailStates = () => {
+        for (const [id, g] of Object.entries(SP._grids || {})) {
+          if (g?._detailState && detailStates.get(g._detailState.key) === g._detailState) delete SP._grids[id];
+        }
+        detailStates.clear();
+      };
+      const writeUrl = () => {
+        const url = new URL(location.href), asin = [...product._applied].join("|");
+        if (asin) url.searchParams.set("asin", asin); else url.searchParams.delete("asin");
+        url.searchParams.delete("asinList");
+        for (const [name, value] of Object.entries(product._catalogRange)) url.searchParams.set(name, value);
+        history.replaceState(null, "", url);
+      };
+      const paint = (data, range) => {
+        grid.open.clear();
+        clearDetailStates();
+        const cols = orderCols(competingKeywordCols, perfOrders.get(COMPETING_ORDER_KEY));
+        const rows = zeroRows({ rows: data.rows || [] }).map((row, i) => ({
+          ...row,
+          _k: String(i),
+          rangeFrom: data.from || range?.from || "",
+          rangeTo: data.to || range?.to || "",
+        }));
+        Object.assign(grid, {
+          cols,
+          rows,
+          sortKey: loadedOnce ? (grid.sortKey || "found") : "found",
+          dir: loadedOnce ? (grid.dir || -1) : -1,
+          page: 0,
+          details: row => competingDetailGrid(row, `ck-detail-${row._k}`, detailStates),
+          sum: tableRows => (tableRows.length === rows.length && data.totals ? data.totals : competingSum(tableRows)),
+        });
+        SP.refreshGrid("ck");
+      };
+      const update = async () => {
+        const request = ++latest, asins = [...product._applied], range = { ...product._catalogRange };
+        coverageEl.innerHTML = "";
+        if (SP.usesRealData()) {
+          status.hidden = false;
+          status.textContent = "Loading competing keywords…";
+          paint({ rows: [], totals: null }, range);
+        }
+        try {
+          const data = await loadCompetingKeywords(asins, range);
+          if (request !== latest || !root.isConnected) return;
+          paint(data, range);
+          loadedOnce = true;
+          status.hidden = !data.metadataWarning;
+          status.textContent = data.metadataWarning || "";
+          coverageEl.innerHTML = data.coverage
+            ? zeroStatus(data, { what: "keywords", reports: "Keyword reports", sbUnmatched: "Sponsored Brands ads can't be matched to products yet.", unattributedWhat: "their keywords" })
+            : "";
+        } catch (err) {
+          if (request !== latest || !root.isConnected) return;
+          status.hidden = false;
+          status.textContent = err.message;
+        }
+      };
+      root.addEventListener("rangechange", e => {
+        const { from, to } = e.detail;
+        product._catalogRange = { from, to };
+        if (SP.usesRealData()) delete product._catalog;
+        writeUrl();
+        update();
+      });
+      root.addEventListener("gridreorder", e => {
+        if (e.detail.id !== "ck") return;
+        const nextOrder = perfOrders.save(COMPETING_ORDER_KEY, mergeColumnOrder(grid.cols, grid.hidden, e.detail.keys));
+        SP.closePops();
+        applyGridReorder(grid, nextOrder);
+      });
+      root.addEventListener("click", e => {
+        if (e.target.closest("[data-apply]")) {
+          applyReportProducts(product);
+          writeUrl();
+          update();
+          return;
+        }
+        const syncBtn = e.target.closest("[data-zero-sync]");
+        if (syncBtn) {
+          syncBtn.disabled = true;
+          syncBtn.textContent = "Syncing with Amazon Ads…";
+          SP.api.post("/api/sync/ads").then(summary => {
+            SP.toast(syncMessage(summary));
+            if (root.isConnected) return update();
+          }, err => {
+            SP.toast(err.message);
+            if (root.isConnected) {
+              syncBtn.disabled = false;
+              syncBtn.textContent = "Sync now";
+            }
+          });
+        }
+      });
+      update();
+    },
   };
+  SP.pages["/Ads/CompetingKeywords/Index"] = SP.pages["/Ads/CompetingKeywords"];
 
   // ---------- Negative keywords ----------
   SP.pages["/Ads/NegativeKeywords"] = {

@@ -3,6 +3,7 @@ import { adsConfig } from "../../server/config.js";
 import { adTypePerformance } from "../../server/ads/ad-types.js";
 import { backfillAdGroupMetadata } from "../../server/ads/ad-group-metadata.js";
 import { refreshCampaignMetadata, refreshPortfolios } from "../../server/ads/campaign-metadata.js";
+import { competingKeywords } from "../../server/ads/competing-keywords.js";
 import { AD_GROUP_INSIGHT_DEFAULTS, AD_TYPE_INSIGHT_DEFAULTS, KEYWORD_INSIGHT_DEFAULTS, MATCH_TYPE_INSIGHT_DEFAULTS, PLACEMENT_INSIGHT_DEFAULTS, PORTFOLIO_INSIGHT_DEFAULTS, PRODUCT_AD_INSIGHT_DEFAULTS, PRODUCT_INSIGHT_DEFAULTS, customFilterId, listReportFilters, loadZeroSettings, reportFilterDeleted } from "../../server/ads/insight-settings.js";
 import { keywordInsight, keywordSearchTerms } from "../../server/ads/keywords.js";
 import { matchTypePerformance } from "../../server/ads/match-types.js";
@@ -53,6 +54,14 @@ export async function GET(request) {
     }
     if (!process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Amazon Ads is not configured." }, 500);
     return json(await keywordSearchTerms(getDb(), { profileId: process.env.AMAZON_ADS_PROFILE_ID, adProduct, campaignId, adGroupId, keywordId, from: query.from, to: query.to, today: query.today }));
+  }
+  if (view === "competing") {
+    if (!query) return json({ error: "Invalid date range." }, 400);
+    if (!process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Amazon Ads is not configured." }, 500);
+    const db = getDb(), profileId = process.env.AMAZON_ADS_PROFILE_ID;
+    const backfillMetadata = hasAdsCreds()
+      ? groups => backfillAdGroupMetadata(db, createAdsClient(adsConfig()), profileId, groups) : undefined;
+    return json(await competingKeywords(db, { profileId, ...query, backfillMetadata }));
   }
   const products = view === "products";
   const adTypes = view === "ad-types";

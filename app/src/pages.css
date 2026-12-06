@@ -443,15 +443,15 @@ body.hero .topbar { padding: 0 24px; }
 
 /* Search term and Main words drilldowns stay inside their own scrolling tables, each level inset
    from the one around it. */
-[data-search-results], [data-words-results], [data-competing-results] { container-type: inline-size; }
-[data-search-results] .grid-wrap, [data-words-results] .grid-wrap, [data-competing-results] .grid-wrap { margin: 0; padding: 0; max-width: 100%; }
+[data-search-results], [data-words-results], [data-competing-results], [data-best-metrics-results] { container-type: inline-size; }
+[data-search-results] .grid-wrap, [data-words-results] .grid-wrap, [data-competing-results] .grid-wrap, [data-best-metrics-results] .grid-wrap { margin: 0; padding: 0; max-width: 100%; }
 [data-search-results] .detpanel, [data-words-results] .detpanel, [data-perf-results] .detpanel, [data-competing-results] .detpanel { display: block; width: calc(100cqw - 32px); padding: 8px 0; }
 [data-search-results] .detrow > td, [data-words-results] .detrow > td, [data-perf-results] .detrow > td, [data-competing-results] .detrow > td { padding: 12px 16px; }
 [data-perf-results] { container-type: inline-size; }
 [data-perf-results] .detpanel .grid-wrap, [data-competing-results] .detpanel .grid-wrap { margin: 0; padding: 0; max-width: 100%; }
 [data-search-results] .detpanel .grid-foot, [data-perf-results] .detpanel .grid-foot, [data-competing-results] .detpanel .grid-foot { margin-top: 10px; }
 [data-search-results] .search-detail, [data-words-results] .detpanel .detpanel { width: calc(100cqw - 64px); }
-[data-search-results] .grid-tools, [data-words-results] .grid-tools { margin-bottom: 12px; }
+[data-search-results] .grid-tools, [data-words-results] .grid-tools, [data-best-metrics-results] .grid-tools { margin-bottom: 12px; }
 [data-search-results] .search-photos, [data-words-results] .search-photos { display: flex; gap: 4px; }
 [data-search-error] { color: #b42318; }
 .keyword-state { display: inline-block; width: 14px; height: 14px; border-radius: 50%; vertical-align: middle; background: #a5adb6; }
@@ -541,7 +541,7 @@ body.hero .topbar { padding: 0 24px; }
 .product-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .product-info-item { min-width: 0; }
 .product-info-title { max-width: 210px; }
-.grid.is-resized .product-info-title { max-width: 100%; }
+.grid.is-resized .product-info-title, .grid.is-resized .best-metrics-cell { max-width: 100%; }
 .product-info-meta { display: flex; align-items: center; gap: 8px; min-width: 0; margin-top: 2px; }
 .product-asin-link { display: inline-flex; align-items: center; gap: 4px; color: var(--body); white-space: nowrap; flex: none; }
 .product-asin-link:hover { color: var(--link); text-decoration: underline; }

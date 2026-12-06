@@ -3542,17 +3542,278 @@
   };
 
   // ---------- Best metrics ----------
+  const BEST_METRICS_ORDER_KEY = "best-metrics";
+  const BEST_METRICS_METRICS = ZERO_METRICS.filter(([k]) => !["units", "pl", "breakEvenBid"].includes(k));
+  const BEST_METRICS_SPEC = { metrics: BEST_METRICS_METRICS, hides: KEYWORD_SPEC.hides };
+  const BEST_METRICS_BASE = {
+    description: "", showTracked: true,
+    hideProductTargets: false, hideKeywordTargets: false, hideAutoTargets: false,
+    hideExact: false, hidePhrase: false, hideBroad: false,
+    hidePausedKeywords: false, hidePausedTargets: false,
+    sort: "orders", dir: "desc", filters: {}, track: [], order: [], pageSize: 7,
+  };
+  const bestMetricsFilters = {
+    "low-acos-best-metrics": { ...BEST_METRICS_BASE, name: "ACOS ≤ 30%", sort: "acos", dir: "asc", filters: { acos: { max: 30 } } },
+    "high-conversion-best-metrics": { ...BEST_METRICS_BASE, name: "Conversion ≥ 15%", sort: "conversion", dir: "desc", filters: { conversion: { min: 15 } } },
+    "spend-10-best-metrics": { ...BEST_METRICS_BASE, name: "Spend ≥ $10", sort: "spend", dir: "desc", filters: { spend: { min: 10 } } },
+  };
+  const ALL_BEST_METRICS = { ...BEST_METRICS_BASE, name: "All best metrics", sort: "keyword", dir: "asc" };
+  /** @type {[string, string, string, string, string, string, string, string, string, string, number, number, number, number, number, number][]} */
+  const BEST_METRICS_SAMPLES = [
+    ["SP_TARGETING", "1", "SL | Rope Bundle | Black | US | SPA | All Match", "11", "B0GWFSPMYQ", "bm-1", "close-match", "auto", "", "enabled", 6, 1375, 11, 2, 51.98, 12.81],
+    ["SP_TARGETING", "2", 'Rope bundle | US | Rank | "training rope for home"', "12", 'Rope bundle | US | Rank | "training rope for home"', "bm-2", "training rope for home", "keyword", "exact", "enabled", 4, 1200, 24, 5, 124.95, 24.0],
+    ["SP_TARGETING", "2", 'Rope bundle | US | Rank | "training rope for home"', "12", 'Rope bundle | US | Rank | "training rope for home"', "bm-2", "training rope for home", "keyword", "exact", "enabled", 9, 700, 16, 4, 99.96, 12.0],
+    // Below 2 orders: ignored even with low ACOS / high conversion.
+    ["SP_TARGETING", "2", 'Rope bundle | US | Rank | "training rope for home"', "12", 'Rope bundle | US | Rank | "training rope for home"', "bm-2", "training rope for home", "keyword", "exact", "enabled", 2, 100, 2, 1, 24.99, 1.0],
+    ["SP_TARGETING", "3", "SP | Training Ropes | Broad", "13", "Broad", "bm-3", "weighted jump rope", "keyword", "broad", "enabled", 3, 2100, 30, 3, 74.97, 21.0],
+    ["SB_TARGETING", "4", "SBV | Jump Rope Video", "14", "Video", "bm-4", "jump rope for women", "keyword", "broad", "paused", 5, 1850, 28, 3, 74.97, 30.0],
+    ["SP_TARGETING", "5", "SP | Product Targeting", "15", "Competitors", "bm-5", `asin="${P[2].asin}"`, "target", "", "enabled", 7, 950, 14, 2, 49.98, 14.0],
+    ["SD_TARGETING", "6", "SD | Jump Rope | Views", "16", "Views", "bm-6", "views-remarketing", "target", "", "enabled", 8, 3200, 22, 2, 49.98, 8.8],
+  ];
+  const sampleBestDayScore = (a, b, keys) => {
+    for (const [k, dir] of keys) {
+      const x = a[k], y = b[k];
+      if (x == null && y == null) continue;
+      if (x == null || y == null) return Number(x == null) - Number(y == null);
+      if (typeof x === "string") { const cmp = y.localeCompare(x); if (cmp) return cmp; continue; }
+      if (Math.abs(x - y) > 1e-9) return dir === "asc" ? x - y : y - x;
+    }
+    return 0;
+  };
+  const SAMPLE_BEST_RULES = [
+    { label: "Conversion", valid: d => d.conversion != null, keys: [["conversion", "desc"], ["orders", "desc"], ["acos", "asc"], ["ctr", "desc"], ["date", "desc"]] },
+    { label: "CTR", valid: d => d.ctr != null, keys: [["ctr", "desc"], ["orders", "desc"], ["conversion", "desc"], ["acos", "asc"], ["date", "desc"]] },
+    { label: "Orders", valid: () => true, keys: [["orders", "desc"], ["conversion", "desc"], ["acos", "asc"], ["ctr", "desc"], ["date", "desc"]] },
+    { label: "ACOS", valid: d => d.acos != null, keys: [["acos", "asc"], ["orders", "desc"], ["conversion", "desc"], ["ctr", "desc"], ["date", "desc"]] },
+  ];
+  const sampleBestMetrics = query => {
+    const settings = sampleFilter("best-metrics", query.filterId, bestMetricsFilters, ALL_BEST_METRICS);
+    const byTarget = new Map();
+    for (const [adProduct, campaignId, campaign, adGroupId, adGroup, keywordId, keyword, kind, matchType, state, dayOffset, impressions, clicks, orders, sales, spend] of BEST_METRICS_SAMPLES) {
+      const date = clampRangeDate(dayOffset, query, 12);
+      const targetKey = JSON.stringify([adProduct, campaignId, adGroupId, keywordId]);
+      let byDate = byTarget.get(targetKey);
+      if (!byDate) byTarget.set(targetKey, byDate = new Map());
+      const prev = byDate.get(date);
+      if (prev) {
+        prev.impressions += impressions;
+        prev.clicks += clicks;
+        prev.orders += orders;
+        prev.units += orders;
+        prev.sales += sales;
+        prev.spend += spend;
+      } else {
+        const type = adProduct === "SP_TARGETING" ? (kind === "auto" ? "SP Auto" : "SP Manual") : adProduct === "SB_TARGETING" ? "SB Video" : "SD";
+        byDate.set(date, {
+          adProduct, type, campaignId, campaign, adGroupId, adGroup, keywordId, keyword, kind, matchType, state, date,
+          impressions, clicks, orders, units: orders, sales, spend,
+        });
+      }
+    }
+    const rows = [];
+    for (const byDate of byTarget.values()) {
+      const days = [...byDate.values()]
+        .filter(d => d.orders >= 2)
+        .map(d => ({ ...d, ...searchSum([d]) }));
+      const won = new Map();
+      for (const rule of SAMPLE_BEST_RULES) {
+        let best = null;
+        for (const d of days) if (rule.valid(d) && (!best || sampleBestDayScore(d, best, rule.keys) < 0)) best = d;
+        if (best) (won.get(best.date) || won.set(best.date, []).get(best.date)).push(rule.label);
+      }
+      for (const d of days) {
+        const labels = won.get(d.date);
+        if (!labels || keywordHidden(settings)(d)) continue;
+        if (!Object.entries(settings.filters || {}).every(([k, f]) => d[k] != null && (f.min == null || d[k] + 1e-6 >= f.min) && (f.max == null || d[k] - 1e-6 <= f.max))) continue;
+        rows.push({ ...d, bestMetrics: labels.join(", ") });
+      }
+    }
+    return { ...query, filterId: settings === ALL_BEST_METRICS ? "" : query.filterId, settings, total: rows.length, rows, coverage: {} };
+  };
+  const loadBestMetrics = query => (SP.usesRealData()
+    ? SP.api.get(`/api/ads/keywords?${new URLSearchParams({ view: "best-metrics", from: query.from, to: query.to, ...(query.filterId ? { filterId: query.filterId } : {}) })}`)
+      .then(data => ({ ...data, filterId: data.filterId ?? "" }))
+    : Promise.resolve(sampleBestMetrics(query)));
+  const bestMetricsCols = [
+    { key: "type", label: "Type", fmt: textCell, filterText: v => v || "Unavailable" },
+    { key: "campaign", label: "Campaign", w: 190, fmt: (v, row) => row.campaignId
+      ? `<a class="campaign-link clamp2" href="${SP.esc(campaignAdGroupsLink(row))}" title="${SP.esc(v ?? "")}">${SP.esc(v ?? "")}</a>`
+      : `<span class="clamp2" title="${SP.esc(v ?? "")}">${SP.esc(v ?? "")}</span>`, filterText: v => v || "Unavailable" },
+    { key: "adGroup", label: "Ad group", w: 150, fmt: (v, row) => row.adGroupId
+      ? `<a class="campaign-link ad-group-link clamp2" href="${SP.esc(adGroupKeywordsLink(row))}" title="${SP.esc(v ?? "")}">${SP.esc(v ?? "")}</a>`
+      : `<span class="clamp2" title="${SP.esc(v ?? "")}">${SP.esc(v ?? "")}</span>`, filterText: v => v || "Unavailable" },
+    { key: "keyword", label: "Keyword", w: 160, fmt: textCell, filterText: v => v || "Unavailable" },
+    { key: "state", label: '<span class="entity-dot enabled" aria-hidden="true"></span>', ariaLabel: "Status", align: "c", w: 56, numeric: false,
+      fmt: v => entityStateDot(v, "Keyword"), filterText: adGroupStateName },
+    { key: "matchType", label: "Match", numeric: false, fmt: v => (v ? SP.esc(v) : ""), filterText: v => v || "Unavailable" },
+    { key: "bestMetrics", label: "Best metrics", w: 150, numeric: false,
+      fmt: v => `<span class="ellip best-metrics-cell" title="${SP.esc(v ?? "")}">${SP.esc(v ?? "")}</span>`, filterText: v => v || "Unavailable" },
+    { key: "date", label: "Date", numeric: false, fmt: campaignDate, filterText: campaignDateFilter },
+    ...searchMetricCols(["cpc", "impressions", "clicks", "orders", "sales", "conversion", "spend", "ctr", "acos", "roas"])
+      .map(col => (col.key === "acos" ? { ...col, blankZero: false, fmt: v => (v == null ? "" : pct(v)) } : col)),
+  ];
+  const bestMetricsCsvText = value => {
+    const text = String(value ?? "");
+    return /^[\s\u00a0]*[=+\-@]|^[\t\r]/.test(text) ? `'${text}` : text;
+  };
+  const bestMetricsCsvCell = (col, row) => {
+    const v = row[col.key];
+    if (col.key === "state") return adGroupStateName(v);
+    if (col.key === "date") return campaignDate(v);
+    if (v == null) return "";
+    if (["cpc", "sales", "spend", "roas"].includes(col.key)) return Number(v).toFixed(2);
+    if (["conversion", "ctr", "acos"].includes(col.key)) return `${Number(v).toFixed(2)}%`;
+    return bestMetricsCsvText(v);
+  };
+  const bestMetricsLabel = col => (col.ariaLabel || String(col.label || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() || col.key);
   SP.pages["/Ads/BestMetrics"] = {
     title: "Best metrics",
+    icon: "trophy",
+    iconColor: "#9b84d6",
     render() {
-      return `${SP.actions([{ icon: "download", label: "Download as CSV", act: "csv" }])}
+      const cols = orderCols(bestMetricsCols, perfOrders.get(BEST_METRICS_ORDER_KEY));
+      return `${SP.actions([{ icon: "download", label: "Download as CSV", act: "bmcsv" }])}
         ${SP.note("Note: Only keywords and targets with 2 or more orders are used to find the best results.")}
-        ${SP.panel(`<div class="frow">${ctl.range("", 30)}${ctl.apply()}</div>`)}
-        ${SP.grid({ id: "bm", columns: true, cols: [{ key: "type", label: "Type", filter: true }, { key: "camp", label: "Campaign", filter: true, w: 180, fmt: v => `<span class="clamp3">${v}</span>` }, { key: "ag", label: "Ad group", filter: true, w: 150, fmt: v => `<span class="clamp3">${v}</span>` }, { key: "kw", label: "Keyword", filter: true }, { key: "st", label: "<span class='dot g'></span>", filter: true, sort: false, fmt: () => "<span class='dot g'></span>" }, { key: "match", label: "Match", filter: true }, { key: "best", label: "Best metrics", filter: true }],
-          rows: [{ type: "SP Manual", camp: "Rope bundle | US | Rank | \"training rope for home\"", ag: "Rope bundle | US | Rank | \"training rope for home\"", kw: "training rope for home", match: "exact", best: "Conversion, CTR, Orders" }] })}
+        ${SP.panel(`<div class="frow">${ctl.range("", 30, "Last 30 Days")}${reportFilterControl()}${ctl.apply()}</div>`)}
+        <p data-best-metrics-status role="status" hidden></p>
+        <div data-best-metrics-coverage></div>
+        <div data-best-metrics-results>${SP.grid({
+          id: "bm",
+          columns: true,
+          reorder: true,
+          rowsPager: true,
+          pageSize: 10,
+          columnFilters: new Map(),
+          colWidths: new Map(),
+          sortKey: "keyword",
+          dir: 1,
+          empty: "No best metrics found for these dates.",
+          cols,
+          rows: [],
+        })}</div>
         ${SP.meta("Updated just now")}`;
     },
+    wire(root) {
+      let query = detailsQuery("best-metrics", bestMetricsFilters);
+      const grid = SP._grids.bm;
+      const status = $("[data-best-metrics-status]", root);
+      const coverageEl = $("[data-best-metrics-coverage]", root);
+      showRange($("[data-range]", root), query.from, query.to);
+      let latest = 0;
+      let loadedOnce = false;
+      let applyFilterSort = Boolean(query.filterId);
+      const acceptFilter = wireReportFilter(root, {
+        kind: "best-metrics",
+        spec: BEST_METRICS_SPEC,
+        defaults: bestMetricsFilters,
+        initialId: query.filterId,
+        onSelect: filterId => {
+          query = { ...query, filterId };
+          applyFilterSort = true;
+          update();
+        },
+      });
+      const writeUrl = () => {
+        const url = new URL(location.href);
+        url.searchParams.set("from", query.from);
+        url.searchParams.set("to", query.to);
+        if (query.filterId) url.searchParams.set("filterId", query.filterId);
+        else url.searchParams.delete("filterId");
+        history.replaceState(null, "", url);
+      };
+      const paint = (data, { loading = false } = {}) => {
+        const cols = orderCols(bestMetricsCols, perfOrders.get(BEST_METRICS_ORDER_KEY));
+        const rows = (data.rows || []).map((row, i) => ({
+          ...row,
+          _k: String(i),
+          rangeFrom: data.from || query.from || "",
+          rangeTo: data.to || query.to || "",
+        }));
+        if (loading) {
+          Object.assign(grid, { cols, rows: [], page: 0 });
+          SP.refreshGrid("bm");
+          return;
+        }
+        const nextSort = applyFilterSort || !loadedOnce
+          ? (data.filterId && data.settings?.sort
+            ? { sortKey: data.settings.sort, dir: data.settings.dir === "asc" ? 1 : -1 }
+            : { sortKey: "keyword", dir: 1 })
+          : { sortKey: grid.sortKey || "keyword", dir: grid.dir || 1 };
+        applyFilterSort = false;
+        Object.assign(grid, { cols, rows, page: 0, ...nextSort });
+        SP.refreshGrid("bm");
+      };
+      const update = async () => {
+        const request = ++latest, asked = { ...query };
+        coverageEl.innerHTML = "";
+        if (SP.usesRealData()) {
+          status.hidden = false;
+          status.textContent = "Loading best metrics…";
+          paint({ rows: [], filterId: asked.filterId }, { loading: true });
+        }
+        try {
+          const data = await loadBestMetrics(asked);
+          if (request !== latest || !root.isConnected) return;
+          if (asked.filterId !== data.filterId) query = { ...query, filterId: data.filterId };
+          acceptFilter(asked.filterId, data.filterId, data.settings);
+          paint(data);
+          loadedOnce = true;
+          writeUrl();
+          status.hidden = !data.metadataWarning;
+          status.textContent = data.metadataWarning || "";
+          coverageEl.innerHTML = data.coverage
+            ? zeroStatus(data, { what: "keywords", reports: "Keyword reports" })
+            : "";
+        } catch (err) {
+          if (request !== latest || !root.isConnected) return;
+          status.hidden = false;
+          status.textContent = err.message;
+        }
+      };
+      root.addEventListener("rangechange", e => {
+        query = { ...query, from: e.detail.from, to: e.detail.to };
+        update();
+      });
+      root.addEventListener("gridreorder", e => {
+        if (e.detail.id !== "bm") return;
+        const nextOrder = perfOrders.save(BEST_METRICS_ORDER_KEY, mergeColumnOrder(grid.cols, grid.hidden, e.detail.keys));
+        SP.closePops();
+        applyGridReorder(grid, nextOrder);
+      });
+      root.addEventListener("click", e => {
+        if (e.target.closest("[data-apply]")) {
+          update();
+          return;
+        }
+        if (e.target.closest("[data-act='bmcsv']")) {
+          const cols = grid.cols.filter(c => !grid.hidden.has(c.key));
+          const rows = SP.gridFilteredRows("bm");
+          SP.downloadCSV("best-metrics.csv", [
+            cols.map(bestMetricsLabel),
+            ...rows.map(r => cols.map(c => bestMetricsCsvCell(c, r))),
+          ]);
+          return;
+        }
+        const syncBtn = e.target.closest("[data-zero-sync]");
+        if (syncBtn) {
+          syncBtn.disabled = true;
+          syncBtn.textContent = "Syncing with Amazon Ads…";
+          SP.api.post("/api/sync/ads").then(summary => {
+            SP.toast(syncMessage(summary));
+            if (root.isConnected) return update();
+          }, err => {
+            SP.toast(err.message);
+            if (root.isConnected) {
+              syncBtn.disabled = false;
+              syncBtn.textContent = "Sync now";
+            }
+          });
+        }
+      });
+      update();
+    },
   };
+  SP.pages["/Ads/BestMetrics/Index"] = SP.pages["/Ads/BestMetrics"];
 
   // ---------- Competing keywords ----------
   const COMPETING_ORDER_KEY = "competing-keywords";

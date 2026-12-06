@@ -3,8 +3,9 @@ import { adsConfig } from "../../server/config.js";
 import { adTypePerformance } from "../../server/ads/ad-types.js";
 import { backfillAdGroupMetadata } from "../../server/ads/ad-group-metadata.js";
 import { refreshCampaignMetadata, refreshPortfolios } from "../../server/ads/campaign-metadata.js";
+import { ALL_BEST_METRICS, bestMetrics } from "../../server/ads/best-metrics.js";
 import { competingKeywords } from "../../server/ads/competing-keywords.js";
-import { AD_GROUP_INSIGHT_DEFAULTS, AD_TYPE_INSIGHT_DEFAULTS, KEYWORD_INSIGHT_DEFAULTS, MATCH_TYPE_INSIGHT_DEFAULTS, PLACEMENT_INSIGHT_DEFAULTS, PORTFOLIO_INSIGHT_DEFAULTS, PRODUCT_AD_INSIGHT_DEFAULTS, PRODUCT_INSIGHT_DEFAULTS, customFilterId, listReportFilters, loadZeroSettings, reportFilterDeleted } from "../../server/ads/insight-settings.js";
+import { AD_GROUP_INSIGHT_DEFAULTS, AD_TYPE_INSIGHT_DEFAULTS, BEST_METRICS_INSIGHT_DEFAULTS, KEYWORD_INSIGHT_DEFAULTS, MATCH_TYPE_INSIGHT_DEFAULTS, PLACEMENT_INSIGHT_DEFAULTS, PORTFOLIO_INSIGHT_DEFAULTS, PRODUCT_AD_INSIGHT_DEFAULTS, PRODUCT_INSIGHT_DEFAULTS, customFilterId, listReportFilters, loadZeroSettings, reportFilterDeleted } from "../../server/ads/insight-settings.js";
 import { keywordInsight, keywordSearchTerms } from "../../server/ads/keywords.js";
 import { matchTypePerformance } from "../../server/ads/match-types.js";
 import { placementPerformance } from "../../server/ads/placements.js";
@@ -69,22 +70,23 @@ export async function GET(request) {
   const placements = view === "placements";
   const productAds = view === "product-ads";
   const portfolios = view === "portfolios";
+  const bestMetricsView = view === "best-metrics";
   const groupByAdGroup = view === "ad-group-insight" || view === "ad-group-performance";
-  const performance = products || adTypes || matchTypes || placements || productAds || portfolios || view === "performance" || view === "ad-group-performance";
-  const defaults = products ? PRODUCT_INSIGHT_DEFAULTS : adTypes ? AD_TYPE_INSIGHT_DEFAULTS : matchTypes ? MATCH_TYPE_INSIGHT_DEFAULTS : placements ? PLACEMENT_INSIGHT_DEFAULTS : productAds ? PRODUCT_AD_INSIGHT_DEFAULTS : portfolios ? PORTFOLIO_INSIGHT_DEFAULTS : groupByAdGroup ? AD_GROUP_INSIGHT_DEFAULTS : KEYWORD_INSIGHT_DEFAULTS;
-  const reportKind = products ? "products" : adTypes ? "ad-types" : matchTypes ? "match-types" : placements ? "placements" : productAds ? "product-ads" : portfolios ? "portfolios" : groupByAdGroup ? "ad-groups" : "keywords";
+  const performance = products || adTypes || matchTypes || placements || productAds || portfolios || bestMetricsView || view === "performance" || view === "ad-group-performance";
+  const defaults = products ? PRODUCT_INSIGHT_DEFAULTS : adTypes ? AD_TYPE_INSIGHT_DEFAULTS : matchTypes ? MATCH_TYPE_INSIGHT_DEFAULTS : placements ? PLACEMENT_INSIGHT_DEFAULTS : productAds ? PRODUCT_AD_INSIGHT_DEFAULTS : portfolios ? PORTFOLIO_INSIGHT_DEFAULTS : bestMetricsView ? BEST_METRICS_INSIGHT_DEFAULTS : groupByAdGroup ? AD_GROUP_INSIGHT_DEFAULTS : KEYWORD_INSIGHT_DEFAULTS;
+  const reportKind = products ? "products" : adTypes ? "ad-types" : matchTypes ? "match-types" : placements ? "placements" : productAds ? "product-ads" : portfolios ? "portfolios" : bestMetricsView ? "best-metrics" : groupByAdGroup ? "ad-groups" : "keywords";
   const allowReportFilters = performance;
   let filterId = params.get("filterId") || (performance ? "" : groupByAdGroup ? "high-acos-ad-groups" : "zero-sales-keywords");
   const builtin = Object.hasOwn(defaults, filterId);
   const custom = allowReportFilters && customFilterId(filterId);
   if (!query || (filterId && !builtin && !custom)) {
-    return json({ error: products ? "Invalid product filters." : adTypes ? "Invalid ad type filters." : matchTypes ? "Invalid match type filters." : placements ? "Invalid placement filters." : productAds ? "Invalid product ad filters." : portfolios ? "Invalid portfolio filters." : groupByAdGroup ? "Invalid ad group filters." : "Invalid keyword filters." }, 400);
+    return json({ error: products ? "Invalid product filters." : adTypes ? "Invalid ad type filters." : matchTypes ? "Invalid match type filters." : placements ? "Invalid placement filters." : productAds ? "Invalid product ad filters." : portfolios ? "Invalid portfolio filters." : bestMetricsView ? "Invalid best metrics filters." : groupByAdGroup ? "Invalid ad group filters." : "Invalid keyword filters." }, 400);
   }
   const sponsoredType = view === "performance" ? (params.get("sponsoredType") || "").trim() : "";
   if (sponsoredType && !Object.hasOwn(SPONSORED_AD_PRODUCT, sponsoredType)) return json({ error: "Invalid ad type." }, 400);
   if (!process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Amazon Ads is not configured." }, 500);
   const db = getDb(), profileId = process.env.AMAZON_ADS_PROFILE_ID;
-  const defaultSettings = productAds ? ALL_PRODUCT_ADS : {
+  const defaultSettings = productAds ? ALL_PRODUCT_ADS : bestMetricsView ? ALL_BEST_METRICS : {
     filters: {},
     sort: products || adTypes || matchTypes || portfolios ? "spend" : placements ? "orders" : "clicks",
     dir: "desc",
@@ -94,6 +96,13 @@ export async function GET(request) {
   const resolved = await resolveFilterSettings(db, profileId, { kind: reportKind, defaults, filterId, allowReportFilters, defaultSettings });
   filterId = resolved.filterId;
   const settings = resolved.settings;
+  if (bestMetricsView) {
+    const backfillMetadata = hasAdsCreds()
+      ? groups => backfillAdGroupMetadata(db, createAdsClient(adsConfig()), profileId, groups) : undefined;
+    const backfillSbFormats = hasAdsCreds()
+      ? groups => backfillSbAdFormats(db, createAdsClient(adsConfig()), profileId, groups) : undefined;
+    return json({ ...await bestMetrics(db, { profileId, ...query, settings, backfillMetadata, backfillSbFormats }), filterId });
+  }
   if (products) {
     return json({ ...await productPerformance(db, { profileId, ...query, settings }), filterId });
   }

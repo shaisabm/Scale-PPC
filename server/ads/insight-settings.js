@@ -239,7 +239,22 @@ export const PORTFOLIO_INSIGHT_DEFAULTS = {
   "acos-100-portfolios": Object.freeze({ ...PORTFOLIO_BASE, name: "ACOS ≥ 100%", filters: { acos: { min: 100 } } }),
   "zero-orders-portfolios": Object.freeze({ ...PORTFOLIO_BASE, name: "Zero orders", filters: { orders: { max: 0 } } }),
 };
-export const INSIGHT_DEFAULTS = { ...SEARCH_INSIGHT_DEFAULTS, ...KEYWORD_INSIGHT_DEFAULTS, ...WORD_INSIGHT_DEFAULTS, ...CAMPAIGN_INSIGHT_DEFAULTS, ...AD_GROUP_INSIGHT_DEFAULTS, ...PRODUCT_INSIGHT_DEFAULTS, ...AD_TYPE_INSIGHT_DEFAULTS, ...MATCH_TYPE_INSIGHT_DEFAULTS, ...PLACEMENT_INSIGHT_DEFAULTS, ...PRODUCT_AD_INSIGHT_DEFAULTS, ...PORTFOLIO_INSIGHT_DEFAULTS };
+export const BEST_METRICS_METRICS = ZERO_METRICS.filter(k => !["units", "pl", "breakEvenBid"].includes(k));
+export const BEST_METRICS_COLUMNS = ["type", "campaign", "adGroup", "keyword", "state", "matchType", "bestMetrics", "date", ...BEST_METRICS_METRICS];
+export const BEST_METRICS_HIDES = KEYWORD_HIDES;
+const BEST_METRICS_BASE = {
+  description: "", showTracked: true,
+  hideProductTargets: false, hideKeywordTargets: false, hideAutoTargets: false,
+  hideExact: false, hidePhrase: false, hideBroad: false,
+  hidePausedKeywords: false, hidePausedTargets: false,
+  sort: "orders", dir: "desc", filters: {}, track: [], order: [], pageSize: 7,
+};
+export const BEST_METRICS_INSIGHT_DEFAULTS = {
+  "low-acos-best-metrics": Object.freeze({ ...BEST_METRICS_BASE, name: "ACOS ≤ 30%", sort: "acos", dir: "asc", filters: { acos: { max: 30 } } }),
+  "high-conversion-best-metrics": Object.freeze({ ...BEST_METRICS_BASE, name: "Conversion ≥ 15%", sort: "conversion", dir: "desc", filters: { conversion: { min: 15 } } }),
+  "spend-10-best-metrics": Object.freeze({ ...BEST_METRICS_BASE, name: "Spend ≥ $10", sort: "spend", dir: "desc", filters: { spend: { min: 10 } } }),
+};
+export const INSIGHT_DEFAULTS = { ...SEARCH_INSIGHT_DEFAULTS, ...KEYWORD_INSIGHT_DEFAULTS, ...WORD_INSIGHT_DEFAULTS, ...CAMPAIGN_INSIGHT_DEFAULTS, ...AD_GROUP_INSIGHT_DEFAULTS, ...PRODUCT_INSIGHT_DEFAULTS, ...AD_TYPE_INSIGHT_DEFAULTS, ...MATCH_TYPE_INSIGHT_DEFAULTS, ...PLACEMENT_INSIGHT_DEFAULTS, ...PRODUCT_AD_INSIGHT_DEFAULTS, ...PORTFOLIO_INSIGHT_DEFAULTS, ...BEST_METRICS_INSIGHT_DEFAULTS };
 
 // What a card's settings may name: search term, keyword and word cards differ in metrics, columns
 // and what they can hide.
@@ -254,6 +269,7 @@ const MATCH_TYPE_SPEC = { metrics: WORD_METRICS, columns: ["matchType", ...WORD_
 const PRODUCT_AD_SPEC = { metrics: ZERO_METRICS, columns: ["state", "p", "asin", "type", "portfolio", "campaign", "campaignState", "adGroup", "adGroupState", ...ZERO_METRICS, "lastDate"], hides: PRODUCT_AD_HIDES };
 const PLACEMENT_SPEC = { metrics: PLACEMENT_METRICS, columns: ["p", "campaignType", "state", "portfolio", "campaign", "placement", ...PLACEMENT_METRICS], hides: PLACEMENT_HIDES };
 const PORTFOLIO_SPEC = { metrics: PORTFOLIO_METRICS, columns: ["actions", "state", "portfolio", "startDate", "endDate", "budget", "budgetPolicy", "avgDailyUsagePct", "peakBudgetUsagePct", "overCapFrequencyPct", "allocatedPerDay", "daysToCap", ...WORD_METRICS], hides: PORTFOLIO_HIDES };
+const BEST_METRICS_SPEC = { metrics: BEST_METRICS_METRICS, columns: BEST_METRICS_COLUMNS, hides: BEST_METRICS_HIDES };
 const specOf = defaults => (defaults === CAMPAIGN_ACOS_DEFAULTS ? CAMPAIGN_SPEC
   : Object.values(KEYWORD_INSIGHT_DEFAULTS).includes(defaults) ? KEYWORD_SPEC
   : Object.values(WORD_INSIGHT_DEFAULTS).includes(defaults) ? WORD_SPEC
@@ -263,7 +279,8 @@ const specOf = defaults => (defaults === CAMPAIGN_ACOS_DEFAULTS ? CAMPAIGN_SPEC
   : Object.values(MATCH_TYPE_INSIGHT_DEFAULTS).includes(defaults) ? MATCH_TYPE_SPEC
   : Object.values(PLACEMENT_INSIGHT_DEFAULTS).includes(defaults) ? PLACEMENT_SPEC
   : Object.values(PRODUCT_AD_INSIGHT_DEFAULTS).includes(defaults) ? PRODUCT_AD_SPEC
-  : Object.values(PORTFOLIO_INSIGHT_DEFAULTS).includes(defaults) ? PORTFOLIO_SPEC : SEARCH_SPEC);
+  : Object.values(PORTFOLIO_INSIGHT_DEFAULTS).includes(defaults) ? PORTFOLIO_SPEC
+  : Object.values(BEST_METRICS_INSIGHT_DEFAULTS).includes(defaults) ? BEST_METRICS_SPEC : SEARCH_SPEC);
 
 /**
  * { settings } with everything checked and normalized, or { error } for the first problem.

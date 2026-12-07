@@ -187,7 +187,6 @@
     ads: { groups: [
       { name: "Ads insights", head: "#8b70cf", ic: "#9b84d6", items: [["/Ads", "Insights overview", "globe"], ["/Ads/Performance", "Performance", "table"], ["/Ads/SearchTerms", "Search terms", "binoculars"], ["/Ads/BestMetrics", "Best metrics", "trophy"], ["/Ads/CompetingKeywords", "Competing keywords", "warn"], ["/Ads/NegativeKeywords", "Negative keywords", "minusbox"], ["/Ads/MainKeywords", "Main words", "gem"], ["/Ads/DeadKeywords", "Dead keywords", "trash"]] },
       { name: "Trends", head: "#8b70cf", ic: "#9b84d6", items: [["/Ads/AdvertisingTrend", "Advertising trend", "chart"], ["/Ads/SearchTermTrend", "Search term trend", "searchchart"]] },
-      { name: "Settings", head: "#8e97a8", ic: "#9ba3b2", items: [["/Ads/LinkAdsWithAsin", "Link ads with ASINs", "link"]] },
     ] },
     mass: { groups: [
       { name: "", head: "", ic: "#e39255", items: [["/MassCampaigns", "Overview", "globe"], ["/MassCampaigns/BulkAutoCampaigns", "Bulk auto campaigns", "wand"], ["/MassCampaigns/FullyManagedCampaigns", "Fully managed campaigns", "wheel"], ["/MassCampaigns/KeywordCampaigns", "Split keywords to campaigns", "split"], ["/MassCampaigns/ProductCampaigns", "Split products to campaigns", "splitp"], ["/MassCampaigns/DayPartingCampaign", "Dayparting campaign", "clock"]] },

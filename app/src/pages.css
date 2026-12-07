@@ -150,13 +150,12 @@ table.grid.is-resized th, table.grid.is-resized td { overflow: hidden; text-over
 .detpanel { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 6px 0; }
 .detgrid { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
 .detgrid .field { width: 160px; margin: 0; }
-.chip-s { display: inline-flex; gap: 6px; border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; font-size: .8125rem; background: #fff; }
 .cellin { width: 76px; border: 0; border-bottom: 1px dashed #b0b0b0; text-align: right; font: inherit; background: none; }
 .dotu { border-bottom: 1px dotted #9aa0a8; }
 .dotu.link { color: var(--link); }
 .dim { color: var(--faint); }
-.clamp2, .clamp3, .clamp4 { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; white-space: normal; }
-.clamp2 { -webkit-line-clamp: 2; } .clamp3 { -webkit-line-clamp: 3; } .clamp4 { -webkit-line-clamp: 4; }
+.clamp2, .clamp3 { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; white-space: normal; }
+.clamp2 { -webkit-line-clamp: 2; } .clamp3 { -webkit-line-clamp: 3; }
 .clamp2.wide { min-width: 300px; max-width: 330px; }
 .ellip { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 150px; }
 .ellip.w220 { max-width: 220px; } .ellip.w150 { max-width: 150px; }

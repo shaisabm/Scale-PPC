@@ -137,7 +137,7 @@ table.grid.is-resized th, table.grid.is-resized td { overflow: hidden; text-over
 .grid th.gcol-after { box-shadow: inset -3px 0 0 var(--link); }
 .grid tr.grow td { font-size: .875rem; }
 .grid tr.empty td { text-align: center; color: var(--body); padding: 16px; }
-.grid tr.detrow td { background: #fafbfc; }
+.grid tr.detrow td { background: #fafbfc; text-align: left; }
 .grid tr.open td { background: #f3f4f6; font-weight: 600; }
 .pd-grid tbody tr[data-k]:nth-of-type(even):not(.open) td { background: #f8f9fa; }
 .pd-grid .zero-thumb { width: 72px; height: 72px; }
@@ -154,7 +154,7 @@ table.grid.is-resized th, table.grid.is-resized td { overflow: hidden; text-over
 .pd-action-btn { border: 0; background: none; padding: 4px; border-radius: 6px; color: #2e9e5b; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
 .pd-action-btn:hover { background: #eaf7ef; }
 .pd-action-btn svg { width: 20px; height: 20px; stroke-width: 1.7; }
-.pd-det { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; padding: 14px 4px; }
+.detpanel.pd-det { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; padding: 8px 0; text-align: left; }
 .pd-det-title { margin: 0; font-size: .9375rem; color: var(--body); }
 .pd-add-btn { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 16px; border-radius: 999px; border: 1px solid #adb5bd; background: #fff; color: var(--body); cursor: pointer; font-size: .9375rem; }
 .pd-add-btn:hover { background: #f5f6f7; }

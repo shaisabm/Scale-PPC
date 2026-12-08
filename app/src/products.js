@@ -198,7 +198,7 @@
           id: "pd",
           cls: "pd-grid",
           reorder: true,
-          columnFilters: new Map(),
+          columnFilters: new Map([["status", new Set(["Active"])]]),
           colWidths: new Map(),
           searchFields: PRODUCT_SEARCH_FIELDS,
           details: landingCostPanel,

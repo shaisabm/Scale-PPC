@@ -230,11 +230,21 @@ describe("/Products (Product details) page", () => {
     await waitForSelector('[data-grid="pd"]');
     expect(fetchSpy).toHaveBeenCalledTimes(1);
 
+    // Status defaults to Active only; Inactive rows are revealed when Status filter is cleared
+    expect(document.querySelector('[data-gfilter="status"]').classList.contains("active")).toBe(true);
+    expect([...document.querySelectorAll('[data-grid="pd"] tbody tr[data-k]')].map(tr => tr.dataset.k)).toEqual(["B0GWFSPMYQ"]);
+    expect(document.querySelector('tr[data-k="B0SOLO0002"]')).toBeNull();
+
     // Image proxy URL, Parent ASIN sub-line, Parent short name availability vs solo ASIN without parent
     const img = document.querySelector('tr[data-k="B0GWFSPMYQ"] img');
     expect(img.getAttribute("src")).toBe("/api/ads/product-image?asin=B0GWFSPMYQ");
     expect(document.querySelector('tr[data-k="B0GWFSPMYQ"]').textContent).toContain("Parent: B0PARENT01");
     expect(document.querySelector('[data-pd-edit="parentShortName"][data-asin="B0GWFSPMYQ"]')).not.toBeNull();
+
+    // Removing the Status filter shows Inactive items as well
+    document.querySelector('[data-gfilter="status"]').click();
+    document.querySelector('[data-gfilter-remove]').click();
+    expect([...document.querySelectorAll('[data-grid="pd"] tbody tr[data-k]')].map(tr => tr.dataset.k)).toEqual(["B0GWFSPMYQ", "B0SOLO0002"]);
     expect(document.querySelector('[data-pd-edit="parentShortName"][data-asin="B0SOLO0002"]')).toBeNull();
 
     // Active custom production cost displays alongside default production cost

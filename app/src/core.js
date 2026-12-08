@@ -293,6 +293,7 @@
     m.innerHTML = `<div class="modal" role="dialog" aria-label="${SP.esc(title)}"><div class="modal-head"><h3>${title}</h3><button class="note-x" data-close aria-label="Close">✕</button></div><div class="modal-body">${body}</div><div class="modal-foot"><button class="btn-outline" data-close>Cancel</button>${onOk ? `<button class="btn-dark" data-ok>${okLabel}</button>` : ""}</div></div>`;
     document.body.appendChild(m);
     m.addEventListener("click", e => {
+      if (m.dataset.saving === "1") return;
       if (e.target === m || e.target.closest("[data-close]")) m.remove();
       else if (e.target.closest("[data-ok]")) { if (onOk(m) !== false) m.remove(); }
     });

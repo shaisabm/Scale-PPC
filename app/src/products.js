@@ -194,20 +194,33 @@
       const updateBtn = $("[data-update]", root);
       let products = real ? [] : sampleProducts;
       let busy = false;
-      let loadSeq = 0;
+      let opGen = 0;
+      let completedGen = 0;
 
       const setBusy = on => {
         busy = on;
         if (refreshBtn) refreshBtn.disabled = on;
         if (updateBtn) updateBtn.disabled = on;
       };
-      const syncProducts = (nextList, { clearChecked = false } = {}) => {
+      const focusAfterSave = asin => {
+        if (!root.isConnected) return;
+        const match = $$("[data-edit-product]", root).find(b => b.dataset.editProduct === asin);
+        (match || $('[data-gsearch="hs"]', root) || updateBtn || refreshBtn)?.focus();
+      };
+      const syncProducts = (nextList, { clearChecked = false, focusAsin = null } = {}) => {
         products = nextList;
         const byAsin = new Set(products.map(p => p.asin));
         if (clearChecked) grid.checked.clear();
         else for (const k of [...grid.checked]) if (!byAsin.has(k)) grid.checked.delete(k);
         grid.rows = products.map(toHideShowRow);
         SP.refreshGrid("hs");
+        if (focusAsin) focusAfterSave(focusAsin);
+      };
+      const applyResponse = (seq, onApply) => {
+        if (!root.isConnected || seq <= completedGen || seq !== opGen) return false;
+        completedGen = seq;
+        onApply();
+        return true;
       };
       const showStatus = (msg = "", isError = false) => {
         if (!statusEl) return;
@@ -221,16 +234,16 @@
           showStatus("");
           return;
         }
-        const seq = ++loadSeq;
+        const seq = ++opGen;
         showStatus("Loading products…");
         try {
           const data = await SP.api.get("/api/products");
-          if (seq !== loadSeq || !root.isConnected) return;
-          syncProducts(data.products || []);
-          showStatus("");
+          applyResponse(seq, () => {
+            syncProducts(data.products || []);
+            showStatus("");
+          });
         } catch (err) {
-          if (seq !== loadSeq || !root.isConnected) return;
-          showStatus(err.message, true);
+          applyResponse(seq, () => showStatus(err.message, true));
         }
       };
 
@@ -238,7 +251,10 @@
         const d = p.packageDimensions;
         const dimsLine = d ? `${d.length} x ${d.width} x ${d.height} inches` : "Unavailable";
         const wtLine = p.unitWeight != null ? `${p.unitWeight} pounds` : "Unavailable";
-        const body = `<form data-prod-edit-form>
+        const formId = `prod-edit-form-${SP.esc(p.asin)}`;
+        const initProdCost = fmtDec(p.productionCost);
+        const initFreightCost = fmtDec(p.freightCost);
+        const body = `<form id="${formId}" data-prod-edit-form>
           <div class="prod-edit-summary">
             <div class="prod-edit-thumb">${hsThumb(p)}</div>
             <div class="prod-edit-meta">
@@ -253,8 +269,8 @@
             <div class="prod-edit-col">
               <section class="prod-edit-card">
                 <h4>Cost of Goods</h4>
-                ${modalRow("Production cost", "Unit manufacturing cost in USD.", numInput("productionCost", fmtDec(p.productionCost), { step: "0.01" }))}
-                ${modalRow("Freight cost", "Per-unit freight cost in USD.", numInput("freightCost", fmtDec(p.freightCost), { step: "0.01" }))}
+                ${modalRow("Production cost", "Unit manufacturing cost in USD.", numInput("productionCost", initProdCost, { step: "0.01" }))}
+                ${modalRow("Freight cost", "Per-unit freight cost in USD.", numInput("freightCost", initFreightCost, { step: "0.01" }))}
               </section>
               <section class="prod-edit-card">
                 <h4>Stocks</h4>
@@ -290,80 +306,134 @@
         </form>`;
 
         let saving = false;
-        const m = SP.modal(`Edit product ${p.asin}`, body, modal => {
-          if (saving) return false;
+        let dismissedBySave = false;
+        let handledInClick = false;
+        const submitEdit = modal => {
+          if (saving || dismissedBySave || !modal.isConnected) return false;
           const form = $("[data-prod-edit-form]", modal);
           const errEl = $("[data-prod-edit-err]", modal);
           errEl.hidden = true;
-          let payload;
+          if (real && busy) {
+            errEl.textContent = "Wait for the current update to finish before saving.";
+            errEl.hidden = false;
+            return false;
+          }
+          const payload = {};
           try {
-            payload = {
-              productionCost: readOptNumber(form, "productionCost", "Production cost"),
-              freightCost: readOptNumber(form, "freightCost", "Freight cost"),
-              productionTime: readOptNumber(form, "productionTime", "Production time", { integer: true }),
-              freightTime: readOptNumber(form, "freightTime", "Freight time", { integer: true }),
-              stocks: {
-                production: readOptNumber(form, "stockProduction", "Production", { integer: true, defaultZero: true }),
-                inbound: readOptNumber(form, "stockInbound", "Inbound", { integer: true, defaultZero: true }),
-                inboundTo3pl: readOptNumber(form, "stockInboundTo3pl", "Inbound to 3PL", { integer: true, defaultZero: true }),
-                inboundToAwd: readOptNumber(form, "stockInboundToAwd", "Inbound to AWD", { integer: true, defaultZero: true }),
-                tpl: readOptNumber(form, "stockTpl", "3PL", { integer: true, defaultZero: true }),
-                tplToFba: readOptNumber(form, "stockTplToFba", "3PL to FBA", { integer: true, defaultZero: true }),
-              },
-              hidden: Boolean($("[name=hidden]", form).checked),
-              preferredSku: $("[name=preferredSku]", form).value.trim(),
-              carton: {
-                length: readOptNumber(form, "cartonLength", "Length (Inch)"),
-                width: readOptNumber(form, "cartonWidth", "Width (Inch)"),
-                height: readOptNumber(form, "cartonHeight", "Height (Inch)"),
-                weight: readOptNumber(form, "cartonWeight", "Weight (LB)"),
-                unitsPerCarton: readOptNumber(form, "unitsPerCarton", "Units per carton", { integer: true }),
-              },
-            };
+            if ($("[name=productionCost]", form).value.trim() !== initProdCost) {
+              const productionCost = readOptNumber(form, "productionCost", "Production cost");
+              if (productionCost !== (p.productionCost ?? null)) payload.productionCost = productionCost;
+            }
+            if ($("[name=freightCost]", form).value.trim() !== initFreightCost) {
+              const freightCost = readOptNumber(form, "freightCost", "Freight cost");
+              if (freightCost !== (p.freightCost ?? null)) payload.freightCost = freightCost;
+            }
+            const productionTime = readOptNumber(form, "productionTime", "Production time", { integer: true });
+            if (productionTime !== (p.productionTime ?? null)) payload.productionTime = productionTime;
+            const freightTime = readOptNumber(form, "freightTime", "Freight time", { integer: true });
+            if (freightTime !== (p.freightTime ?? null)) payload.freightTime = freightTime;
+
+            const stockDefs = [
+              ["production", "stockProduction", "Production"],
+              ["inbound", "stockInbound", "Inbound"],
+              ["inboundTo3pl", "stockInboundTo3pl", "Inbound to 3PL"],
+              ["inboundToAwd", "stockInboundToAwd", "Inbound to AWD"],
+              ["tpl", "stockTpl", "3PL"],
+              ["tplToFba", "stockTplToFba", "3PL to FBA"],
+            ];
+            const changedStocks = {};
+            for (const [key, field, label] of stockDefs) {
+              const val = readOptNumber(form, field, label, { integer: true, defaultZero: true });
+              if (val !== Number(p.stocks?.[key] ?? 0)) changedStocks[key] = val;
+            }
+            if (Object.keys(changedStocks).length) payload.stocks = changedStocks;
+
+            const hidden = Boolean($("[name=hidden]", form).checked);
+            if (hidden !== Boolean(p.hidden)) payload.hidden = hidden;
+            const preferredSku = $("[name=preferredSku]", form).value.trim();
+            if (preferredSku !== String(p.preferredSku || "")) payload.preferredSku = preferredSku;
+
+            const cartonDefs = [
+              { key: "length", field: "cartonLength", label: "Length (Inch)", integer: false },
+              { key: "width", field: "cartonWidth", label: "Width (Inch)", integer: false },
+              { key: "height", field: "cartonHeight", label: "Height (Inch)", integer: false },
+              { key: "weight", field: "cartonWeight", label: "Weight (LB)", integer: false },
+              { key: "unitsPerCarton", field: "unitsPerCarton", label: "Units per carton", integer: true },
+            ];
+            const changedCarton = {};
+            for (const { key, field, label, integer } of cartonDefs) {
+              const val = readOptNumber(form, field, label, { integer });
+              if (val !== (p.carton?.[key] ?? null)) changedCarton[key] = val;
+            }
+            if (Object.keys(changedCarton).length) payload.carton = changedCarton;
           } catch (err) {
             errEl.textContent = err.message;
             errEl.hidden = false;
             return false;
           }
           if (!real) {
-            sampleProducts = sampleProducts.map(item => (item.asin === p.asin ? { ...item, ...payload } : item));
-            syncProducts(sampleProducts);
+            dismissedBySave = true;
+            modal.remove();
+            sampleProducts = sampleProducts.map(item => (item.asin === p.asin ? {
+              ...item,
+              ...payload,
+              ...(payload.stocks ? { stocks: { ...item.stocks, ...payload.stocks } } : {}),
+              ...(payload.carton ? { carton: { ...item.carton, ...payload.carton } } : {}),
+            } : item));
+            syncProducts(sampleProducts, { focusAsin: p.asin });
             SP.toast(`Saved ${p.asin}.`);
-            return true;
+            return false;
           }
-          saving = true;
           const okBtn = $("[data-ok]", modal);
           const cancelBtns = $$("[data-close]", modal);
-          if (okBtn) { okBtn.disabled = true; okBtn.textContent = "Saving…"; }
-          for (const b of cancelBtns) b.disabled = true;
+          const formInputs = $$("input", form);
+          const setSaving = on => {
+            saving = on;
+            if (on) modal.dataset.saving = "1";
+            else delete modal.dataset.saving;
+            if (okBtn) { okBtn.disabled = on; okBtn.textContent = on ? "Saving…" : "Save"; }
+            for (const b of cancelBtns) b.disabled = on;
+            for (const el of formInputs) el.disabled = on;
+            setBusy(on);
+          };
+          const seq = ++opGen;
+          setSaving(true);
           SP.api.post("/api/products", { action: "update", asin: p.asin, ...payload }).then(
             res => {
-              saving = false;
+              setSaving(false);
+              dismissedBySave = true;
               modal.remove();
-              if (root.isConnected) {
-                if (res.products) syncProducts(res.products);
-                else if (res.product) syncProducts(products.map(item => (item.asin === p.asin ? res.product : item)));
+              const nextList = res.products || (res.product ? products.map(item => (item.asin === p.asin ? res.product : item)) : null);
+              if (!nextList || !applyResponse(seq, () => syncProducts(nextList, { focusAsin: p.asin }))) {
+                focusAfterSave(p.asin);
               }
               SP.toast(`Saved ${p.asin}.`);
-              if (trigger?.isConnected) trigger.focus();
             },
             err => {
-              saving = false;
+              setSaving(false);
               if (!modal.isConnected) return;
-              if (okBtn) { okBtn.disabled = false; okBtn.textContent = "Save"; }
-              for (const b of cancelBtns) b.disabled = false;
               errEl.textContent = err.message;
               errEl.hidden = false;
             },
           );
           return false;
+        };
+        const m = SP.modal(`Edit product ${p.asin}`, body, modal => {
+          handledInClick = true;
+          queueMicrotask(() => { handledInClick = false; });
+          return submitEdit(modal);
         });
+        const okBtn = $("[data-ok]", m);
+        if (okBtn) {
+          okBtn.type = "submit";
+          okBtn.setAttribute("form", formId);
+        }
         m.classList.add("prod-edit-modal");
         $('[role="dialog"]', m).setAttribute("aria-modal", "true");
         const restoreFocus = () => {
           if (trigger?.isConnected) trigger.focus();
         };
-        m.addEventListener("click", () => { if (!m.isConnected) restoreFocus(); });
+        m.addEventListener("click", () => { if (!m.isConnected && !dismissedBySave) restoreFocus(); });
         m.addEventListener("keydown", e => {
           if (e.key === "Escape" && !saving) {
             e.stopPropagation();
@@ -373,7 +443,7 @@
         });
         $("[data-prod-edit-form]", m).addEventListener("submit", e => {
           e.preventDefault();
-          $("[data-ok]", m)?.click();
+          if (!handledInClick) submitEdit(m);
         });
         $("[name=productionCost]", m)?.focus();
       };
@@ -396,18 +466,19 @@
         if (e.target.closest("[data-act='refresh']")) {
           if (!real) { SP.toast("Products refreshed."); return; }
           if (busy) return;
+          const seq = ++opGen;
           setBusy(true);
           showStatus("Refreshing products…");
           try {
             const res = await SP.api.post("/api/products", { action: "refresh" });
-            if (!root.isConnected) return;
-            syncProducts(res.products || []);
-            showStatus(res.warnings?.length ? `Refreshed with notes: ${res.warnings.join("; ")}` : "", Boolean(res.warnings?.length));
-            SP.toast("Products refreshed.");
+            applyResponse(seq, () => {
+              syncProducts(res.products || []);
+              showStatus(res.warnings?.length ? `Refreshed with notes: ${res.warnings.join("; ")}` : "", Boolean(res.warnings?.length));
+            });
+            if (root.isConnected) SP.toast("Products refreshed.");
           } catch (err) {
-            if (!root.isConnected) return;
-            showStatus(err.message, true);
-            SP.toast(err.message);
+            applyResponse(seq, () => showStatus(err.message, true));
+            if (root.isConnected) SP.toast(err.message);
           } finally {
             setBusy(false);
           }
@@ -427,12 +498,12 @@
             SP.toast(`${sel.length} product${sel.length > 1 ? "s" : ""} updated.`);
             return;
           }
+          const seq = ++opGen;
           setBusy(true);
           try {
             const res = await SP.api.post("/api/products", { action: "bulkHide", asins: sel, hidden });
-            if (!root.isConnected) return;
-            syncProducts(res.products || [], { clearChecked: true });
-            SP.toast(`${sel.length} product${sel.length > 1 ? "s" : ""} updated.`);
+            applyResponse(seq, () => syncProducts(res.products || [], { clearChecked: true }));
+            if (root.isConnected) SP.toast(`${sel.length} product${sel.length > 1 ? "s" : ""} updated.`);
           } catch (err) {
             if (root.isConnected) SP.toast(err.message);
           } finally {

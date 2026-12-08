@@ -52,30 +52,67 @@ export function costOn(records, date) {
  * entered costs, profit and break-even are unknown (null), never guessed.
  */
 export async function economics(db, profileId, { start, end, asOf = end } = {}) {
-  const [sales, catalog, costs] = await db.batch([
+  const [sales, catalog, costs, inv] = await db.batch([
     { sql: "SELECT asin, SUM(ordered_sales) s, SUM(units) u FROM sp_sales_traffic WHERE profile_id = ? AND period = 'DAY' AND start_date BETWEEN ? AND ? GROUP BY asin", args: [profileId, start || addDays(end, -29), end] },
-    { sql: "SELECT asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price FROM sp_products WHERE profile_id = ?", args: [profileId] },
+    { sql: "SELECT asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, status, updated_at FROM sp_products WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT * FROM product_costs WHERE profile_id = ?", args: [profileId] },
+    { sql: "SELECT DISTINCT sku FROM sp_inventory WHERE profile_id = ? AND sku <> '' AND date = (SELECT MAX(date) FROM sp_inventory WHERE profile_id = ?)", args: [profileId, profileId] },
   ], "read");
   const out = new Map();
   const asp = new Map(sales.rows.filter(r => Number(r.u) > 0).map(r => [r.asin, Number(r.s) / Number(r.u)]));
+  const fbaSkus = new Set(inv.rows.map(r => String(r.sku || "").trim()).filter(Boolean));
   const recordsOf = asin => costs.rows.filter(r => r.asin === asin);
-  for (const c of catalog.rows) {
+  const hasCompleteFees = r => Boolean(r.fees_price && r.referral_fee != null && r.fba_fee != null && r.other_fees != null);
+  const statusRank = s => (s === "Active" ? 0 : s === "Inactive" ? 2 : s ? 1 : 2);
+  const listingRank = (a, b) =>
+    statusRank(a.status) - statusRank(b.status)
+    || (b.price != null ? 1 : 0) - (a.price != null ? 1 : 0)
+    || (b.sku ? 1 : 0) - (a.sku ? 1 : 0)
+    || (hasCompleteFees(b) ? 1 : 0) - (hasCompleteFees(a) ? 1 : 0)
+    || String(b.updated_at || "").localeCompare(String(a.updated_at || ""))
+    || String(a.sku || "").localeCompare(String(b.sku || ""));
+  const feeCompatible = (listing, candidate) => {
+    if (!listing || candidate === listing) return true;
+    const listingSku = String(listing.sku || "").trim();
+    const candSku = String(candidate.sku || "").trim();
+    if (!fbaSkus.size || !listingSku) return true;
+    const listingIsFba = fbaSkus.has(listingSku);
+    const candIsMerchantFee = Number(candidate.fba_fee) === 0;
+    if (listingIsFba && candIsMerchantFee) return false;
+    if (candSku && listingIsFba !== fbaSkus.has(candSku)) return false;
+    return true;
+  };
+  const byAsin = new Map();
+  for (const row of catalog.rows) {
+    if (!byAsin.has(row.asin)) byAsin.set(row.asin, []);
+    byAsin.get(row.asin).push(row);
+  }
+  for (const [asin, group] of byAsin) {
+    const sorted = [...group].sort(listingRank);
+    const c = sorted[0];
+    const feeRow = hasCompleteFees(c)
+      ? c
+      : (sorted.find(r => hasCompleteFees(r) && feeCompatible(c, r)) || c);
+    const sku = c.sku || sorted.find(r => r.sku)?.sku || "";
+    const title = c.title || sorted.find(r => r.title)?.title || "";
+    const catalogPrice = c.price != null ? c.price : sorted.find(r => r.price != null)?.price ?? null;
     // A unit is priced at the listing's current price, as Seller Central and Scale Insights do;
     // the average selling price stands in while the catalog has no price.
-    const price = round(c.price != null ? Number(c.price) : asp.get(c.asin) ?? null);
+    const price = round(catalogPrice != null ? Number(catalogPrice) : asp.get(asin) ?? null);
     // The referral fee is a share of the price; the FBA fee doesn't depend on it. Fees come only from
     // Amazon's estimate: any part it didn't give (referral, FBA or other) leaves the total unknown, so
     // unit profit and break-even stay unknown rather than resting on a guessed rate. A merchant-
     // fulfilled listing has a known FBA fee of 0 (the sync stores it so).
-    const referralRate = c.fees_price && c.referral_fee != null ? Number(c.referral_fee) / Number(c.fees_price) : null;
-    const fees = price == null || referralRate == null || c.fba_fee == null || c.other_fees == null ? null : round(price * referralRate + Number(c.fba_fee) + Number(c.other_fees));
-    const cost = costOn(recordsOf(c.asin), asOf);
+    const referralRate = feeRow.fees_price && feeRow.referral_fee != null ? Number(feeRow.referral_fee) / Number(feeRow.fees_price) : null;
+    const fbaFee = feeRow.fba_fee == null ? null : Number(feeRow.fba_fee);
+    const otherFees = feeRow.other_fees == null ? null : Number(feeRow.other_fees);
+    const fees = price == null || referralRate == null || fbaFee == null || otherFees == null ? null : round(price * referralRate + fbaFee + otherFees);
+    const cost = costOn(recordsOf(asin), asOf);
     const unitCost = cost ? Number(cost.production_cost || 0) + Number(cost.freight_cost || 0) : null;
     const unitProfit = price != null && fees != null && unitCost != null ? round(price - fees - unitCost) : null;
-    out.set(c.asin, {
-      asin: c.asin, sku: c.sku || "", title: c.title || "", price, averageSellingPrice: round(asp.get(c.asin) ?? null), referralFee: price == null || referralRate == null ? null : round(price * referralRate),
-      referralRate, fbaFee: c.fba_fee == null ? null : Number(c.fba_fee), otherFees: c.other_fees == null ? null : Number(c.other_fees), amazonFees: fees, productionCost: cost ? Number(cost.production_cost || 0) : null, freightCost: cost ? Number(cost.freight_cost || 0) : null,
+    out.set(asin, {
+      asin, sku, title, price, averageSellingPrice: round(asp.get(asin) ?? null), referralFee: price == null || referralRate == null ? null : round(price * referralRate),
+      referralRate, fbaFee, otherFees, amazonFees: fees, productionCost: cost ? Number(cost.production_cost || 0) : null, freightCost: cost ? Number(cost.freight_cost || 0) : null,
       unitCost, unitProfit, breakEvenAcos: unitProfit != null && price ? round((unitProfit / price) * 100) : null, hasCosts: Boolean(cost),
     });
   }

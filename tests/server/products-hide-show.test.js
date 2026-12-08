@@ -3,7 +3,9 @@ import { describe, expect, it, vi } from "vitest";
 import { GET as routeGet, POST as routePost } from "../../api/[route].js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
 import { migrate } from "../../server/db.js";
+import { economics } from "../../server/mcp/lib/products.js";
 import {
+  ValidationError,
   bulkSetProductHidden,
   hiddenAsinSet,
   listProducts,
@@ -11,7 +13,7 @@ import {
   refreshProductCatalog,
   saveProductDetails,
 } from "../../server/products.js";
-import { MERCHANT_LISTINGS, parseMerchantListings, storeMerchantListings } from "../../server/spapi/sync.js";
+import { MERCHANT_LISTINGS, parseMerchantListings, refreshCatalog, storeMerchantListings, syncSellingPartner } from "../../server/spapi/sync.js";
 
 const SECRET = "test-session-secret";
 const PROFILE = "111";
@@ -185,6 +187,12 @@ describe("server/products persistence & merging", () => {
 
     const db = await migrate(createClient({ url: ":memory:" }));
     await storeMerchantListings(db, { profileId: PROFILE, text: tsv, at: "2026-12-07T10:00:00Z" });
+    const refreshedTsv = [
+      "item-name\tseller-sku\tprice\tquantity\tasin1\tstatus",
+      "Cordless Battle Ropes\tSLX-HGS-01-New\t26.99\t10\tB0GWFSPMYQ\tActive",
+      "Ropeless Jump Rope\tSLX-CJR-01\t14.99\t0\tB0HMPR79CZ\tInactive",
+      "Mini Resistance Band\tSKU-NEW\t19.99\t5\tB0NEW12345\tActive",
+    ].join("\n");
     const calls = [];
     const sp = {
       marketplaceId: "ATVPDKIKX0DER",
@@ -212,15 +220,15 @@ describe("server/products persistence & merging", () => {
         }
         return { status: 404, data: {} };
       },
-      async createReport({ reportType }) {
-        calls.push(`REPORT ${reportType}`);
+      async createReport({ reportType, options }) {
+        calls.push(`REPORT ${reportType} ${JSON.stringify(options || {})}`);
         return "rep-1";
       },
       async getReport() {
         return { processingStatus: "DONE", reportDocumentId: "doc-1" };
       },
       async getDocument() {
-        return tsv;
+        return refreshedTsv;
       },
     };
     const ads = {
@@ -245,8 +253,14 @@ describe("server/products persistence & merging", () => {
     });
     const refreshed = await refreshProductCatalog(db, { profileId: PROFILE, sp, ads });
     expect(refreshed.warnings).toEqual([]);
-    expect(refreshed.products.map(p => p.asin).sort()).toEqual(["B0GV9B5Z8H", "B0GWFSPMYQ", "B0HMPR79CZ"]);
-    expect(calls.some(c => c.startsWith("ADS POST /product/metadata") && c.includes("B0HMPR79CZ"))).toBe(true);
+    expect(refreshed.products.map(p => p.asin).sort()).toEqual(["B0GV9B5Z8H", "B0GWFSPMYQ", "B0HMPR79CZ", "B0NEW12345"]);
+    expect(calls.some(c => c.startsWith("ADS POST /product/metadata") && c.includes("B0NEW12345"))).toBe(true);
+    expect(refreshed.products.find(p => p.asin === "B0NEW12345")).toMatchObject({
+      sku: "SKU-NEW",
+      status: "Active",
+      price: 19.99,
+      image: "/api/ads/product-image?asin=B0NEW12345",
+    });
     expect(refreshed.products.find(p => p.asin === "B0HMPR79CZ")).toMatchObject({
       status: "Inactive",
       image: "/api/ads/product-image?asin=B0HMPR79CZ",
@@ -261,7 +275,7 @@ describe("server/products persistence & merging", () => {
     };
     const partial = await refreshProductCatalog(db, { profileId: PROFILE, sp: brokenSp, ads: null });
     expect(partial.warnings.length).toBeGreaterThan(0);
-    expect(partial.products).toHaveLength(3);
+    expect(partial.products).toHaveLength(4);
   });
 });
 
@@ -299,5 +313,240 @@ describe("/api/products route", () => {
       expect(listRes.status).toBe(200);
       expect((await listRes.json()).products.map(p => p.asin)).toContain("B0GWFSPMYQ");
     });
+  });
+});
+
+describe("review-fix edge cases", () => {
+  it("validates types strictly, rejects array coercions, and preserves untouched fields on cost-only edits", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await saveProductDetails(db, PROFILE, "B0GWFSPMYQ", {
+      productionCost: 8.5,
+      freightCost: 1.25,
+      productionTime: 14,
+      hidden: true,
+      preferredSku: "SLX-PREF",
+      stocks: { production: 10 },
+      carton: { unitsPerCarton: 20 },
+    }, "2026-12-07T10:00:00Z");
+
+    await expect(saveProductDetails(db, PROFILE, "B0GWFSPMYQ", { hidden: "false" })).rejects.toThrow(ValidationError);
+    await expect(saveProductDetails(db, PROFILE, "B0GWFSPMYQ", { productionCost: [5] })).rejects.toThrow(ValidationError);
+    await expect(saveProductDetails(db, PROFILE, "B0GWFSPMYQ", { productionTime: [2] })).rejects.toThrow(ValidationError);
+    await expect(saveProductDetails(db, PROFILE, "B0GWFSPMYQ", { carton: { length: "   " } })).rejects.toThrow(ValidationError);
+    await expect(saveProductDetails(db, PROFILE, "B0GWFSPMYQ", { productionCost: "1e308" })).rejects.toThrow(ValidationError);
+    await expect(saveProductDetails(db, PROFILE, "B0GWFSPMYQ", { stocks: { production: "9007199254740993" } })).rejects.toThrow(ValidationError);
+
+    // Cost-only partial save preserves hidden=true, lead time, stocks, carton, and preferredSku.
+    const costOnly = await saveProductDetails(db, PROFILE, "B0GWFSPMYQ", { productionCost: 9.25 }, "2026-12-07T11:00:00Z");
+    expect(costOnly.product).toMatchObject({
+      asin: "B0GWFSPMYQ",
+      productionCost: 9.25,
+      freightCost: 1.25,
+      productionTime: 14,
+      hidden: true,
+      preferredSku: "SLX-PREF",
+      stocks: { production: 10 },
+      carton: { unitsPerCarton: 20 },
+    });
+
+    // Sparse stock update changes only the targeted stage while preserving other stocks and carton settings.
+    const sparseStock = await saveProductDetails(db, PROFILE, "B0GWFSPMYQ", { stocks: { inbound: 9 } }, "2026-12-07T11:30:00Z");
+    expect(sparseStock.product).toMatchObject({
+      stocks: { production: 10, inbound: 9 },
+      carton: { unitsPerCarton: 20 },
+      hidden: true,
+    });
+
+    // Explicit boolean visibility change still updates hidden.
+    const unhidden = await saveProductDetails(db, PROFILE, "B0GWFSPMYQ", { hidden: false }, "2026-12-07T12:00:00Z");
+    expect(unhidden.product.hidden).toBe(false);
+  });
+
+  it("handles stale REQUESTING expiry, IN_QUEUE pending warning, FATAL retry backoff, and CANCELLED status cleanly", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const baseMs = Date.parse("2026-12-07T12:00:00Z");
+    // Seed a stale REQUESTING reservation (11 minutes old) that should expire cleanly.
+    await db.execute({
+      sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('reserved:old', ?, ?, 'SNAPSHOT', '', '', '{}', 'REQUESTING', ?, ?)",
+      args: [PROFILE, MERCHANT_LISTINGS, new Date(baseMs - 11 * 60_000).toISOString(), new Date(baseMs - 11 * 60_000).toISOString()],
+    });
+
+    const createdOpts = [];
+    let pollState = "IN_QUEUE";
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 200, data: { payload: {} } }; },
+      async createReport({ options }) {
+        createdOpts.push(options);
+        return `rep-${createdOpts.length}`;
+      },
+      async getReport() {
+        return { processingStatus: pollState };
+      },
+    };
+
+    const pendingRes = await refreshProductCatalog(db, { profileId: PROFILE, sp, now: () => baseMs, deadline: baseMs + 25_000 });
+    expect(createdOpts).toEqual([{ preferredReportDocumentLocale: "en_US" }]);
+    expect(pendingRes.warnings.some(w => w.includes("still processing"))).toBe(true);
+    const req1 = await db.execute({ sql: "SELECT status FROM sp_report_requests WHERE report_id = 'rep-1'" });
+    expect(req1.rows[0].status).toBe("IN_QUEUE");
+
+    // Next refresh collects FATAL without breaking other steps, recording failure and emitting a warning.
+    pollState = "FATAL";
+    const fatalRes = await refreshProductCatalog(db, { profileId: PROFILE, sp, now: () => baseMs + 5_000, deadline: baseMs + 30_000 });
+    expect(fatalRes.warnings.some(w => w.includes("could not produce the report"))).toBe(true);
+    const req1Fatal = await db.execute({ sql: "SELECT status FROM sp_report_requests WHERE report_id = 'rep-1'" });
+    expect(req1Fatal.rows[0].status).toBe("FATAL");
+
+    // Immediate manual retry respects shared backoff policy rather than hammering Amazon.
+    const deferredRes = await refreshProductCatalog(db, { profileId: PROFILE, sp, now: () => baseMs + 10_000, deadline: baseMs + 35_000 });
+    expect(createdOpts).toHaveLength(1);
+    expect(deferredRes.warnings.some(w => w.includes("retrying later"))).toBe(true);
+
+    // Clear failure state so retry is eligible, then verify a fresh REQUESTING reservation blocks duplicates.
+    await db.execute({ sql: "DELETE FROM sp_synced_periods WHERE profile_id = ? AND report_type = ?", args: [PROFILE, MERCHANT_LISTINGS] });
+    await db.execute({
+      sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('reserved:fresh', ?, ?, 'SNAPSHOT', '', '', '{}', 'REQUESTING', ?, ?)",
+      args: [PROFILE, MERCHANT_LISTINGS, new Date(baseMs + 9_000).toISOString(), new Date(baseMs + 9_000).toISOString()],
+    });
+    const dupRes = await refreshProductCatalog(db, { profileId: PROFILE, sp, now: () => baseMs + 11_000, deadline: baseMs + 36_000 });
+    expect(createdOpts).toHaveLength(1);
+    expect(dupRes.warnings.some(w => w.includes("still processing"))).toBe(true);
+
+    // CANCELLED clears pending request with no error warning and leaves cached snapshot intact.
+    await db.execute({ sql: "DELETE FROM sp_report_requests WHERE report_id = 'reserved:fresh'" });
+    await db.execute({
+      sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('rep-cancel', ?, ?, 'SNAPSHOT', '', '', '{}', 'IN_QUEUE', ?, ?)",
+      args: [PROFILE, MERCHANT_LISTINGS, new Date(baseMs).toISOString(), new Date(baseMs).toISOString()],
+    });
+    pollState = "CANCELLED";
+    const cancelRes = await refreshProductCatalog(db, { profileId: PROFILE, sp, now: () => baseMs + 15_000, deadline: baseMs + 40_000 });
+    expect(cancelRes.warnings).toEqual([]);
+  });
+
+  it("validates headers & rows, reconciles removed SKUs, keeps Suppressed status, honors cooldown/expiry, and preserves price/fees in economics()", async () => {
+    expect(() => parseMerchantListings("wrong\tcolumn\nval1\tval2")).toThrow(/ASIN|SKU/i);
+    expect(() => parseMerchantListings("item-name\tasin1\tstatus\nShirt\tB0GWFSPMYQ\tActive")).toThrow(/SKU/i);
+    expect(() => parseMerchantListings("item-name\tseller-sku\tasin1\tstatus\nShirt\tSKU-1\tBADASIN\tActive")).toThrow(/valid/i);
+    expect(parseMerchantListings("item-name\tseller-sku\tasin1\tstatus\n")).toEqual([]);
+
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.execute({
+      sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, status, package, updated_at)
+            VALUES (?, 'B0GWFSPMYQ', 'SLX-OLD', 'Battle Ropes', 26.99, 4.05, 5.1, 0, 26.99, 'Active', '{"weight":{"value":4.3,"unit":"pounds"}}', '2026-12-06T00:00:00Z')`,
+      args: [PROFILE],
+    });
+    await db.execute({
+      sql: "INSERT INTO product_settings (profile_id, asin, hidden, preferred_sku, updated_at) VALUES (?, 'B0GWFSPMYQ', 1, 'PREF-KEEP', 't0')",
+      args: [PROFILE],
+    });
+
+    // Rejecting invalid header or all-invalid rows leaves existing Active row and synced snapshot untouched.
+    await expect(storeMerchantListings(db, { profileId: PROFILE, text: "bad\theaders\nx\ty", at: "t1" })).rejects.toThrow();
+    await expect(storeMerchantListings(db, { profileId: PROFILE, text: "item-name\tseller-sku\tasin1\tstatus\nShirt\tS1\tBAD\tActive", at: "t1" })).rejects.toThrow();
+    const untouched = await db.execute({ sql: "SELECT status FROM sp_products WHERE profile_id = ? AND sku = 'SLX-OLD'", args: [PROFILE] });
+    expect(untouched.rows[0].status).toBe("Active");
+
+    // Full import with SLX-NEW marks absent SLX-OLD Inactive while preserving metadata, settings, and fee estimates in economics().
+    const tsvUpdate = [
+      "item-name\tseller-sku\tprice\tasin1\tstatus",
+      "Battle Ropes\tSLX-NEW\t28.99\tB0GWFSPMYQ\tSuppressed",
+    ].join("\n");
+    await storeMerchantListings(db, { profileId: PROFILE, text: tsvUpdate, at: "2026-12-07T10:00:00Z" });
+    const oldRow = await db.execute({ sql: "SELECT status, title, package, referral_fee FROM sp_products WHERE profile_id = ? AND sku = 'SLX-OLD'", args: [PROFILE] });
+    expect(oldRow.rows[0]).toMatchObject({ status: "Inactive", title: "Battle Ropes", referral_fee: 4.05 });
+
+    // Current listing price (28.99) and SKU (SLX-NEW) win while fallback fees still calculate from SLX-OLD estimate.
+    const econ = await economics(db, PROFILE, { end: "2026-12-07" });
+    expect(econ.get("B0GWFSPMYQ")).toMatchObject({
+      sku: "SLX-NEW",
+      price: 28.99,
+      fbaFee: 5.1,
+      amazonFees: 9.45,
+      referralRate: 4.05 / 26.99,
+    });
+
+    // If a fallback fee estimate belongs to FBM (fba_fee = 0) while the active listing is FBA, leave fees unknown.
+    await db.execute({ sql: "INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, total, synced_at) VALUES (?, '2026-12-07', 'SLX-NEW', 'B0GWFSPMYQ', 5, 5, 't')", args: [PROFILE] });
+    await db.execute({ sql: "UPDATE sp_products SET fba_fee = 0 WHERE profile_id = ? AND sku = 'SLX-OLD'", args: [PROFILE] });
+    const econMismatch = await economics(db, PROFILE, { end: "2026-12-07" });
+    expect(econMismatch.get("B0GWFSPMYQ")).toMatchObject({
+      sku: "SLX-NEW",
+      price: 28.99,
+      amazonFees: null,
+      fbaFee: null,
+    });
+    await db.execute({ sql: "UPDATE sp_products SET fba_fee = 5.1 WHERE profile_id = ? AND sku = 'SLX-OLD'", args: [PROFILE] });
+    await db.execute({ sql: "DELETE FROM sp_inventory WHERE profile_id = ?", args: [PROFILE] });
+
+    // refreshCatalog pricing offer must NOT overwrite reported 'Suppressed' status on SLX-NEW.
+    const spSuppressed = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(method, path) {
+        if (path.startsWith("/catalog/")) return { status: 200, data: { summaries: [{ itemName: "Battle Ropes" }], salesRanks: [], relationships: [], attributes: {} } };
+        if (path === "/products/pricing/v0/price") {
+          return { status: 200, data: { payload: [{ Product: { Offers: [{ SellerSKU: "SLX-NEW", BuyingPrice: { ListingPrice: { Amount: 28.99 } }, FulfillmentChannel: "AMAZON" }] } }] } };
+        }
+        return { status: 404, data: {} };
+      },
+    };
+    await refreshCatalog(db, spSuppressed, PROFILE, "2026-12-07", ["B0GWFSPMYQ"], "2026-12-07T11:00:00Z");
+    const supRow = await db.execute({ sql: "SELECT status FROM sp_products WHERE profile_id = ? AND sku = 'SLX-NEW'", args: [PROFILE] });
+    expect(supRow.rows[0].status).toBe("Suppressed");
+
+    // Stale snapshot after 3 failed refreshes waits GIVE_UP_MS (24h) before starting a new recovery cycle without clearing attempts.
+    const t0 = Date.parse("2026-12-08T12:00:00Z");
+    await db.execute({
+      sql: `INSERT OR REPLACE INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at, error, attempts, failed_at)
+            VALUES (?, ?, 'SNAPSHOT', '', '', 'done', ?, 'err', 3, ?)`,
+      args: [PROFILE, MERCHANT_LISTINGS, new Date(t0 - 30 * 3600_000).toISOString(), new Date(t0 - 10 * 3600_000).toISOString()],
+    });
+    const reqCalls = [];
+    const syncSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async createReport(arg) { reqCalls.push(arg); return `rep-x${reqCalls.length}`; },
+    };
+    await db.execute({ sql: "INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, total, synced_at) VALUES (?, '2026-12-08', 'S', 'B0GWFSPMYQ', 1, 1, 't')", args: [PROFILE] });
+    await db.execute({ sql: "INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, synced_at) VALUES (?, '2026-12-08', 'B0GWFSPMYQ', 'done', 't')", args: [PROFILE] });
+    await syncSellingPartner({ db, sp: syncSp, profileId: PROFILE, now: () => t0, budgetMs: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, listings: true });
+    expect(reqCalls).toHaveLength(0);
+
+    // Once the 24h recovery cooldown passes (attempts still 3 in DB), scheduled sync starts a new cycle.
+    await syncSellingPartner({ db, sp: syncSp, profileId: PROFILE, now: () => t0 + 15 * 3600_000, budgetMs: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, listings: true });
+    expect(reqCalls).toEqual([{ reportType: MERCHANT_LISTINGS, start: "", end: "", options: { preferredReportDocumentLocale: "en_US" } }]);
+
+    // Scheduled collect() releases an expired DONE report whose document repeatedly fails to download.
+    await db.execute({ sql: "UPDATE sp_report_requests SET requested_at = ? WHERE report_id = 'rep-x1'", args: [new Date(t0 - 20 * 3600_000).toISOString()] });
+    const failingDocSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() { return { processingStatus: "DONE", reportDocumentId: "doc-missing" }; },
+      async getDocument() { throw new Error("document HTTP 404"); },
+    };
+    const expiredCollect = await syncSellingPartner({ db, sp: failingDocSp, profileId: PROFILE, now: () => t0 + 15 * 3600_000, budgetMs: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, listings: true });
+    expect(expiredCollect.failed).toBe(1);
+    const expiredReq = await db.execute({ sql: "SELECT status FROM sp_report_requests WHERE report_id = 'rep-x1'" });
+    expect(expiredReq.rows[0].status).toBe("FATAL");
+
+    // Atomic finalization ensures a second collector cannot increment attempts twice for one report.
+    await db.execute({
+      sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('rep-bad', ?, ?, 'SNAPSHOT', '', '', '{}', 'IN_QUEUE', ?, ?)",
+      args: [PROFILE, MERCHANT_LISTINGS, new Date(t0).toISOString(), new Date(t0).toISOString()],
+    });
+    await db.execute({ sql: "UPDATE sp_synced_periods SET attempts = 0, failed_at = NULL WHERE profile_id = ? AND report_type = ?", args: [PROFILE, MERCHANT_LISTINGS] });
+    const badDocSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() { return { processingStatus: "DONE", reportDocumentId: "bad-doc" }; },
+      async getDocument() { return "wrong\theaders\nx\ty"; },
+    };
+    await syncSellingPartner({ db, sp: badDocSp, profileId: PROFILE, now: () => t0 + 16 * 3600_000, budgetMs: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, listings: true });
+    const syncRowAfter = await db.execute({ sql: "SELECT attempts FROM sp_synced_periods WHERE profile_id = ? AND report_type = ?", args: [PROFILE, MERCHANT_LISTINGS] });
+    expect(syncRowAfter.rows[0].attempts).toBe(1);
+    // Re-running manual/scheduled collect on the already finalized report does not increment attempts again.
+    await syncSellingPartner({ db, sp: badDocSp, profileId: PROFILE, now: () => t0 + 16 * 3600_000, budgetMs: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, listings: true });
+    const syncRowAgain = await db.execute({ sql: "SELECT attempts FROM sp_synced_periods WHERE profile_id = ? AND report_type = ?", args: [PROFILE, MERCHANT_LISTINGS] });
+    expect(syncRowAgain.rows[0].attempts).toBe(1);
   });
 });

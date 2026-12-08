@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 import { imageSource, refreshProducts } from "./ads/products.js";
 import { migrate } from "./db.js";
 import { todayIn } from "./http.js";
-import { MERCHANT_LISTINGS, catalogRemaining, knownAsins, refreshCatalog, refreshInventory, storeMerchantListings } from "./spapi/sync.js";
+import {
+  LISTINGS_GIVE_UP_MS, MERCHANT_LISTINGS, MERCHANT_LISTINGS_OPTIONS, RESERVE_MS,
+  catalogRemaining, failMerchantListingsReport, isListingsDue, knownAsins, refreshCatalog, refreshInventory, storeMerchantListings,
+} from "./spapi/sync.js";
 
 // Scale PPC product catalog, visibility (hide/show), and product-level settings (COGS, lead
 // times, off-Amazon stock stages, carton dimensions, preferred SKU) stored in Turso.
@@ -83,19 +86,41 @@ const normalizeAsin = raw => {
   return asin;
 };
 
+const parseNumericInput = (raw, msg) => {
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) throw new ValidationError(msg);
+    return raw;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) throw new ValidationError(msg);
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) throw new ValidationError(msg);
+    return n;
+  }
+  throw new ValidationError(msg);
+};
+
 const optionalNonNegNumber = (raw, label, { asCents = false } = {}) => {
   if (raw === undefined || raw === null || raw === "") return null;
-  if (typeof raw === "boolean") throw new ValidationError(`${label} must be 0 or more.`);
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n < 0) throw new ValidationError(`${label} must be 0 or more.`);
-  return asCents ? cents(n) : n;
+  const n = parseNumericInput(raw, `${label} must be 0 or more.`);
+  if (n < 0) throw new ValidationError(`${label} must be 0 or more.`);
+  const out = asCents ? cents(n) : n;
+  if (!Number.isFinite(out)) throw new ValidationError(`${label} must be 0 or more.`);
+  return out;
 };
 
 const optionalNonNegInt = (raw, label, { defaultZero = false } = {}) => {
   if (raw === undefined || raw === null || raw === "") return defaultZero ? 0 : null;
-  if (typeof raw === "boolean") throw new ValidationError(`${label} must be a whole number of 0 or more.`);
-  const n = Number(raw);
-  if (!Number.isInteger(n) || n < 0) throw new ValidationError(`${label} must be a whole number of 0 or more.`);
+  const msg = `${label} must be a whole number of 0 or more.`;
+  const n = parseNumericInput(raw, msg);
+  if (!Number.isSafeInteger(n) || n < 0) throw new ValidationError(msg);
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^\+?\d+$/.test(trimmed) && trimmed.replace(/^\+?0+(?=\d)/, "") !== String(n)) {
+      throw new ValidationError(msg);
+    }
+  }
   return n;
 };
 
@@ -356,27 +381,50 @@ export async function bulkSetProductHidden(db, profileId, { asins, hidden }, at 
   return { updated: normalized.length, products, updatedAt };
 }
 
-/** Validates and saves full product settings + default unit costs from the Edit product modal. */
+/** Validates and saves full or partial product settings + default unit costs from the Edit product modal. */
 export async function saveProductDetails(db, profileId, rawAsin, input = {}, at = new Date().toISOString()) {
   const asin = normalizeAsin(rawAsin);
-  if (!input || typeof input !== "object") throw new ValidationError("Invalid product update.");
-  const hidden = Boolean(input.hidden);
-  const preferredSku = normSku(input.preferredSku);
-  const productionCost = optionalNonNegNumber(input.productionCost, "Production cost", { asCents: true });
-  const freightCost = optionalNonNegNumber(input.freightCost, "Freight cost", { asCents: true });
-  const productionTime = optionalNonNegInt(input.productionTime, "Production time");
-  const freightTime = optionalNonNegInt(input.freightTime, "Freight time");
-  const rawStocks = input.stocks && typeof input.stocks === "object" ? input.stocks : {};
-  const stocks = {};
-  for (const [key, , label] of STOCK_FIELDS) {
-    stocks[key] = optionalNonNegInt(rawStocks[key], label, { defaultZero: true });
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw new ValidationError("Invalid product update.");
+  const has = (obj, k) => Object.hasOwn(obj, k) && obj[k] !== undefined;
+
+  const hasHidden = has(input, "hidden");
+  if (hasHidden && typeof input.hidden !== "boolean") throw new ValidationError("Discontinued / hide must be true or false.");
+
+  const hasPreferredSku = has(input, "preferredSku");
+  if (hasPreferredSku && input.preferredSku !== null && typeof input.preferredSku !== "string") {
+    throw new ValidationError("Preferred SKU must be text.");
   }
-  const rawCarton = input.carton && typeof input.carton === "object" ? input.carton : {};
-  const cartonLength = optionalNonNegNumber(rawCarton.length, "Carton length");
-  const cartonWidth = optionalNonNegNumber(rawCarton.width, "Carton width");
-  const cartonHeight = optionalNonNegNumber(rawCarton.height, "Carton height");
-  const cartonWeight = optionalNonNegNumber(rawCarton.weight, "Carton weight");
-  const unitsPerCarton = optionalNonNegInt(rawCarton.unitsPerCarton, "Units per carton");
+
+  const hasProdCost = has(input, "productionCost");
+  const hasFreightCost = has(input, "freightCost");
+  const nextProdCost = hasProdCost ? optionalNonNegNumber(input.productionCost, "Production cost", { asCents: true }) : undefined;
+  const nextFreightCost = hasFreightCost ? optionalNonNegNumber(input.freightCost, "Freight cost", { asCents: true }) : undefined;
+
+  const hasProdTime = has(input, "productionTime");
+  const hasFreightTime = has(input, "freightTime");
+  const nextProdTime = hasProdTime ? optionalNonNegInt(input.productionTime, "Production time") : undefined;
+  const nextFreightTime = hasFreightTime ? optionalNonNegInt(input.freightTime, "Freight time") : undefined;
+
+  if (has(input, "stocks") && (!input.stocks || typeof input.stocks !== "object" || Array.isArray(input.stocks))) {
+    throw new ValidationError("Invalid stock values.");
+  }
+  const rawStocks = input.stocks || {};
+  const nextStocks = {};
+  for (const [key, , label] of STOCK_FIELDS) {
+    if (has(rawStocks, key)) nextStocks[key] = optionalNonNegInt(rawStocks[key], label, { defaultZero: true });
+  }
+
+  if (has(input, "carton") && (!input.carton || typeof input.carton !== "object" || Array.isArray(input.carton))) {
+    throw new ValidationError("Invalid carton details.");
+  }
+  const rawCarton = input.carton || {};
+  const nextCarton = {
+    length: has(rawCarton, "length") ? optionalNonNegNumber(rawCarton.length, "Carton length") : undefined,
+    width: has(rawCarton, "width") ? optionalNonNegNumber(rawCarton.width, "Carton width") : undefined,
+    height: has(rawCarton, "height") ? optionalNonNegNumber(rawCarton.height, "Carton height") : undefined,
+    weight: has(rawCarton, "weight") ? optionalNonNegNumber(rawCarton.weight, "Carton weight") : undefined,
+    unitsPerCarton: has(rawCarton, "unitsPerCarton") ? optionalNonNegInt(rawCarton.unitsPerCarton, "Units per carton") : undefined,
+  };
 
   await migrate(db);
   const tx = await db.transaction("write");
@@ -387,6 +435,21 @@ export async function saveProductDetails(db, profileId, rawAsin, input = {}, at 
     ]);
     const prevSettings = prevSettingsRes.rows[0] || null;
     const prevCost = prevCostRes.rows[0] || null;
+
+    const hidden = hasHidden ? input.hidden : Boolean(prevSettings?.hidden);
+    const preferredSku = hasPreferredSku ? normSku(input.preferredSku) : normSku(prevSettings?.preferred_sku);
+    const productionTime = hasProdTime ? nextProdTime : (prevSettings?.production_time != null ? Number(prevSettings.production_time) : null);
+    const freightTime = hasFreightTime ? nextFreightTime : (prevSettings?.freight_time != null ? Number(prevSettings.freight_time) : null);
+    const stocks = Object.fromEntries(STOCK_FIELDS.map(([key, col]) => [
+      key,
+      Object.hasOwn(nextStocks, key) ? nextStocks[key] : Number(prevSettings?.[col] ?? 0),
+    ]));
+    const cartonLength = nextCarton.length !== undefined ? nextCarton.length : (prevSettings?.carton_length != null ? Number(prevSettings.carton_length) : null);
+    const cartonWidth = nextCarton.width !== undefined ? nextCarton.width : (prevSettings?.carton_width != null ? Number(prevSettings.carton_width) : null);
+    const cartonHeight = nextCarton.height !== undefined ? nextCarton.height : (prevSettings?.carton_height != null ? Number(prevSettings.carton_height) : null);
+    const cartonWeight = nextCarton.weight !== undefined ? nextCarton.weight : (prevSettings?.carton_weight != null ? Number(prevSettings.carton_weight) : null);
+    const unitsPerCarton = nextCarton.unitsPerCarton !== undefined ? nextCarton.unitsPerCarton : (prevSettings?.units_per_carton != null ? Number(prevSettings.units_per_carton) : null);
+
     const stmts = [
       {
         sql: `INSERT INTO product_settings (
@@ -418,31 +481,37 @@ export async function saveProductDetails(db, profileId, rawAsin, input = {}, at 
         ],
       },
     ];
-    if (productionCost == null && freightCost == null) {
-      stmts.push({
-        sql: "DELETE FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ''",
-        args: [profileId, asin],
-      });
-    } else {
-      stmts.push({
-        sql: `INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at)
-              VALUES (?, ?, '', '', ?, ?, ?)
-              ON CONFLICT (profile_id, asin, start_date) DO UPDATE SET
-                production_cost = excluded.production_cost,
-                freight_cost = excluded.freight_cost,
-                updated_at = excluded.updated_at`,
-        args: [profileId, asin, productionCost, freightCost, at],
-      });
+
+    const oldCost = {
+      production_cost: prevCost?.production_cost != null ? Number(prevCost.production_cost) : null,
+      freight_cost: prevCost?.freight_cost != null ? Number(prevCost.freight_cost) : null,
+    };
+    const newCost = {
+      production_cost: hasProdCost ? nextProdCost : oldCost.production_cost,
+      freight_cost: hasFreightCost ? nextFreightCost : oldCost.freight_cost,
+    };
+    if (hasProdCost || hasFreightCost) {
+      if (newCost.production_cost == null && newCost.freight_cost == null) {
+        stmts.push({
+          sql: "DELETE FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ''",
+          args: [profileId, asin],
+        });
+      } else {
+        stmts.push({
+          sql: `INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at)
+                VALUES (?, ?, '', '', ?, ?, ?)
+                ON CONFLICT (profile_id, asin, start_date) DO UPDATE SET
+                  production_cost = excluded.production_cost,
+                  freight_cost = excluded.freight_cost,
+                  updated_at = excluded.updated_at`,
+          args: [profileId, asin, newCost.production_cost, newCost.freight_cost, at],
+        });
+      }
     }
 
     const logs = [];
     const prevHidden = Boolean(prevSettings?.hidden);
     if (prevHidden !== hidden) logs.push({ field: "hidden", old: prevHidden, new: hidden });
-    const oldCost = {
-      production_cost: prevCost?.production_cost != null ? Number(prevCost.production_cost) : null,
-      freight_cost: prevCost?.freight_cost != null ? Number(prevCost.freight_cost) : null,
-    };
-    const newCost = { production_cost: productionCost, freight_cost: freightCost };
     if (oldCost.production_cost !== newCost.production_cost || oldCost.freight_cost !== newCost.freight_cost) {
       logs.push({ field: "unit_costs", old: oldCost, new: newCost });
     }
@@ -482,30 +551,38 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
     if (!timeUp()) {
       try {
         const { rows: openReqs } = await db.execute({
-          sql: "SELECT report_id FROM sp_report_requests WHERE profile_id = ? AND report_type = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS') ORDER BY requested_at DESC LIMIT 1",
+          sql: "SELECT report_id, requested_at FROM sp_report_requests WHERE profile_id = ? AND report_type = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS') ORDER BY requested_at DESC LIMIT 1",
           args: [profileId, MERCHANT_LISTINGS],
         });
         let reportId = openReqs[0]?.report_id || null;
+        let reportRequestedAt = openReqs[0]?.requested_at || null;
+        let alreadyPending = false;
+        let deferredByRetry = false;
         if (!reportId) {
           const { rows: lastSync } = await db.execute({
-            sql: "SELECT synced_at FROM sp_synced_periods WHERE profile_id = ? AND report_type = ? AND period = 'SNAPSHOT' AND start_date = '' AND status IN ('done', 'empty')",
+            sql: "SELECT status, synced_at, attempts, failed_at FROM sp_synced_periods WHERE profile_id = ? AND report_type = ? AND period = 'SNAPSHOT' AND start_date = ''",
             args: [profileId, MERCHANT_LISTINGS],
           });
-          const lastAt = lastSync[0]?.synced_at ? Date.parse(lastSync[0].synced_at) : 0;
-          if (!lastAt || now() - lastAt > 20 * 3600_000) {
+          const ls = lastSync[0] || null;
+          if (isListingsDue(ls, now())) {
             const placeholder = `reserved:${randomUUID()}`;
+            const optionsJson = JSON.stringify(MERCHANT_LISTINGS_OPTIONS);
+            const reserveCutoff = new Date(now() - RESERVE_MS).toISOString();
+            const reqAt = iso();
             const reserved = await db.execute({
               sql: `INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at)
-                    SELECT ?, ?, ?, 'SNAPSHOT', '', '', '{}', 'REQUESTING', ?, ?
+                    SELECT ?, ?, ?, 'SNAPSHOT', '', '', ?, 'REQUESTING', ?, ?
                     WHERE NOT EXISTS (
                       SELECT 1 FROM sp_report_requests
-                      WHERE profile_id = ? AND report_type = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS', 'REQUESTING')
+                      WHERE profile_id = ? AND report_type = ?
+                        AND (status IN ('IN_QUEUE', 'IN_PROGRESS') OR (status = 'REQUESTING' AND requested_at > ?))
                     )`,
-              args: [placeholder, profileId, MERCHANT_LISTINGS, iso(), iso(), profileId, MERCHANT_LISTINGS],
+              args: [placeholder, profileId, MERCHANT_LISTINGS, optionsJson, reqAt, reqAt, profileId, MERCHANT_LISTINGS, reserveCutoff],
             });
             if (reserved.rowsAffected) {
               try {
-                reportId = await sp.createReport({ reportType: MERCHANT_LISTINGS });
+                reportId = await sp.createReport({ reportType: MERCHANT_LISTINGS, options: MERCHANT_LISTINGS_OPTIONS });
+                reportRequestedAt = reqAt;
                 await db.execute({
                   sql: "UPDATE sp_report_requests SET report_id = ?, status = 'IN_QUEUE', updated_at = ? WHERE report_id = ?",
                   args: [reportId, iso(), placeholder],
@@ -514,29 +591,65 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
                 await db.execute({ sql: "DELETE FROM sp_report_requests WHERE report_id = ?", args: [placeholder] }).catch(() => {});
                 throw err;
               }
+            } else {
+              alreadyPending = true;
             }
+          } else if (ls && (ls.status === "failed" || Number(ls.attempts) > 0)) {
+            deferredByRetry = true;
           }
         }
+        let listingsHandled = false;
         if (reportId && !timeUp()) {
           const waitUntil = Math.min(deadline - 2_000, now() + Math.max(0, listingWaitMs));
+          const expired = Boolean(reportRequestedAt && Date.parse(reportRequestedAt) && now() - Date.parse(reportRequestedAt) > LISTINGS_GIVE_UP_MS);
           for (;;) {
             const report = await sp.getReport(reportId);
-            if (report.processingStatus === "DONE" && report.reportDocumentId) {
-              const text = await sp.getDocument(report.reportDocumentId);
-              await storeMerchantListings(db, { profileId, text, at: iso() });
-              await db.execute({ sql: "UPDATE sp_report_requests SET status = 'DONE', updated_at = ? WHERE report_id = ?", args: [iso(), reportId] });
+            const state = report.processingStatus;
+            if (state === "DONE" && report.reportDocumentId) {
+              let text;
+              try {
+                text = await sp.getDocument(report.reportDocumentId);
+              } catch (err) {
+                if (expired) {
+                  await failMerchantListingsReport(db, { profileId, reportId, at: iso(), error: "Not ready after 24 hours" });
+                }
+                throw err;
+              }
+              try {
+                await storeMerchantListings(db, { profileId, text, at: iso() });
+                await db.execute({ sql: "UPDATE sp_report_requests SET status = 'DONE', updated_at = ? WHERE report_id = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS')", args: [iso(), reportId] });
+              } catch (err) {
+                await failMerchantListingsReport(db, { profileId, reportId, at: iso(), error: err.message });
+                throw err;
+              }
+              listingsHandled = true;
               break;
             }
-            if (report.processingStatus === "CANCELLED" || report.processingStatus === "FATAL") {
-              await db.execute({ sql: "UPDATE sp_report_requests SET status = ?, updated_at = ? WHERE report_id = ?", args: [report.processingStatus, iso(), reportId] });
+            if (state === "CANCELLED") {
+              await db.execute({ sql: "UPDATE sp_report_requests SET status = 'CANCELLED', updated_at = ? WHERE report_id = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS')", args: [iso(), reportId] });
+              listingsHandled = true;
               break;
             }
-            if (report.processingStatus && report.processingStatus !== "IN_QUEUE") {
-              await db.execute({ sql: "UPDATE sp_report_requests SET status = ?, updated_at = ? WHERE report_id = ?", args: [report.processingStatus, iso(), reportId] });
+            if (state === "FATAL" || expired) {
+              const reason = state === "FATAL" ? "Amazon could not produce the report" : "Not ready after 24 hours";
+              await failMerchantListingsReport(db, { profileId, reportId, at: iso(), error: reason });
+              warnings.push(`Listings report: ${reason}.`);
+              listingsHandled = true;
+              break;
+            }
+            if (state && state !== "IN_QUEUE") {
+              await db.execute({ sql: "UPDATE sp_report_requests SET status = ?, updated_at = ? WHERE report_id = ?", args: [state, iso(), reportId] });
             }
             if (now() + 2_000 >= waitUntil) break;
             await sleep(2_000);
           }
+          if (!listingsHandled) {
+            warnings.push("Listings report is still processing on Amazon; cached listings shown until it finishes.");
+          }
+        } else if (reportId || alreadyPending) {
+          warnings.push("Listings report is still processing on Amazon; cached listings shown until it finishes.");
+        } else if (deferredByRetry) {
+          warnings.push("Listings report recently failed on Amazon; retrying later.");
         }
       } catch (err) {
         warnings.push(`Listings report: ${err.message}`);
@@ -546,8 +659,11 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
     if (!timeUp()) {
       try {
         const extraKnown = await db.execute({
-          sql: "SELECT asin FROM product_settings WHERE profile_id = ? UNION SELECT asin FROM product_costs WHERE profile_id = ? UNION SELECT asin FROM ads_product_ads WHERE profile_id = ?",
-          args: [profileId, profileId, profileId],
+          sql: `SELECT asin FROM sp_products WHERE profile_id = ? AND asin <> ''
+                UNION SELECT asin FROM product_settings WHERE profile_id = ?
+                UNION SELECT asin FROM product_costs WHERE profile_id = ?
+                UNION SELECT asin FROM ads_product_ads WHERE profile_id = ?`,
+          args: [profileId, profileId, profileId, profileId],
         });
         const spAsins = await knownAsins(db, profileId);
         const allAsins = [...new Set([...spAsins, ...extraKnown.rows.map(r => String(r.asin).trim().toUpperCase()).filter(a => ASIN_RE.test(a))])].sort();

@@ -158,8 +158,28 @@ describe("/Products/HideShow (sample mode)", () => {
 
     expect(document.querySelector(".prod-edit-modal")).toBeNull();
     expect(document.querySelector('tr[data-k="DEMO1001AA"] td:nth-child(2)').textContent).toBe("Yes");
+    // Sample-mode save focuses the newly rendered Edit button for the saved product.
+    expect(document.activeElement).toBe(document.querySelector('[data-edit-product="DEMO1001AA"]'));
 
-    // Re-opening displays the saved values.
+    // If a column filter hides the saved product row, focus moves to a stable page control instead.
+    document.querySelector('[data-edit-product="DEMO1002BB"]').click();
+    const hideModal = document.querySelector(".prod-edit-modal");
+    hideModal.querySelector('[name="hidden"]').checked = true;
+    // Activate filter for Hide=No first, or search for DEMO1003CC before saving via search fallback:
+    hideModal.querySelector("[data-ok]").click();
+    document.querySelector('[data-gfilter="hide"]').click();
+    [...document.querySelectorAll(".grid-filter-list label")].find(l => l.textContent.trim() === "No").querySelector("input").click();
+    document.querySelector("[data-gfilter-apply]").click();
+    document.querySelector('[data-edit-product="DEMO1003CC"]').click();
+    const filteredModal = document.querySelector(".prod-edit-modal");
+    filteredModal.querySelector('[name="hidden"]').checked = true;
+    filteredModal.querySelector("[data-ok]").click();
+    expect(document.querySelector('[data-edit-product="DEMO1003CC"]')).toBeNull();
+    expect(document.activeElement).toBe(document.querySelector('[data-gsearch="hs"]'));
+
+    // Re-opening displays the saved values (clear filter first).
+    document.querySelector('[data-gfilter="hide"]').click();
+    document.querySelector("[data-gfilter-remove]").click();
     document.querySelector('[data-edit-product="DEMO1001AA"]').click();
     const reopened = document.querySelector(".prod-edit-modal");
     expect(reopened.querySelector('[name="freightCost"]').value).toBe("1.45");
@@ -175,10 +195,13 @@ describe("/Products/HideShow (live mode)", () => {
   it("loads products from /api/products, renders product images, persists bulk updates, modal saves, and refreshes", async () => {
     let rowsState = structuredClone(LIVE_PRODUCTS);
     let resolveRefresh;
+    let resolveSlowSave;
+    const postBodies = [];
     const fetch = stubFetch({
       "GET /api/products": () => ({ products: rowsState }),
       "POST /api/products": async init => {
         const body = JSON.parse(init.body);
+        postBodies.push(body);
         if (body.action === "bulkHide") {
           const set = new Set(body.asins);
           rowsState = rowsState.map(p => (set.has(p.asin) ? { ...p, hidden: body.hidden } : p));
@@ -186,6 +209,11 @@ describe("/Products/HideShow (live mode)", () => {
         }
         if (body.action === "update") {
           if (body.preferredSku === "FAIL") return { status: 500, json: { error: "Save failed on server" } };
+          if (body.preferredSku === "SLOW-FAIL") {
+            return new Promise(resolve => {
+              resolveSlowSave = () => resolve({ status: 500, json: { error: "Delayed failure" } });
+            });
+          }
           rowsState = rowsState.map(p => (p.asin === body.asin ? { ...p, ...body } : p));
           return { product: rowsState.find(p => p.asin === body.asin), products: rowsState };
         }
@@ -211,10 +239,46 @@ describe("/Products/HideShow (live mode)", () => {
     document.querySelector("[data-update]").click();
     await vi.waitFor(() => expect(document.querySelector('tr[data-k="B0HMPR79CZ"] td:nth-child(2)').textContent).toBe("No"));
 
-    // Modal failure keeps dialog open and displays error; retry succeeds and updates table.
+    // Cost-only edit omits untouched hidden field and multi-decimal untouched costs from POST payload.
+    rowsState[0].productionCost = 8.514;
     document.querySelector('[data-edit-product="B0GWFSPMYQ"]').click();
-    const modal = document.querySelector(".prod-edit-modal");
-    expect(modal.querySelector('[name="productionCost"]').value).toBe("8.50");
+    let modal = document.querySelector(".prod-edit-modal");
+    modal.querySelector('[name="hidden"]').checked = true;
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+    expect(postBodies.at(-1)).toEqual({ action: "update", asin: "B0GWFSPMYQ", hidden: true });
+    rowsState[0].hidden = false;
+
+    document.querySelector('[data-edit-product="B0GWFSPMYQ"]').click();
+    modal = document.querySelector(".prod-edit-modal");
+    modal.querySelector('[name="productionCost"]').value = "9.25";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+    expect(postBodies.at(-1)).toEqual({ action: "update", asin: "B0GWFSPMYQ", productionCost: 9.25 });
+    expect(document.activeElement).toBe(document.querySelector('[data-edit-product="B0GWFSPMYQ"]'));
+
+    // While save is in flight, inputs & backdrop dismissal are locked; once settled, values stay and backdrop works.
+    document.querySelector('[data-edit-product="B0GWFSPMYQ"]').click();
+    modal = document.querySelector(".prod-edit-modal");
+    const okBtn = modal.querySelector("[data-ok]");
+    expect(okBtn.type).toBe("submit");
+    expect(okBtn.getAttribute("form")).toBe("prod-edit-form-B0GWFSPMYQ");
+    modal.querySelector('[name="preferredSku"]').value = "SLOW-FAIL";
+    modal.querySelector("[data-prod-edit-form]").dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    expect(modal.querySelector('[name="productionCost"]').disabled).toBe(true);
+    modal.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(document.querySelector(".prod-edit-modal")).not.toBeNull();
+    resolveSlowSave();
+    await vi.waitFor(() => expect(modal.querySelector("[data-prod-edit-err]").textContent).toBe("Delayed failure"));
+    expect(modal.querySelector('[name="productionCost"]').disabled).toBe(false);
+    expect(modal.querySelector('[name="preferredSku"]').value).toBe("SLOW-FAIL");
+    modal.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(document.querySelector(".prod-edit-modal")).toBeNull();
+
+    // Modal failure keeps dialog open and displays error; retry succeeds, focuses Edit button, and sends changed fields.
+    document.querySelector('[data-edit-product="B0GWFSPMYQ"]').click();
+    modal = document.querySelector(".prod-edit-modal");
+    expect(modal.querySelector('[name="productionCost"]').value).toBe("9.25");
     modal.querySelector('[name="preferredSku"]').value = "FAIL";
     modal.querySelector("[data-ok]").click();
     await vi.waitFor(() => expect(modal.querySelector("[data-prod-edit-err]").textContent).toBe("Save failed on server"));
@@ -225,16 +289,44 @@ describe("/Products/HideShow (live mode)", () => {
     modal.querySelector("[data-ok]").click();
     await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
     expect(document.querySelector('tr[data-k="B0GWFSPMYQ"] td:nth-child(2)').textContent).toBe("Yes");
+    expect(document.activeElement).toBe(document.querySelector('[data-edit-product="B0GWFSPMYQ"]'));
 
-    // Refresh products blocks repeat clicks while in flight and shows warnings if any.
+    // Refresh products blocks repeat clicks AND blocks modal Save while in flight.
     const refreshBtn = document.querySelector("[data-act=refresh]");
     refreshBtn.click();
     refreshBtn.click();
     const refreshCalls = fetch.mock.calls.filter(([, init]) => init?.body && JSON.parse(init.body).action === "refresh");
     expect(refreshCalls).toHaveLength(1);
+    document.querySelector('[data-edit-product="B0GWFSPMYQ"]').click();
+    const duringRefreshModal = document.querySelector(".prod-edit-modal");
+    duringRefreshModal.querySelector('[name="productionCost"]').value = "12.00";
+    duringRefreshModal.querySelector("[data-ok]").click();
+    expect(duringRefreshModal.querySelector("[data-prod-edit-err]").textContent).toContain("current update to finish");
+    duringRefreshModal.querySelector("[data-close]").click();
     resolveRefresh({ products: rowsState, warnings: ["Pricing throttled"] });
     await vi.waitFor(() => expect(document.querySelector("[data-hs-status]").textContent).toContain("Pricing throttled"));
     expect(refreshBtn.disabled).toBe(false);
+  });
+
+  it("discards stale GET /api/products load response if a newer refresh already completed", async () => {
+    let resolveLoad;
+    const fresherProducts = [LIVE_PRODUCTS[0]];
+    stubFetch({
+      "GET /api/products": () => new Promise(resolve => { resolveLoad = resolve; }),
+      "POST /api/products": () => ({ products: fresherProducts, warnings: ["Latest refresh note"] }),
+    });
+    stubNavigation();
+    openApp("/Products/HideShow", { env: "production" });
+
+    document.querySelector("[data-act=refresh]").click();
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="hs"] tbody tr[data-k]')).toHaveLength(1));
+    expect(document.querySelector("[data-hs-status]").textContent).toContain("Latest refresh note");
+
+    resolveLoad({ products: LIVE_PRODUCTS });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(document.querySelectorAll('[data-grid="hs"] tbody tr[data-k]')).toHaveLength(1);
+    expect(document.querySelector("[data-hs-status]").textContent).toContain("Latest refresh note");
   });
 
   it("redirects signed-out users to sign-in on 401", async () => {

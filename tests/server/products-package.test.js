@@ -173,6 +173,57 @@ describe("listProductPackages & saveProductCarton", () => {
     expect((await db.execute({ sql: "SELECT * FROM product_cartons WHERE profile_id = ?", args: [profileId] })).rows).toHaveLength(0);
   });
 
+  it("treats sp_products as authoritative for parentless ASINs and uses the latest Sales & Traffic parent otherwise", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      // Standalone product in sp_products (parent_asin = '') must not inherit historical sp_sales_traffic parents.
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, updated_at)
+              VALUES (?, 'B0GWFSPMYQ', 'SLX-HGS-01', '', 'Black/Pink Rope', '2026-12-08T01:00:00Z')`,
+        args: [profileId],
+      },
+      // Older sp_products SKU row with stale parent must not override newer empty parent_asin.
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, package, updated_at)
+              VALUES (?, 'B0GWFSPMYQ', 'SLX-OLD-01', 'B0OLDCAT01', 'Black/Pink Rope', ?, '2026-10-20T00:00:00Z')`,
+        args: [profileId, JSON.stringify({ dimensions: { length: { unit: "inches", value: 2.8 } } })],
+      },
+      {
+        sql: `INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, parent_asin)
+              VALUES (?, 'DAY', '2026-10-22', '2026-10-22', 'SLX-HGS-01', 'B0GWFSPMYQ', 'B0HNMGJ9VV')`,
+        args: [profileId],
+      },
+      // Catalog-absent ASIN detached from an earlier parent: latest Sales & Traffic row is standalone (parent_asin = asin).
+      {
+        sql: `INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, parent_asin)
+              VALUES (?, 'DAY', '2026-10-20', '2026-10-20', 'SLX-DETACH', 'B0DETACH01', 'B0ZZZZ9999')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, parent_asin)
+              VALUES (?, 'DAY', '2026-12-05', '2026-12-05', 'SLX-DETACH', 'B0DETACH01', 'B0DETACH01')`,
+        args: [profileId],
+      },
+      // Catalog-absent ASIN moved to a lexicographically smaller parent: latest row wins over MAX(parent_asin).
+      {
+        sql: `INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, parent_asin)
+              VALUES (?, 'DAY', '2026-10-20', '2026-10-20', 'SLX-MOVED', 'B0MOVED001', 'B0ZZZZ9999')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, parent_asin)
+              VALUES (?, 'DAY', '2026-12-05', '2026-12-05', 'SLX-MOVED', 'B0MOVED001', 'B0AAAA1111')`,
+        args: [profileId],
+      },
+    ], "write");
+
+    const listed = await listProductPackages(db, { profileId });
+    const byAsin = new Map(listed.products.map(p => [p.asin, p.parent]));
+    expect(byAsin.get("B0GWFSPMYQ")).toBeNull();
+    expect(byAsin.get("B0DETACH01")).toBeNull();
+    expect(byAsin.get("B0MOVED001")).toBe("B0AAAA1111");
+  });
+
   it("validates ASINs, positive dimensions, and integer units per carton", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     await expect(saveProductCarton(db, { profileId, asin: "bad", carton: { length: 1 } })).rejects.toThrow(/valid ASIN/);

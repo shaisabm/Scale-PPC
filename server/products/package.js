@@ -85,6 +85,9 @@ function mergeProductPackageRow(byAsin, rawAsin) {
     item = {
       asin,
       parent: null,
+      _hasCatalog: false,
+      _parentStamp: "",
+      _seenSalesParent: false,
       title: "",
       sku: "",
       _skus: new Set(),
@@ -119,10 +122,13 @@ export async function listProductPackages(db, { profileId }) {
       args: [profileId],
     },
     {
-      sql: `SELECT asin, MAX(parent_asin) AS parent_asin
+      sql: `SELECT asin, parent_asin
             FROM sp_sales_traffic
             WHERE profile_id = ? AND asin <> '' AND parent_asin <> ''
-            GROUP BY asin`,
+            ORDER BY end_date DESC,
+                     CASE period WHEN 'DAY' THEN 0 WHEN 'WEEK' THEN 1 ELSE 2 END,
+                     start_date DESC,
+                     sku ASC`,
       args: [profileId],
     },
     {
@@ -156,7 +162,15 @@ export async function listProductPackages(db, { profileId }) {
     const item = mergeProductPackageRow(byAsin, row.asin);
     if (!item) continue;
     const parent = cleanAsin(row.parent_asin);
-    if (parent && parent !== item.asin && !item.parent) item.parent = parent;
+    const nextParent = parent && parent !== item.asin ? parent : null;
+    const stamp = String(row.updated_at || "");
+    if (!item._hasCatalog || stamp > item._parentStamp) {
+      item._hasCatalog = true;
+      item._parentStamp = stamp;
+      item.parent = nextParent;
+    } else if (stamp === item._parentStamp && nextParent && !item.parent) {
+      item.parent = nextParent;
+    }
     const sku = String(row.sku || "").trim();
     if (sku) item._skus.add(sku);
     if (!item.title && row.title) item.title = String(row.title);
@@ -168,14 +182,15 @@ export async function listProductPackages(db, { profileId }) {
         item._hasPackage = true;
       }
     }
-    item.updatedAt = laterStamp(item.updatedAt, String(row.updated_at || ""));
+    item.updatedAt = laterStamp(item.updatedAt, stamp);
   }
 
   for (const row of salesParents.rows) {
     const item = mergeProductPackageRow(byAsin, row.asin);
-    if (!item) continue;
+    if (!item || item._hasCatalog || item._seenSalesParent) continue;
+    item._seenSalesParent = true;
     const parent = cleanAsin(row.parent_asin);
-    if (parent && parent !== item.asin && !item.parent) item.parent = parent;
+    if (parent && parent !== item.asin) item.parent = parent;
   }
 
   for (const row of invRows.rows) {

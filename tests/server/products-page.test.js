@@ -519,6 +519,95 @@ describe("Product details server store and API", () => {
     expect(seenCatalog.some(p => p.includes("B0DEAD0404"))).toBe(false);
   });
 
+  it("auto-hydrates legacy empty-status and missing-image products once on GET /api/products without repeating", async () => {
+    process.env.SESSION_SECRET = "test-secret";
+    process.env.AMAZON_ADS_PROFILE_ID = "111";
+    const db = await memDb();
+    await db.batch([
+      // Legacy sp_products row with empty image_url and status='' already marked done earlier today
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, image_url, status, updated_at) VALUES ('111', 'B0HMPR79CZ', 'SLX-CJR-01', 'Ropeless Jump Rope', 14.99, '', '', '2026-12-07T10:00:00Z')",
+      },
+      {
+        sql: "INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES ('111', '2026-12-07', 'B0HMPR79CZ', 'done', NULL, '2026-12-07T10:00:00Z')",
+      },
+      // Active inventory item with no sp_products row yet -> hydrated via SP or Ads metadata
+      {
+        sql: "INSERT INTO sp_inventory (profile_id, date, sku, asin, fn_sku, product_name, fulfillable, inbound_working, inbound_shipped, inbound_receiving, reserved, fc_transfer, researching, unfulfillable, awd_on_hand, awd_inbound, total, synced_at) VALUES ('111', '2026-12-07', 'SKU-NEW', 'B0ACTIVEIM', '', 'Active NoImg', 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, '2026-12-07T10:00:00Z')",
+      },
+    ]);
+
+    let catalogCalls = 0;
+    const createSp = () => ({
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(method, path) {
+        if (path.startsWith("/catalog/")) {
+          catalogCalls += 1;
+          const isLegacy = path.includes("B0HMPR79CZ");
+          return {
+            status: 200,
+            data: {
+              summaries: [{ itemName: isLegacy ? "Ropeless Jump Rope" : "Active NoImg" }],
+              images: isLegacy ? [{ images: [{ variant: "MAIN", link: "https://m.media-amazon.com/images/I/counter-rope.jpg", height: 500 }] }] : [],
+              salesRanks: [],
+              relationships: [],
+              attributes: {},
+            },
+          };
+        }
+        if (path.startsWith("/products/pricing")) {
+          return {
+            status: 200,
+            data: { payload: [{ Product: { Offers: [{ BuyingPrice: { ListingPrice: { Amount: 14.99 } }, FulfillmentChannel: "AMAZON", SellerSKU: "SLX-CJR-01" }] } }] },
+          };
+        }
+        return { status: 200, data: { payload: { FeesEstimateResult: { FeesEstimate: { FeeDetailList: [] } } } } };
+      },
+    });
+    let adsCalls = 0;
+    const createAds = () => ({
+      async request() {
+        adsCalls += 1;
+        return {
+          status: 200,
+          data: {
+            ProductMetadataList: [
+              { asin: "B0ACTIVEIM", title: "Active NoImg", imageUrl: "https://m.media-amazon.com/images/I/ads-fallback.jpg" },
+            ],
+          },
+        };
+      },
+    });
+
+    const firstRes = await handleProductsRoute(
+      makeReq("https://app.test/api/products", { cookie: signedCookie() }),
+      { db: async () => db, createSp, createAds },
+    );
+    expect(firstRes.status).toBe(200);
+    const firstBody = await firstRes.json();
+    expect(firstBody.products.find(p => p.asin === "B0HMPR79CZ")).toMatchObject({
+      status: "Active",
+      image: "/api/ads/product-image?asin=B0HMPR79CZ",
+    });
+    expect(firstBody.products.find(p => p.asin === "B0ACTIVEIM")).toMatchObject({
+      status: "Active",
+      image: "/api/ads/product-image?asin=B0ACTIVEIM",
+    });
+    expect(catalogCalls).toBe(2);
+    expect(adsCalls).toBe(1);
+
+    // Subsequent GET does not re-hit SP-API or Ads once status and images are stored
+    catalogCalls = 0;
+    adsCalls = 0;
+    const secondRes = await handleProductsRoute(
+      makeReq("https://app.test/api/products", { cookie: signedCookie() }),
+      { db: async () => db, createSp, createAds },
+    );
+    expect(secondRes.status).toBe(200);
+    expect(catalogCalls).toBe(0);
+    expect(adsCalls).toBe(0);
+  });
+
   it("enforces auth, same-origin CSRF check, API route registration, and image proxy fallback", async () => {
     process.env.SESSION_SECRET = "test-secret";
     process.env.AMAZON_ADS_PROFILE_ID = "111";

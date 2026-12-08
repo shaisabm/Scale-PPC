@@ -519,6 +519,59 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
   return { ...state, summary, warnings };
 }
 
+async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZone = "America/Los_Angeles", now = Date.now } = {}) {
+  const today = todayIn(timeZone, now());
+  const state = await listProducts(db, profileId, { today });
+  const { rows: unhydratedRows } = await db.execute({
+    sql: "SELECT DISTINCT asin FROM sp_products WHERE profile_id = ? AND asin <> '' AND status = ''",
+    args: [profileId],
+  });
+  const missingStatus = new Set(unhydratedRows.map(r => String(r.asin)));
+  const { rows: snapRows } = await db.execute({
+    sql: "SELECT asin FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND (status = 'done' OR (status = 'failed' AND error LIKE '%HTTP 404%'))",
+    args: [profileId, today],
+  });
+  const checkedToday = new Set(snapRows.map(r => String(r.asin)));
+  const { rows: missing404Rows } = await db.execute({
+    sql: "SELECT asin FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND status = 'failed' AND error LIKE '%HTTP 404%'",
+    args: [profileId, today],
+  });
+  const missing404 = new Set(missing404Rows.map(r => String(r.asin)));
+  const activeNoImage = state.products
+    .filter(p => p.status === "Active" && !p.image && !checkedToday.has(p.asin))
+    .map(p => p.asin);
+  const candidates = [...new Set([...missingStatus, ...activeNoImage])].filter(a => !missing404.has(a));
+  if (!candidates.length) return state;
+
+  const deadline = now() + 8_000;
+  const sp = createSp ? createSp({ deadline }) : (hasSpCredentials() ? createSpClient(spConfig(), { deadline }) : null);
+  const ads = createAds ? createAds() : (hasAdsCreds() ? createAdsClient(adsConfig()) : null);
+  if (!sp && !ads) return state;
+
+  const at = new Date(now()).toISOString();
+  if (sp) {
+    try {
+      await refreshCatalog(db, sp, profileId, today, candidates, at, { timeUp: () => now() + 1500 >= deadline });
+    } catch {
+      // Best-effort auto-hydration on GET; Refresh products surfaces upstream warnings.
+    }
+  }
+  const afterSp = await listProducts(db, profileId, { today });
+  const stillNoImage = new Set(candidates.filter(a => !afterSp.products.find(p => p.asin === a)?.image));
+  if (ads && stillNoImage.size) {
+    try {
+      await refreshProducts(db, ads, profileId, at, {
+        timeoutMs: Math.max(1500, Math.min(5000, deadline - now())),
+        extraAsins: [...stillNoImage],
+      });
+    } catch {
+      // Best-effort auto-hydration on GET.
+    }
+    return listProducts(db, profileId, { today });
+  }
+  return afterSp;
+}
+
 /** Handles GET and POST /api/products requests via api/[route].js. */
 export async function handleProductsRoute(request, { db: getDatabase = () => migrate(getDb()), createSp, createAds } = {}) {
   const denied = requireUser(request);
@@ -530,7 +583,7 @@ export async function handleProductsRoute(request, { db: getDatabase = () => mig
 
   if (request.method === "GET") {
     const db = await getDatabase();
-    return json(await listProducts(db, profileId, { today }));
+    return json(await hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZone }));
   }
 
   if (request.method !== "POST") {

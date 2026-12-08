@@ -165,6 +165,53 @@ describe("Selling Partner sync limits and recovery", () => {
     expect(rows.map(r => [r.asin, r.price, r.referral_fee, r.fba_fee, r.other_fees])).toEqual([["B0AAAAAAAA", 24.99, 3.75, 5.2, 0], ["B0BBBBBBBB", 24.99, 3.75, null, null]]);
   });
 
+  it("extracts MAIN catalog images into sp_products.image_url and records Active or Inactive offer status", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const sp = {
+      marketplaceId: "M",
+      async request(method, path, opts) {
+        if (path.startsWith("/catalog/")) {
+          const isA = path.includes("B0ACTIVE01");
+          return {
+            status: 200,
+            data: {
+              summaries: [{ itemName: isA ? "Active Rope" : "Inactive Rope" }],
+              images: isA ? [{
+                images: [
+                  { variant: "PT01", link: "https://m.media-amazon.com/images/I/side.jpg" },
+                  { variant: "MAIN", link: "https://m.media-amazon.com/images/I/main-a.jpg" },
+                ],
+              }] : [],
+              salesRanks: [],
+              relationships: [],
+              attributes: {},
+            },
+          };
+        }
+        if (path.startsWith("/products/pricing")) {
+          const isA = String(opts?.query?.Asins || "").includes("B0ACTIVE01");
+          return {
+            status: 200,
+            data: {
+              payload: [{
+                Product: {
+                  Offers: isA ? [{ BuyingPrice: { ListingPrice: money(21.5) }, FulfillmentChannel: "AMAZON", SellerSKU: "SKU-ACT" }] : [],
+                },
+              }],
+            },
+          };
+        }
+        return { status: 200, data: { payload: { FeesEstimateResult: { FeesEstimate: { FeeDetailList: [] } } } } };
+      },
+    };
+    expect(await refreshCatalog(db, sp, "111", "2026-12-07", ["B0ACTIVE01", "B0INACT002"], "t")).toEqual({ errors: [], complete: true });
+    const { rows } = await db.execute("SELECT asin, image_url, status FROM sp_products WHERE profile_id = '111' ORDER BY asin");
+    expect(rows.map(r => [r.asin, r.image_url, r.status])).toEqual([
+      ["B0ACTIVE01", "https://m.media-amazon.com/images/I/main-a.jpg", "Active"],
+      ["B0INACT002", "", "Inactive"],
+    ]);
+  });
+
   it("stores each catalog product as it goes, so a run stopped by its time limit or a throttle carries on next time", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     const asins = ["B0A0000001", "B0A0000002", "B0A0000003"];

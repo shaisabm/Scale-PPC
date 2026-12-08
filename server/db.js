@@ -471,8 +471,20 @@ const SCHEMA = [
     profile_id TEXT NOT NULL, asin TEXT NOT NULL, sku TEXT NOT NULL DEFAULT '', parent_asin TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL DEFAULT '', brand TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
     price REAL, currency TEXT NOT NULL DEFAULT 'USD', referral_fee REAL, fba_fee REAL, other_fees REAL, fees_price REAL,
-    package TEXT, updated_at TEXT NOT NULL,
+    package TEXT, image_url TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, asin, sku)
+  )`,
+  // User-managed product metadata per child ASIN (short name, preferred SKU, lead times, note, flags).
+  `CREATE TABLE IF NOT EXISTS product_settings (
+    profile_id TEXT NOT NULL, asin TEXT NOT NULL, obsolete INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0,
+    preferred_sku TEXT NOT NULL DEFAULT '', short_name TEXT NOT NULL DEFAULT '',
+    production_lead_time INTEGER, freight_lead_time INTEGER, note TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, asin)
+  )`,
+  // User-managed short names per parent ASIN, shared by its child ASINs.
+  `CREATE TABLE IF NOT EXISTS parent_product_settings (
+    profile_id TEXT NOT NULL, parent_asin TEXT NOT NULL, short_name TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, parent_asin)
   )`,
   // Unit costs people enter: start_date '' is the default cost, other rows apply from start_date
   // through end_date ('' for open-ended).
@@ -648,6 +660,10 @@ export async function migrate(db) {
       }
       // When a stored period's refresh last failed, so it is tried again after a wait.
       if (!(await columns("sp_synced_periods")).includes("failed_at")) await tx.execute("ALTER TABLE sp_synced_periods ADD COLUMN failed_at TEXT");
+      const spProductCols = await columns("sp_products");
+      const spMissing = ["image_url TEXT NOT NULL DEFAULT ''", "status TEXT NOT NULL DEFAULT ''"]
+        .filter(c => !spProductCols.includes(c.split(" ")[0]));
+      if (spMissing.length) await tx.batch(spMissing.map(c => `ALTER TABLE sp_products ADD COLUMN ${c}`));
       const sets = await columns("mcp_change_sets");
       const setColumns = ["claimed_at TEXT", "approved_at TEXT", "approved_for TEXT", "claim_id TEXT"].filter(c => !sets.includes(c.split(" ")[0]));
       if (setColumns.length) await tx.batch(setColumns.map(c => `ALTER TABLE mcp_change_sets ADD COLUMN ${c}`));

@@ -1,0 +1,531 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createClient } from "@libsql/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { GET as routeGet, POST as routePost } from "../../api/[route].js";
+import { GET as productImageGet } from "../../api/ads/product-image.js";
+import { createSessionToken, SESSION_COOKIE } from "../../server/auth.js";
+import { migrate } from "../../server/db.js";
+import {
+  deleteLandingCost,
+  handleProductsRoute,
+  listProducts,
+  ProductInputError,
+  refreshProductCatalog,
+  saveLandingCost,
+  updateProduct,
+} from "../../server/products/details.js";
+import { knownAsins } from "../../server/spapi/sync.js";
+
+const memDb = async () => migrate(createClient({ url: ":memory:" }));
+
+const signedCookie = (secret = "test-secret") => `${SESSION_COOKIE}=${createSessionToken(secret)}`;
+
+function makeReq(url, { method = "GET", cookie, origin, fetchSite, body } = {}) {
+  const headers = {};
+  if (cookie) headers.cookie = cookie;
+  if (origin) headers.origin = origin;
+  if (fetchSite) headers["sec-fetch-site"] = fetchSite;
+  if (body !== undefined) headers["content-type"] = "application/json";
+  return new Request(url, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+}
+
+describe("Product details server store and API", () => {
+  const savedEnv = { ...process.env };
+  const tempDirs = [];
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const k of Object.keys(process.env)) {
+      if (!(k in savedEnv)) delete process.env[k];
+    }
+    Object.assign(process.env, savedEnv);
+    while (tempDirs.length) rmSync(tempDirs.pop(), { recursive: true, force: true });
+  });
+
+  it("merges SP, Ads, cost schedules, settings, and parent short names with profile isolation", async () => {
+    const db = await memDb();
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, price, image_url, status, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        args: ["111", "B0ALPHA111", "SKU-A1", "B0PARENT01", "Alpha Jump Rope", 29.99, "https://m.media-amazon.com/images/I/alpha.jpg", "Active", "2026-12-01T10:00:00Z"],
+      },
+      {
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fn_sku, product_name, fulfillable, inbound_working, inbound_shipped, inbound_receiving, reserved, fc_transfer, researching, unfulfillable, awd_on_hand, awd_inbound, total, synced_at)
+              VALUES (?, ?, ?, ?, '', ?, 35, 5, 0, 0, 0, 0, 0, 0, 0, 0, 40, ?)`,
+        args: ["111", "2026-12-02", "SKU-A2", "B0ALPHA111", "Alpha Jump Rope", "2026-12-02T05:00:00Z"],
+      },
+      {
+        sql: `INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, parent_asin, ordered_sales, ordered_sales_b2b, units, units_b2b, order_items, order_items_b2b, units_refunded, sessions, sessions_b2b, browser_sessions, mobile_sessions, page_views, page_views_b2b, browser_page_views, mobile_page_views, buy_box_pct)
+              VALUES (?, 'DAY', '2026-12-01', '2026-12-01', ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100)`,
+        args: ["111", "SKU-B1", "B0BETA2222", "B0PARENT01"],
+      },
+      {
+        sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, ?, ?, ?, ?)",
+        args: ["111", "B0BETA2222", "Beta Rope", "https://m.media-amazon.com/images/I/beta.jpg", "2026-12-02T04:00:00Z"],
+      },
+      {
+        sql: `INSERT INTO ads_product_ads (profile_id, ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at)
+              VALUES (?, 'SP', 'ad-1', 'cmp-1', 'ag-1', ?, ?, 'enabled', '2026-12-02T03:00:00Z')`,
+        args: ["111", "B0GAMMA333", "SKU-G1"],
+      },
+      {
+        sql: `INSERT INTO ads_daily (profile_id, date, ad_product, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales)
+              VALUES (?, '2026-11-30', 'SP', 'cmp-1', 'ag-1', ?, 100, 5, 4.5, 1, 1, 19.99)`,
+        args: ["111", "B0DELTA444"],
+      },
+      {
+        sql: `INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at)
+              VALUES (?, ?, '', '', 8.5, 1.25, '2026-12-01T00:00:00Z')`,
+        args: ["111", "B0ALPHA111"],
+      },
+      {
+        sql: `INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at)
+              VALUES (?, ?, '2026-12-01', '2026-12-15', 9.25, 1.8, '2026-12-01T01:00:00Z')`,
+        args: ["111", "B0ALPHA111"],
+      },
+      {
+        sql: `INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at)
+              VALUES (?, ?, '2026-10-01', '2026-10-31', 7.0, 1.0, '2026-10-01T00:00:00Z')`,
+        args: ["111", "B0ALPHA111"],
+      },
+      {
+        sql: `INSERT INTO product_settings (profile_id, asin, obsolete, hidden, preferred_sku, short_name, production_lead_time, freight_lead_time, note, updated_at)
+              VALUES (?, ?, 1, 0, 'SKU-A2', 'Alpha Pink', 21, 14, 'Top seller', '2026-12-02T06:00:00Z')`,
+        args: ["111", "B0ALPHA111"],
+      },
+      {
+        sql: "INSERT INTO parent_product_settings (profile_id, parent_asin, short_name, updated_at) VALUES (?, ?, ?, ?)",
+        args: ["111", "B0PARENT01", "Rope Family", "2026-12-02T06:30:00Z"],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, price, image_url, status, updated_at)
+              VALUES ('222', 'B0OTHER999', 'OTHER-1', '', 'Other Store Item', 99.0, '', 'Active', '2026-12-02T00:00:00Z')`,
+      },
+    ]);
+
+    const res = await listProducts(db, "111", { today: "2026-12-07" });
+    expect(res.updatedAt).toBe("2026-12-02T06:30:00Z");
+    expect(res.products.map(p => p.asin)).toEqual(["B0BETA2222", "B0GAMMA333", "B0ALPHA111", "B0DELTA444"]);
+    expect(await knownAsins(db, "111", "111")).toEqual(["B0ALPHA111", "B0BETA2222", "B0DELTA444", "B0GAMMA333"]);
+
+    const alpha = res.products.find(p => p.asin === "B0ALPHA111");
+    expect(alpha).toMatchObject({
+      asin: "B0ALPHA111",
+      parentAsin: "B0PARENT01",
+      status: "Active",
+      obsolete: true,
+      obsoleteDisplay: "True",
+      image: "/api/ads/product-image?asin=B0ALPHA111",
+      price: 29.99,
+      title: "Alpha Jump Rope",
+      preferredSku: "SKU-A2",
+      skus: ["SKU-A1", "SKU-A2"],
+      shortName: "Alpha Pink",
+      parentShortName: "Rope Family",
+      productionCost: 8.5,
+      freightCost: 1.25,
+      customProductionCost: 9.25,
+      customFreightCost: 1.8,
+      productionLeadTime: 21,
+      freightLeadTime: 14,
+      note: "Top seller",
+    });
+    expect(alpha.landingCosts.map(c => c.startDate)).toEqual(["2026-12-01", "2026-10-01"]);
+
+    const beta = res.products.find(p => p.asin === "B0BETA2222");
+    expect(beta).toMatchObject({
+      status: "Active",
+      parentAsin: "B0PARENT01",
+      parentShortName: "Rope Family",
+      preferredSku: "SKU-B1",
+      image: "/api/ads/product-image?asin=B0BETA2222",
+      customProductionCost: null,
+    });
+
+    const delta = res.products.find(p => p.asin === "B0DELTA444");
+    expect(delta.status).toBe("Inactive");
+    expect(delta.image).toBeNull();
+  });
+
+  it("updates partial and full fields, propagates parent short name, clears default cost row, and validates input", async () => {
+    const db = await memDb();
+    await db.batch([
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, price, updated_at) VALUES (?, ?, ?, ?, ?, ?, '2026-12-07T00:00:00Z')",
+        args: ["111", "B0CHILD111", "SKU-1", "B0PAR99999", "Child One", 24.99],
+      },
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, price, updated_at) VALUES (?, ?, ?, ?, ?, ?, '2026-12-07T00:00:00Z')",
+        args: ["111", "B0CHILD222", "SKU-2", "B0PAR99999", "Child Two", 24.99],
+      },
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, price, updated_at) VALUES (?, ?, ?, '', ?, ?, '2026-12-07T00:00:00Z')",
+        args: ["111", "B0SOLO3333", "SKU-3", "Solo Item", 15.0],
+      },
+    ]);
+
+    const first = await updateProduct(db, "111", {
+      asin: "b0child111",
+      obsolete: true,
+      preferredSku: "SKU-1-ALT",
+      shortName: "Pink Pro",
+      parentShortName: "Jump Pro Family",
+      productionCost: "8.555",
+      freightCost: 2.1,
+      productionLeadTime: 30,
+      freightLeadTime: 10,
+      note: "Updated by test",
+    }, { today: "2026-12-07", at: "2026-12-07T01:00:00Z" });
+
+    expect(first.product).toMatchObject({
+      asin: "B0CHILD111",
+      obsolete: true,
+      obsoleteDisplay: "True",
+      preferredSku: "SKU-1-ALT",
+      skus: ["SKU-1", "SKU-1-ALT"],
+      shortName: "Pink Pro",
+      parentShortName: "Jump Pro Family",
+      productionCost: 8.56,
+      freightCost: 2.1,
+      productionLeadTime: 30,
+      freightLeadTime: 10,
+      note: "Updated by test",
+    });
+
+    // Parent short name applies across sibling child ASINs sharing the parent ASIN
+    const sibling = first.products.find(p => p.asin === "B0CHILD222");
+    expect(sibling.parentShortName).toBe("Jump Pro Family");
+
+    // Partial update preserves untouched fields
+    const second = await updateProduct(db, "111", {
+      asin: "B0CHILD111",
+      note: "Only note changed",
+    }, { today: "2026-12-07", at: "2026-12-07T02:00:00Z" });
+    expect(second.product).toMatchObject({
+      shortName: "Pink Pro",
+      productionCost: 8.56,
+      note: "Only note changed",
+    });
+
+    // Clearing both default costs deletes the start_date='' row from product_costs
+    const cleared = await updateProduct(db, "111", {
+      asin: "B0CHILD111",
+      productionCost: null,
+      freightCost: "",
+    }, { today: "2026-12-07", at: "2026-12-07T03:00:00Z" });
+    expect(cleared.product.productionCost).toBeNull();
+    expect(cleared.product.freightCost).toBeNull();
+    const { rows: costRows } = await db.execute({
+      sql: "SELECT * FROM product_costs WHERE profile_id = '111' AND asin = 'B0CHILD111' AND start_date = ''",
+    });
+    expect(costRows).toHaveLength(0);
+
+    // Parent short name rejected when no parent ASIN exists
+    await expect(updateProduct(db, "111", {
+      asin: "B0SOLO3333",
+      parentShortName: "Invalid Parent",
+    })).rejects.toThrow(ProductInputError);
+
+    await expect(updateProduct(db, "111", {
+      asin: "B0CHILD111",
+      productionCost: -1,
+    })).rejects.toThrow(/0 or greater/);
+
+    await expect(updateProduct(db, "111", {
+      asin: "B0CHILD111",
+      productionLeadTime: 12.5,
+    })).rejects.toThrow(/whole number/);
+  });
+
+  it("saves, edits start dates without collision, validates, and deletes landing costs", async () => {
+    const db = await memDb();
+    await db.execute({
+      sql: "INSERT INTO sp_products (profile_id, asin, sku, title, updated_at) VALUES ('111', 'B0COST1111', 'SKU-C1', 'Costed Item', '2026-12-07T00:00:00Z')",
+    });
+
+    const added = await saveLandingCost(db, "111", {
+      asin: "B0COST1111",
+      startDate: "2026-12-01",
+      endDate: "2026-12-31",
+      productionCost: 9.5,
+      freightCost: 1.75,
+    }, { today: "2026-12-07", at: "2026-12-07T01:00:00Z" });
+    expect(added.product.customProductionCost).toBe(9.5);
+    expect(added.product.customFreightCost).toBe(1.75);
+    expect(added.product.landingCosts).toEqual([
+      { startDate: "2026-12-01", endDate: "2026-12-31", productionCost: 9.5, freightCost: 1.75 },
+    ]);
+
+    // Adding a duplicate start date is rejected
+    await expect(saveLandingCost(db, "111", {
+      asin: "B0COST1111",
+      startDate: "2026-12-01",
+      productionCost: 10,
+    })).rejects.toThrow(/already exists/);
+
+    // Invalid date range or missing costs rejected
+    await expect(saveLandingCost(db, "111", {
+      asin: "B0COST1111",
+      startDate: "2026-12-10",
+      endDate: "2026-12-05",
+      productionCost: 10,
+    })).rejects.toThrow(/on or after/);
+
+    await expect(saveLandingCost(db, "111", {
+      asin: "B0COST1111",
+      startDate: "2026-12-10",
+    })).rejects.toThrow(/Enter a production cost, freight cost, or both/);
+
+    // Editing startDate preserves row cleanly without PK collision
+    const edited = await saveLandingCost(db, "111", {
+      asin: "B0COST1111",
+      oldStartDate: "2026-12-01",
+      startDate: "2026-12-02",
+      endDate: "",
+      productionCost: 9.9,
+      freightCost: null,
+    }, { today: "2026-12-07", at: "2026-12-07T02:00:00Z" });
+    expect(edited.product.landingCosts).toEqual([
+      { startDate: "2026-12-02", endDate: "", productionCost: 9.9, freightCost: null },
+    ]);
+    expect(edited.product.customProductionCost).toBe(9.9);
+    expect(edited.product.customFreightCost).toBeNull();
+
+    // Missing oldStartDate returns 404 ProductInputError
+    await expect(saveLandingCost(db, "111", {
+      asin: "B0COST1111",
+      oldStartDate: "2026-01-01",
+      startDate: "2026-01-02",
+      productionCost: 5,
+    })).rejects.toMatchObject({ status: 404 });
+
+    // Deleting removes dated row only
+    const deleted = await deleteLandingCost(db, "111", {
+      asin: "B0COST1111",
+      startDate: "2026-12-02",
+    }, { today: "2026-12-07" });
+    expect(deleted.product.landingCosts).toEqual([]);
+    expect(deleted.product.customProductionCost).toBeNull();
+  });
+
+  it("refreshes catalog, inventory, and Ads metadata via read-only clients and reports partial warnings", async () => {
+    const db = await memDb();
+    await db.execute({
+      sql: "INSERT INTO sp_products (profile_id, asin, sku, title, updated_at) VALUES ('111', 'B0ROPE1111', 'SKU-R1', 'Old Title', '2026-12-07T00:00:00Z')",
+    });
+
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(method, path) {
+        if (path.startsWith("/fba/inventory/")) {
+          return {
+            status: 200,
+            data: {
+              payload: {
+                inventorySummaries: [{
+                  asin: "B0ROPE1111",
+                  fnSku: "FNSKU1",
+                  sellerSku: "SKU-R1",
+                  productName: "Refreshed Jump Rope",
+                  totalQuantity: 10,
+                  inventoryDetails: {
+                    fulfillableQuantity: 10,
+                    inboundWorkingQuantity: 0,
+                    inboundShippedQuantity: 0,
+                    inboundReceivingQuantity: 0,
+                    reservedQuantity: { totalReservedQuantity: 0 },
+                    unfulfillableQuantity: { totalUnfulfillableQuantity: 0 },
+                    researchingQuantity: { totalResearchingQuantity: 0 },
+                  },
+                }],
+              },
+            },
+          };
+        }
+        if (path.startsWith("/catalog/")) {
+          return {
+            status: 200,
+            data: {
+              summaries: [{ itemName: "Refreshed Jump Rope" }],
+              images: [{ images: [{ variant: "MAIN", link: "https://m.media-amazon.com/images/I/main-rope.jpg" }] }],
+              salesRanks: [],
+              relationships: [{ relationships: [{ type: "VARIATION", parentAsins: ["B0PARENT99"] }] }],
+              attributes: {},
+            },
+          };
+        }
+        if (path.startsWith("/products/pricing")) {
+          return {
+            status: 200,
+            data: { payload: [{ Product: { Offers: [{ BuyingPrice: { ListingPrice: { Amount: 26.99 } }, FulfillmentChannel: "AMAZON", SellerSKU: "SKU-R1" }] } }] },
+          };
+        }
+        if (path.startsWith("/products/fees")) {
+          return {
+            status: 200,
+            data: { payload: { FeesEstimateResult: { FeesEstimate: { TotalFeesEstimate: { Amount: 9.0 }, FeeDetailList: [] } } } },
+          };
+        }
+        throw new Error(`Unexpected SP path: ${method} ${path}`);
+      },
+      async downloadReport() {
+        return {
+          status: 200,
+          text: [
+            "sku\tfnsku\tasin\tproduct-name\tcondition\tyour-price\tmfn-listing-exists\tmfn-fulfillable-quantity\tafn-listing-exists\tafn-warehouse-quantity\tafn-fulfillable-quantity\tafn-unsellable-quantity\tafn-reserved-quantity\tafn-total-quantity\tper-unit-volume\tafn-inbound-working-quantity\tafn-inbound-shipped-quantity\tafn-inbound-receiving-quantity\tafn-researching-quantity\tafn-reserved-future-supply\tafn-future-supply-buyable",
+            "SKU-R1\tFNSKU1\tB0ROPE1111\tRefreshed Jump Rope\tNew\t26.99\tNo\t0\tYes\t10\t10\t0\t0\t10\t0.1\t0\t0\t0\t0\t0\t0",
+          ].join("\n"),
+        };
+      },
+    };
+    const ads = {
+      async request(method, path) {
+        expect(method).toBe("POST");
+        expect(path).toBe("/product/metadata");
+        return {
+          status: 200,
+          data: {
+            ProductMetadataList: [
+              { asin: "B0ROPE1111", title: "Refreshed Jump Rope", imageUrl: "https://m.media-amazon.com/images/I/ads-rope.jpg" },
+            ],
+          },
+        };
+      },
+    };
+
+    const res = await refreshProductCatalog(db, { profileId: "111", sp, ads, now: () => Date.UTC(2026, 11, 7, 12) });
+    expect(res.warnings).toEqual([]);
+    expect(res.summary.inventoryCount).toBe(1);
+    expect(res.summary.metadataUpdated).toBe(1);
+    expect(res.products[0]).toMatchObject({
+      asin: "B0ROPE1111",
+      parentAsin: "B0PARENT99",
+      status: "Active",
+      price: 26.99,
+      title: "Refreshed Jump Rope",
+      image: "/api/ads/product-image?asin=B0ROPE1111",
+    });
+
+    const failingSp = {
+      async request() { throw new Error("SP throttled"); },
+    };
+    const partial = await refreshProductCatalog(db, { profileId: "111", sp: failingSp, ads: null, now: () => Date.UTC(2026, 11, 7, 13) });
+    expect(partial.warnings.some(w => w.includes("SP throttled"))).toBe(true);
+    expect(partial.products).toHaveLength(1);
+  });
+
+  it("enforces auth, same-origin CSRF check, API route registration, and image proxy fallback", async () => {
+    process.env.SESSION_SECRET = "test-secret";
+    process.env.AMAZON_ADS_PROFILE_ID = "111";
+
+    // api/[route].js registers /api/products (returns 401 signed out instead of 404)
+    const anonGet = await routeGet(makeReq("https://app.test/api/products?route=products"));
+    expect(anonGet.status).toBe(401);
+    const anonPost = await routePost(makeReq("https://app.test/api/products?route=products", { method: "POST", body: { action: "update" } }));
+    expect(anonPost.status).toBe(401);
+
+    const db = await memDb();
+    await db.execute({
+      sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, price, image_url, status, updated_at)
+            VALUES ('111', 'B0HTTP1111', 'SKU-H1', 'B0PHTTP000', 'HTTP Product', 19.99, 'https://m.media-amazon.com/images/I/sp-only.jpg', 'Active', '2026-12-07T00:00:00Z')`,
+    });
+
+    // Cross-origin POST rejected with 403
+    const csrfRes = await handleProductsRoute(
+      makeReq("https://app.test/api/products", {
+        method: "POST",
+        cookie: signedCookie(),
+        origin: "https://evil.test",
+        body: { action: "update", asin: "B0HTTP1111", shortName: "Hack" },
+      }),
+      { db: async () => db },
+    );
+    expect(csrfRes.status).toBe(403);
+
+    // Authenticated GET + POST actions round-trip
+    const getRes = await handleProductsRoute(
+      makeReq("https://app.test/api/products", { cookie: signedCookie() }),
+      { db: async () => db },
+    );
+    expect(getRes.status).toBe(200);
+    const listBody = await getRes.json();
+    expect(listBody.products).toHaveLength(1);
+
+    const updateRes = await handleProductsRoute(
+      makeReq("https://app.test/api/products", {
+        method: "POST",
+        cookie: signedCookie(),
+        origin: "https://app.test",
+        body: { action: "update", asin: "B0HTTP1111", shortName: "Compact Rope", productionCost: 5.5 },
+      }),
+      { db: async () => db },
+    );
+    expect(updateRes.status).toBe(200);
+    expect((await updateRes.json()).product.shortName).toBe("Compact Rope");
+
+    const addCostRes = await handleProductsRoute(
+      makeReq("https://app.test/api/products", {
+        method: "POST",
+        cookie: signedCookie(),
+        origin: "https://app.test",
+        body: { action: "save-cost", asin: "B0HTTP1111", startDate: "2026-01-01", productionCost: 6.2 },
+      }),
+      { db: async () => db },
+    );
+    expect(addCostRes.status).toBe(200);
+    expect((await addCostRes.json()).product.landingCosts).toHaveLength(1);
+
+    const delCostRes = await handleProductsRoute(
+      makeReq("https://app.test/api/products", {
+        method: "POST",
+        cookie: signedCookie(),
+        origin: "https://app.test",
+        body: { action: "delete-cost", asin: "B0HTTP1111", startDate: "2026-01-01" },
+      }),
+      { db: async () => db },
+    );
+    expect(delCostRes.status).toBe(200);
+    expect((await delCostRes.json()).product.landingCosts).toEqual([]);
+
+    const badAction = await handleProductsRoute(
+      makeReq("https://app.test/api/products", {
+        method: "POST",
+        cookie: signedCookie(),
+        origin: "https://app.test",
+        body: { action: "nope" },
+      }),
+      { db: async () => db },
+    );
+    expect(badAction.status).toBe(400);
+
+    // product-image.js falls back to sp_products.image_url when ads_products is empty
+    const dir = mkdtempSync(join(tmpdir(), "sp-img-"));
+    tempDirs.push(dir);
+    const dbUrl = `file:${join(dir, "products.db")}`;
+    const fileDb = await migrate(createClient({ url: dbUrl }));
+    await fileDb.execute({
+      sql: "INSERT INTO sp_products (profile_id, asin, sku, title, image_url, updated_at) VALUES ('111', 'B0HTTP1111', 'SKU-H1', 'Img', 'https://m.media-amazon.com/images/I/sp-only.jpg', '2026-12-07T00:00:00Z')",
+    });
+    fileDb.close();
+    process.env.TURSO_DATABASE_URL = dbUrl;
+    const fetchSpy = vi.fn(async () => new Response(new Uint8Array([1, 2, 3]), {
+      status: 200,
+      headers: { "content-type": "image/jpeg" },
+    }));
+    vi.stubGlobal("fetch", fetchSpy);
+    const imgRes = await productImageGet(
+      makeReq("https://app.test/api/ads/product-image?asin=B0HTTP1111", { cookie: signedCookie() }),
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0][0])).toBe("https://m.media-amazon.com/images/I/sp-only._SL160_.jpg");
+    expect(imgRes.status).toBe(200);
+    expect(imgRes.headers.get("content-type")).toBe("image/jpeg");
+  });
+});

@@ -308,6 +308,15 @@ export async function catalogRemaining(db, profileId, date, asins) {
   return asins.filter(a => !done.has(a));
 }
 
+const mainImageOf = data => {
+  const groups = Array.isArray(data?.images) ? data.images : [];
+  const all = groups.flatMap(g => (Array.isArray(g?.images) ? g.images : []));
+  const main = all.filter(img => img?.link && img.variant === "MAIN");
+  const sized = main.slice().sort((a, b) => (Number(a.height) || 0) - (Number(b.height) || 0));
+  const pick = sized.find(img => Number(img.height) >= 75) || sized[0] || all.find(img => img?.link);
+  return String(pick?.link || "");
+};
+
 /**
  * Catalog details, Best Seller Rank, the offer price and Amazon's fee estimate at it, per ASIN.
  * Each ASIN is stored as soon as it's read, with a mark in sp_catalog_snapshots, so a run that
@@ -321,10 +330,11 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
     if (timeUp()) return { errors, complete: false };
     const stmts = [{ sql: "DELETE FROM sp_bsr WHERE profile_id = ? AND date = ? AND asin = ?", args: [profileId, date, asin] }];
     try {
-      const item = await sp.request("GET", `/catalog/2022-04-01/items/${asin}`, { query: { marketplaceIds: sp.marketplaceId, includedData: "summaries,salesRanks,relationships,attributes" } });
+      const item = await sp.request("GET", `/catalog/2022-04-01/items/${asin}`, { query: { marketplaceIds: sp.marketplaceId, includedData: "summaries,images,salesRanks,relationships,attributes" } });
       if (item.status !== 200) throw new Error(`catalog HTTP ${item.status}`);
       const summary = (item.data.summaries || [])[0] || {};
       const parent = (item.data.relationships || []).flatMap(r => r.relationships || []).find(r => r.parentAsins?.length)?.parentAsins?.[0] || "";
+      const imageUrl = mainImageOf(item.data);
       for (const ranks of item.data.salesRanks || []) {
         for (const r of ranks.classificationRanks || []) stmts.push({ sql: "INSERT OR REPLACE INTO sp_bsr VALUES (?, ?, ?, 'classification', ?, ?, ?)", args: [profileId, date, asin, String(r.classificationId), String(r.title || ""), num(r.rank)] });
         for (const r of ranks.displayGroupRanks || []) stmts.push({ sql: "INSERT OR REPLACE INTO sp_bsr VALUES (?, ?, ?, 'display_group', ?, ?, ?)", args: [profileId, date, asin, String(r.websiteDisplayGroup), String(r.title || ""), num(r.rank)] });
@@ -334,6 +344,7 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       if (pricing.status === 429 || pricing.status >= 500) throw new Error(`pricing HTTP ${pricing.status}`);
       const offers = pricing.status === 200 ? (pricing.data?.payload || [])[0]?.Product?.Offers || [] : [];
       const offer = offers[0];
+      const status = offer ? "Active" : pricing.status === 200 ? "Inactive" : "";
       const listPrice = optional(item.data.attributes?.list_price?.[0]?.value);
       const price = optional(offer?.BuyingPrice?.ListingPrice) ?? listPrice;
       let fees = { referral: null, fba: null, other: null };
@@ -358,14 +369,17 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       const pkg = item.data.attributes?.item_package_dimensions?.[0] || null;
       const weight = item.data.attributes?.item_package_weight?.[0] || null;
       stmts.push({
-        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?)
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, image_url, status, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT (profile_id, asin, sku) DO UPDATE SET parent_asin = excluded.parent_asin, title = excluded.title, brand = excluded.brand,
               category = excluded.category, price = excluded.price, referral_fee = excluded.referral_fee, fba_fee = excluded.fba_fee,
-              other_fees = excluded.other_fees, fees_price = excluded.fees_price, package = excluded.package, updated_at = excluded.updated_at`,
+              other_fees = excluded.other_fees, fees_price = excluded.fees_price, package = excluded.package,
+              image_url = CASE WHEN excluded.image_url <> '' THEN excluded.image_url ELSE sp_products.image_url END,
+              status = CASE WHEN excluded.status <> '' THEN excluded.status ELSE sp_products.status END,
+              updated_at = excluded.updated_at`,
         args: [profileId, asin, String(offer?.SellerSKU || ""), parent, String(summary.itemName || ""), String(summary.brand || ""),
           String(summary.browseClassification?.displayName || ""), price, fees.referral, fees.fba, fees.other, price,
-          pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, at],
+          pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, imageUrl, status, at],
       });
       stmts.push({ sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'done', NULL, ?)", args: [profileId, date, asin, at] });
       await db.batch(stmts, "write");
@@ -385,8 +399,10 @@ export async function knownAsins(db, profileId, adsProfileId = profileId) {
   const { rows } = await db.execute({
     sql: `SELECT asin FROM sp_sales_traffic WHERE profile_id = ? AND asin <> '' AND period = 'DAY' AND start_date >= date('now', '-90 days')
           UNION SELECT asin FROM sp_inventory WHERE profile_id = ? AND asin <> ''
-          UNION SELECT asin FROM ads_daily WHERE profile_id = ? AND asin <> ''`,
-    args: [profileId, profileId, adsProfileId],
+          UNION SELECT asin FROM ads_daily WHERE profile_id = ? AND asin <> ''
+          UNION SELECT asin FROM ads_product_ads WHERE profile_id = ? AND asin <> ''
+          UNION SELECT asin FROM sp_products WHERE profile_id = ? AND asin <> ''`,
+    args: [profileId, profileId, adsProfileId, adsProfileId, profileId],
   });
   return rows.map(r => String(r.asin)).filter(a => /^[A-Z0-9]{10}$/.test(a)).sort();
 }

@@ -79,10 +79,11 @@ async function handleProducts(request) {
   const crossOrigin = sameOriginDenied(request);
   if (crossOrigin) return crossOrigin;
   const body = await request.json().catch(() => null);
-  if (!body || typeof body !== "object") return json({ error: "Invalid request body." }, 400);
+  if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "Invalid request body." }, 400);
   if (request.method === "PUT" || body.action === "save-carton") {
     try {
-      return json(await saveProductCarton(getDb(), { profileId, asin: body.asin, carton: body.carton ?? body }));
+      const carton = Object.hasOwn(body, "carton") ? body.carton : body;
+      return json(await saveProductCarton(getDb(), { profileId, asin: body.asin, carton }));
     } catch (err) {
       return json({ error: err.message }, 400);
     }

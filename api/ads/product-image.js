@@ -14,13 +14,18 @@ export async function GET(request) {
   const db = await migrate(getDb());
   const { rows } = await db.execute({
     sql: `SELECT image_url FROM (
-            SELECT image_url, 1 AS pri, updated_at FROM ads_products WHERE profile_id = ? AND asin = ? AND image_url <> ''
+            SELECT image_url, 1 AS pri, 0 AS pkg_pri, updated_at, 0 AS sku_pri
+            FROM ads_products WHERE profile_id = ? AND asin = ? AND image_url <> ''
             UNION ALL
-            SELECT image_url, 2 AS pri, updated_at FROM sp_products WHERE profile_id = ? AND asin = ? AND image_url <> ''
-          ) ORDER BY pri, updated_at DESC LIMIT 1`,
+            SELECT image_url, 2 AS pri,
+                   CASE WHEN package IS NOT NULL THEN 0 ELSE 1 END AS pkg_pri,
+                   updated_at,
+                   CASE WHEN sku <> '' THEN 0 ELSE 1 END AS sku_pri
+            FROM sp_products WHERE profile_id = ? AND asin = ? AND image_url <> ''
+          ) ORDER BY pri, pkg_pri, updated_at DESC, sku_pri`,
     args: [profileId, asin, profileId, asin],
   });
-  const source = imageSource(rows[0]?.image_url);
+  const source = rows.map(row => imageSource(row.image_url)).find(Boolean);
   if (!source) return json({ error: "No image for this product." }, 404);
   // A redirect could lead away from the host imageSource checked, so it counts as a failure.
   const res = await fetch(source, { redirect: "manual", signal: AbortSignal.timeout(10_000) }).catch(() => null);

@@ -224,13 +224,34 @@ describe("listProductPackages & saveProductCarton", () => {
     expect(byAsin.get("B0MOVED001")).toBe("B0AAAA1111");
   });
 
-  it("validates ASINs, positive dimensions, and integer units per carton", async () => {
+  it("validates ASINs, positive dimensions, integer units per carton, and rejects non-object or unknown carton keys without deleting", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     await expect(saveProductCarton(db, { profileId, asin: "bad", carton: { length: 1 } })).rejects.toThrow(/valid ASIN/);
     await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: { length: 0 } })).rejects.toThrow(/greater than 0/);
     await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: { weight: -2 } })).rejects.toThrow(/greater than 0/);
     await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: { unitsPerCarton: 2.5 } })).rejects.toThrow(/whole number/);
     await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: { unitsPerCarton: 0 } })).rejects.toThrow(/whole number/);
+
+    await saveProductCarton(db, {
+      profileId,
+      asin: "B0GWFSPMYQ",
+      carton: { length: 18, width: 12, height: 14, weight: 25, unitsPerCarton: 12 },
+      now: "2026-12-01T00:00:00Z",
+    });
+
+    await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: "abc" })).rejects.toThrow(/object/);
+    await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: [] })).rejects.toThrow(/object/);
+    await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: null })).rejects.toThrow(/object/);
+    await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ" })).rejects.toThrow(/object/);
+    await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: { lengt: 10 } })).rejects.toThrow(/Unknown carton field/);
+    await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: { asin: "B0GWFSPMYQ" } })).rejects.toThrow(/at least one carton field/);
+
+    const preserved = await listProductPackages(db, { profileId });
+    expect(preserved.products[0].carton).toEqual({ length: 18, width: 12, height: 14, weight: 25, unitsPerCarton: 12 });
+
+    // An explicit empty object clears the saved carton cleanly.
+    await saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: {}, now: "2026-12-02T00:00:00Z" });
+    expect((await db.execute({ sql: "SELECT * FROM product_cartons WHERE profile_id = ?", args: [profileId] })).rows).toHaveLength(0);
   });
 
   it("refreshes catalog packages without overwriting saved carton rows", async () => {
@@ -380,5 +401,84 @@ describe("/api/products?view=package & /api/ads/product-image", () => {
       package: { length: 3, width: 8, height: 18, weight: 4.6 },
       carton: { length: 19, width: 13, height: 15, weight: 28.4, unitsPerCarton: 10 },
     });
+
+    // Invalid PUT payloads or misspelled keys must return 400 and never delete saved cartons.
+    for (const badBody of [
+      [],
+      { asin: "B0GV9B5Z8H" },
+      { asin: "B0GV9B5Z8H", carton: "abc" },
+      { asin: "B0GV9B5Z8H", carton: [] },
+      { asin: "B0GV9B5Z8H", carton: null },
+      { asin: "B0GV9B5Z8H", cartn: { length: 12 } },
+      { asin: "B0GV9B5Z8H", carton: { lengt: 12 } },
+    ]) {
+      const res = await productsPut(signedIn("https://app.test/api/products?view=package", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(badBody),
+      }));
+      expect(res.status).toBe(400);
+    }
+
+    const afterBadPuts = await (await productsGet(signedIn("https://app.test/api/products?view=package"))).json();
+    expect(afterBadPuts.products.find(p => p.asin === "B0GV9B5Z8H").carton).toEqual({
+      length: 19, width: 13, height: 15, weight: 28.4, unitsPerCarton: 10,
+    });
+
+    // Top-level carton fields preserve body.carton fallback, and explicit {} clears the carton.
+    const flatPut = await productsPut(signedIn("https://app.test/api/products?view=package", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ asin: "B0GV9B5Z8H", length: 21 }),
+    }));
+    expect(flatPut.status).toBe(200);
+    expect((await flatPut.json()).carton).toEqual({ length: 21, width: null, height: null, weight: null, unitsPerCarton: null });
+
+    const clearPut = await productsPut(signedIn("https://app.test/api/products?view=package", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ asin: "B0GV9B5Z8H", carton: {} }),
+    }));
+    expect(clearPut.status).toBe(200);
+    expect((await clearPut.json()).carton).toEqual({ length: null, width: null, height: null, weight: null, unitsPerCarton: null });
+  });
+
+  it("picks the first image URL accepted by imageSource across ads_products and sp_products", async () => {
+    vi.stubEnv("SESSION_SECRET", SECRET);
+    vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", profileId);
+
+    const db = await migrate(getDb());
+    await db.batch([
+      {
+        sql: `INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at)
+              VALUES (?, 'B0IMGFAIL1', 'Bad Ads Image', 'https://evil.example/not-amazon.jpg', '2026-12-05T00:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, package, image_url, updated_at)
+              VALUES (?, 'B0IMGFAIL1', 'SKU-1', '', 'Bad SP Row', ?, 'http://insecure.example/sp.jpg', '2026-12-04T00:00:00Z')`,
+        args: [profileId, JSON.stringify({ dimensions: { length: { unit: "inches", value: 2 } } })],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, package, image_url, updated_at)
+              VALUES (?, 'B0IMGFAIL1', 'SKU-2', '', 'Valid SP Fallback', NULL, 'https://m.media-amazon.com/images/I/fallback._SS60_.jpg', '2026-12-03T00:00:00Z')`,
+        args: [profileId],
+      },
+    ], "write");
+
+    vi.stubGlobal("fetch", vi.fn(async url => {
+      if (String(url) === "https://m.media-amazon.com/images/I/fallback._SL160_.jpg") {
+        return new Response("ok", { status: 200, headers: { "Content-Type": "image/jpeg" } });
+      }
+      return new Response("unexpected", { status: 404 });
+    }));
+
+    const listed = await listProductPackages(db, { profileId });
+    expect(listed.products.find(p => p.asin === "B0IMGFAIL1").image).toBe("/api/ads/product-image?asin=B0IMGFAIL1");
+
+    const imgRes = await productImageGet(signedIn("https://app.test/api/ads/product-image?asin=B0IMGFAIL1"));
+    expect(imgRes.status).toBe(200);
+    expect(imgRes.headers.get("Content-Type")).toBe("image/jpeg");
   });
 });

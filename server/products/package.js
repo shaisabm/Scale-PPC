@@ -259,14 +259,32 @@ function parseUnitsPerCarton(raw) {
   return num;
 }
 
+const CARTON_FIELDS = new Set(["length", "width", "height", "weight", "unitsPerCarton"]);
+const BODY_ENVELOPE_FIELDS = new Set(["asin", "action"]);
+
+function isPlainObject(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 /**
- * Validates and saves (or clears when all fields are blank) master carton dimensions for one ASIN.
+ * Validates and saves (or clears when an empty object or all-blank fields are given) master
+ * carton dimensions for one ASIN.
  */
-export async function saveProductCarton(db, { profileId, asin, carton = {}, now = () => new Date().toISOString() }) {
+export async function saveProductCarton(db, { profileId, asin, carton, now = () => new Date().toISOString() }) {
   await migrate(db);
   const targetAsin = cleanAsin(asin);
   if (!ASIN_RE.test(targetAsin)) throw new Error("Choose a valid ASIN.");
-  const input = carton && typeof carton === "object" ? carton : {};
+  if (!isPlainObject(carton)) throw new Error("Carton details must be an object.");
+  const keys = Object.keys(carton);
+  const badKey = keys.find(key => !CARTON_FIELDS.has(key) && !BODY_ENVELOPE_FIELDS.has(key));
+  if (badKey) throw new Error(`Unknown carton field: ${badKey}.`);
+  const hasCartonField = keys.some(key => CARTON_FIELDS.has(key));
+  if (keys.length > 0 && !hasCartonField) {
+    throw new Error("Carton details must include at least one carton field or be an empty object.");
+  }
+  const input = carton;
   const length = parsePositiveMeasure(input.length, "Carton length (inch)");
   const width = parsePositiveMeasure(input.width, "Carton width (inch)");
   const height = parsePositiveMeasure(input.height, "Carton height (inch)");

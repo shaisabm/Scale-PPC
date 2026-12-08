@@ -1,11 +1,118 @@
 /* Products section: details, inventory value, ROI, package, hide/show, custom COGS, bulk operations. */
 (() => {
   "use strict";
-  const SP = window.SP, { $, money, pct, ctl } = SP;
-  const dotted = v => `<span class="dotu">${v}</span>`;
+  const SP = window.SP, { $, ICON: I, money, pct, ctl } = SP;
   const P = SP.PRODUCTS;
   const thumbCol = { key: "p", label: "Product", muted: true, fmt: p => SP.thumb(p) };
   const blank = "<span class='dim'>..</span>";
+
+  const DAYS_TO_DOUBLE_TIP = "Calculates how long it takes to double investment, assuming stock sells at the same rate as restock rate and factoring overall lead time. Lower number indicates better cashflow.\n\nExample: Product A has 100% ROI, 100 days lead time, doubling their investments every 100 days.\n\nProduct B has 50% ROI, 40 days lead time, doubling their investments every 80 days even with lower ROI.";
+  const MARGIN_TIP = "Margin is the same as the product breakeven ACOS.";
+  const EXP_FEE_TIP = "Click to edit the expected fulfillment fee. This will be used as the fulfillment fee for each order until the actual fulfillment fee is available.";
+
+  const round2 = v => {
+    if (v == null || v === "") return null;
+    const n = Number(v);
+    if (!Number.isFinite(n)) return null;
+    const r = Math.round(Number(`${Math.abs(n)}e2`));
+    const out = Number.isFinite(r) ? Number(`${r}e-2`) : Math.round(Math.abs(n) * 100) / 100;
+    return n < 0 ? -out : out;
+  };
+  const optNum = v => (v == null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
+
+  function recomputeRoiRow(r) {
+    const price = optNum(r.price);
+    const cost = optNum(r.cost);
+    const freight = optNum(r.freight);
+    const expFee = optNum(r.expFee);
+    const fee = optNum(r.fee);
+    const feesPrice = optNum(r.feesPrice);
+    const otherFees = optNum(r.otherFees);
+    const leadTimeDays = optNum(r.leadTimeDays);
+    const baseReferral = optNum(r._baseReferral ?? r.referral);
+    const rate = optNum(r.referralRate) ?? (feesPrice && baseReferral != null ? baseReferral / feesPrice : null);
+    r._baseReferral = baseReferral;
+    r.referralRate = rate;
+
+    let referral = null;
+    if (price != null) {
+      if (feesPrice != null && baseReferral != null && Math.abs(price - feesPrice) < 1e-9) {
+        referral = round2(baseReferral);
+      } else if (rate != null) {
+        referral = round2(price * rate);
+      }
+    }
+
+    const effFee = fee != null ? fee : expFee;
+    const payout = price != null && referral != null && effFee != null
+      ? round2(price - effFee - referral - (otherFees || 0))
+      : null;
+    const hasCost = cost != null || freight != null;
+    const landedCost = hasCost ? (cost || 0) + (freight || 0) : null;
+    const profit = payout != null && landedCost != null ? round2(payout - landedCost) : null;
+    const roi = profit != null && landedCost != null && landedCost > 0 ? round2((profit / landedCost) * 100) : null;
+    const margin = profit != null && price != null && price > 0 ? round2((profit / price) * 100) : null;
+    const breakEvenPrice = hasCost && effFee != null && rate != null && rate < 1
+      ? round2((effFee + (otherFees || 0) + landedCost) / (1 - rate))
+      : null;
+    const daysToDouble = leadTimeDays != null && leadTimeDays > 0 && roi != null && roi > 0
+      ? round2(leadTimeDays * (100 / roi))
+      : null;
+
+    r.price = price == null ? null : round2(price);
+    r.cost = cost == null ? null : round2(cost);
+    r.freight = freight == null ? null : round2(freight);
+    r.expFee = expFee == null ? null : round2(expFee);
+    r.fee = fee == null ? null : round2(fee);
+    r.referral = referral;
+    r.payout = payout;
+    r.profit = profit;
+    r.roi = roi;
+    r.margin = margin;
+    r.breakEvenPrice = breakEvenPrice;
+    r.daysToDouble = daysToDouble;
+    return r;
+  }
+
+  const normalizeRoiRow = (item, sampleProd = item.p ?? null) => recomputeRoiRow({
+    ...item,
+    _k: item.asin,
+    p: sampleProd,
+    _basePrice: item.price ?? null,
+    _baseReferral: item.referral ?? null,
+    _simPrice: null,
+  });
+
+  const sampleRoiRows = () => P.map(p => normalizeRoiRow({
+    asin: p.asin,
+    sku: p.sku,
+    parent: "",
+    title: p.title,
+    image: null,
+    price: p.price,
+    cost: p.cost ? p.cost : null,
+    freight: null,
+    expFee: null,
+    fee: p.fee ? p.fee : null,
+    referral: round2(p.price * 0.15),
+    feesPrice: p.price,
+    referralRate: 0.15,
+    otherFees: 0,
+    leadTimeDays: null,
+  }, p));
+
+  const roiCsvText = value => {
+    const text = String(value ?? "");
+    return /^[\s\u00a0]*[=+\-@]|^[\t\r]/.test(text) ? `'${text}` : text;
+  };
+  const roiPlainLabel = col => (col.ariaLabel || String(col.label || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() || col.key);
+  const roiCsvCell = (col, row) => {
+    const v = row[col.key];
+    if (v == null) return "";
+    if (["price", "cost", "freight", "expFee", "fee", "referral", "payout", "profit", "breakEvenPrice"].includes(col.key)) return Number(v).toFixed(2);
+    if (col.key === "roi" || col.key === "margin") return `${Number(v).toFixed(2)}%`;
+    return roiCsvText(v);
+  };
 
   // ---------- Product details ----------
   SP.pages["/Products"] = {
@@ -61,38 +168,319 @@
   };
 
   // ---------- ROI ----------
+  const opt = f => v => (v == null ? "" : f(v));
+  const roiThumb = (_, r) => (r.image
+    ? `<img class="zero-thumb" src="${SP.esc(r.image)}" alt="${SP.esc(r.title || r.asin)}" title="${SP.esc(r.title || r.asin)}" loading="lazy">`
+    : r.p
+      ? SP.thumb(r.p, "sm")
+      : `<span class="zero-thumb zero-none" title="${SP.esc(r.title || r.asin)}" aria-label="Product image unavailable">▣</span>`);
+  const roiCostBtn = (v, r, field) => (v == null
+    ? `<button type="button" class="cell-btn dotu link" data-edit-cost="${field}" data-asin="${SP.esc(r._k)}">Add cost</button>`
+    : `<button type="button" class="cell-btn dotu" data-edit-cost="${field}" data-asin="${SP.esc(r._k)}">${money(v)}</button>`);
+  const roiPriceBtn = (v, r) => `<button type="button" class="cell-btn dotu" data-sim-price="${SP.esc(r._k)}" title="Click to simulate selling price">${v == null ? "Set price" : money(v)}</button>`;
+  const roiExpFeeBtn = (v, r) => `<button type="button" class="cell-btn ${v == null ? "dim" : "dotu"}" data-edit-expfee="${SP.esc(r._k)}" title="${SP.esc(EXP_FEE_TIP)}">${v == null ? "..." : money(v)}</button>`;
+  const roiSignedMoney = opt(v => (v < 0 ? `<span class="neg">${money(v)}</span>` : money(v)));
+  const roiSignedPct = opt(v => `<span class="${v < 0 ? "neg" : ""}">${pct(v, 2)}</span>`);
+
+  const roiCols = [
+    { key: "p", label: "Product", muted: true, sort: false, filterable: false, fmt: roiThumb },
+    { key: "parent", label: "Parent", filter: true, filterText: v => v || "Unavailable" },
+    { key: "asin", label: "ASIN", filter: true, filterText: v => v || "Unavailable" },
+    { key: "sku", label: "SKU", filter: true, filterText: v => v || "Unavailable" },
+    { key: "price", label: "Selling<br>price", align: "r", filter: true, filterText: opt(money), fmt: roiPriceBtn },
+    { key: "cost", label: "Production<br>cost", align: "r", filterable: false, filterText: opt(money), fmt: (v, r) => roiCostBtn(v, r, "cost") },
+    { key: "freight", label: "Freight<br>cost", align: "r", filterable: false, filterText: opt(money), fmt: (v, r) => roiCostBtn(v, r, "freight") },
+    { key: "expFee", label: "Expected<br>fulfillment fee", align: "r", muted: true, sort: false, filterable: false, filterText: opt(money), fmt: roiExpFeeBtn },
+    { key: "fee", label: "Fulfillment<br>fee", align: "r", filter: true, filterText: opt(money), fmt: opt(money) },
+    { key: "referral", label: "Referral<br>fee", align: "r", filterable: false, filterText: opt(money), fmt: opt(money) },
+    { key: "payout", label: "Payout", align: "r", filterable: false, filterText: opt(money), fmt: roiSignedMoney },
+    { key: "profit", label: "Profit", align: "r", filterable: false, filterText: opt(money), fmt: roiSignedMoney },
+    { key: "roi", label: "ROI", align: "r", filterable: false, filterText: opt(v => pct(v, 2)), fmt: roiSignedPct },
+    { key: "margin", label: `<span class="i" title="${SP.esc(MARGIN_TIP)}">${SP.svg(I.info)}</span>Margin`, ariaLabel: "Margin", align: "r", filterable: false, filterText: opt(v => pct(v, 2)), fmt: roiSignedPct },
+    { key: "breakEvenPrice", label: "Break even<br>price", align: "r", filterable: false, filterText: opt(money), fmt: opt(money) },
+    { key: "daysToDouble", label: `<span class="i" title="${SP.esc(DAYS_TO_DOUBLE_TIP)}">${SP.svg(I.info)}</span>Days to<br>double ROI`, ariaLabel: "Days to double ROI", align: "r", filterable: false, fmt: opt(v => `${Math.round(v)}`) },
+    { key: "_k", label: "Action", align: "c", muted: true, sort: false, filterable: false, fmt: k => `<button type="button" class="roi-edit-btn" data-edit-product="${SP.esc(k)}" title="Edit Product" aria-label="Edit Product">${SP.svg(I.edit)}</button>` },
+  ];
+
   SP.pages["/Products/ROI"] = {
     title: "ROI",
-    render() {
-      const rows = P.map(p => {
-        const payout = p.fee ? p.price - p.fee - p.price * 0.15 : null, cost = p.cost || null;
-        const profit = payout != null && cost != null ? payout - cost : null;
-        return { _k: p.asin, p, parent: "", asin: p.asin, sku: p.sku, price: p.price, cost, freight: null, expFee: null, fee: p.fee || null, referral: p.price * 0.15, payout, profit, roi: profit != null ? (profit / cost) * 100 : null, margin: profit != null ? (profit / p.price) * 100 : null };
-      });
-      const addCost = v => (v == null ? `<a href="#" class="dotu link" data-addcost>Add cost</a>` : dotted(money(v)));
-      const opt = f => v => (v == null ? "" : f(v));
-      return `${SP.actions([{ icon: "refresh", label: "Refresh products", act: "refresh" }, { icon: "download", label: "Download as CSV", act: "csv" }, { icon: "check", label: "Update Expected Fulfillment Fee", act: "fee" }])}
-        ${SP.note("Tip: Change the price to simulate fees, payout, profit, ROI and margin. It's only a simulation, so the selling price isn't saved.")}
-        ${SP.grid({ id: "roi", cols: [thumbCol, { key: "parent", label: "Parent", filter: true }, { key: "asin", label: "ASIN", filter: true }, { key: "sku", label: "SKU", filter: true }, { key: "price", label: "Selling<br>price", align: "r", filter: true, fmt: v => dotted(money(v)) }, { key: "cost", label: "Production<br>cost", align: "r", fmt: addCost }, { key: "freight", label: "Freight<br>cost", align: "r", fmt: addCost }, { key: "expFee", label: "Expected<br>fulfillment fee", align: "r", muted: true, fmt: () => blank }, { key: "fee", label: "Fulfillment<br>fee", align: "r", filter: true, fmt: opt(money) }, { key: "referral", label: "Referral<br>fee", align: "r", fmt: money }, { key: "payout", label: "Payout", align: "r", fmt: opt(money) }, { key: "profit", label: "Profit", align: "r", fmt: opt(v => `<span class="${v < 0 ? "neg" : ""}">${money(v)}</span>`) }, { key: "roi", label: "ROI", align: "r", fmt: opt(v => pct(v, 1)) }, { key: "margin", label: "Margin", align: "r", fmt: opt(v => pct(v, 1)) }], rows })}`;
+    load: () => (SP.usesRealData()
+      ? SP.api.get("/api/products?view=roi").then(d => ({ ...d, sample: false }))
+      : Promise.resolve({ products: sampleRoiRows(), sample: true })),
+    render(data) {
+      const rows = (data?.products || []).map(item => (data?.sample ? item : normalizeRoiRow(item)));
+      return `${SP.actions([
+        { icon: "refresh", label: "Refresh products", act: "refresh" },
+        { icon: "download", label: "Download as CSV", act: "roi-csv" },
+        { icon: "check", label: "Update Expected Fulfillment Fee", act: "fee" },
+      ])}
+        ${SP.note("Tip: You can change the Price to simulate the projected fees, payout, profit, ROI, margin. Don't worry! The selling price will not be saved to database.")}
+        ${SP.grid({
+          id: "roi",
+          columnFilters: new Map(),
+          colWidths: new Map(),
+          cols: roiCols,
+          rows,
+          empty: data?.sample ? "No products found." : "No products found yet. Run a Selling Partner sync or click Refresh products.",
+        })}`;
     },
     wire(root) {
-      root.addEventListener("click", e => {
-        if (e.target.closest("[data-addcost]")) {
-          e.preventDefault();
-          const tr = e.target.closest("tr"), r = SP._grids.roi.rows.find(x => x._k === tr.dataset.k);
-          SP.modal(`Add cost — ${r.sku}`, `<label class="field"><span>Cost per unit ($)</span><input type="number" step="0.01" name="c" value="1.00"></label>`, m => {
-            const v = +$("[name=c]", m).value || 0;
-            const isFreight = e.target.closest("td").cellIndex === 6;
-            r[isFreight ? "freight" : "cost"] = v;
-            if (r.payout != null) { r.profit = r.payout - (r.cost || 0) - (r.freight || 0); r.roi = (r.profit / ((r.cost || 0) + (r.freight || 0) || 1)) * 100; r.margin = (r.profit / r.price) * 100; }
-            SP.refreshGrid("roi");
+      const g = SP._grids.roi;
+      const syncFromServer = (products, { preserveSim = true } = {}) => {
+        const simByAsin = preserveSim
+          ? new Map(g.rows.filter(r => r._simPrice != null).map(r => [r.asin, r._simPrice]))
+          : new Map();
+        g.rows = (products || []).map(item => {
+          const row = normalizeRoiRow(item);
+          if (simByAsin.has(row.asin)) {
+            row._simPrice = simByAsin.get(row.asin);
+            row.price = row._simPrice;
+            recomputeRoiRow(row);
+          }
+          return row;
+        });
+        SP.refreshGrid("roi");
+      };
+
+      const paintRowInPlace = (tr, row) => {
+        if (!tr) return;
+        const vis = g.cols.filter(c => !g.hidden.has(c.key));
+        const offset = (g.check ? 1 : 0) + (g.details ? 1 : 0);
+        vis.forEach((col, i) => {
+          const td = tr.children[offset + i];
+          if (!td) return;
+          const v = row[col.key];
+          td.innerHTML = col.fmt ? col.fmt(v, row) : (v == null ? "" : SP.esc(v));
+        });
+      };
+
+      const commitSimPrice = (input, { refresh = true } = {}) => {
+        if (!input || input.dataset.canceled === "1") return;
+        const asin = input.dataset.simInput;
+        const tr = input.closest("tr");
+        const r = g.rows.find(x => x._k === asin);
+        if (!r) return;
+        const raw = input.value.trim();
+        if (raw !== "" && Number.isFinite(Number(raw)) && Number(raw) >= 0) {
+          const next = round2(Number(raw));
+          r._simPrice = r._basePrice != null && Math.abs(next - r._basePrice) < 1e-9 ? null : next;
+          r.price = next;
+          recomputeRoiRow(r);
+        }
+        if (refresh) SP.refreshGrid("roi");
+        else paintRowInPlace(tr, r);
+      };
+
+      const parseModalNumber = (input, label) => {
+        const raw = input.value.trim();
+        if (raw === "") return { ok: true, value: null };
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n < 0) return { ok: false, error: `${label} must be 0 or more.` };
+        return { ok: true, value: round2(n) };
+      };
+
+      const saveChanges = async (modal, r, payload, onLocalUpdate) => {
+        const errEl = $("[data-modal-err]", modal);
+        if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
+        if (!SP.usesRealData()) {
+          onLocalUpdate();
+          recomputeRoiRow(r);
+          SP.refreshGrid("roi");
+          modal.remove();
+          SP.toast("Saved for this sample.");
+          return;
+        }
+        const okBtn = $("[data-ok]", modal);
+        if (okBtn) { okBtn.disabled = true; okBtn.textContent = "Saving…"; }
+        try {
+          const res = await SP.api.post("/api/products", { action: "save", asin: r.asin, ...payload });
+          if (!root.isConnected) return;
+          syncFromServer(res.products, { preserveSim: true });
+          modal.remove();
+          SP.toast("Product changes saved.");
+        } catch (err) {
+          if (errEl) { errEl.hidden = false; errEl.textContent = err.message; }
+          if (okBtn) { okBtn.disabled = false; okBtn.textContent = "Save"; }
+        }
+      };
+
+      const openSingleModal = (r, { title, note = "", fieldLabel, inputLabel, inputName, rowKey, payloadKey }) => {
+        const m = SP.modal(`${title} — ${r.sku || r.asin}`, `
+          ${note ? `<p class="muted">${SP.esc(note)}</p>` : ""}
+          <label class="field"><span>${inputLabel}</span><input type="number" step="0.01" min="0" name="${inputName}" value="${r[rowKey] ?? ""}" placeholder="Leave blank to clear"></label>
+          <p data-modal-err class="neg" hidden></p>`, modal => {
+          const parsed = parseModalNumber($(`[name=${inputName}]`, modal), fieldLabel);
+          const errEl = $("[data-modal-err]", modal);
+          if (!parsed.ok) { errEl.hidden = false; errEl.textContent = parsed.error; return false; }
+          saveChanges(modal, r, { [payloadKey]: parsed.value }, () => { r[rowKey] = parsed.value; });
+          return false;
+        });
+        $(`[name=${inputName}]`, m)?.focus();
+      };
+
+      const openCostModal = (r, field) => {
+        const isFreight = field === "freight";
+        const label = isFreight ? "Freight cost" : "Production cost";
+        openSingleModal(r, {
+          title: label,
+          fieldLabel: label,
+          inputLabel: `${label} per unit ($)`,
+          inputName: "c",
+          rowKey: field,
+          payloadKey: isFreight ? "freightCost" : "productionCost",
+        });
+      };
+
+      const openExpFeeModal = r => openSingleModal(r, {
+        title: "Expected fulfillment fee",
+        note: EXP_FEE_TIP,
+        fieldLabel: "Expected fulfillment fee",
+        inputLabel: "Expected fulfillment fee ($)",
+        inputName: "expFee",
+        rowKey: "expFee",
+        payloadKey: "expectedFee",
+      });
+
+      const runBulkAction = async (btn, action, { loadingMsg, preserveSim, onSample, formatDone }) => {
+        if (!SP.usesRealData()) {
+          onSample();
+          return;
+        }
+        btn.disabled = true;
+        SP.toast(loadingMsg);
+        try {
+          const res = await SP.api.post("/api/products", { action });
+          if (!root.isConnected) return;
+          syncFromServer(res.products, { preserveSim });
+          SP.toast(formatDone(res));
+        } catch (err) {
+          SP.toast(err.message);
+        } finally {
+          if (root.isConnected) btn.disabled = false;
+        }
+      };
+
+      const openEditProductModal = r => {
+        const m = SP.modal(`Edit Product — ${r.sku || r.asin}`, `
+          <p class="roi-modal-meta"><strong>${SP.esc(r.title || r.asin)}</strong><br><small class="muted">ASIN: ${SP.esc(r.asin)}${r.sku ? ` · SKU: ${SP.esc(r.sku)}` : ""}</small></p>
+          <div class="detgrid">
+            <label class="field"><span>Production cost ($)</span><input type="number" step="0.01" min="0" name="cost" value="${r.cost ?? ""}" placeholder="Blank to clear"></label>
+            <label class="field"><span>Freight cost ($)</span><input type="number" step="0.01" min="0" name="freight" value="${r.freight ?? ""}" placeholder="Blank to clear"></label>
+            <label class="field"><span>Expected fulfillment fee ($)</span><input type="number" step="0.01" min="0" name="expFee" value="${r.expFee ?? ""}" placeholder="Blank to clear"></label>
+          </div>
+          <p data-modal-err class="neg" hidden></p>`, modal => {
+          const prod = parseModalNumber($("[name=cost]", modal), "Production cost");
+          const freight = parseModalNumber($("[name=freight]", modal), "Freight cost");
+          const expFee = parseModalNumber($("[name=expFee]", modal), "Expected fulfillment fee");
+          const bad = [prod, freight, expFee].find(x => !x.ok);
+          const errEl = $("[data-modal-err]", modal);
+          if (bad) { errEl.hidden = false; errEl.textContent = bad.error; return false; }
+          saveChanges(modal, r, {
+            productionCost: prod.value,
+            freightCost: freight.value,
+            expectedFee: expFee.value,
+          }, () => {
+            r.cost = prod.value;
+            r.freight = freight.value;
+            r.expFee = expFee.value;
+          });
+          return false;
+        });
+        $("[name=cost]", m)?.focus();
+      };
+
+      root.addEventListener("click", async e => {
+        const priceBtn = e.target.closest("[data-sim-price]");
+        if (priceBtn) {
+          const asin = priceBtn.dataset.simPrice;
+          const r = g.rows.find(x => x._k === asin);
+          if (!r) return;
+          const td = priceBtn.closest("td");
+          td.innerHTML = `<input class="cellin" type="number" step="0.01" min="0" data-sim-input="${SP.esc(r._k)}" value="${r.price ?? ""}" aria-label="Simulate selling price for ${SP.esc(r.sku || r.asin)}">`;
+          const input = $("[data-sim-input]", td);
+          input?.focus();
+          input?.select();
+          return;
+        }
+
+        const costBtn = e.target.closest("[data-edit-cost]");
+        if (costBtn) {
+          const r = g.rows.find(x => x._k === costBtn.dataset.asin);
+          if (r) openCostModal(r, costBtn.dataset.editCost);
+          return;
+        }
+
+        const expBtn = e.target.closest("[data-edit-expfee]");
+        if (expBtn) {
+          const r = g.rows.find(x => x._k === expBtn.dataset.editExpfee);
+          if (r) openExpFeeModal(r);
+          return;
+        }
+
+        const editBtn = e.target.closest("[data-edit-product]");
+        if (editBtn) {
+          const r = g.rows.find(x => x._k === editBtn.dataset.editProduct);
+          if (r) openEditProductModal(r);
+          return;
+        }
+
+        const csvBtn = e.target.closest("[data-act='roi-csv']");
+        if (csvBtn) {
+          const cols = g.cols.filter(c => !g.hidden.has(c.key) && c.key !== "p" && c.key !== "_k");
+          const rows = SP.gridFilteredRows("roi");
+          SP.downloadCSV("products-roi.csv", [
+            cols.map(roiPlainLabel),
+            ...rows.map(r => cols.map(c => roiCsvCell(c, r))),
+          ]);
+          return;
+        }
+
+        const refreshBtn = e.target.closest("[data-act='refresh']");
+        if (refreshBtn) {
+          await runBulkAction(refreshBtn, "refresh", {
+            loadingMsg: "Refreshing products…",
+            preserveSim: false,
+            onSample: () => { syncFromServer(sampleRoiRows(), { preserveSim: false }); SP.toast("Products refreshed."); },
+            formatDone: res => (res.errors?.length ? `Refreshed ${res.refreshed} products (${res.errors.length} warnings).` : `Refreshed ${res.refreshed} products.`),
+          });
+          return;
+        }
+
+        const feeBtn = e.target.closest("[data-act='fee']");
+        if (feeBtn) {
+          await runBulkAction(feeBtn, "updateExpectedFees", {
+            loadingMsg: "Updating expected fulfillment fees…",
+            preserveSim: true,
+            onSample: () => {
+              g.rows.forEach(r => { if (r.fee != null) { r.expFee = r.fee; recomputeRoiRow(r); } });
+              SP.refreshGrid("roi");
+              SP.toast("Expected fulfillment fees updated.");
+            },
+            formatDone: res => `Updated expected fulfillment fees for ${res.updatedCount} products.`,
           });
         }
-        if (e.target.closest("[data-act=fee]")) SP.toast("Expected fulfillment fees updated.");
-        if (e.target.closest("[data-act=refresh]")) SP.toast("Products refreshed.");
+      });
+
+      root.addEventListener("keydown", e => {
+        const input = e.target.closest("[data-sim-input]");
+        if (!input) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          commitSimPrice(input, { refresh: true });
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          input.dataset.canceled = "1";
+          SP.refreshGrid("roi");
+        }
+      });
+
+      root.addEventListener("focusout", e => {
+        const input = e.target.closest("[data-sim-input]");
+        if (input && input.dataset.canceled !== "1") commitSimPrice(input, { refresh: false });
       });
     },
   };
+  SP.pages["/Products/ROI/Index"] = SP.pages["/Products/ROI"];
 
   // ---------- Package & carton ----------
   SP.pages["/Products/Package"] = {

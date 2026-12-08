@@ -1,0 +1,263 @@
+// @vitest-environment happy-dom
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { openApp, stubFetch, stubNavigation } from "./load-app.js";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  localStorage.clear();
+});
+
+const grid = () => document.querySelector('[data-grid="roi"]');
+const rows = () => [...document.querySelectorAll('[data-grid="roi"] > tbody > tr[data-k]')];
+const headers = () => [...document.querySelectorAll('[data-grid="roi"] > thead th')];
+const headerText = th => {
+  const clone = th.cloneNode(true);
+  clone.querySelectorAll(".th-tools, .col-resizer").forEach(el => el.remove());
+  clone.innerHTML = clone.innerHTML.replace(/<br\s*\/?>/gi, " ");
+  return clone.textContent.replace(/\s+/g, " ").trim();
+};
+const labels = () => headers().map(headerText);
+const rowByAsin = asin => rows().find(tr => tr.dataset.k === asin);
+
+describe("/Products/ROI", () => {
+  it("renders sample products reusing SP.grid, exact columns, tooltips, and footer without API calls", async () => {
+    stubNavigation();
+    const fetch = stubFetch({});
+    openApp("/Products/ROI", { env: "preview", realData: false });
+    await vi.waitFor(() => expect(rows()).toHaveLength(3));
+
+    expect(document.querySelector("#page-title-text").textContent).toBe("ROI");
+    expect([...document.querySelectorAll(".actions .act")].map(b => b.textContent.trim())).toEqual([
+      "Refresh products",
+      "Download as CSV",
+      "Update Expected Fulfillment Fee",
+    ]);
+    expect(document.querySelector(".note").textContent).toContain("Tip: You can change the Price to simulate");
+    expect(document.querySelector("[data-gsearch=roi]")).not.toBeNull();
+    expect(document.querySelector("[data-gcols=roi]")).toBeNull();
+    expect(labels()).toEqual([
+      "Product", "Parent", "ASIN", "SKU", "Selling price", "Production cost", "Freight cost",
+      "Expected fulfillment fee", "Fulfillment fee", "Referral fee", "Payout", "Profit",
+      "ROI", "Margin", "Break even price", "Days to double ROI", "Action",
+    ]);
+
+    // Filter funnels match the reference columns only.
+    expect([...document.querySelectorAll('[data-grid="roi"] [data-gfilter]')].map(b => b.dataset.gfilter)).toEqual([
+      "parent", "asin", "sku", "price", "fee",
+    ]);
+    expect(headers().find(th => headerText(th) === "Margin").querySelector(".i").getAttribute("title")).toBe(
+      "Margin is the same as the product breakeven ACOS.",
+    );
+    expect(headers().find(th => headerText(th) === "Days to double ROI").querySelector(".i").getAttribute("title")).toContain(
+      "Calculates how long it takes to double investment",
+    );
+    expect(document.querySelector("[data-gfoot=roi]").textContent).toBe("Items 1 to 3 of 3");
+    expect(fetch).not.toHaveBeenCalled();
+
+    // First sample product shows calculated payout, profit, 2-decimal ROI & Margin, and break-even price.
+    const r1 = rowByAsin("DEMO1001AA");
+    expect(r1.children[4].textContent).toBe("$24.99");
+    expect(r1.children[5].textContent).toBe("$8.50");
+    expect(r1.children[6].textContent).toBe("Add cost");
+    expect(r1.children[7].textContent).toBe("...");
+    expect(r1.children[8].textContent).toBe("$8.27");
+    expect(r1.children[9].textContent).toBe("$3.75");
+    expect(r1.children[10].textContent).toBe("$12.97");
+    expect(r1.children[11].textContent).toBe("$4.47");
+    expect(r1.children[12].textContent).toBe("52.59%");
+    expect(r1.children[13].textContent).toBe("17.89%");
+    expect(r1.children[14].textContent).toBe("$19.73");
+    expect(r1.children[15].textContent).toBe("");
+    expect(r1.querySelector("[data-edit-product=DEMO1001AA]")).not.toBeNull();
+
+    // Uncosted sample product shows Add cost links and blank computed economics.
+    const r3 = rowByAsin("DEMO1003CC");
+    expect(r3.children[5].textContent).toBe("Add cost");
+    expect(r3.children[6].textContent).toBe("Add cost");
+    expect(r3.children[10].textContent).toBe("");
+    expect(r3.children[11].textContent).toBe("");
+    expect(r3.children[14].textContent).toBe("");
+  });
+
+  it("simulates selling price inline, updates costs/expected fee via modals, and supports search, filters, and CSV export", async () => {
+    stubNavigation();
+    const fetch = stubFetch({});
+    const blobs = [];
+    vi.spyOn(URL, "createObjectURL").mockImplementation(blob => {
+      blobs.push(blob);
+      return "blob:roi-test";
+    });
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+
+    openApp("/Products/ROI/Index", { env: "preview", realData: false });
+    await vi.waitFor(() => expect(rows()).toHaveLength(3));
+
+    // Inline selling-price simulation on DEMO1001AA: $26.99 matches screenshot numbers.
+    rowByAsin("DEMO1001AA").querySelector('[data-sim-price="DEMO1001AA"]').click();
+    const priceInput = document.querySelector('[data-sim-input="DEMO1001AA"]');
+    expect(priceInput).not.toBeNull();
+    priceInput.value = "26.99";
+    priceInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+
+    // Escape cancels without changing simulated price; blur commits in-place without detaching other rows.
+    rowByAsin("DEMO1001AA").querySelector('[data-sim-price="DEMO1001AA"]').click();
+    const cancelInput = document.querySelector('[data-sim-input="DEMO1001AA"]');
+    cancelInput.value = "99.00";
+    cancelInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect(rowByAsin("DEMO1001AA").children[4].textContent).toBe("$26.99");
+
+    rowByAsin("DEMO1001AA").querySelector('[data-sim-price="DEMO1001AA"]').click();
+    const blurInput = document.querySelector('[data-sim-input="DEMO1001AA"]');
+    blurInput.value = "28.00";
+    blurInput.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    expect(rowByAsin("DEMO1001AA").children[4].textContent).toBe("$28.00");
+
+    rowByAsin("DEMO1001AA").querySelector('[data-sim-price="DEMO1001AA"]').click();
+    const restoreInput = document.querySelector('[data-sim-input="DEMO1001AA"]');
+    restoreInput.value = "26.99";
+    restoreInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+
+    const r1 = rowByAsin("DEMO1001AA");
+    expect(r1.children[4].textContent).toBe("$26.99");
+    expect(r1.children[9].textContent).toBe("$4.05");
+    expect(r1.children[10].textContent).toBe("$14.67");
+    expect(r1.children[11].textContent).toBe("$6.17");
+    expect(r1.children[12].textContent).toBe("72.59%");
+    expect(r1.children[13].textContent).toBe("22.86%");
+    expect(r1.children[14].textContent).toBe("$19.73");
+
+    // Edit DEMO1003CC via Edit Product modal: Production cost $2.30, Expected fulfillment fee $5.53.
+    rowByAsin("DEMO1003CC").querySelector('[data-edit-product="DEMO1003CC"]').click();
+    document.querySelector('.modal [name="cost"]').value = "2.30";
+    document.querySelector('.modal [name="expFee"]').value = "5.53";
+    document.querySelector(".modal [data-ok]").click();
+
+    const r3 = rowByAsin("DEMO1003CC");
+    expect(r3.children[5].textContent).toBe("$2.30");
+    expect(r3.children[7].textContent).toBe("$5.53");
+    expect(r3.children[10].textContent).toBe("$7.21");
+    expect(r3.children[11].textContent).toBe("$4.91");
+    expect(r3.children[12].textContent).toBe("213.48%");
+    expect(r3.children[13].textContent).toBe("32.76%");
+    expect(r3.children[14].textContent).toBe("$9.21");
+
+    // Add freight cost via inline Add cost modal and verify negative profit renders with .neg.
+    rowByAsin("DEMO1002BB").querySelector('[data-edit-cost="freight"]').click();
+    document.querySelector('.modal [name="c"]').value = "10.00";
+    document.querySelector(".modal [data-ok]").click();
+    expect(rowByAsin("DEMO1002BB").children[11].querySelector(".neg").textContent).toBe("($5.53)");
+
+    // Instant search + CSV export of filtered rows.
+    const search = document.querySelector("[data-gsearch=roi]");
+    search.value = "DEMO1001AA";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(rows()).toHaveLength(1);
+    expect(document.querySelector("[data-gfoot=roi]").textContent).toBe("Items 1 to 1 of 1");
+
+    document.querySelector('[data-act="roi-csv"]').click();
+    expect(blobs).toHaveLength(1);
+    const csv = await blobs[0].text();
+    expect(csv).toContain("Parent,ASIN,SKU,Selling price");
+    expect(csv).toContain("DEMO1001AA,DEMO-01-BLU,26.99,8.50");
+    expect(csv).not.toContain("DEMO1002BB");
+
+    // Numeric column filter works via SP.grid.
+    search.value = "";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(rows()).toHaveLength(3);
+    grid().querySelector('[data-gfilter="price"]').click();
+    document.querySelector('.grid-num-filter-pop [data-gfilter-val="0"]').value = "26";
+    document.querySelector('.grid-num-filter-pop [data-gfilter-val="0"]').dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector(".grid-num-filter-pop [data-gfilter-apply]").click();
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].dataset.k).toBe("DEMO1001AA");
+    grid().querySelector('[data-gfilter="price"]').click();
+    document.querySelector(".grid-num-filter-pop [data-gfilter-remove]").click();
+    expect(rows()).toHaveLength(3);
+
+    // Sample Refresh products restores initial prices and preserves product thumbnails.
+    document.querySelector('[data-act="refresh"]').click();
+    expect(rows()).toHaveLength(3);
+    expect(rowByAsin("DEMO1001AA").children[4].textContent).toBe("$24.99");
+    expect(rowByAsin("DEMO1001AA").querySelector(".thumb")).not.toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("loads live data from /api/products, redirects on 401, persists saves, and preserves simulated price", async () => {
+    const initial = [
+      {
+        asin: "B0GWFSPMYQ", sku: "SLX-HGS-01-New", parent: "", title: "Weighted Jump Rope",
+        image: "/api/ads/product-image?asin=B0GWFSPMYQ", price: 26.99, cost: 8.5, freight: null,
+        expFee: null, fee: 8.27, referral: 4.05, feesPrice: 26.99, referralRate: 4.05 / 26.99, otherFees: 0,
+        payout: 14.67, profit: 6.17, roi: 72.59, margin: 22.86, breakEvenPrice: 19.73, daysToDouble: null,
+      },
+      {
+        asin: "B0HMPR79CZ", sku: "SLX-CJR-01", parent: "", title: "Counter Jump Rope",
+        image: "/api/ads/product-image?asin=B0HMPR79CZ", price: 14.99, cost: 2.3, freight: null,
+        expFee: null, fee: 5.53, referral: 2.25, feesPrice: 14.99, referralRate: 2.25 / 14.99, otherFees: 0,
+        payout: 7.21, profit: 4.91, roi: 213.48, margin: 32.76, breakEvenPrice: 9.21, daysToDouble: null,
+      },
+    ];
+    let current = structuredClone(initial);
+    const assign = stubNavigation();
+    const fetch = stubFetch({
+      "GET /api/products": () => ({ products: current, hasSpCredentials: true }),
+      "POST /api/products": init => {
+        const body = JSON.parse(init.body);
+        if (body.action === "save") {
+          current = current.map(p => (p.asin === body.asin ? {
+            ...p,
+            ...("productionCost" in body ? { cost: body.productionCost } : {}),
+            ...("freightCost" in body ? { freight: body.freightCost } : {}),
+            ...("expectedFee" in body ? { expFee: body.expectedFee } : {}),
+          } : p));
+          return { ok: true, products: current };
+        }
+        if (body.action === "refresh") {
+          return { ok: true, refreshed: 2, errors: [], products: initial };
+        }
+        if (body.action === "updateExpectedFees") {
+          current = current.map(p => ({ ...p, expFee: p.fee }));
+          return { ok: true, updatedCount: 2, errors: [], products: current };
+        }
+        return { status: 400, json: { error: "Bad action" } };
+      },
+    });
+
+    openApp("/Products/ROI", { env: "production", realData: true });
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+    expect(fetch.mock.calls[0][0]).toBe("/api/products?view=roi");
+    expect(rowByAsin("B0GWFSPMYQ").querySelector(".zero-thumb").getAttribute("src")).toBe("/api/ads/product-image?asin=B0GWFSPMYQ");
+    expect(rowByAsin("B0GWFSPMYQ").children[12].textContent).toBe("72.59%");
+    expect(rowByAsin("B0HMPR79CZ").children[14].textContent).toBe("$9.21");
+
+    // Simulate selling price locally (must not call POST /api/products), and preserve it across saving freight cost.
+    rowByAsin("B0GWFSPMYQ").querySelector('[data-sim-price="B0GWFSPMYQ"]').click();
+    const simInput = document.querySelector('[data-sim-input="B0GWFSPMYQ"]');
+    simInput.value = "30.00";
+    simInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    rowByAsin("B0GWFSPMYQ").querySelector('[data-edit-cost="freight"]').click();
+    document.querySelector('.modal [name="c"]').value = "1.50";
+    document.querySelector(".modal [data-ok]").click();
+    await vi.waitFor(() => expect(rowByAsin("B0GWFSPMYQ").children[6].textContent).toBe("$1.50"));
+    expect(rowByAsin("B0GWFSPMYQ").children[4].textContent).toBe("$30.00");
+    expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({
+      action: "save", asin: "B0GWFSPMYQ", freightCost: 1.5,
+    });
+
+    // Update Expected Fulfillment Fee and Refresh products actions.
+    document.querySelector('[data-act="fee"]').click();
+    await vi.waitFor(() => expect(rowByAsin("B0GWFSPMYQ").children[7].textContent).toBe("$8.27"));
+    document.querySelector('[data-act="refresh"]').click();
+    await vi.waitFor(() => expect(rowByAsin("B0GWFSPMYQ").children[4].textContent).toBe("$26.99"));
+
+    // Signed-out live request redirects to login.
+    stubFetch({ "GET /api/products": { status: 401, json: { error: "Sign in required." } } });
+    openApp("/Products/ROI", { env: "production", realData: true });
+    await vi.waitFor(() => expect(assign).toHaveBeenCalledWith("/Identity/Login?next=%2FProducts%2FROI"));
+  });
+});

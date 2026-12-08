@@ -10,6 +10,7 @@ import { addMonths, monthEnd, weekStart } from "../mcp/lib/dates.js";
 
 export const SALES_TRAFFIC = "GET_SALES_AND_TRAFFIC_REPORT";
 export const SQP = "GET_BRAND_ANALYTICS_SEARCH_QUERY_PERFORMANCE_REPORT";
+export const MERCHANT_LISTINGS = "GET_MERCHANT_LISTINGS_ALL_DATA";
 const STALE_MS = 20 * 3600 * 1000;
 const GIVE_UP_MS = 24 * 3600 * 1000;
 const FRESH_DAYS = 3; // Orders this recent can still be cancelled or change, so those days refresh daily.
@@ -164,7 +165,50 @@ export function parseSqp(text) {
   })).filter(r => r.asin && r.query);
 }
 
-// attempts counts failures in a row (failed_at the last one): a stored report resets both. A failed
+/** Merchant listings TSV report -> per-SKU catalog rows with listing status and price. */
+export function parseMerchantListings(text) {
+  const lines = String(text || "").split(/\r?\n/).filter(Boolean);
+  if (lines.length < 2) return [];
+  const headers = lines[0].split("\t").map(h => h.trim().toLowerCase());
+  const indexOf = (...names) => names.map(n => headers.indexOf(n)).find(i => i >= 0) ?? -1;
+  const iAsin = indexOf("asin1", "asin");
+  const iSku = indexOf("seller-sku", "sku");
+  const iTitle = indexOf("item-name", "title");
+  const iPrice = indexOf("price");
+  const iStatus = indexOf("status");
+  if (iAsin < 0) return [];
+  const out = [];
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].split("\t");
+    const asin = String(cols[iAsin] || "").trim().toUpperCase();
+    if (!/^[A-Z0-9]{10}$/.test(asin)) continue;
+    const sku = iSku >= 0 ? String(cols[iSku] || "").trim() : "";
+    const title = iTitle >= 0 ? String(cols[iTitle] || "").trim() : "";
+    const rawPrice = iPrice >= 0 ? String(cols[iPrice] || "").trim() : "";
+    const price = rawPrice !== "" && Number.isFinite(Number(rawPrice)) ? Number(rawPrice) : null;
+    const rawStatus = iStatus >= 0 ? String(cols[iStatus] || "").trim() : "";
+    const status = rawStatus ? `${rawStatus[0].toUpperCase()}${rawStatus.slice(1).toLowerCase()}` : "";
+    out.push({ asin, sku, title, price, status });
+  }
+  return out;
+}
+
+export async function storeMerchantListings(db, { profileId, text, at }) {
+  const rows = parseMerchantListings(text);
+  const stmts = rows.map(r => ({
+    sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (profile_id, asin, sku) DO UPDATE SET
+            title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE sp_products.title END,
+            price = COALESCE(excluded.price, sp_products.price),
+            status = CASE WHEN excluded.status <> '' THEN excluded.status ELSE sp_products.status END,
+            updated_at = excluded.updated_at`,
+    args: [profileId, r.asin, r.sku, r.title, r.price, r.status, at],
+  }));
+  stmts.push(markSynced(profileId, MERCHANT_LISTINGS, "SNAPSHOT", "", "", rows.length ? "done" : "empty", at));
+  await db.batch(stmts, "write");
+  return rows.length;
+}
 // refresh of a period already stored keeps it stored (its rows are still there, so coverage stays
 // true to them) and counts the failure, so planning asks for it again under the retry policy.
 const markSynced = (profileId, reportType, period, start, end, status, at, error = null) => {
@@ -357,15 +401,18 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       }
       const pkg = item.data.attributes?.item_package_dimensions?.[0] || null;
       const weight = item.data.attributes?.item_package_weight?.[0] || null;
+      const offerStatus = pricing.status === 200 ? (offer ? "Active" : "Inactive") : "";
       stmts.push({
-        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?)
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, status, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT (profile_id, asin, sku) DO UPDATE SET parent_asin = excluded.parent_asin, title = excluded.title, brand = excluded.brand,
               category = excluded.category, price = excluded.price, referral_fee = excluded.referral_fee, fba_fee = excluded.fba_fee,
-              other_fees = excluded.other_fees, fees_price = excluded.fees_price, package = excluded.package, updated_at = excluded.updated_at`,
+              other_fees = excluded.other_fees, fees_price = excluded.fees_price, package = excluded.package,
+              status = CASE WHEN excluded.status <> '' THEN excluded.status ELSE sp_products.status END,
+              updated_at = excluded.updated_at`,
         args: [profileId, asin, String(offer?.SellerSKU || ""), parent, String(summary.itemName || ""), String(summary.brand || ""),
           String(summary.browseClassification?.displayName || ""), price, fees.referral, fees.fba, fees.other, price,
-          pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, at],
+          pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, offerStatus, at],
       });
       stmts.push({ sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'done', NULL, ?)", args: [profileId, date, asin, at] });
       await db.batch(stmts, "write");
@@ -385,8 +432,9 @@ export async function knownAsins(db, profileId, adsProfileId = profileId) {
   const { rows } = await db.execute({
     sql: `SELECT asin FROM sp_sales_traffic WHERE profile_id = ? AND asin <> '' AND period = 'DAY' AND start_date >= date('now', '-90 days')
           UNION SELECT asin FROM sp_inventory WHERE profile_id = ? AND asin <> ''
-          UNION SELECT asin FROM ads_daily WHERE profile_id = ? AND asin <> ''`,
-    args: [profileId, profileId, adsProfileId],
+          UNION SELECT asin FROM ads_daily WHERE profile_id = ? AND asin <> ''
+          UNION SELECT asin FROM sp_products WHERE profile_id = ? AND asin <> ''`,
+    args: [profileId, profileId, adsProfileId, profileId],
   });
   return rows.map(r => String(r.asin)).filter(a => /^[A-Z0-9]{10}$/.test(a)).sort();
 }
@@ -400,7 +448,7 @@ export async function knownAsins(db, profileId, adsProfileId = profileId) {
  * `budgetMs` applies.
  */
 export async function syncSellingPartner({ db, sp, profileId, adsProfileId = profileId, timeZone = "America/Los_Angeles", budgetMs = 20_000, maxRequests = 8,
-  days = 90, weeks = 13, months = 12, sqpWeeks = 13, sqpMonths = 3, deadline = Infinity, now = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms)) }) {
+  days = 90, weeks = 13, months = 12, sqpWeeks = 13, sqpMonths = 3, listings = false, deadline = Infinity, now = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms)) }) {
   const summary = { requested: 0, stored: 0, empty: 0, failed: 0, pending: 0, errors: [] };
   const timeUp = (reserve = STEP_MS) => now() + reserve >= deadline;
   const stop = () => { summary.stopped = "time_limit"; };
@@ -425,18 +473,20 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
           const text = await sp.getDocument(report.reportDocumentId);
           const stored = req.report_type === SALES_TRAFFIC
             ? await storeSalesTraffic(db, { profileId, period: req.period, start: req.start_date, end: req.end_date, text, at: iso() })
-            : await storeSqp(db, { profileId, period: req.period, start: req.start_date, end: req.end_date, asins: options.asins || [], reportType: `${SQP}|${(options.asins || []).join(",")}`, text, at: iso() });
+            : req.report_type === MERCHANT_LISTINGS
+              ? await storeMerchantListings(db, { profileId, text, at: iso() })
+              : await storeSqp(db, { profileId, period: req.period, start: req.start_date, end: req.end_date, asins: options.asins || [], reportType: `${SQP}|${(options.asins || []).join(",")}`, text, at: iso() });
           await setStatus(req.report_id, "DONE");
           if (stored) summary.stored++; else summary.empty++;
         } else if (state === "CANCELLED") {
           // Amazon cancels a report that has no data for the period.
-          await db.batch([markSynced(profileId, req.report_type === SALES_TRAFFIC ? SALES_TRAFFIC : `${SQP}|${(options.asins || []).join(",")}`, req.period, req.start_date, req.end_date, "empty", iso())], "write");
+          await db.batch([markSynced(profileId, req.report_type === SALES_TRAFFIC ? SALES_TRAFFIC : req.report_type === MERCHANT_LISTINGS ? MERCHANT_LISTINGS : `${SQP}|${(options.asins || []).join(",")}`, req.period, req.start_date, req.end_date, "empty", iso())], "write");
           await setStatus(req.report_id, "CANCELLED");
           summary.empty++;
         } else if (state === "FATAL" || expired) {
           let reason = state === "FATAL" ? "Amazon could not produce the report" : "Not ready after 24 hours";
           if (report.reportDocumentId) reason = await sp.getDocument(report.reportDocumentId).then(t => JSON.parse(t).errorDetails || reason).catch(() => reason);
-          await db.batch([markSynced(profileId, req.report_type === SALES_TRAFFIC ? SALES_TRAFFIC : `${SQP}|${(options.asins || []).join(",")}`, req.period, req.start_date, req.end_date, "failed", iso(), reason)], "write");
+          await db.batch([markSynced(profileId, req.report_type === SALES_TRAFFIC ? SALES_TRAFFIC : req.report_type === MERCHANT_LISTINGS ? MERCHANT_LISTINGS : `${SQP}|${(options.asins || []).join(",")}`, req.period, req.start_date, req.end_date, "failed", iso(), reason)], "write");
           await setStatus(req.report_id, "FATAL", reason);
           summary.failed++;
         } else if (state && state !== req.status) {
@@ -485,6 +535,12 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
   }
   // Interleave so a long daily backfill doesn't hold back the weekly and SQP reports.
   wanted.sort((a, b) => (a.period === "DAY" ? 1 : 0) - (b.period === "DAY" ? 1 : 0) || (b.start < a.start ? -1 : 1));
+  if (listings && !isOpen(MERCHANT_LISTINGS, "SNAPSHOT", "")) {
+    const ls = syncedFor(MERCHANT_LISTINGS).get("SNAPSHOT|");
+    const dueListings = !ls || (ls.status !== "failed" && now() - Date.parse(ls.synced_at) > STALE_MS)
+      || (ls.attempts > 0 && ls.failed_at && ls.attempts < MAX_ATTEMPTS && now() - Date.parse(ls.failed_at) > RETRY_AFTER_MS);
+    if (dueListings) wanted.unshift({ period: "SNAPSHOT", start: "", end: "", type: MERCHANT_LISTINGS, options: undefined });
+  }
   const recent = wanted.filter(w => w.period === "DAY").slice(0, Math.ceil(maxRequests / 2));
   const queue = [...recent, ...wanted.filter(w => !recent.includes(w))];
   for (const w of queue.slice(0, maxRequests)) {

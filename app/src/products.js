@@ -1,11 +1,37 @@
 /* Products section: details, inventory value, ROI, package, hide/show, custom COGS, bulk operations. */
 (() => {
   "use strict";
-  const SP = window.SP, { $, money, pct, ctl } = SP;
+  const SP = window.SP, { $, $$, svg, ICON: I, money, pct, ctl } = SP;
   const dotted = v => `<span class="dotu">${v}</span>`;
   const P = SP.PRODUCTS;
   const thumbCol = { key: "p", label: "Product", muted: true, fmt: p => SP.thumb(p) };
   const blank = "<span class='dim'>..</span>";
+
+  const SAMPLE_META = {
+    [P[0].asin]: { packageDimensions: { length: 17.874, width: 8.11, height: 2.874 }, unitWeight: 4.3439 },
+    [P[1].asin]: { packageDimensions: { length: 17.795, width: 8.07, height: 2.835 }, unitWeight: 4.5 },
+    [P[2].asin]: { packageDimensions: { length: 7.87, width: 4.72, height: 2.83 }, unitWeight: 1.2 },
+  };
+  const makeSampleProducts = () => P.map(p => ({
+    asin: p.asin,
+    sku: p.sku,
+    title: p.title,
+    price: p.price,
+    status: "Active",
+    hidden: false,
+    image: null,
+    hue: p.hue,
+    packageDimensions: SAMPLE_META[p.asin]?.packageDimensions || null,
+    unitWeight: SAMPLE_META[p.asin]?.unitWeight ?? null,
+    productionCost: p.cost || null,
+    freightCost: null,
+    productionTime: null,
+    freightTime: null,
+    stocks: { production: 0, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+    carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null },
+    preferredSku: "",
+  }));
+  let sampleProducts = makeSampleProducts();
 
   // ---------- Product details ----------
   SP.pages["/Products"] = {
@@ -106,25 +132,319 @@
   };
 
   // ---------- Hide/show ----------
+  const hsThumb = p => (p?.image
+    ? `<img class="zero-thumb" src="${SP.esc(p.image)}" alt="${SP.esc(p.title || p.asin)}" title="${SP.esc(p.title || p.asin)}" loading="lazy">`
+    : p?.hue != null
+      ? SP.thumb(p, "sm")
+      : `<span class="zero-product" title="${SP.esc(p?.asin || "")}" aria-label="Product image unavailable">▣</span>`);
+  const toHideShowRow = p => ({
+    _k: p.asin,
+    hide: p.hidden ? "Yes" : "No",
+    status: p.status || "Active",
+    p: { asin: p.asin, sku: p.sku || "", title: p.title || "", image: p.image || null, hue: p.hue, data: p },
+    price: p.price ?? null,
+    title: p.title || "",
+    asin: p.asin,
+    sku: p.sku || "",
+    action: "",
+  });
+  const hideShowCols = () => [
+    { key: "hide", label: "Hide" },
+    { key: "status", label: "Status", filterText: v => v || "Unavailable" },
+    { key: "p", label: "Product", muted: true, sort: false, filterable: false, fmt: hsThumb },
+    { key: "price", label: "Price", align: "r", numeric: true, fmt: v => (v == null ? "" : money(v)), filterText: v => (v == null ? "Unavailable" : money(v)) },
+    { key: "title", label: "Title", sort: false, w: 300, fmt: v => `<span class="clamp2 wide">${SP.esc(v || "")}</span>`, filterText: v => v || "Unavailable" },
+    { key: "asin", label: "ASIN", sort: false, filterText: v => v || "Unavailable" },
+    { key: "sku", label: "SKU", sort: false, filterText: v => v || "Unavailable" },
+    { key: "action", label: "Action", muted: true, sort: false, filterable: false, fmt: (_, r) => `<button type="button" class="ic-btn hs-edit-btn" data-edit-product="${SP.esc(r.asin)}" aria-label="${SP.esc(`Edit product ${r.asin}`)}" title="Edit product">${svg(I.editBox)}</button>` },
+  ];
+  const csvSafe = value => {
+    const text = String(value ?? "");
+    return /^[\s\u00a0]*[=+\-@]|^[\t\r]/.test(text) ? `'${text}` : text;
+  };
+  const fmtDec = v => (v == null || v === "" ? "" : Number(v).toFixed(2));
+  const fmtNum = v => (v == null || v === "" ? "" : String(v));
+  const modalRow = (label, tip, inputHtml) => `<label class="prod-edit-row"><span class="prod-edit-lab">${label}${tip ? `<span class="prod-edit-info" title="${SP.esc(tip)}">${svg(I.info)}</span>` : ""}</span>${inputHtml}</label>`;
+  const numInput = (name, value, { step = "1", min = "0" } = {}) => `<input class="prod-edit-in" type="number" step="${step}" min="${min}" name="${name}" value="${SP.esc(value)}">`;
+  const readOptNumber = (form, name, label, { integer = false, defaultZero = false } = {}) => {
+    const raw = $(`[name=${name}]`, form).value.trim();
+    if (!raw) return defaultZero ? 0 : null;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0 || (integer && !Number.isInteger(n))) {
+      throw new Error(`${label} must be ${integer ? "a whole number of 0 or more" : "0 or more"}.`);
+    }
+    return n;
+  };
+
   SP.pages["/Products/HideShow"] = {
     title: "Hide/show product",
     render() {
-      const rows = P.map(p => ({ _k: p.asin, hide: "No", status: "Active", p, price: p.price, title: p.title, asin: p.asin, sku: p.sku }));
-      return `<div class="frow tight"><div class="joined">${ctl.select("Hide product?", ["Yes", "No"], "short")}<button class="btn-dark sq" data-update>Update</button></div></div>
-        ${SP.grid({ id: "hs", check: true, cols: [{ key: "hide", label: "Hide", filter: true }, { key: "status", label: "Status", filter: true }, thumbCol, { key: "price", label: "Price", align: "r", filter: true, fmt: money }, { key: "title", label: "Title", filter: true, fmt: v => `<span class="clamp2 wide">${SP.esc(v)}</span>` }, { key: "asin", label: "ASIN", filter: true, sort: false }, { key: "sku", label: "SKU", filter: true, sort: false }], rows })}`;
+      const real = SP.usesRealData();
+      const rows = real ? [] : sampleProducts.map(toHideShowRow);
+      return `${SP.actions([{ icon: "refresh", label: "Refresh products", act: "refresh" }, { icon: "download", label: "Download as CSV", act: "hscsv" }])}
+        <div class="frow tight"><div class="joined">${ctl.select("Hide product?", ["Yes", "No"], "short")}<button type="button" class="btn-dark sq" data-update>Update</button></div></div>
+        <p class="muted" data-hs-status role="status"${real ? "" : " hidden"}>${real ? "Loading products…" : ""}</p>
+        <div class="hs-grid">${SP.grid({ id: "hs", check: true, columnFilters: new Map(), colWidths: new Map(), empty: "No products found.", cols: hideShowCols(), rows })}</div>`;
     },
     wire(root) {
-      root.addEventListener("click", e => {
-        if (!e.target.closest("[data-update]")) return;
-        const v = $("[data-select]", root).dataset.value, sel = SP.gridChecked("hs");
-        if (!v) return SP.toast("Choose Yes or No first.");
-        if (!sel.length) return SP.toast("Select at least one product.");
-        SP._grids.hs.rows.forEach(r => { if (sel.includes(r._k)) r.hide = v; });
-        SP._grids.hs.checked.clear(); SP.refreshGrid("hs");
-        SP.toast(`${sel.length} product${sel.length > 1 ? "s" : ""} updated.`);
+      const real = SP.usesRealData();
+      const grid = SP._grids.hs;
+      const statusEl = $("[data-hs-status]", root);
+      const refreshBtn = $("[data-act=refresh]", root);
+      const updateBtn = $("[data-update]", root);
+      let products = real ? [] : sampleProducts;
+      let busy = false;
+      let loadSeq = 0;
+
+      const setBusy = on => {
+        busy = on;
+        if (refreshBtn) refreshBtn.disabled = on;
+        if (updateBtn) updateBtn.disabled = on;
+      };
+      const syncProducts = (nextList, { clearChecked = false } = {}) => {
+        products = nextList;
+        const byAsin = new Set(products.map(p => p.asin));
+        if (clearChecked) grid.checked.clear();
+        else for (const k of [...grid.checked]) if (!byAsin.has(k)) grid.checked.delete(k);
+        grid.rows = products.map(toHideShowRow);
+        SP.refreshGrid("hs");
+      };
+      const showStatus = (msg = "", isError = false) => {
+        if (!statusEl) return;
+        statusEl.textContent = msg;
+        statusEl.hidden = !msg;
+        statusEl.className = isError ? "zero-status" : "muted";
+      };
+      const load = async () => {
+        if (!real) {
+          syncProducts(sampleProducts);
+          showStatus("");
+          return;
+        }
+        const seq = ++loadSeq;
+        showStatus("Loading products…");
+        try {
+          const data = await SP.api.get("/api/products");
+          if (seq !== loadSeq || !root.isConnected) return;
+          syncProducts(data.products || []);
+          showStatus("");
+        } catch (err) {
+          if (seq !== loadSeq || !root.isConnected) return;
+          showStatus(err.message, true);
+        }
+      };
+
+      const openEditModal = (p, trigger) => {
+        const d = p.packageDimensions;
+        const dimsLine = d ? `${d.length} x ${d.width} x ${d.height} inches` : "Unavailable";
+        const wtLine = p.unitWeight != null ? `${p.unitWeight} pounds` : "Unavailable";
+        const body = `<form data-prod-edit-form>
+          <div class="prod-edit-summary">
+            <div class="prod-edit-thumb">${hsThumb(p)}</div>
+            <div class="prod-edit-meta">
+              <div class="prod-edit-title">${SP.esc(p.title || p.asin)}</div>
+              <div>ASIN: ${SP.esc(p.asin)}</div>
+              <div>Package Dimensions: ${SP.esc(dimsLine)}</div>
+              <div>Unit Weight: ${SP.esc(wtLine)}</div>
+            </div>
+          </div>
+          <p class="prod-edit-err" data-prod-edit-err role="alert" hidden></p>
+          <div class="prod-edit-cols">
+            <div class="prod-edit-col">
+              <section class="prod-edit-card">
+                <h4>Cost of Goods</h4>
+                ${modalRow("Production cost", "Unit manufacturing cost in USD.", numInput("productionCost", fmtDec(p.productionCost), { step: "0.01" }))}
+                ${modalRow("Freight cost", "Per-unit freight cost in USD.", numInput("freightCost", fmtDec(p.freightCost), { step: "0.01" }))}
+              </section>
+              <section class="prod-edit-card">
+                <h4>Stocks</h4>
+                ${modalRow("Production", "Units currently in production.", numInput("stockProduction", String(p.stocks?.production ?? 0)))}
+                ${modalRow("Inbound", "Units currently inbound to Amazon FBA.", numInput("stockInbound", String(p.stocks?.inbound ?? 0)))}
+                ${modalRow("Inbound to 3PL", "Units in transit to a 3PL warehouse.", numInput("stockInboundTo3pl", String(p.stocks?.inboundTo3pl ?? 0)))}
+                ${modalRow("Inbound to AWD", "Units in transit to Amazon Warehousing & Distribution.", numInput("stockInboundToAwd", String(p.stocks?.inboundToAwd ?? 0)))}
+                ${modalRow("3PL", "Units stored at a 3PL warehouse.", numInput("stockTpl", String(p.stocks?.tpl ?? 0)))}
+                ${modalRow("3PL to FBA", "Units in transit from 3PL to Amazon FBA.", numInput("stockTplToFba", String(p.stocks?.tplToFba ?? 0)))}
+                ${modalRow("Discontinued / hide", "Hide discontinued or unwanted products.", `<span class="prod-edit-chk-wrap"><input type="checkbox" name="hidden" ${p.hidden ? "checked" : ""} aria-label="Discontinued / hide"></span>`)}
+              </section>
+              <section class="prod-edit-card">
+                <h4>Misc</h4>
+                ${modalRow("Preferred SKU", "", `<input class="prod-edit-in" type="text" name="preferredSku" value="${SP.esc(p.preferredSku || "")}">`)}
+              </section>
+            </div>
+            <div class="prod-edit-col">
+              <section class="prod-edit-card">
+                <h4>Lead time (days)</h4>
+                ${modalRow("Production time", "Manufacturing lead time in days.", numInput("productionTime", fmtNum(p.productionTime)))}
+                ${modalRow("Freight time", "Shipping transit time in days.", numInput("freightTime", fmtNum(p.freightTime)))}
+              </section>
+              <section class="prod-edit-card">
+                <h4>Carton details</h4>
+                ${modalRow("Length (Inch)", "Master carton length in inches.", numInput("cartonLength", fmtNum(p.carton?.length), { step: "any" }))}
+                ${modalRow("Width (Inch)", "Master carton width in inches.", numInput("cartonWidth", fmtNum(p.carton?.width), { step: "any" }))}
+                ${modalRow("Height (Inch)", "Master carton height in inches.", numInput("cartonHeight", fmtNum(p.carton?.height), { step: "any" }))}
+                ${modalRow("Weight (LB)", "Master carton weight in pounds.", numInput("cartonWeight", fmtNum(p.carton?.weight), { step: "any" }))}
+                ${modalRow("Units per carton", "Sellable units packed per carton.", numInput("unitsPerCarton", fmtNum(p.carton?.unitsPerCarton)))}
+              </section>
+            </div>
+          </div>
+        </form>`;
+
+        let saving = false;
+        const m = SP.modal(`Edit product ${p.asin}`, body, modal => {
+          if (saving) return false;
+          const form = $("[data-prod-edit-form]", modal);
+          const errEl = $("[data-prod-edit-err]", modal);
+          errEl.hidden = true;
+          let payload;
+          try {
+            payload = {
+              productionCost: readOptNumber(form, "productionCost", "Production cost"),
+              freightCost: readOptNumber(form, "freightCost", "Freight cost"),
+              productionTime: readOptNumber(form, "productionTime", "Production time", { integer: true }),
+              freightTime: readOptNumber(form, "freightTime", "Freight time", { integer: true }),
+              stocks: {
+                production: readOptNumber(form, "stockProduction", "Production", { integer: true, defaultZero: true }),
+                inbound: readOptNumber(form, "stockInbound", "Inbound", { integer: true, defaultZero: true }),
+                inboundTo3pl: readOptNumber(form, "stockInboundTo3pl", "Inbound to 3PL", { integer: true, defaultZero: true }),
+                inboundToAwd: readOptNumber(form, "stockInboundToAwd", "Inbound to AWD", { integer: true, defaultZero: true }),
+                tpl: readOptNumber(form, "stockTpl", "3PL", { integer: true, defaultZero: true }),
+                tplToFba: readOptNumber(form, "stockTplToFba", "3PL to FBA", { integer: true, defaultZero: true }),
+              },
+              hidden: Boolean($("[name=hidden]", form).checked),
+              preferredSku: $("[name=preferredSku]", form).value.trim(),
+              carton: {
+                length: readOptNumber(form, "cartonLength", "Length (Inch)"),
+                width: readOptNumber(form, "cartonWidth", "Width (Inch)"),
+                height: readOptNumber(form, "cartonHeight", "Height (Inch)"),
+                weight: readOptNumber(form, "cartonWeight", "Weight (LB)"),
+                unitsPerCarton: readOptNumber(form, "unitsPerCarton", "Units per carton", { integer: true }),
+              },
+            };
+          } catch (err) {
+            errEl.textContent = err.message;
+            errEl.hidden = false;
+            return false;
+          }
+          if (!real) {
+            sampleProducts = sampleProducts.map(item => (item.asin === p.asin ? { ...item, ...payload } : item));
+            syncProducts(sampleProducts);
+            SP.toast(`Saved ${p.asin}.`);
+            return true;
+          }
+          saving = true;
+          const okBtn = $("[data-ok]", modal);
+          const cancelBtns = $$("[data-close]", modal);
+          if (okBtn) { okBtn.disabled = true; okBtn.textContent = "Saving…"; }
+          for (const b of cancelBtns) b.disabled = true;
+          SP.api.post("/api/products", { action: "update", asin: p.asin, ...payload }).then(
+            res => {
+              saving = false;
+              modal.remove();
+              if (root.isConnected) {
+                if (res.products) syncProducts(res.products);
+                else if (res.product) syncProducts(products.map(item => (item.asin === p.asin ? res.product : item)));
+              }
+              SP.toast(`Saved ${p.asin}.`);
+              if (trigger?.isConnected) trigger.focus();
+            },
+            err => {
+              saving = false;
+              if (!modal.isConnected) return;
+              if (okBtn) { okBtn.disabled = false; okBtn.textContent = "Save"; }
+              for (const b of cancelBtns) b.disabled = false;
+              errEl.textContent = err.message;
+              errEl.hidden = false;
+            },
+          );
+          return false;
+        });
+        m.classList.add("prod-edit-modal");
+        $('[role="dialog"]', m).setAttribute("aria-modal", "true");
+        const restoreFocus = () => {
+          if (trigger?.isConnected) trigger.focus();
+        };
+        m.addEventListener("click", () => { if (!m.isConnected) restoreFocus(); });
+        m.addEventListener("keydown", e => {
+          if (e.key === "Escape" && !saving) {
+            e.stopPropagation();
+            m.remove();
+            restoreFocus();
+          }
+        });
+        $("[data-prod-edit-form]", m).addEventListener("submit", e => {
+          e.preventDefault();
+          $("[data-ok]", m)?.click();
+        });
+        $("[name=productionCost]", m)?.focus();
+      };
+
+      root.addEventListener("click", async e => {
+        const editBtn = e.target.closest("[data-edit-product]");
+        if (editBtn) {
+          const item = products.find(p => p.asin === editBtn.dataset.editProduct);
+          if (item) openEditModal(item, editBtn);
+          return;
+        }
+        if (e.target.closest("[data-act='hscsv']")) {
+          const rows = SP.gridFilteredRows("hs");
+          SP.downloadCSV("hide-show-products.csv", [
+            ["Hide", "Status", "Price", "Title", "ASIN", "SKU"],
+            ...rows.map(r => [r.hide, r.status, r.price == null ? "" : Number(r.price).toFixed(2), csvSafe(r.title), csvSafe(r.asin), csvSafe(r.sku)]),
+          ]);
+          return;
+        }
+        if (e.target.closest("[data-act='refresh']")) {
+          if (!real) { SP.toast("Products refreshed."); return; }
+          if (busy) return;
+          setBusy(true);
+          showStatus("Refreshing products…");
+          try {
+            const res = await SP.api.post("/api/products", { action: "refresh" });
+            if (!root.isConnected) return;
+            syncProducts(res.products || []);
+            showStatus(res.warnings?.length ? `Refreshed with notes: ${res.warnings.join("; ")}` : "", Boolean(res.warnings?.length));
+            SP.toast("Products refreshed.");
+          } catch (err) {
+            if (!root.isConnected) return;
+            showStatus(err.message, true);
+            SP.toast(err.message);
+          } finally {
+            setBusy(false);
+          }
+          return;
+        }
+        if (e.target.closest("[data-update]")) {
+          if (busy) return;
+          const v = $("[data-select]", root).dataset.value;
+          const sel = SP.gridChecked("hs");
+          if (!v) return SP.toast("Choose Yes or No first.");
+          if (!sel.length) return SP.toast("Select at least one product.");
+          const hidden = v === "Yes";
+          if (!real) {
+            const selected = new Set(sel);
+            sampleProducts = sampleProducts.map(p => (selected.has(p.asin) ? { ...p, hidden } : p));
+            syncProducts(sampleProducts, { clearChecked: true });
+            SP.toast(`${sel.length} product${sel.length > 1 ? "s" : ""} updated.`);
+            return;
+          }
+          setBusy(true);
+          try {
+            const res = await SP.api.post("/api/products", { action: "bulkHide", asins: sel, hidden });
+            if (!root.isConnected) return;
+            syncProducts(res.products || [], { clearChecked: true });
+            SP.toast(`${sel.length} product${sel.length > 1 ? "s" : ""} updated.`);
+          } catch (err) {
+            if (root.isConnected) SP.toast(err.message);
+          } finally {
+            setBusy(false);
+          }
+        }
       });
+
+      load();
     },
   };
+  SP.pages["/Products/HideShow/Index"] = SP.pages["/Products/HideShow"];
 
   // ---------- Custom COGS ----------
   SP.pages["/Products/COGS"] = {

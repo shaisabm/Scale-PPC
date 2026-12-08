@@ -24,7 +24,7 @@ const normalizeAdState = value => {
  * Titles and image URLs for every ASIN the stored ads data mentions, from the read-only product
  * metadata lookup. Products Amazon doesn't return keep whatever was stored before.
  */
-export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false } = {}) {
+export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, extraAsins = [] } = {}) {
   await migrate(db);
   const deadline = signal ?? AbortSignal.timeout(timeoutMs);
   // History rows list an ad group's ASINs comma-separated; a group advertising several needs them all.
@@ -43,7 +43,7 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
   ], "read");
   const updatedByAsin = new Map(existingRows.rows.map(r => [String(r.asin), String(r.updated_at || "")]));
   const attemptedByAsin = new Map(attemptRows.rows.map(r => [String(r.asin), String(r.attempted_at || "")]));
-  const allAsins = [...new Set(known.rows.flatMap(r => String(r.asin).split(",")))].filter(Boolean);
+  const allAsins = [...new Set([...known.rows.flatMap(r => String(r.asin).split(",")), ...extraAsins])].filter(Boolean);
   const isIso = ts => /^\d{4}-/.test(ts);
   const byOldestStamp = stampMap => (a, b) => {
     const ta = stampMap.get(a) || "", tb = stampMap.get(b) || "";

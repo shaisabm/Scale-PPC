@@ -15,7 +15,7 @@ const ads = adsConfig();
 const sp = createSpClient(spConfig());
 const db = getDb();
 for (let pass = 1; ; pass++) {
-  const summary = await syncSellingPartner({ db, sp, profileId: ads.profileId, timeZone: ads.timeZone, budgetMs: 50_000, maxRequests: pass === 1 ? 14 : 2 });
+  const summary = await syncSellingPartner({ db, sp, profileId: ads.profileId, timeZone: ads.timeZone, budgetMs: 50_000, maxRequests: pass === 1 ? 14 : 2, listings: true });
   console.log(`pass ${pass}: ${JSON.stringify(summary)}`);
   if (!summary.pending && !summary.due && !summary.requested) break;
   if (Date.now() - started > budgetMs) break;

@@ -3,12 +3,13 @@ import { pickProductImage, refreshProducts } from "../ads/products.js";
 import { requireUser } from "../auth.js";
 import { adsConfig } from "../config.js";
 import { getDb, migrate } from "../db.js";
-import { isoDate, json, todayIn } from "../http.js";
+import { addDays, isoDate, json, todayIn } from "../http.js";
 import { costOn } from "../mcp/lib/products.js";
 import { createSpClient, hasSpCredentials, spConfig } from "../spapi/client.js";
 import { catalogAsins, refreshCatalog, refreshInventory } from "../spapi/sync.js";
 
 const ASIN_RE = /^[A-Z0-9]{10}$/;
+const MAX_ADS_IMAGE_HYDRATION_ATTEMPTS = 3;
 const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 const hasAdsCreds = (env = process.env) => ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(k => env[k]);
 
@@ -85,19 +86,56 @@ async function refreshAfterMutation(db, profileId, asin, today) {
   }
 }
 
+function cmpTsDesc(a, b) {
+  const sa = String(a || ""), sb = String(b || "");
+  if (sa === sb) return 0;
+  const ta = Date.parse(sa), tb = Date.parse(sb);
+  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
+  return sb.localeCompare(sa);
+}
+
+function resolveParentAsin(asin, spRows = [], salesRows = []) {
+  const authoritative = spRows.filter(r => String(r.updated_at || "") !== "");
+  if (authoritative.length) {
+    authoritative.sort((a, b) => {
+      const tCmp = cmpTsDesc(a.updated_at, b.updated_at);
+      if (tCmp) return tCmp;
+      const pa = String(a.parent_asin || "").trim().toUpperCase();
+      const pb = String(b.parent_asin || "").trim().toUpperCase();
+      const validA = pa && pa !== asin ? 0 : 1;
+      const validB = pb && pb !== asin ? 0 : 1;
+      if (validA !== validB) return validA - validB;
+      const skuA = String(a.sku || "").trim() ? 0 : 1;
+      const skuB = String(b.sku || "").trim() ? 0 : 1;
+      return skuA - skuB || String(a.sku || "").localeCompare(String(b.sku || ""));
+    });
+    const top = String(authoritative[0].parent_asin || "").trim().toUpperCase();
+    return top && top !== asin ? top : "";
+  }
+  const salesSorted = [...salesRows].sort((a, b) =>
+    cmpTsDesc(a.latest_date ?? a.start_date, b.latest_date ?? b.start_date)
+  );
+  for (const r of salesSorted) {
+    const p = String(r.parent_asin || "").trim().toUpperCase();
+    if (p && p !== asin) return p;
+  }
+  return "";
+}
+
 async function parentAsinFor(db, profileId, asin) {
-  const { rows } = await db.execute({
-    sql: `SELECT parent_asin FROM sp_products WHERE profile_id = ? AND asin = ? AND parent_asin <> '' AND parent_asin <> asin
-          ORDER BY updated_at DESC LIMIT 1`,
-    args: [profileId, asin],
-  });
-  if (rows.length) return String(rows[0].parent_asin).trim().toUpperCase();
-  const st = await db.execute({
-    sql: `SELECT parent_asin FROM sp_sales_traffic WHERE profile_id = ? AND asin = ? AND parent_asin <> '' AND parent_asin <> asin
-          ORDER BY start_date DESC LIMIT 1`,
-    args: [profileId, asin],
-  });
-  return st.rows.length ? String(st.rows[0].parent_asin).trim().toUpperCase() : "";
+  const [spRes, stRes] = await Promise.all([
+    db.execute({
+      sql: "SELECT sku, parent_asin, updated_at FROM sp_products WHERE profile_id = ? AND asin = ?",
+      args: [profileId, asin],
+    }),
+    db.execute({
+      sql: `SELECT parent_asin, MAX(start_date) AS latest_date FROM sp_sales_traffic
+            WHERE profile_id = ? AND asin = ? AND parent_asin <> '' AND parent_asin <> ?
+            GROUP BY parent_asin ORDER BY latest_date DESC LIMIT 1`,
+      args: [profileId, asin, asin],
+    }),
+  ]);
+  return resolveParentAsin(asin, spRes.rows, stRes.rows);
 }
 
 /**
@@ -106,7 +144,7 @@ async function parentAsinFor(db, profileId, asin) {
  */
 export async function listProducts(db, profileId, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles") } = {}) {
   await migrate(db);
-  const [spRows, invRows, salesRows, adsProdRows, productAdRows, adsDailyRows, costRows, settingRows, parentRows] = await db.batch([
+  const [spRows, invRows, invSnapRows, salesRows, adsProdRows, productAdRows, adsDailyRows, costRows, settingRows, parentRows, spStatusRows] = await db.batch([
     {
       sql: `SELECT asin, sku, parent_asin, title, price, image_url, status, status_updated_at, updated_at
             FROM sp_products WHERE profile_id = ? AND asin <> ''
@@ -117,6 +155,10 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
       sql: `SELECT asin, sku, product_name, date, total, synced_at
             FROM sp_inventory WHERE profile_id = ? AND asin <> ''
             ORDER BY date DESC, total DESC, sku ASC`,
+      args: [profileId],
+    },
+    {
+      sql: "SELECT date FROM sp_inventory_snapshots WHERE profile_id = ? ORDER BY date DESC LIMIT 1",
       args: [profileId],
     },
     {
@@ -154,6 +196,10 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
       sql: "SELECT parent_asin, short_name, updated_at FROM parent_product_settings WHERE profile_id = ? AND parent_asin <> ''",
       args: [profileId],
     },
+    {
+      sql: "SELECT asin, status, updated_at FROM sp_product_statuses WHERE profile_id = ? AND asin <> '' AND status <> ''",
+      args: [profileId],
+    },
   ], "read");
 
   const productsByAsin = new Map();
@@ -164,7 +210,8 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     if (!entry) {
       entry = {
         asin,
-        parentAsin: "",
+        _catalogRows: [],
+        _salesRows: [],
         skus: [],
         _skuSet: new Set(),
         title: "",
@@ -191,45 +238,46 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
   };
   const bumpUpdated = (entry, ts) => {
     const val = String(ts || "");
-    if (val && val > entry.updatedAt) entry.updatedAt = val;
+    if (val && cmpTsDesc(val, entry.updatedAt) < 0) entry.updatedAt = val;
+  };
+  const applyStatus = (entry, rawStatus, rawObsAt) => {
+    const status = String(rawStatus || "");
+    if (!status) return;
+    const obsAt = String(rawObsAt || "");
+    if (!entry.explicitStatus || (obsAt && (!entry.explicitStatusAt || cmpTsDesc(obsAt, entry.explicitStatusAt) < 0))) {
+      entry.explicitStatus = status;
+      entry.explicitStatusAt = obsAt;
+    }
   };
 
   for (const r of spRows.rows) {
     const e = ensure(r.asin);
     if (!e) continue;
     addSku(e, r.sku);
-    if (!e.parentAsin && r.parent_asin && String(r.parent_asin).trim().toUpperCase() !== e.asin) {
-      e.parentAsin = String(r.parent_asin).trim().toUpperCase();
-    }
+    e._catalogRows.push({ sku: r.sku, parent_asin: r.parent_asin, updated_at: r.updated_at });
     if (!e.title && r.title) e.title = String(r.title);
     if (e.price == null && r.price != null && Number.isFinite(Number(r.price))) e.price = Number(r.price);
     if (r.image_url) e.spImages.push(String(r.image_url));
-    if (r.status) {
-      const obsAt = String(r.status_updated_at || r.updated_at || "");
-      if (!e.explicitStatus || obsAt > e.explicitStatusAt) {
-        e.explicitStatus = String(r.status);
-        e.explicitStatusAt = obsAt;
-      }
-    }
+    applyStatus(e, r.status, r.status_updated_at || r.updated_at);
     if (String(r.sku || "").trim() && r.price != null) e.hasOffer = true;
     bumpUpdated(e, r.updated_at);
   }
-  const latestInvDate = invRows.rows[0]?.date || "";
+  const latestRowDate = String(invRows.rows[0]?.date || "");
+  const latestSnapDate = String(invSnapRows.rows[0]?.date || "");
+  const latestInvDate = latestSnapDate > latestRowDate ? latestSnapDate : latestRowDate;
   for (const r of invRows.rows) {
     const e = ensure(r.asin);
     if (!e) continue;
     addSku(e, r.sku);
     if (!e.title && r.product_name) e.title = String(r.product_name);
-    if (r.date === latestInvDate && Number(r.total) > 0) e.hasInventory = true;
+    if (latestInvDate && r.date === latestInvDate && Number(r.total) > 0) e.hasInventory = true;
     bumpUpdated(e, r.synced_at);
   }
   for (const r of salesRows.rows) {
     const e = ensure(r.asin);
     if (!e) continue;
     addSku(e, r.sku);
-    if (!e.parentAsin && r.parent_asin && String(r.parent_asin).trim().toUpperCase() !== e.asin) {
-      e.parentAsin = String(r.parent_asin).trim().toUpperCase();
-    }
+    e._salesRows.push({ parent_asin: r.parent_asin, latest_date: r.latest_date });
   }
   for (const r of adsProdRows.rows) {
     const e = ensure(r.asin);
@@ -245,6 +293,11 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     if (r.state === "enabled") e.hasActiveAd = true;
   }
   for (const r of adsDailyRows.rows) ensure(r.asin);
+  for (const r of spStatusRows.rows) {
+    const e = productsByAsin.get(String(r.asin || "").trim().toUpperCase());
+    if (!e) continue;
+    applyStatus(e, r.status, r.updated_at);
+  }
 
   const settingsMap = new Map();
   for (const r of settingRows.rows) {
@@ -266,11 +319,12 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
   const products = [];
   for (const e of productsByAsin.values()) {
     const s = settingsMap.get(e.asin);
-    const parentSetting = e.parentAsin ? parentMap.get(e.parentAsin) : null;
-    if (parentSetting?.updated_at && String(parentSetting.updated_at) > e.updatedAt) {
+    const parentAsin = resolveParentAsin(e.asin, e._catalogRows, e._salesRows);
+    const parentSetting = parentAsin ? parentMap.get(parentAsin) : null;
+    if (parentSetting?.updated_at && cmpTsDesc(parentSetting.updated_at, e.updatedAt) < 0) {
       e.updatedAt = String(parentSetting.updated_at);
     }
-    if (e.updatedAt > latestUpdate) latestUpdate = e.updatedAt;
+    if (e.updatedAt && cmpTsDesc(e.updatedAt, latestUpdate) < 0) latestUpdate = e.updatedAt;
 
     const defCost = e.costs.find(c => !c.start_date) || null;
     const datedRaw = e.costs.filter(c => Boolean(c.start_date)).sort((a, b) => b.start_date.localeCompare(a.start_date));
@@ -282,7 +336,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
 
     products.push({
       asin: e.asin,
-      parentAsin: e.parentAsin,
+      parentAsin,
       status,
       obsolete,
       obsoleteDisplay: obsolete ? "True" : "False",
@@ -292,7 +346,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
       preferredSku,
       skus: preferredSku && !e.skus.includes(preferredSku) ? [preferredSku, ...e.skus] : e.skus,
       shortName: String(s?.short_name || ""),
-      parentShortName: e.parentAsin ? String(parentSetting?.short_name || "") : "",
+      parentShortName: parentAsin ? String(parentSetting?.short_name || "") : "",
       productionCost: defCost?.production_cost != null ? Number(defCost.production_cost) : null,
       freightCost: defCost?.freight_cost != null ? Number(defCost.freight_cost) : null,
       customProductionCost: activeDated?.production_cost != null ? Number(activeDated.production_cost) : null,
@@ -349,11 +403,11 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
   try {
     if (parentShortName !== undefined) {
       parentAsin = await parentAsinFor(tx, profileId, asin);
-      if (!parentAsin) {
-        throw new ProductInputError("Parent short name can only be set when Amazon reports a parent ASIN for this product.");
-      }
       if (hasExpectedParent && expectedParentAsin !== parentAsin) {
         throw new ProductInputError("This product's parent ASIN changed since the page loaded. Reload and try again.", 409);
+      }
+      if (!parentAsin) {
+        throw new ProductInputError("Parent short name can only be set when Amazon reports a parent ASIN for this product.");
       }
     }
     const touchesSettings = [obsolete, preferredSku, shortName, productionLeadTime, freightLeadTime, note].some(v => v !== undefined);
@@ -508,11 +562,27 @@ export async function deleteLandingCost(db, profileId, input, { today = todayIn(
   return refreshAfterMutation(db, profileId, asin, today);
 }
 
+async function recordAdsImageAttempts(db, profileId, today, asins, status, at) {
+  if (!asins.length) return;
+  await db.batch([
+    { sql: "DELETE FROM ads_product_image_attempts WHERE profile_id = ? AND date < ?", args: [profileId, addDays(today, -7)] },
+    ...asins.map(asin => ({
+      sql: `INSERT INTO ads_product_image_attempts (profile_id, date, asin, status, attempts, updated_at)
+            VALUES (?, ?, ?, ?, 1, ?)
+            ON CONFLICT (profile_id, date, asin) DO UPDATE SET
+              status = excluded.status,
+              attempts = ads_product_image_attempts.attempts + 1,
+              updated_at = excluded.updated_at`,
+      args: [profileId, today, asin, status, at],
+    })),
+  ], "write");
+}
+
 /**
  * Refreshes product inventory, catalog details (price, parent ASIN, status, image), and Ads
  * product metadata through read-only API clients, returning updated product details.
  */
-export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone = "America/Los_Angeles", deadline = Date.now() + 25_000, now = Date.now, cursor = "", reset = false } = {}) {
+export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone = "America/Los_Angeles", now = Date.now, deadline = now() + 25_000, cursor = "", reset = false } = {}) {
   await migrate(db);
   const today = todayIn(timeZone, now());
   const at = new Date(now()).toISOString();
@@ -562,6 +632,7 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
     try {
       const asins = await catalogAsins(db, profileId, profileId);
       summary.metadataUpdated = await refreshProducts(db, ads, profileId, at, { timeoutMs: Math.max(2000, Math.min(8000, deadline - now())), extraAsins: asins });
+      await recordAdsImageAttempts(db, profileId, today, asins, "done", at);
     } catch (err) {
       warnings.push(`Ads metadata refresh: ${err.message}`);
     }
@@ -574,50 +645,68 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
 async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZone = "America/Los_Angeles", now = Date.now } = {}) {
   const today = todayIn(timeZone, now());
   const state = await listProducts(db, profileId, { today });
-  const { rows: unhydratedRows } = await db.execute({
-    sql: "SELECT DISTINCT asin FROM sp_products WHERE profile_id = ? AND asin <> '' AND status = ''",
-    args: [profileId],
-  });
-  const missingStatus = new Set(unhydratedRows.map(r => String(r.asin)));
-  const { rows: snapRows } = await db.execute({
-    sql: "SELECT asin FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND (status = 'done' OR (status = 'failed' AND error LIKE '%HTTP 404%'))",
-    args: [profileId, today],
-  });
-  const checkedToday = new Set(snapRows.map(r => String(r.asin)));
-  const { rows: missing404Rows } = await db.execute({
-    sql: "SELECT asin FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND status = 'failed' AND error LIKE '%HTTP 404%'",
-    args: [profileId, today],
-  });
-  const missing404 = new Set(missing404Rows.map(r => String(r.asin)));
-  const activeNoImage = state.products
-    .filter(p => p.status === "Active" && !p.image && !checkedToday.has(p.asin))
+  const [unhydratedRes, snapRes, missing404Res, adsAttemptRes] = await db.batch([
+    {
+      sql: "SELECT DISTINCT asin FROM sp_products WHERE profile_id = ? AND asin <> '' AND status = ''",
+      args: [profileId],
+    },
+    {
+      sql: "SELECT asin FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND (status = 'done' OR (status = 'failed' AND error LIKE '%HTTP 404%'))",
+      args: [profileId, today],
+    },
+    {
+      sql: "SELECT asin FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND status = 'failed' AND error LIKE '%HTTP 404%'",
+      args: [profileId, today],
+    },
+    {
+      sql: "SELECT asin, status, attempts FROM ads_product_image_attempts WHERE profile_id = ? AND date = ?",
+      args: [profileId, today],
+    },
+  ], "read");
+  const missingStatus = new Set(unhydratedRes.rows.map(r => String(r.asin)));
+  const spCheckedToday = new Set(snapRes.rows.map(r => String(r.asin)));
+  const missing404 = new Set(missing404Res.rows.map(r => String(r.asin)));
+  const adsExhaustedToday = new Set(
+    adsAttemptRes.rows
+      .filter(r => r.status === "done" || Number(r.attempts) >= MAX_ADS_IMAGE_HYDRATION_ATTEMPTS)
+      .map(r => String(r.asin)),
+  );
+
+  const activeNoImageForSp = state.products
+    .filter(p => p.status === "Active" && !p.image && !spCheckedToday.has(p.asin))
     .map(p => p.asin);
-  const candidates = [...new Set([...missingStatus, ...activeNoImage])].filter(a => !missing404.has(a));
-  if (!candidates.length) return state;
+  const spCandidates = [...new Set([...missingStatus, ...activeNoImageForSp])].filter(a => !missing404.has(a));
+  const initialAdsCandidates = state.products
+    .filter(p => p.status === "Active" && !p.image && !missing404.has(p.asin) && !adsExhaustedToday.has(p.asin))
+    .map(p => p.asin);
+  if (!spCandidates.length && !initialAdsCandidates.length) return state;
 
   const deadline = now() + 8_000;
-  const sp = createSp ? createSp({ deadline }) : (hasSpCredentials() ? createSpClient(spConfig(), { deadline }) : null);
-  const ads = createAds ? createAds() : (hasAdsCreds() ? createAdsClient(adsConfig()) : null);
-  if (!sp && !ads) return state;
+  const sp = spCandidates.length ? (createSp ? createSp({ deadline }) : (hasSpCredentials() ? createSpClient(spConfig(), { deadline }) : null)) : null;
 
   const at = new Date(now()).toISOString();
-  if (sp) {
+  if (sp && spCandidates.length) {
     try {
-      await refreshCatalog(db, sp, profileId, today, candidates, at, { timeUp: () => now() + 1500 >= deadline });
+      await refreshCatalog(db, sp, profileId, today, spCandidates, at, { timeUp: () => now() + 1500 >= deadline });
     } catch {
       // Best-effort auto-hydration on GET; Refresh products surfaces upstream warnings.
     }
   }
-  const afterSp = await listProducts(db, profileId, { today });
-  const stillNoImage = new Set(candidates.filter(a => !afterSp.products.find(p => p.asin === a)?.image));
-  if (ads && stillNoImage.size) {
+  const afterSp = sp && spCandidates.length ? await listProducts(db, profileId, { today }) : state;
+  const adsCandidates = afterSp.products
+    .filter(p => p.status === "Active" && !p.image && !adsExhaustedToday.has(p.asin))
+    .map(p => p.asin);
+  const ads = adsCandidates.length ? (createAds ? createAds() : (hasAdsCreds() ? createAdsClient(adsConfig()) : null)) : null;
+  if (ads && adsCandidates.length) {
+    const atAds = new Date(now()).toISOString();
     try {
-      await refreshProducts(db, ads, profileId, at, {
+      await refreshProducts(db, ads, profileId, atAds, {
         timeoutMs: Math.max(1500, Math.min(5000, deadline - now())),
-        extraAsins: [...stillNoImage],
+        extraAsins: adsCandidates,
       });
+      await recordAdsImageAttempts(db, profileId, today, adsCandidates, "done", atAds);
     } catch {
-      // Best-effort auto-hydration on GET.
+      await recordAdsImageAttempts(db, profileId, today, adsCandidates, "failed", atAds).catch(() => {});
     }
     return listProducts(db, profileId, { today });
   }
@@ -625,17 +714,17 @@ async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZ
 }
 
 /** Handles GET and POST /api/products requests via api/[route].js. */
-export async function handleProductsRoute(request, { db: getDatabase = () => migrate(getDb()), createSp, createAds } = {}) {
+export async function handleProductsRoute(request, { db: getDatabase = () => migrate(getDb()), createSp, createAds, now = Date.now } = {}) {
   const denied = requireUser(request);
   if (denied) return denied;
   const profileId = process.env.AMAZON_ADS_PROFILE_ID;
   if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
   const timeZone = process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles";
-  const today = todayIn(timeZone);
+  const today = todayIn(timeZone, now());
 
   if (request.method === "GET") {
     const db = await getDatabase();
-    return json(await hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZone }));
+    return json(await hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZone, now }));
   }
 
   if (request.method !== "POST") {
@@ -654,15 +743,15 @@ export async function handleProductsRoute(request, { db: getDatabase = () => mig
   const db = await getDatabase();
 
   try {
-    if (body.action === "update") return json(await updateProduct(db, profileId, body, { today }));
-    if (body.action === "save-cost") return json(await saveLandingCost(db, profileId, body, { today }));
+    if (body.action === "update") return json(await updateProduct(db, profileId, body, { today, at: new Date(now()).toISOString() }));
+    if (body.action === "save-cost") return json(await saveLandingCost(db, profileId, body, { today, at: new Date(now()).toISOString() }));
     if (body.action === "delete-cost") return json(await deleteLandingCost(db, profileId, body, { today }));
     if (body.action === "refresh") {
-      const deadline = Date.now() + 25_000;
+      const deadline = now() + 25_000;
       const sp = createSp ? createSp({ deadline }) : (hasSpCredentials() ? createSpClient(spConfig(), { deadline }) : null);
       const ads = createAds ? createAds() : (hasAdsCreds() ? createAdsClient(adsConfig()) : null);
       if (!sp && !ads) return json({ error: "Amazon API credentials are not configured." }, 500);
-      return json(await refreshProductCatalog(db, { profileId, sp, ads, timeZone, deadline, cursor: body.cursor, reset: Boolean(body.reset) }));
+      return json(await refreshProductCatalog(db, { profileId, sp, ads, timeZone, now, deadline, cursor: body.cursor, reset: Boolean(body.reset) }));
     }
     return json({ error: "Unsupported product action." }, 400);
   } catch (err) {

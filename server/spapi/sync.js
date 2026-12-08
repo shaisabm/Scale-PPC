@@ -293,6 +293,17 @@ export async function refreshInventory(db, sp, profileId, date, at, { timeUp = (
         num(d.unfulfillableQuantity?.totalUnfulfillableQuantity), a.onHand, a.inbound, num(r.totalQuantity), at],
     });
   }
+  stmts.push({
+    sql: `INSERT INTO sp_inventory_snapshots (profile_id, date, row_count, synced_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT (profile_id, date) DO UPDATE SET
+            row_count = excluded.row_count, synced_at = excluded.synced_at
+          WHERE sp_inventory_snapshots.synced_at = ''
+             OR julianday(excluded.synced_at) IS NULL
+             OR julianday(sp_inventory_snapshots.synced_at) IS NULL
+             OR julianday(excluded.synced_at) >= julianday(sp_inventory_snapshots.synced_at)`,
+    args: [profileId, date, rows.length, at],
+  });
   await db.batch(stmts, "write");
   return rows.length;
 }
@@ -345,9 +356,16 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       const pricing = await sp.request("GET", "/products/pricing/v0/price", { query: { MarketplaceId: sp.marketplaceId, ItemType: "Asin", Asins: asin } });
       // Throttled or failing on Amazon's side: try this ASIN again later instead of storing it half-read.
       if (pricing.status === 429 || pricing.status >= 500) throw new Error(`pricing HTTP ${pricing.status}`);
-      const offers = pricing.status === 200 ? (pricing.data?.payload || [])[0]?.Product?.Offers || [] : [];
+      const pricingPayload = pricing.status === 200 && Array.isArray(pricing.data?.payload) ? pricing.data.payload : [];
+      const priceResult = pricingPayload.find(p => String(p?.ASIN || p?.asin || "").trim().toUpperCase() === asin)
+        || (pricingPayload.length === 1 && !pricingPayload[0]?.ASIN && !pricingPayload[0]?.asin ? pricingPayload[0] : null);
+      const pricingOk = pricing.status === 200
+        && Boolean(priceResult)
+        && Boolean(priceResult.Product)
+        && (priceResult.status ? String(priceResult.status).toLowerCase() === "success" : Array.isArray(priceResult.Product.Offers));
+      const offers = pricingOk ? (priceResult.Product.Offers || []) : [];
       const offer = offers[0];
-      const status = offer ? "Active" : pricing.status === 200 ? "Inactive" : "";
+      const status = offer ? "Active" : pricingOk ? "Inactive" : "";
       const listPrice = optional(item.data.attributes?.list_price?.[0]?.value);
       const price = optional(offer?.BuyingPrice?.ListingPrice) ?? listPrice;
       let fees = { referral: null, fba: null, other: null };
@@ -379,6 +397,17 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
                 AND (status_updated_at = '' OR julianday(?) IS NULL OR julianday(status_updated_at) IS NULL OR julianday(?) >= julianday(status_updated_at))`,
           args: [status, statusAt, profileId, asin, statusAt, statusAt],
         });
+        stmts.push({
+          sql: `INSERT INTO sp_product_statuses (profile_id, asin, status, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (profile_id, asin) DO UPDATE SET
+                  status = excluded.status, updated_at = excluded.updated_at
+                WHERE sp_product_statuses.updated_at = ''
+                   OR julianday(excluded.updated_at) IS NULL
+                   OR julianday(sp_product_statuses.updated_at) IS NULL
+                   OR julianday(excluded.updated_at) >= julianday(sp_product_statuses.updated_at)`,
+          args: [profileId, asin, status, statusAt],
+        });
       }
       stmts.push({
         sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, image_url, status, status_updated_at, updated_at)
@@ -399,7 +428,17 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
           String(summary.browseClassification?.displayName || ""), price, fees.referral, fees.fba, fees.other, price,
           pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, imageUrl, status, statusAt, at],
       });
-      stmts.push({ sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'done', NULL, ?)", args: [profileId, date, asin, at] });
+      stmts.push({
+        sql: `INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at)
+              VALUES (?, ?, ?, 'done', NULL, ?)
+              ON CONFLICT (profile_id, date, asin) DO UPDATE SET
+                status = excluded.status, error = excluded.error, synced_at = excluded.synced_at
+              WHERE sp_catalog_snapshots.synced_at = ''
+                 OR julianday(excluded.synced_at) IS NULL
+                 OR julianday(sp_catalog_snapshots.synced_at) IS NULL
+                 OR julianday(excluded.synced_at) >= julianday(sp_catalog_snapshots.synced_at)`,
+        args: [profileId, date, asin, at],
+      });
       await db.batch(stmts, "write");
     } catch (err) {
       errors.push(`${asin}: ${err.message}`);
@@ -409,15 +448,50 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
         onIncomplete?.(asin);
         return { errors, complete: false };
       }
+      const errStmts = [];
       if (/HTTP 404\b/.test(err.message)) {
-        await db.execute({
+        errStmts.push({
           sql: `UPDATE sp_products SET status = 'Inactive', status_updated_at = ?
                 WHERE profile_id = ? AND asin = ?
                 AND (status_updated_at = '' OR julianday(?) IS NULL OR julianday(status_updated_at) IS NULL OR julianday(?) >= julianday(status_updated_at))`,
           args: [at, profileId, asin, at, at],
         });
+        errStmts.push({
+          sql: `INSERT INTO sp_product_statuses (profile_id, asin, status, updated_at)
+                VALUES (?, ?, 'Inactive', ?)
+                ON CONFLICT (profile_id, asin) DO UPDATE SET
+                  status = excluded.status, updated_at = excluded.updated_at
+                WHERE sp_product_statuses.updated_at = ''
+                   OR julianday(excluded.updated_at) IS NULL
+                   OR julianday(sp_product_statuses.updated_at) IS NULL
+                   OR julianday(excluded.updated_at) >= julianday(sp_product_statuses.updated_at)`,
+          args: [profileId, asin, at],
+        });
       }
-      await db.execute({ sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'failed', ?, ?)", args: [profileId, date, asin, err.message, at] });
+      errStmts.push({
+        sql: `INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at)
+              SELECT ?, ?, ?, 'failed', ?, ?
+              WHERE NOT EXISTS (
+                SELECT 1 FROM sp_product_statuses s
+                WHERE s.profile_id = ? AND s.asin = ? AND s.updated_at <> ''
+                  AND julianday(?) IS NOT NULL AND julianday(s.updated_at) IS NOT NULL
+                  AND julianday(?) < julianday(s.updated_at)
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM sp_products p
+                WHERE p.profile_id = ? AND p.asin = ? AND p.status_updated_at <> ''
+                  AND julianday(?) IS NOT NULL AND julianday(p.status_updated_at) IS NOT NULL
+                  AND julianday(?) < julianday(p.status_updated_at)
+              )
+              ON CONFLICT (profile_id, date, asin) DO UPDATE SET
+                status = excluded.status, error = excluded.error, synced_at = excluded.synced_at
+              WHERE sp_catalog_snapshots.synced_at = ''
+                 OR julianday(excluded.synced_at) IS NULL
+                 OR julianday(sp_catalog_snapshots.synced_at) IS NULL
+                 OR julianday(excluded.synced_at) >= julianday(sp_catalog_snapshots.synced_at)`,
+        args: [profileId, date, asin, err.message, at, profileId, asin, at, at, profileId, asin, at, at],
+      });
+      await db.batch(errStmts, "write");
     }
   }
   return { errors, complete: true };
@@ -509,7 +583,11 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
   await collect();
 
   // Today's snapshots, once a day. The catalog carries on from where a stopped run left it.
-  const inventoryDone = (await db.execute({ sql: "SELECT 1 FROM sp_inventory WHERE profile_id = ? AND date = ? LIMIT 1", args: [profileId, today] })).rows.length > 0;
+  const inventoryDone = (await db.execute({
+    sql: `SELECT 1 FROM sp_inventory_snapshots WHERE profile_id = ? AND date = ?
+          UNION ALL SELECT 1 FROM sp_inventory WHERE profile_id = ? AND date = ? LIMIT 1`,
+    args: [profileId, today, profileId, today],
+  })).rows.length > 0;
   if (!inventoryDone && !timeUp()) {
     try { await refreshInventory(db, sp, profileId, today, iso(), { timeUp }); }
     catch (err) { if (err instanceof DeadlineReached) stop(); else summary.errors.push(`Inventory: ${err.message}`); }

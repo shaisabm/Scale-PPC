@@ -312,6 +312,16 @@ const SCHEMA = [
     attempted_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, asin)
   )`,
+  // Daily Ads image hydration attempt state per ASIN so failed Ads lookups retry without repeating SP lookups.
+  `CREATE TABLE IF NOT EXISTS ads_product_image_attempts (
+    profile_id TEXT NOT NULL,
+    date TEXT NOT NULL,
+    asin TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, date, asin)
+  )`,
   // When that history last finished updating (ready_at) and the last date it confirms
   // (ready_through), why the latest refresh failed, if it did, and where an unfinished ads list
   // carries on (next_token, from the list begun at scan_started_at). Search reports for the ad type
@@ -459,6 +469,16 @@ const SCHEMA = [
     awd_on_hand INTEGER NOT NULL DEFAULT 0, awd_inbound INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
     synced_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, date, sku)
+  )`,
+  // Completed daily FBA inventory snapshots so zero-row snapshots supersede prior days.
+  `CREATE TABLE IF NOT EXISTS sp_inventory_snapshots (
+    profile_id TEXT NOT NULL, date TEXT NOT NULL, row_count INTEGER NOT NULL DEFAULT 0, synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, date)
+  )`,
+  // Latest confirmed ASIN-level active/inactive status from SP catalog & pricing (including 404s without sp_products rows).
+  `CREATE TABLE IF NOT EXISTS sp_product_statuses (
+    profile_id TEXT NOT NULL, asin TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, asin)
   )`,
   // Best Seller Rank per ASIN and category, one snapshot per day.
   `CREATE TABLE IF NOT EXISTS sp_bsr (

@@ -13,7 +13,7 @@ import {
   saveLandingCost,
   updateProduct,
 } from "../../server/products/details.js";
-import { catalogAsins, knownAsins } from "../../server/spapi/sync.js";
+import { catalogAsins, knownAsins, refreshCatalog, refreshInventory } from "../../server/spapi/sync.js";
 
 const memDb = async () => migrate(createClient({ url: ":memory:" }));
 
@@ -36,6 +36,7 @@ describe("Product details server store and API", () => {
   const savedEnv = { ...process.env };
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     for (const k of Object.keys(process.env)) {
       if (!(k in savedEnv)) delete process.env[k];
@@ -504,7 +505,8 @@ describe("Product details server store and API", () => {
       },
     };
 
-    const res = await refreshProductCatalog(db, { profileId: "111", sp, ads, now: () => Date.UTC(2026, 11, 7, 12) });
+    const t12 = Date.UTC(2026, 11, 7, 12);
+    const res = await refreshProductCatalog(db, { profileId: "111", sp, ads, now: () => t12, deadline: t12 + 25_000 });
     expect(res.warnings).toEqual([]);
     expect(res.summary.inventoryCount).toBe(1);
     expect(res.summary.metadataUpdated).toBe(1);
@@ -520,7 +522,8 @@ describe("Product details server store and API", () => {
     const failingSp = {
       async request() { throw new Error("SP throttled"); },
     };
-    const partial = await refreshProductCatalog(db, { profileId: "111", sp: failingSp, ads: null, now: () => Date.UTC(2026, 11, 7, 13) });
+    const t13 = Date.UTC(2026, 11, 7, 13);
+    const partial = await refreshProductCatalog(db, { profileId: "111", sp: failingSp, ads: null, now: () => t13, deadline: t13 + 25_000 });
     expect(partial.warnings.some(w => w.includes("SP throttled"))).toBe(true);
     expect(partial.products).toHaveLength(1);
 
@@ -556,11 +559,13 @@ describe("Product details server store and API", () => {
         return { status: 200, data: { payload: { FeesEstimateResult: { FeesEstimate: { FeeDetailList: [] } } } } };
       },
     };
-    const r1 = await refreshProductCatalog(db, { profileId: "111", sp: notFoundSp, ads: null, now: () => Date.UTC(2026, 11, 7, 14) });
+    const t14 = Date.UTC(2026, 11, 7, 14);
+    const r1 = await refreshProductCatalog(db, { profileId: "111", sp: notFoundSp, ads: null, now: () => t14, deadline: t14 + 25_000 });
     expect(r1.warnings).toEqual([]);
     expect(seenCatalog.some(p => p.includes("B0DEAD0404"))).toBe(true);
     seenCatalog.length = 0;
-    const r2 = await refreshProductCatalog(db, { profileId: "111", sp: notFoundSp, ads: null, now: () => Date.UTC(2026, 11, 7, 15) });
+    const t15 = Date.UTC(2026, 11, 7, 15);
+    const r2 = await refreshProductCatalog(db, { profileId: "111", sp: notFoundSp, ads: null, now: () => t15, deadline: t15 + 25_000 });
     expect(r2.warnings).toEqual([]);
     expect(seenCatalog.some(p => p.includes("B0DEAD0404"))).toBe(false);
 
@@ -589,6 +594,9 @@ describe("Product details server store and API", () => {
   it("auto-hydrates legacy empty-status and missing-image products once on GET /api/products without repeating", async () => {
     process.env.SESSION_SECRET = "test-secret";
     process.env.AMAZON_ADS_PROFILE_ID = "111";
+    process.env.AMAZON_ADS_TIME_ZONE = "America/Los_Angeles";
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-07T18:00:00Z"));
     const db = await memDb();
     await db.batch([
       // Legacy sp_products row with empty image_url and status='' already marked done earlier today
@@ -785,5 +793,151 @@ describe("Product details server store and API", () => {
     expect(String(fetchSpy.mock.calls[0][0])).toBe("https://m.media-amazon.com/images/I/sp-only._SL160_.jpg");
     expect(imgRes.status).toBe(200);
     expect(imgRes.headers.get("content-type")).toBe("image/jpeg");
+  });
+
+  it("handles ad-only catalog 404s, authoritative blank parents, empty inventory snapshots, and bounded Ads hydration retries", async () => {
+    process.env.SESSION_SECRET = "test-secret";
+    process.env.AMAZON_ADS_PROFILE_ID = "111";
+    process.env.AMAZON_ADS_TIME_ZONE = "America/Los_Angeles";
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-07T18:00:00Z"));
+
+    const db = await memDb();
+    await db.batch([
+      // 1. Ad-only product with no sp_products row yet
+      {
+        sql: "INSERT INTO ads_product_ads (profile_id, ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at) VALUES ('111', 'SP', 'ad-only', 'c1', 'g1', 'B0AD404001', 'SKU-ADONLY', 'enabled', '2026-12-07T09:00:00Z')",
+      },
+      {
+        sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES ('111', 'B0AD404001', 'Ad Only Rope', '', '2026-12-07T09:00:00Z')",
+      },
+      // 2. Child ASIN whose parent was removed in newer catalog observation
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, price, status, updated_at) VALUES ('111', 'B0UNLINK01', 'SKU-U1', 'B0OLDPAR11', 'Unlinked Child', 19.99, 'Active', '2026-12-06T00:00:00Z')",
+      },
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, price, status, updated_at) VALUES ('111', 'B0UNLINK01', 'SKU-U2', '', 'Unlinked Child', 19.99, 'Active', '2026-12-07T10:00:00Z')",
+      },
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, price, status, updated_at) VALUES ('111', 'B0UNLINK02', 'SKU-S1', 'B0OLDPAR11', 'Sibling Still Linked', 19.99, 'Active', '2026-12-07T10:00:00Z')",
+      },
+      {
+        sql: "INSERT INTO parent_product_settings (profile_id, parent_asin, short_name, updated_at) VALUES ('111', 'B0OLDPAR11', 'Original Family', '2026-12-06T00:00:00Z')",
+      },
+      {
+        sql: `INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, parent_asin, ordered_sales, ordered_sales_b2b, units, units_b2b, order_items, order_items_b2b, units_refunded, sessions, sessions_b2b, browser_sessions, mobile_sessions, page_views, page_views_b2b, browser_page_views, mobile_page_views, buy_box_pct)
+              VALUES ('111', 'DAY', '2026-12-05', '2026-12-05', 'SKU-U1', 'B0UNLINK01', 'B0OLDPAR11', 20, 0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 100)`,
+      },
+      // 3. Yesterday's inventory had stock, today's completed snapshot will be empty
+      {
+        sql: "INSERT INTO sp_inventory (profile_id, date, sku, asin, fn_sku, product_name, fulfillable, inbound_working, inbound_shipped, inbound_receiving, reserved, fc_transfer, researching, unfulfillable, awd_on_hand, awd_inbound, total, synced_at) VALUES ('111', '2026-12-06', 'SKU-GONE', 'B0GONEINV1', '', 'Gone Inventory', 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15, '2026-12-06T12:00:00Z')",
+      },
+    ]);
+
+    const sp404 = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(method, path) {
+        if (path.startsWith("/fba/inventory/")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path.startsWith("/catalog/")) return { status: 404, data: {} };
+        return { status: 200, data: {} };
+      },
+    };
+    await refreshCatalog(db, sp404, "111", "2026-12-07", ["B0AD404001"], "2026-12-07T11:00:00Z");
+    await refreshInventory(db, sp404, "111", "2026-12-07", "2026-12-07T11:00:00Z");
+
+    const listed = await listProducts(db, "111", { today: "2026-12-07" });
+    expect(listed.products.find(p => p.asin === "B0AD404001")).toMatchObject({
+      status: "Inactive",
+      preferredSku: "SKU-ADONLY",
+      title: "Ad Only Rope",
+    });
+    expect(listed.products.find(p => p.asin === "B0UNLINK01")).toMatchObject({
+      parentAsin: "",
+      parentShortName: "",
+    });
+    expect(listed.products.find(p => p.asin === "B0GONEINV1").status).toBe("Inactive");
+
+    // Stale edit from before Amazon removed parent is rejected with 409 without renaming sibling's family
+    await expect(updateProduct(db, "111", {
+      asin: "B0UNLINK01",
+      parentShortName: "Hijacked Family",
+      expectedParentAsin: "B0OLDPAR11",
+    })).rejects.toMatchObject({ status: 409 });
+    expect((await db.execute("SELECT short_name FROM parent_product_settings WHERE profile_id = '111' AND parent_asin = 'B0OLDPAR11'")).rows[0].short_name).toBe("Original Family");
+  });
+
+  it("retries failed Ads image lookups on same-day GET up to the limit without repeating completed SP lookups", async () => {
+    process.env.SESSION_SECRET = "test-secret";
+    process.env.AMAZON_ADS_PROFILE_ID = "111";
+    process.env.AMAZON_ADS_TIME_ZONE = "America/Los_Angeles";
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-07T18:00:00Z"));
+
+    const db = await memDb();
+    await db.execute("INSERT INTO sp_inventory (profile_id, date, sku, asin, fn_sku, product_name, fulfillable, inbound_working, inbound_shipped, inbound_receiving, reserved, fc_transfer, researching, unfulfillable, awd_on_hand, awd_inbound, total, synced_at) VALUES ('111', '2026-12-07', 'SKU-RETRY', 'B0ADRETRY1', '', 'Retry Item', 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, '2026-12-07T12:00:00Z')");
+    let spCalls = 0;
+    const spOkNoImg = () => ({
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(method, path) {
+        if (path.startsWith("/catalog/")) {
+          spCalls += 1;
+          return { status: 200, data: { summaries: [{ itemName: "Retry Item" }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+        }
+        if (path.startsWith("/products/pricing")) {
+          return { status: 200, data: { payload: [{ ASIN: "B0ADRETRY1", status: "Success", Product: { Offers: [{ BuyingPrice: { ListingPrice: { Amount: 19.99 } }, FulfillmentChannel: "AMAZON", SellerSKU: "SKU-RETRY" }] } }] } };
+        }
+        return { status: 200, data: { payload: { FeesEstimateResult: { FeesEstimate: { FeeDetailList: [] } } } } };
+      },
+    });
+    let adsAttempt = 0;
+    let adsShouldFail = true;
+    const adsRetryClient = () => ({
+      async request() {
+        adsAttempt += 1;
+        if (adsShouldFail) return { status: 500, data: {} };
+        return { status: 200, data: { ProductMetadataList: [{ asin: "B0ADRETRY1", title: "Retry Item", imageUrl: "https://m.media-amazon.com/images/I/retry-ok.jpg" }] } };
+      },
+    });
+
+    const g1 = await handleProductsRoute(makeReq("https://app.test/api/products", { cookie: signedCookie() }), {
+      db: async () => db,
+      createSp: spOkNoImg,
+      createAds: adsRetryClient,
+    });
+    expect(g1.status).toBe(200);
+    expect(spCalls).toBe(1);
+    expect(adsAttempt).toBe(1);
+    expect((await g1.json()).products.find(p => p.asin === "B0ADRETRY1").image).toBeNull();
+
+    // Second GET succeeds via Ads without repeating the already-completed SP call
+    adsShouldFail = false;
+    const g2 = await handleProductsRoute(makeReq("https://app.test/api/products", { cookie: signedCookie() }), {
+      db: async () => db,
+      createSp: spOkNoImg,
+      createAds: adsRetryClient,
+    });
+    expect(g2.status).toBe(200);
+    expect(spCalls).toBe(1);
+    expect(adsAttempt).toBe(2);
+    expect((await g2.json()).products.find(p => p.asin === "B0ADRETRY1").image).toBe("/api/ads/product-image?asin=B0ADRETRY1");
+
+    // Repeated Ads failures cap out at 3 attempts per day (bounded retry)
+    await db.execute("INSERT INTO sp_products (profile_id, asin, sku, title, price, image_url, status, updated_at) VALUES ('111', 'B0CAPRETRY', 'SKU-CAP', 'Capped Item', 12.0, '', 'Active', '2026-12-07T12:00:00Z')");
+    await db.execute("INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES ('111', '2026-12-07', 'B0CAPRETRY', 'done', NULL, '2026-12-07T12:00:00Z')");
+    let capCalls = 0;
+    const alwaysFailAds = () => ({
+      async request() {
+        capCalls += 1;
+        return { status: 500, data: {} };
+      },
+    });
+    for (let i = 0; i < 4; i += 1) {
+      await handleProductsRoute(makeReq("https://app.test/api/products", { cookie: signedCookie() }), {
+        db: async () => db,
+        createSp: spOkNoImg,
+        createAds: alwaysFailAds,
+      });
+    }
+    expect(capCalls).toBe(3);
   });
 });

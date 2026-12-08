@@ -166,72 +166,99 @@ export function parseSqp(text) {
   })).filter(r => r.asin && r.query);
 }
 
-/** Merchant listings TSV report -> per-SKU catalog rows with listing status and price. */
-export function parseMerchantListings(text) {
+function parseMerchantListingsReport(text) {
   const lines = String(text || "").split(/\r?\n/).filter(l => l.trim() !== "");
-  if (!lines.length) return [];
+  if (!lines.length) return { rows: [], partial: false };
   const headers = lines[0].split("\t").map(h => h.trim().toLowerCase());
   const indexOf = (...names) => names.map(n => headers.indexOf(n)).find(i => i >= 0) ?? -1;
-  const iAsin = indexOf("asin1", "asin");
-  const iSku = indexOf("seller-sku", "sku", "seller sku");
-  const iTitle = indexOf("item-name", "title");
-  const iPrice = indexOf("price");
-  const iStatus = indexOf("status");
+  const iAsin = indexOf("asin1", "asin", "asin 1");
+  const iSku = indexOf("seller-sku", "sku", "seller sku", "sku vendeur", "sku del vendedor", "sku venditore", "verkäufer-sku", "出品者sku");
+  const iTitle = indexOf("item-name", "title", "item name", "artikelbezeichnung", "nom de l'article", "titre du produit", "nombre del producto", "nome dell'articolo", "商品名");
+  const iPrice = indexOf("price", "preis", "prix", "precio", "prezzo", "価格");
+  const iStatus = indexOf("status", "état", "estado", "stato", "ステータス");
+  const iFulfillment = indexOf("fulfillment-channel", "fulfillment channel", "versand durch", "expédition par", "gestionado por", "gestito da", "フルフィルメント・チャンネル");
   if (iAsin < 0 || iSku < 0) throw new Error("Merchant listings report is missing required ASIN or SKU column.");
-  if (lines.length < 2) return [];
-  const out = [];
+  if (lines.length < 2) return { rows: [], partial: false };
+  const rows = [];
   let dataRows = 0;
+  let skipped = 0;
   for (let i = 1; i < lines.length; i++) {
     const cols = lines[i].split("\t");
     if (cols.every(c => !String(c || "").trim())) continue;
     dataRows++;
     const asin = String(cols[iAsin] || "").trim().toUpperCase();
     const sku = String(cols[iSku] || "").trim();
-    if (!/^[A-Z0-9]{10}$/.test(asin) || !sku) continue;
+    if (!/^[A-Z0-9]{10}$/.test(asin) || !sku) {
+      skipped++;
+      continue;
+    }
     const title = iTitle >= 0 ? String(cols[iTitle] || "").trim() : "";
     const rawPrice = iPrice >= 0 ? String(cols[iPrice] || "").trim() : "";
     const price = rawPrice !== "" && Number.isFinite(Number(rawPrice)) ? Number(rawPrice) : null;
     const rawStatus = iStatus >= 0 ? String(cols[iStatus] || "").trim() : "";
     const status = rawStatus ? `${rawStatus[0].toUpperCase()}${rawStatus.slice(1).toLowerCase()}` : "";
-    out.push({ asin, sku, title, price, status });
+    const rawChannel = iFulfillment >= 0 ? String(cols[iFulfillment] || "").trim().toUpperCase() : "";
+    const fulfillmentChannel = rawChannel.startsWith("AMAZON")
+      ? "AMAZON"
+      : (rawChannel === "DEFAULT" || rawChannel === "MERCHANT" ? "MERCHANT" : "");
+    rows.push({ asin, sku, title, price, status, fulfillmentChannel });
   }
-  if (dataRows > 0 && !out.length) {
+  if (dataRows > 0 && !rows.length) {
     throw new Error("Merchant listings report contained no valid ASIN/SKU rows.");
   }
-  return out;
+  return { rows, partial: skipped > 0 };
 }
 
-export async function storeMerchantListings(db, { profileId, text, at }) {
+/** Merchant listings TSV report -> per-SKU catalog rows with listing status and price. */
+export function parseMerchantListings(text) {
+  return parseMerchantListingsReport(text).rows;
+}
+
+export async function storeMerchantListings(db, { profileId, text, at, reportId = null }) {
   if (!String(text || "").trim()) throw new Error("Merchant listings report is empty.");
-  const rows = parseMerchantListings(text);
+  const { rows, partial } = parseMerchantListingsReport(text);
   const seen = new Set(rows.map(r => `${r.asin}\t${r.sku}`));
   const tx = await db.transaction("write");
   try {
-    const activeRows = await tx.execute({
-      sql: "SELECT asin, sku FROM sp_products WHERE profile_id = ? AND LOWER(status) = 'active'",
-      args: [profileId],
-    });
     const stmts = [];
-    for (const r of activeRows.rows) {
-      const asin = String(r.asin || "").trim().toUpperCase();
-      const sku = String(r.sku || "").trim();
-      if (!seen.has(`${asin}\t${sku}`)) {
-        stmts.push({
-          sql: "UPDATE sp_products SET status = 'Inactive', updated_at = ? WHERE profile_id = ? AND asin = ? AND sku = ?",
-          args: [at, profileId, asin, r.sku],
-        });
+    if (reportId) {
+      const claimed = await tx.execute({
+        sql: "UPDATE sp_report_requests SET status = 'DONE', updated_at = ? WHERE report_id = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS')",
+        args: [at, reportId],
+      });
+      if (!claimed.rowsAffected) {
+        await tx.rollback().catch(() => {});
+        return null;
+      }
+    }
+    if (!partial) {
+      const activeRows = await tx.execute({
+        sql: "SELECT asin, sku FROM sp_products WHERE profile_id = ? AND LOWER(status) = 'active'",
+        args: [profileId],
+      });
+      for (const r of activeRows.rows) {
+        const asin = String(r.asin || "").trim().toUpperCase();
+        const sku = String(r.sku || "").trim();
+        if (!seen.has(`${asin}\t${sku}`)) {
+          stmts.push({
+            sql: "UPDATE sp_products SET status = 'Inactive', status_source = 'report', updated_at = ? WHERE profile_id = ? AND asin = ? AND sku = ?",
+            args: [at, profileId, asin, r.sku],
+          });
+        }
       }
     }
     for (const r of rows) {
       stmts.push({
-        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?)
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, status, status_source, fulfillment_channel, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT (profile_id, asin, sku) DO UPDATE SET
                 title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE sp_products.title END,
                 price = COALESCE(excluded.price, sp_products.price),
                 status = CASE WHEN excluded.status <> '' THEN excluded.status ELSE sp_products.status END,
+                status_source = CASE WHEN excluded.status <> '' THEN excluded.status_source ELSE sp_products.status_source END,
+                fulfillment_channel = CASE WHEN excluded.fulfillment_channel <> '' THEN excluded.fulfillment_channel ELSE sp_products.fulfillment_channel END,
                 updated_at = excluded.updated_at`,
-        args: [profileId, r.asin, r.sku, r.title, r.price, r.status, at],
+        args: [profileId, r.asin, r.sku, r.title, r.price, r.status, r.status ? "report" : "", r.fulfillmentChannel || "", at],
       });
     }
     stmts.push(markSynced(profileId, MERCHANT_LISTINGS, "SNAPSHOT", "", "", rows.length ? "done" : "empty", at));
@@ -470,18 +497,30 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       const pkg = item.data.attributes?.item_package_dimensions?.[0] || null;
       const weight = item.data.attributes?.item_package_weight?.[0] || null;
       const offerStatus = pricing.status === 200 ? (offer ? "Active" : "Inactive") : "";
+      const offerSku = String(offer?.SellerSKU || "");
+      const offerChannel = offer?.FulfillmentChannel ? String(offer.FulfillmentChannel).toUpperCase() : "";
+      const feesChannel = (fees.referral != null || fees.fba != null) ? (offerChannel || "AMAZON") : "";
       stmts.push({
-        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, status, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?, ?)
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, status, status_source, fulfillment_channel, fees_channel, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT (profile_id, asin, sku) DO UPDATE SET parent_asin = excluded.parent_asin, title = excluded.title, brand = excluded.brand,
               category = excluded.category, price = excluded.price, referral_fee = excluded.referral_fee, fba_fee = excluded.fba_fee,
               other_fees = excluded.other_fees, fees_price = excluded.fees_price, package = excluded.package,
-              status = CASE WHEN sp_products.status <> '' THEN sp_products.status ELSE excluded.status END,
+              status = CASE WHEN sp_products.status <> '' AND sp_products.status_source <> 'pricing' THEN sp_products.status ELSE CASE WHEN excluded.status <> '' THEN excluded.status ELSE sp_products.status END END,
+              status_source = CASE WHEN sp_products.status <> '' AND sp_products.status_source <> 'pricing' THEN sp_products.status_source WHEN excluded.status <> '' THEN excluded.status_source ELSE sp_products.status_source END,
+              fulfillment_channel = CASE WHEN excluded.fulfillment_channel <> '' THEN excluded.fulfillment_channel ELSE sp_products.fulfillment_channel END,
+              fees_channel = CASE WHEN excluded.fees_channel <> '' THEN excluded.fees_channel ELSE sp_products.fees_channel END,
               updated_at = excluded.updated_at`,
-        args: [profileId, asin, String(offer?.SellerSKU || ""), parent, String(summary.itemName || ""), String(summary.brand || ""),
+        args: [profileId, asin, offerSku, parent, String(summary.itemName || ""), String(summary.brand || ""),
           String(summary.browseClassification?.displayName || ""), price, fees.referral, fees.fba, fees.other, price,
-          pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, offerStatus, at],
+          pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, offerStatus, offerStatus ? "pricing" : "", offerChannel, feesChannel, at],
       });
+      if (pricing.status === 200) {
+        stmts.push({
+          sql: "UPDATE sp_products SET status = 'Inactive', updated_at = ? WHERE profile_id = ? AND asin = ? AND sku <> ? AND status_source = 'pricing' AND LOWER(status) = 'active'",
+          args: [at, profileId, asin, offerSku],
+        });
+      }
       stmts.push({ sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'done', NULL, ?)", args: [profileId, date, asin, at] });
       await db.batch(stmts, "write");
     } catch (err) {
@@ -555,9 +594,10 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
           }
           if (req.report_type === MERCHANT_LISTINGS) {
             try {
-              const stored = await storeMerchantListings(db, { profileId, text, at: iso() });
-              await setStatus(req.report_id, "DONE");
-              if (stored) summary.stored++; else summary.empty++;
+              const stored = await storeMerchantListings(db, { profileId, text, at: iso(), reportId: req.report_id });
+              if (stored !== null) {
+                if (stored) summary.stored++; else summary.empty++;
+              }
             } catch (err) {
               if (await failMerchantListingsReport(db, { profileId, reportId: req.report_id, at: iso(), error: err.message })) summary.failed++;
               throw err;
@@ -593,6 +633,11 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
           await setStatus(req.report_id, state);
         }
       } catch (err) {
+        if (req.report_type === MERCHANT_LISTINGS && expired && /HTTP 404\b/.test(err.message)) {
+          if (await failMerchantListingsReport(db, { profileId, reportId: req.report_id, at: iso(), error: "Report not found after 24 hours" }).catch(() => false)) {
+            summary.failed++;
+          }
+        }
         const message = `${req.report_type} ${req.period} ${req.start_date}: ${err.message}`;
         if (!summary.errors.includes(message)) summary.errors.push(message);
         if (/HTTP 429/.test(err.message)) return; // Throttled: the rest waits for the next pass.
@@ -645,8 +690,10 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
     const ls = syncedFor(MERCHANT_LISTINGS).get("SNAPSHOT|");
     if (isListingsDue(ls, now())) wanted.unshift({ period: "SNAPSHOT", start: "", end: "", type: MERCHANT_LISTINGS, options: MERCHANT_LISTINGS_OPTIONS });
   }
-  const recent = wanted.filter(w => w.period === "DAY").slice(0, Math.ceil(maxRequests / 2));
-  const queue = [...recent, ...wanted.filter(w => !recent.includes(w))];
+  const snapshot = wanted.filter(w => w.type === MERCHANT_LISTINGS);
+  const rest = wanted.filter(w => w.type !== MERCHANT_LISTINGS);
+  const recent = rest.filter(w => w.period === "DAY").slice(0, Math.ceil(Math.max(0, maxRequests - snapshot.length) / 2));
+  const queue = [...snapshot, ...recent, ...rest.filter(w => !recent.includes(w))];
   for (const w of queue.slice(0, maxRequests)) {
     if (timeUp()) { stop(); break; }
     // The request is reserved before it goes to Amazon, so an overlapping run doesn't send the same

@@ -54,7 +54,7 @@ export function costOn(records, date) {
 export async function economics(db, profileId, { start, end, asOf = end } = {}) {
   const [sales, catalog, costs, inv] = await db.batch([
     { sql: "SELECT asin, SUM(ordered_sales) s, SUM(units) u FROM sp_sales_traffic WHERE profile_id = ? AND period = 'DAY' AND start_date BETWEEN ? AND ? GROUP BY asin", args: [profileId, start || addDays(end, -29), end] },
-    { sql: "SELECT asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, status, updated_at FROM sp_products WHERE profile_id = ?", args: [profileId] },
+    { sql: "SELECT asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, status, fulfillment_channel, fees_channel, updated_at FROM sp_products WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT * FROM product_costs WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT DISTINCT sku FROM sp_inventory WHERE profile_id = ? AND sku <> '' AND date = (SELECT MAX(date) FROM sp_inventory WHERE profile_id = ?)", args: [profileId, profileId] },
   ], "read");
@@ -63,6 +63,25 @@ export async function economics(db, profileId, { start, end, asOf = end } = {}) 
   const fbaSkus = new Set(inv.rows.map(r => String(r.sku || "").trim()).filter(Boolean));
   const recordsOf = asin => costs.rows.filter(r => r.asin === asin);
   const hasCompleteFees = r => Boolean(r.fees_price && r.referral_fee != null && r.fba_fee != null && r.other_fees != null);
+  const channelOf = r => {
+    const sku = String(r?.sku || "").trim();
+    if (sku && fbaSkus.has(sku)) return "AMAZON";
+    const ch = String(r?.fulfillment_channel || "").toUpperCase();
+    return ch === "AMAZON" || ch === "MERCHANT" ? ch : "";
+  };
+  const estimateChannelOf = r => {
+    const fc = String(r?.fees_channel || "").toUpperCase();
+    if (fc === "AMAZON" || fc === "MERCHANT") return fc;
+    return channelOf(r);
+  };
+  const ownFeesValid = r => {
+    const cur = channelOf(r);
+    const est = String(r?.fees_channel || "").toUpperCase();
+    if (cur && est && cur !== est) return false;
+    if (cur === "AMAZON" && r.fba_fee != null && Number(r.fba_fee) === 0) return false;
+    if (String(r?.fulfillment_channel || "").toUpperCase() === "MERCHANT" && r.fba_fee != null && Number(r.fba_fee) > 0) return false;
+    return true;
+  };
   const statusRank = s => (s === "Active" ? 0 : s === "Inactive" ? 2 : s ? 1 : 2);
   const listingRank = (a, b) =>
     statusRank(a.status) - statusRank(b.status)
@@ -72,14 +91,13 @@ export async function economics(db, profileId, { start, end, asOf = end } = {}) 
     || String(b.updated_at || "").localeCompare(String(a.updated_at || ""))
     || String(a.sku || "").localeCompare(String(b.sku || ""));
   const feeCompatible = (listing, candidate) => {
-    if (!listing || candidate === listing) return true;
-    const listingSku = String(listing.sku || "").trim();
-    const candSku = String(candidate.sku || "").trim();
-    if (!fbaSkus.size || !listingSku) return true;
-    const listingIsFba = fbaSkus.has(listingSku);
-    const candIsMerchantFee = Number(candidate.fba_fee) === 0;
-    if (listingIsFba && candIsMerchantFee) return false;
-    if (candSku && listingIsFba !== fbaSkus.has(candSku)) return false;
+    if (!listing || !candidate) return false;
+    if (candidate === listing) return ownFeesValid(listing);
+    const listingChan = channelOf(listing);
+    const candChan = estimateChannelOf(candidate);
+    if (!listingChan || !candChan || listingChan !== candChan) return false;
+    if (listingChan === "AMAZON" && Number(candidate.fba_fee) === 0) return false;
+    if (listingChan === "MERCHANT" && Number(candidate.fba_fee) > 0) return false;
     return true;
   };
   const byAsin = new Map();
@@ -90,9 +108,11 @@ export async function economics(db, profileId, { start, end, asOf = end } = {}) 
   for (const [asin, group] of byAsin) {
     const sorted = [...group].sort(listingRank);
     const c = sorted[0];
-    const feeRow = hasCompleteFees(c)
+    const ownValid = ownFeesValid(c);
+    const fallback = hasCompleteFees(c) && ownValid
       ? c
-      : (sorted.find(r => hasCompleteFees(r) && feeCompatible(c, r)) || c);
+      : sorted.find(r => hasCompleteFees(r) && feeCompatible(c, r)) || null;
+    const feeRow = fallback || (ownValid ? c : null);
     const sku = c.sku || sorted.find(r => r.sku)?.sku || "";
     const title = c.title || sorted.find(r => r.title)?.title || "";
     const catalogPrice = c.price != null ? c.price : sorted.find(r => r.price != null)?.price ?? null;
@@ -103,9 +123,9 @@ export async function economics(db, profileId, { start, end, asOf = end } = {}) 
     // Amazon's estimate: any part it didn't give (referral, FBA or other) leaves the total unknown, so
     // unit profit and break-even stay unknown rather than resting on a guessed rate. A merchant-
     // fulfilled listing has a known FBA fee of 0 (the sync stores it so).
-    const referralRate = feeRow.fees_price && feeRow.referral_fee != null ? Number(feeRow.referral_fee) / Number(feeRow.fees_price) : null;
-    const fbaFee = feeRow.fba_fee == null ? null : Number(feeRow.fba_fee);
-    const otherFees = feeRow.other_fees == null ? null : Number(feeRow.other_fees);
+    const referralRate = feeRow && feeRow.fees_price && feeRow.referral_fee != null ? Number(feeRow.referral_fee) / Number(feeRow.fees_price) : null;
+    const fbaFee = !feeRow || feeRow.fba_fee == null ? null : Number(feeRow.fba_fee);
+    const otherFees = !feeRow || feeRow.other_fees == null ? null : Number(feeRow.other_fees);
     const fees = price == null || referralRate == null || fbaFee == null || otherFees == null ? null : round(price * referralRate + fbaFee + otherFees);
     const cost = costOn(recordsOf(asin), asOf);
     const unitCost = cost ? Number(cost.production_cost || 0) + Number(cost.freight_cost || 0) : null;

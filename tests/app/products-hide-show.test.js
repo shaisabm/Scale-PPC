@@ -291,6 +291,16 @@ describe("/Products/HideShow (live mode)", () => {
     expect(document.querySelector('tr[data-k="B0GWFSPMYQ"] td:nth-child(2)').textContent).toBe("Yes");
     expect(document.activeElement).toBe(document.querySelector('[data-edit-product="B0GWFSPMYQ"]'));
 
+    // Incomplete numeric input reporting validity.badInput is rejected instead of treated as blank/0.
+    document.querySelector('[data-edit-product="B0GWFSPMYQ"]').click();
+    modal = document.querySelector(".prod-edit-modal");
+    const stockInput = modal.querySelector('[name="stockProduction"]');
+    stockInput.value = "";
+    Object.defineProperty(stockInput, "validity", { value: { badInput: true }, configurable: true });
+    modal.querySelector("[data-ok]").click();
+    expect(modal.querySelector("[data-prod-edit-err]").textContent).toContain("Production");
+    modal.querySelector("[data-close]").click();
+
     // Refresh products blocks repeat clicks AND blocks modal Save while in flight.
     const refreshBtn = document.querySelector("[data-act=refresh]");
     refreshBtn.click();
@@ -308,9 +318,9 @@ describe("/Products/HideShow (live mode)", () => {
     expect(refreshBtn.disabled).toBe(false);
   });
 
-  it("discards stale GET /api/products load response if a newer refresh already completed", async () => {
-    let resolveLoad;
+  it("locks Refresh and Update during initial catalog load, allows retry after load failure, and keeps busy ownership single", async () => {
     const fresherProducts = [LIVE_PRODUCTS[0]];
+    let resolveLoad;
     stubFetch({
       "GET /api/products": () => new Promise(resolve => { resolveLoad = resolve; }),
       "POST /api/products": () => ({ products: fresherProducts, warnings: ["Latest refresh note"] }),
@@ -318,14 +328,19 @@ describe("/Products/HideShow (live mode)", () => {
     stubNavigation();
     openApp("/Products/HideShow", { env: "production" });
 
-    document.querySelector("[data-act=refresh]").click();
-    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="hs"] tbody tr[data-k]')).toHaveLength(1));
-    expect(document.querySelector("[data-hs-status]").textContent).toContain("Latest refresh note");
+    // Refresh is disabled while initial GET is in flight.
+    const refreshBtn = document.querySelector("[data-act=refresh]");
+    const updateBtn = document.querySelector("[data-update]");
+    expect(refreshBtn.disabled).toBe(true);
+    expect(updateBtn.disabled).toBe(true);
 
-    resolveLoad({ products: LIVE_PRODUCTS });
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(document.querySelectorAll('[data-grid="hs"] tbody tr[data-k]')).toHaveLength(1);
+    // When initial GET fails, buttons re-enable so Refresh can recover.
+    resolveLoad({ status: 500, json: { error: "Temporary outage" } });
+    await vi.waitFor(() => expect(document.querySelector("[data-hs-status]").textContent).toBe("Temporary outage"));
+    expect(refreshBtn.disabled).toBe(false);
+
+    refreshBtn.click();
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="hs"] tbody tr[data-k]')).toHaveLength(1));
     expect(document.querySelector("[data-hs-status]").textContent).toContain("Latest refresh note");
   });
 

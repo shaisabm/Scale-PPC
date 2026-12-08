@@ -167,7 +167,11 @@
   const modalRow = (label, tip, inputHtml) => `<label class="prod-edit-row"><span class="prod-edit-lab">${label}${tip ? `<span class="prod-edit-info" title="${SP.esc(tip)}">${svg(I.info)}</span>` : ""}</span>${inputHtml}</label>`;
   const numInput = (name, value, { step = "1", min = "0" } = {}) => `<input class="prod-edit-in" type="number" step="${step}" min="${min}" name="${name}" value="${SP.esc(value)}">`;
   const readOptNumber = (form, name, label, { integer = false, defaultZero = false } = {}) => {
-    const raw = $(`[name=${name}]`, form).value.trim();
+    const el = $(`[name=${name}]`, form);
+    if (el.validity?.badInput) {
+      throw new Error(`${label} must be ${integer ? "a whole number of 0 or more" : "0 or more"}.`);
+    }
+    const raw = el.value.trim();
     if (!raw) return defaultZero ? 0 : null;
     const n = Number(raw);
     if (!Number.isFinite(n) || n < 0 || (integer && !Number.isInteger(n))) {
@@ -235,6 +239,7 @@
           return;
         }
         const seq = ++opGen;
+        setBusy(true);
         showStatus("Loading products…");
         try {
           const data = await SP.api.get("/api/products");
@@ -244,6 +249,8 @@
           });
         } catch (err) {
           applyResponse(seq, () => showStatus(err.message, true));
+        } finally {
+          if (root.isConnected) setBusy(false);
         }
       };
 
@@ -320,11 +327,13 @@
           }
           const payload = {};
           try {
-            if ($("[name=productionCost]", form).value.trim() !== initProdCost) {
+            const prodCostEl = $("[name=productionCost]", form);
+            if (prodCostEl.validity?.badInput || prodCostEl.value.trim() !== initProdCost) {
               const productionCost = readOptNumber(form, "productionCost", "Production cost");
               if (productionCost !== (p.productionCost ?? null)) payload.productionCost = productionCost;
             }
-            if ($("[name=freightCost]", form).value.trim() !== initFreightCost) {
+            const freightCostEl = $("[name=freightCost]", form);
+            if (freightCostEl.validity?.badInput || freightCostEl.value.trim() !== initFreightCost) {
               const freightCost = readOptNumber(form, "freightCost", "Freight cost");
               if (freightCost !== (p.freightCost ?? null)) payload.freightCost = freightCost;
             }

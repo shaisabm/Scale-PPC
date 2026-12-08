@@ -117,7 +117,7 @@ const optionalNonNegInt = (raw, label, { defaultZero = false } = {}) => {
   if (!Number.isSafeInteger(n) || n < 0) throw new ValidationError(msg);
   if (typeof raw === "string") {
     const trimmed = raw.trim();
-    if (/^\+?\d+$/.test(trimmed) && trimmed.replace(/^\+?0+(?=\d)/, "") !== String(n)) {
+    if (/^\+?\d+$/.test(trimmed) && trimmed.replace(/^\+/, "").replace(/^0+(?=\d)/, "") !== String(n)) {
       throw new ValidationError(msg);
     }
   }
@@ -180,9 +180,16 @@ export async function listProducts(db, profileId, { includeHidden = true } = {})
     },
     {
       sql: `SELECT asin, sku
-            FROM sp_sales_traffic
-            WHERE profile_id = ? AND asin <> '' AND sku <> ''
-            ORDER BY start_date DESC`,
+            FROM (
+              SELECT asin, sku,
+                     ROW_NUMBER() OVER (
+                       PARTITION BY asin
+                       ORDER BY start_date DESC, CASE period WHEN 'DAY' THEN 0 WHEN 'WEEK' THEN 1 ELSE 2 END, sku ASC
+                     ) AS rn
+              FROM sp_sales_traffic
+              WHERE profile_id = ? AND asin <> '' AND sku <> ''
+            )
+            WHERE rn = 1`,
       args: [profileId],
     },
     {
@@ -603,7 +610,18 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
           const waitUntil = Math.min(deadline - 2_000, now() + Math.max(0, listingWaitMs));
           const expired = Boolean(reportRequestedAt && Date.parse(reportRequestedAt) && now() - Date.parse(reportRequestedAt) > LISTINGS_GIVE_UP_MS);
           for (;;) {
-            const report = await sp.getReport(reportId);
+            let report;
+            try {
+              report = await sp.getReport(reportId);
+            } catch (err) {
+              if (expired && /HTTP 404\b/.test(err.message)) {
+                await failMerchantListingsReport(db, { profileId, reportId, at: iso(), error: "Report not found after 24 hours" });
+                warnings.push("Listings report: Report not found after 24 hours.");
+                listingsHandled = true;
+                break;
+              }
+              throw err;
+            }
             const state = report.processingStatus;
             if (state === "DONE" && report.reportDocumentId) {
               let text;
@@ -616,8 +634,7 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
                 throw err;
               }
               try {
-                await storeMerchantListings(db, { profileId, text, at: iso() });
-                await db.execute({ sql: "UPDATE sp_report_requests SET status = 'DONE', updated_at = ? WHERE report_id = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS')", args: [iso(), reportId] });
+                await storeMerchantListings(db, { profileId, text, at: iso(), reportId });
               } catch (err) {
                 await failMerchantListingsReport(db, { profileId, reportId, at: iso(), error: err.message });
                 throw err;

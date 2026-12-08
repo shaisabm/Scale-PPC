@@ -471,7 +471,8 @@ const SCHEMA = [
     profile_id TEXT NOT NULL, asin TEXT NOT NULL, sku TEXT NOT NULL DEFAULT '', parent_asin TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL DEFAULT '', brand TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
     price REAL, currency TEXT NOT NULL DEFAULT 'USD', referral_fee REAL, fba_fee REAL, other_fees REAL, fees_price REAL,
-    package TEXT, status TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+    package TEXT, status TEXT NOT NULL DEFAULT '', status_source TEXT NOT NULL DEFAULT '',
+    fulfillment_channel TEXT NOT NULL DEFAULT '', fees_channel TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, asin, sku)
   )`,
   // Per-product settings people configure on the Products pages (visibility, lead times,
@@ -661,7 +662,14 @@ export async function migrate(db) {
       }
       // When a stored period's refresh last failed, so it is tried again after a wait.
       if (!(await columns("sp_synced_periods")).includes("failed_at")) await tx.execute("ALTER TABLE sp_synced_periods ADD COLUMN failed_at TEXT");
-      if (!(await columns("sp_products")).includes("status")) await tx.execute("ALTER TABLE sp_products ADD COLUMN status TEXT NOT NULL DEFAULT ''");
+      const spProdCols = await columns("sp_products");
+      const missingSpProd = [
+        "status TEXT NOT NULL DEFAULT ''",
+        "status_source TEXT NOT NULL DEFAULT ''",
+        "fulfillment_channel TEXT NOT NULL DEFAULT ''",
+        "fees_channel TEXT NOT NULL DEFAULT ''",
+      ].filter(c => !spProdCols.includes(c.split(" ")[0]));
+      if (missingSpProd.length) await tx.batch(missingSpProd.map(c => `ALTER TABLE sp_products ADD COLUMN ${c}`));
       const sets = await columns("mcp_change_sets");
       const setColumns = ["claimed_at TEXT", "approved_at TEXT", "approved_for TEXT", "claim_id TEXT"].filter(c => !sets.includes(c.split(" ")[0]));
       if (setColumns.length) await tx.batch(setColumns.map(c => `ALTER TABLE mcp_change_sets ADD COLUMN ${c}`));

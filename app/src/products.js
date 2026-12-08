@@ -1,11 +1,12 @@
 /* Products section: details, inventory value, ROI, package, hide/show, custom COGS, bulk operations. */
 (() => {
   "use strict";
-  const SP = window.SP, { $, money, pct, ctl } = SP;
+  const SP = window.SP, { $, svg, ICON: I, money, pct, ctl } = SP;
   const dotted = v => `<span class="dotu">${v}</span>`;
   const P = SP.PRODUCTS;
   const thumbCol = { key: "p", label: "Product", muted: true, fmt: p => SP.thumb(p) };
   const blank = "<span class='dim'>..</span>";
+  const ellipsis = "<span class='dim'>...</span>";
 
   // ---------- Product details ----------
   SP.pages["/Products"] = {
@@ -95,13 +96,238 @@
   };
 
   // ---------- Package & carton ----------
+  const SAMPLE_PACKAGE_DIMS = [
+    [2.874, 8.11, 17.874, 4.34],
+    [2.835, 8.07, 17.795, 4.5],
+    [7.87, 4.72, 2.83, 1.2],
+  ];
+  function samplePackageProducts() {
+    return {
+      sample: true,
+      products: P.map((p, i) => {
+        const [length, width, height, weight] = SAMPLE_PACKAGE_DIMS[i] || [null, null, null, null];
+        return {
+          asin: p.asin,
+          parent: null,
+          title: p.title,
+          sku: p.sku,
+          image: null,
+          hue: p.hue,
+          package: { length, width, height, weight },
+          carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null },
+        };
+      }),
+    };
+  }
+  function toPackageRows(products) {
+    return (products || []).map(item => {
+      const pkg = item.package || {};
+      const carton = item.carton || {};
+      return {
+        _k: item.asin,
+        p: {
+          asin: item.asin,
+          title: item.title || "",
+          sku: item.sku || "",
+          image: item.image || null,
+          hue: item.hue,
+        },
+        parent: item.parent || null,
+        asin: item.asin,
+        l: pkg.length ?? null,
+        w: pkg.width ?? null,
+        h: pkg.height ?? null,
+        wt: pkg.weight ?? null,
+        cl: carton.length ?? null,
+        cw: carton.width ?? null,
+        ch: carton.height ?? null,
+        cwt: carton.weight ?? null,
+        units: carton.unitsPerCarton ?? null,
+      };
+    });
+  }
+  function packageThumb(p) {
+    if (p?.image) {
+      const tip = p.title ? `${p.title} (${p.asin})` : p.asin;
+      return `<img class="zero-thumb" src="${SP.esc(p.image)}" alt="${SP.esc(p.title || p.asin)}" title="${SP.esc(tip)}" loading="lazy">`;
+    }
+    if (p?.hue != null) return SP.thumb(p);
+    return `<span class="zero-thumb zero-none" title="${SP.esc(p?.title || p?.asin || "")}" aria-label="Product image unavailable">▣</span>`;
+  }
+  const packageNum = v => (v == null ? ellipsis : v);
+  const packageCsvText = value => {
+    const text = String(value ?? "");
+    return /^[\s\u00a0]*[=+\-@]|^[\t\r]/.test(text) ? `'${text}` : text;
+  };
+  function packageCols() {
+    const dimCol = (grp, key, label) => ({ key, label, group: grp, align: "r", filterable: false, fmt: packageNum });
+    const cartonGroup = `<span class="i pkg-info" title="Master carton dimensions and units per carton.">${svg(I.info)}</span>Carton`;
+    return [
+      { key: "p", label: "Product", muted: true, filterable: false, fmt: packageThumb },
+      { key: "parent", label: "Parent", numeric: false, filterText: v => v || "Unavailable", fmt: v => (v ? SP.esc(v) : "") },
+      { key: "asin", label: "ASIN", numeric: false, filterText: v => v || "Unavailable", fmt: v => SP.esc(v || "") },
+      dimCol("Package", "l", "Length<br>(inch)"),
+      dimCol("Package", "w", "Width<br>(inch)"),
+      dimCol("Package", "h", "Height<br>(inch)"),
+      dimCol("Package", "wt", "Weight<br>(lb)"),
+      dimCol(cartonGroup, "cl", "Length<br>(inch)"),
+      dimCol(cartonGroup, "cw", "Width<br>(inch)"),
+      dimCol(cartonGroup, "ch", "Height<br>(inch)"),
+      dimCol(cartonGroup, "cwt", "Weight<br>(lb)"),
+      dimCol(cartonGroup, "units", "Units per<br>carton"),
+      {
+        key: "action",
+        label: "Action",
+        muted: true,
+        filterable: false,
+        fmt: (_, r) => `<button type="button" class="pkg-edit-btn" data-pkg-edit="${SP.esc(r.asin)}" aria-label="${SP.esc(`Edit carton for ${r.asin}`)}" title="Edit carton">${svg(I.editBox)}</button>`,
+      },
+    ];
+  }
+  function parseCartonForm(modal) {
+    const numField = (name, label) => {
+      const raw = $(`[name=${name}]`, modal).value.trim();
+      if (!raw) return null;
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n <= 0) throw new Error(`${label} must be greater than 0.`);
+      return Math.round(n * 10000) / 10000;
+    };
+    const rawUnits = $("[name=units]", modal).value.trim();
+    let unitsPerCarton = null;
+    if (rawUnits) {
+      const n = Number(rawUnits);
+      if (!Number.isInteger(n) || n < 1) throw new Error("Units per carton must be a whole number of 1 or more.");
+      unitsPerCarton = n;
+    }
+    return {
+      length: numField("cl", "Carton length (inch)"),
+      width: numField("cw", "Carton width (inch)"),
+      height: numField("ch", "Carton height (inch)"),
+      weight: numField("cwt", "Carton weight (lb)"),
+      unitsPerCarton,
+    };
+  }
+  function openCartonModal(row) {
+    const pkgDims = [row.l, row.w, row.h].every(v => v != null) ? `${row.l} × ${row.w} × ${row.h} in` : "Unavailable";
+    const pkgWeight = row.wt != null ? `${row.wt} lb` : "Unavailable";
+    const meta = [row.p?.title, row.p?.sku].filter(Boolean).map(SP.esc).join(" · ");
+    const body = `${meta ? `<p class="pkg-modal-meta">${meta}</p>` : ""}
+      <div class="pkg-modal-ref"><b>Amazon Package:</b> ${pkgDims} · ${pkgWeight}</div>
+      <div class="pkg-modal-grid">
+        <label class="field"><span>Carton length (inch)</span><input type="number" step="any" min="0" name="cl" value="${row.cl ?? ""}"></label>
+        <label class="field"><span>Carton width (inch)</span><input type="number" step="any" min="0" name="cw" value="${row.cw ?? ""}"></label>
+        <label class="field"><span>Carton height (inch)</span><input type="number" step="any" min="0" name="ch" value="${row.ch ?? ""}"></label>
+        <label class="field"><span>Carton weight (lb)</span><input type="number" step="any" min="0" name="cwt" value="${row.cwt ?? ""}"></label>
+        <label class="field"><span>Units per carton</span><input type="number" step="1" min="1" name="units" value="${row.units ?? ""}"></label>
+      </div>
+      <p class="pkg-modal-error" data-pkg-error role="alert" hidden></p>`;
+    SP.modal(`Edit carton — ${SP.esc(row.asin)}`, body, modal => {
+      const errEl = $("[data-pkg-error]", modal);
+      const saveBtn = $("[data-ok]", modal);
+      errEl.hidden = true;
+      let carton;
+      try {
+        carton = parseCartonForm(modal);
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.hidden = false;
+        return false;
+      }
+      if (!SP.usesRealData()) {
+        row.cl = carton.length;
+        row.cw = carton.width;
+        row.ch = carton.height;
+        row.cwt = carton.weight;
+        row.units = carton.unitsPerCarton;
+        SP.refreshGrid("pkg");
+        SP.toast("Carton details saved.");
+        return;
+      }
+      saveBtn.disabled = true;
+      SP.api.put("/api/products?view=package", { asin: row.asin, carton }).then(res => {
+        const saved = res.carton || carton;
+        const target = SP._grids.pkg?.rows.find(r => r.asin === row.asin) || row;
+        target.cl = saved.length ?? null;
+        target.cw = saved.width ?? null;
+        target.ch = saved.height ?? null;
+        target.cwt = saved.weight ?? null;
+        target.units = saved.unitsPerCarton ?? null;
+        if (document.contains(modal)) modal.remove();
+        if (SP._grids.pkg) SP.refreshGrid("pkg");
+        SP.toast("Carton details saved.");
+      }, err => {
+        if (document.contains(modal)) {
+          saveBtn.disabled = false;
+          errEl.textContent = err.message;
+          errEl.hidden = false;
+        }
+      });
+      return false;
+    });
+  }
   SP.pages["/Products/Package"] = {
     title: "Package & carton",
-    render() {
-      const dims = [[2.874, 8.11, 17.874, 4.34], [2.835, 8.07, 17.795, 4.5], [7.87, 4.72, 2.83, 1.2]];
-      const rows = P.map((p, i) => ({ p, parent: "", asin: p.asin, l: dims[i][0], w: dims[i][1], h: dims[i][2], wt: dims[i][3], cl: null, cw: null, ch: null, cwt: null, units: null }));
-      const g = (grp, key, label) => ({ key, label, group: grp, align: "r", fmt: v => (v == null ? blank : v) });
-      return SP.grid({ id: "pkg", cols: [thumbCol, { key: "parent", label: "Parent", filter: true }, { key: "asin", label: "ASIN", filter: true }, g("Package", "l", "Length<br>(inch)"), g("Package", "w", "Width<br>(inch)"), g("Package", "h", "Height<br>(inch)"), g("Package", "wt", "Weight<br>(lb)"), g("Carton", "cl", "Length<br>(inch)"), g("Carton", "cw", "Width<br>(inch)"), g("Carton", "ch", "Height<br>(inch)"), g("Carton", "cwt", "Weight<br>(lb)"), g("Carton", "units", "Units per<br>carton")], rows });
+    load: () => (SP.usesRealData() ? SP.api.get("/api/products?view=package") : Promise.resolve(samplePackageProducts())),
+    render(data) {
+      const rows = toPackageRows(data?.products);
+      return `${SP.actions([{ icon: "refresh", label: "Refresh products", act: "refresh" }, { icon: "download", label: "Download as CSV", act: "pkgcsv" }])}
+        ${SP.grid({ id: "pkg", cls: "fit pkg-grid", columnFilters: new Map(), colWidths: new Map(), cols: packageCols(), rows })}`;
+    },
+    wire(root) {
+      let refreshing = false;
+      root.addEventListener("click", async e => {
+        const editBtn = e.target.closest("[data-pkg-edit]");
+        if (editBtn) {
+          const row = SP._grids.pkg?.rows.find(r => r.asin === editBtn.dataset.pkgEdit);
+          if (row) openCartonModal(row);
+          return;
+        }
+        if (e.target.closest("[data-act=pkgcsv]")) {
+          const rows = SP.gridFilteredRows("pkg");
+          SP.downloadCSV("package-and-carton.csv", [
+            ["Parent", "ASIN", "SKU", "Title", "Package Length (inch)", "Package Width (inch)", "Package Height (inch)", "Package Weight (lb)", "Carton Length (inch)", "Carton Width (inch)", "Carton Height (inch)", "Carton Weight (lb)", "Units per carton"],
+            ...rows.map(r => [
+              packageCsvText(r.parent || ""),
+              packageCsvText(r.asin),
+              packageCsvText(r.p?.sku || ""),
+              packageCsvText(r.p?.title || ""),
+              r.l ?? "",
+              r.w ?? "",
+              r.h ?? "",
+              r.wt ?? "",
+              r.cl ?? "",
+              r.cw ?? "",
+              r.ch ?? "",
+              r.cwt ?? "",
+              r.units ?? "",
+            ]),
+          ]);
+          return;
+        }
+        const refreshBtn = e.target.closest("[data-act=refresh]");
+        if (refreshBtn) {
+          if (!SP.usesRealData()) {
+            SP.toast("Products refreshed.");
+            return;
+          }
+          if (refreshing) return;
+          refreshing = true;
+          refreshBtn.disabled = true;
+          SP.toast("Refreshing products…");
+          try {
+            const res = await SP.api.post("/api/products?view=package", { action: "refresh" });
+            if (!root.isConnected) return;
+            SP._grids.pkg.rows = toPackageRows(res.products);
+            SP.refreshGrid("pkg");
+            SP.toast(res.warning || "Products refreshed.");
+          } catch (err) {
+            if (root.isConnected) SP.toast(err.message);
+          } finally {
+            refreshing = false;
+            if (root.isConnected) refreshBtn.disabled = false;
+          }
+        }
+      });
     },
   };
 

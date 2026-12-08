@@ -144,15 +144,22 @@ describe("SQP tools", () => {
 
 describe("Selling Partner sync limits and recovery", () => {
   const NOW = Date.UTC(2026, 11, 2, 20);
-  const item = { summaries: [{ itemName: "Rope" }], salesRanks: [{ displayGroupRanks: [{ websiteDisplayGroup: "sports", title: "Sports", rank: 5 }] }], relationships: [], attributes: {} };
+  const item = {
+    summaries: [{ itemName: "Rope" }],
+    salesRanks: [{ displayGroupRanks: [{ websiteDisplayGroup: "sports", title: "Sports", rank: 5 }] }],
+    relationships: [],
+    attributes: {},
+    images: [{ marketplaceId: "M", images: [{ variant: "MAIN", link: "https://m.media-amazon.com/images/I/rope._SS60_.jpg" }] }],
+  };
   const money = Amount => ({ CurrencyCode: "USD", Amount });
 
   it("reads the capitalized amounts the pricing and fees APIs send, and keeps a fee Amazon didn't give unknown", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
+    const catalogQueries = [];
     const sp = {
       marketplaceId: "M",
-      async request(method, path) {
-        if (path.startsWith("/catalog/")) return { status: 200, data: item };
+      async request(method, path, opts) {
+        if (path.startsWith("/catalog/")) { catalogQueries.push(opts?.query); return { status: 200, data: item }; }
         if (path.startsWith("/products/pricing")) return { status: 200, data: { payload: [{ Product: { Offers: [{ BuyingPrice: { ListingPrice: money(24.99) }, FulfillmentChannel: "AMAZON", SellerSKU: "SKU-1" }] } }] } };
         const estimate = path.includes("B0AAAAAAAA")
           ? { TotalFeesEstimate: money(8.95), FeeDetailList: [{ FeeType: "ReferralFee", FinalFee: money(3.75) }, { FeeType: "FBAFees", FinalFee: money(5.2) }] }
@@ -161,8 +168,12 @@ describe("Selling Partner sync limits and recovery", () => {
       },
     };
     expect(await refreshCatalog(db, sp, "111", "2026-12-02", ["B0AAAAAAAA", "B0BBBBBBBB"], "t")).toEqual({ errors: [], complete: true });
-    const { rows } = await db.execute("SELECT asin, price, referral_fee, fba_fee, other_fees FROM sp_products ORDER BY asin");
-    expect(rows.map(r => [r.asin, r.price, r.referral_fee, r.fba_fee, r.other_fees])).toEqual([["B0AAAAAAAA", 24.99, 3.75, 5.2, 0], ["B0BBBBBBBB", 24.99, 3.75, null, null]]);
+    expect(catalogQueries[0].includedData).toContain("images");
+    const { rows } = await db.execute("SELECT asin, price, referral_fee, fba_fee, other_fees, image_url FROM sp_products ORDER BY asin");
+    expect(rows.map(r => [r.asin, r.price, r.referral_fee, r.fba_fee, r.other_fees, r.image_url])).toEqual([
+      ["B0AAAAAAAA", 24.99, 3.75, 5.2, 0, "https://m.media-amazon.com/images/I/rope._SS60_.jpg"],
+      ["B0BBBBBBBB", 24.99, 3.75, null, null, "https://m.media-amazon.com/images/I/rope._SS60_.jpg"],
+    ]);
   });
 
   it("stores each catalog product as it goes, so a run stopped by its time limit or a throttle carries on next time", async () => {

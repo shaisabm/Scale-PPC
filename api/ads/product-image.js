@@ -9,9 +9,17 @@ export async function GET(request) {
   const denied = requireUser(request);
   if (denied) return denied;
   const asin = new URL(request.url).searchParams.get("asin") || "";
-  if (!/^[A-Z0-9]{10}$/.test(asin) || !process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Unknown product." }, 404);
+  const profileId = process.env.AMAZON_ADS_PROFILE_ID;
+  if (!/^[A-Z0-9]{10}$/.test(asin) || !profileId) return json({ error: "Unknown product." }, 404);
   const db = await migrate(getDb());
-  const { rows } = await db.execute({ sql: "SELECT image_url FROM ads_products WHERE profile_id = ? AND asin = ?", args: [process.env.AMAZON_ADS_PROFILE_ID, asin] });
+  const { rows } = await db.execute({
+    sql: `SELECT image_url FROM (
+            SELECT image_url, 1 AS pri, updated_at FROM ads_products WHERE profile_id = ? AND asin = ? AND image_url <> ''
+            UNION ALL
+            SELECT image_url, 2 AS pri, updated_at FROM sp_products WHERE profile_id = ? AND asin = ? AND image_url <> ''
+          ) ORDER BY pri, updated_at DESC LIMIT 1`,
+    args: [profileId, asin, profileId, asin],
+  });
   const source = imageSource(rows[0]?.image_url);
   if (!source) return json({ error: "No image for this product." }, 404);
   // A redirect could lead away from the host imageSource checked, so it counts as a failure.

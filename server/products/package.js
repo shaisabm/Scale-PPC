@@ -1,0 +1,336 @@
+import { refreshProducts, imageSource } from "../ads/products.js";
+import { migrate } from "../db.js";
+import { todayIn } from "../http.js";
+import { round } from "../mcp/lib/metrics.js";
+import { knownAsins, refreshCatalog } from "../spapi/sync.js";
+
+const ASIN_RE = /^[A-Z0-9]{10}$/;
+const REFRESH_DEADLINE_MS = 45_000;
+const REFRESH_RESERVE_MS = 3_000;
+
+const LENGTH_TO_INCHES = {
+  in: 1,
+  inch: 1,
+  inches: 1,
+  cm: 1 / 2.54,
+  centimeter: 1 / 2.54,
+  centimeters: 1 / 2.54,
+  mm: 1 / 25.4,
+  millimeter: 1 / 25.4,
+  millimeters: 1 / 25.4,
+  m: 1 / 0.0254,
+  meter: 1 / 0.0254,
+  meters: 1 / 0.0254,
+  ft: 12,
+  foot: 12,
+  feet: 12,
+};
+
+const WEIGHT_TO_POUNDS = {
+  lb: 1,
+  lbs: 1,
+  pound: 1,
+  pounds: 1,
+  kg: 2.20462,
+  kilogram: 2.20462,
+  kilograms: 2.20462,
+  g: 0.00220462,
+  gram: 0.00220462,
+  grams: 0.00220462,
+  oz: 1 / 16,
+  ounce: 1 / 16,
+  ounces: 1 / 16,
+};
+
+function convertMeasure(measure, factors, decimals) {
+  if (!measure || measure.value == null || measure.value === "") return null;
+  const value = Number(measure.value);
+  if (!Number.isFinite(value) || value < 0) return null;
+  const unit = String(measure.unit || "").trim().toLowerCase();
+  const factor = factors[unit];
+  if (!factor) return null;
+  return round(value * factor, decimals);
+}
+
+/**
+ * Parses `sp_products.package` JSON into normalized Package measurements (`length`, `width`,
+ * `height` in inches; `weight` in pounds), returning `null` for missing or unrecognized units.
+ */
+export function parsePackageDimensions(raw) {
+  let parsed = raw;
+  if (typeof raw === "string") {
+    if (!raw.trim()) return { length: null, width: null, height: null, weight: null };
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return { length: null, width: null, height: null, weight: null };
+    }
+  }
+  const dims = parsed?.dimensions || null;
+  return {
+    length: convertMeasure(dims?.length, LENGTH_TO_INCHES, 3),
+    width: convertMeasure(dims?.width, LENGTH_TO_INCHES, 3),
+    height: convertMeasure(dims?.height, LENGTH_TO_INCHES, 3),
+    weight: convertMeasure(parsed?.weight, WEIGHT_TO_POUNDS, 4),
+  };
+}
+
+const cleanAsin = value => String(value || "").trim().toUpperCase();
+
+function mergeProductPackageRow(byAsin, rawAsin) {
+  const asin = cleanAsin(rawAsin);
+  if (!ASIN_RE.test(asin)) return null;
+  let item = byAsin.get(asin);
+  if (!item) {
+    item = {
+      asin,
+      parent: null,
+      title: "",
+      sku: "",
+      _skus: new Set(),
+      imageUrl: "",
+      package: { length: null, width: null, height: null, weight: null },
+      _hasPackage: false,
+      carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null },
+      updatedAt: "",
+    };
+    byAsin.set(asin, item);
+  }
+  return item;
+}
+
+const laterStamp = (a, b) => (!a ? b || "" : !b ? a : a >= b ? a : b);
+const hasAnyPackageValue = pkg => pkg.length != null || pkg.width != null || pkg.height != null || pkg.weight != null;
+
+/**
+ * Lists all known catalog/seller products for `profileId` with normalized Amazon Package
+ * dimensions and stored master Carton dimensions.
+ */
+export async function listProductPackages(db, { profileId }) {
+  await migrate(db);
+  const [spRows, salesParents, invRows, adsProdRows, adsDailyRows, cartonRows] = await db.batch([
+    {
+      sql: `SELECT asin, sku, parent_asin, title, package, image_url, updated_at
+            FROM sp_products
+            WHERE profile_id = ?
+            ORDER BY CASE WHEN package IS NOT NULL THEN 0 ELSE 1 END,
+                     updated_at DESC,
+                     CASE WHEN sku <> '' THEN 0 ELSE 1 END`,
+      args: [profileId],
+    },
+    {
+      sql: `SELECT asin, MAX(parent_asin) AS parent_asin
+            FROM sp_sales_traffic
+            WHERE profile_id = ? AND asin <> '' AND parent_asin <> ''
+            GROUP BY asin`,
+      args: [profileId],
+    },
+    {
+      sql: `SELECT asin, sku, product_name
+            FROM sp_inventory
+            WHERE profile_id = ? AND asin <> ''
+            ORDER BY date DESC, total DESC, sku ASC`,
+      args: [profileId],
+    },
+    {
+      sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?",
+      args: [profileId],
+    },
+    {
+      sql: `SELECT DISTINCT UPPER(TRIM(asin)) AS asin
+            FROM ads_daily
+            WHERE profile_id = ? AND ad_product = 'SP' AND TRIM(asin) <> ''`,
+      args: [profileId],
+    },
+    {
+      sql: `SELECT asin, length_in, width_in, height_in, weight_lb, units_per_carton, updated_at
+            FROM product_cartons
+            WHERE profile_id = ?`,
+      args: [profileId],
+    },
+  ], "read");
+
+  const byAsin = new Map();
+
+  for (const row of spRows.rows) {
+    const item = mergeProductPackageRow(byAsin, row.asin);
+    if (!item) continue;
+    const parent = cleanAsin(row.parent_asin);
+    if (parent && parent !== item.asin && !item.parent) item.parent = parent;
+    const sku = String(row.sku || "").trim();
+    if (sku) item._skus.add(sku);
+    if (!item.title && row.title) item.title = String(row.title);
+    if (!item.imageUrl && row.image_url && imageSource(row.image_url)) item.imageUrl = String(row.image_url);
+    if (!item._hasPackage && row.package) {
+      const parsed = parsePackageDimensions(row.package);
+      if (hasAnyPackageValue(parsed)) {
+        item.package = parsed;
+        item._hasPackage = true;
+      }
+    }
+    item.updatedAt = laterStamp(item.updatedAt, String(row.updated_at || ""));
+  }
+
+  for (const row of salesParents.rows) {
+    const item = mergeProductPackageRow(byAsin, row.asin);
+    if (!item) continue;
+    const parent = cleanAsin(row.parent_asin);
+    if (parent && parent !== item.asin && !item.parent) item.parent = parent;
+  }
+
+  for (const row of invRows.rows) {
+    const item = mergeProductPackageRow(byAsin, row.asin);
+    if (!item) continue;
+    const sku = String(row.sku || "").trim();
+    if (sku) item._skus.add(sku);
+    if (!item.title && row.product_name) item.title = String(row.product_name);
+  }
+
+  for (const row of adsDailyRows.rows) {
+    mergeProductPackageRow(byAsin, row.asin);
+  }
+
+  for (const row of adsProdRows.rows) {
+    const item = byAsin.get(cleanAsin(row.asin));
+    if (!item) continue;
+    if (row.title && !item.title) item.title = String(row.title);
+    if (row.image_url && imageSource(row.image_url)) item.imageUrl = String(row.image_url);
+  }
+
+  for (const row of cartonRows.rows) {
+    const item = mergeProductPackageRow(byAsin, row.asin);
+    if (!item) continue;
+    item.carton = {
+      length: row.length_in == null ? null : Number(row.length_in),
+      width: row.width_in == null ? null : Number(row.width_in),
+      height: row.height_in == null ? null : Number(row.height_in),
+      weight: row.weight_lb == null ? null : Number(row.weight_lb),
+      unitsPerCarton: row.units_per_carton == null ? null : Number(row.units_per_carton),
+    };
+    item.updatedAt = laterStamp(item.updatedAt, String(row.updated_at || ""));
+  }
+
+  let updatedAt = "";
+  const products = [...byAsin.values()]
+    .sort((a, b) => a.asin.localeCompare(b.asin))
+    .map(item => {
+      updatedAt = laterStamp(updatedAt, item.updatedAt);
+      return {
+        asin: item.asin,
+        parent: item.parent,
+        title: item.title,
+        sku: [...item._skus].sort().join(", "),
+        image: item.imageUrl ? `/api/ads/product-image?asin=${encodeURIComponent(item.asin)}` : null,
+        package: item.package,
+        carton: item.carton,
+        updatedAt: item.updatedAt || null,
+      };
+    });
+
+  return { products, updatedAt: updatedAt || null };
+}
+
+function parsePositiveMeasure(raw, label) {
+  if (raw == null || raw === "") return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) throw new Error(`${label} must be greater than 0.`);
+  return round(num, 4);
+}
+
+function parseUnitsPerCarton(raw) {
+  if (raw == null || raw === "") return null;
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < 1) throw new Error("Units per carton must be a whole number of 1 or more.");
+  return num;
+}
+
+/**
+ * Validates and saves (or clears when all fields are blank) master carton dimensions for one ASIN.
+ */
+export async function saveProductCarton(db, { profileId, asin, carton = {}, now = () => new Date().toISOString() }) {
+  await migrate(db);
+  const targetAsin = cleanAsin(asin);
+  if (!ASIN_RE.test(targetAsin)) throw new Error("Choose a valid ASIN.");
+  const input = carton && typeof carton === "object" ? carton : {};
+  const length = parsePositiveMeasure(input.length, "Carton length (inch)");
+  const width = parsePositiveMeasure(input.width, "Carton width (inch)");
+  const height = parsePositiveMeasure(input.height, "Carton height (inch)");
+  const weight = parsePositiveMeasure(input.weight, "Carton weight (lb)");
+  const unitsPerCarton = parseUnitsPerCarton(input.unitsPerCarton);
+  const at = typeof now === "function" ? now() : String(now);
+
+  if (length == null && width == null && height == null && weight == null && unitsPerCarton == null) {
+    await db.execute({ sql: "DELETE FROM product_cartons WHERE profile_id = ? AND asin = ?", args: [profileId, targetAsin] });
+  } else {
+    await db.execute({
+      sql: `INSERT INTO product_cartons (profile_id, asin, length_in, width_in, height_in, weight_lb, units_per_carton, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (profile_id, asin) DO UPDATE SET
+              length_in = excluded.length_in,
+              width_in = excluded.width_in,
+              height_in = excluded.height_in,
+              weight_lb = excluded.weight_lb,
+              units_per_carton = excluded.units_per_carton,
+              updated_at = excluded.updated_at`,
+      args: [profileId, targetAsin, length, width, height, weight, unitsPerCarton, at],
+    });
+  }
+
+  return {
+    asin: targetAsin,
+    carton: { length, width, height, weight, unitsPerCarton },
+    updatedAt: at,
+  };
+}
+
+/**
+ * Re-fetches SP-API catalog data (dimensions, weight, parent ASIN, images) and missing Ads
+ * product metadata for all known ASINs, then returns the refreshed `/Products/Package` payload.
+ */
+export async function refreshProductPackages(db, { profileId, sp, ads = null, timeZone = "America/Los_Angeles", deadline = Date.now() + REFRESH_DEADLINE_MS, now = Date.now }) {
+  await migrate(db);
+  const [known, stored] = await Promise.all([
+    knownAsins(db, profileId),
+    db.batch([
+      { sql: "SELECT DISTINCT asin FROM sp_products WHERE profile_id = ? AND asin <> ''", args: [profileId] },
+      { sql: "SELECT DISTINCT asin FROM product_cartons WHERE profile_id = ? AND asin <> ''", args: [profileId] },
+    ], "read"),
+  ]);
+  const allAsins = [...new Set([
+    ...known,
+    ...stored.flatMap(r => r.rows.map(x => cleanAsin(x.asin))),
+  ])].filter(a => ASIN_RE.test(a)).sort();
+
+  const at = new Date(now()).toISOString();
+  const today = todayIn(timeZone, now());
+  const timeUp = () => now() + REFRESH_RESERVE_MS >= deadline;
+  let errors = [];
+  let complete = true;
+
+  if (allAsins.length) {
+    const result = await refreshCatalog(db, sp, profileId, today, allAsins, at, { timeUp });
+    errors = result.errors;
+    complete = result.complete;
+  }
+
+  if (ads && !timeUp()) {
+    const remaining = Math.max(1000, Math.min(5000, deadline - now() - REFRESH_RESERVE_MS));
+    try {
+      await refreshProducts(db, ads, profileId, at, { timeoutMs: remaining, missingOnly: true });
+    } catch (err) {
+      errors.push(`Ads metadata: ${err.message}`);
+    }
+  }
+
+  const warning = !complete || errors.length
+    ? "Some product details could not be refreshed from Amazon. Showing stored data."
+    : undefined;
+
+  return {
+    ...await listProductPackages(db, { profileId }),
+    refreshed: true,
+    complete,
+    errors,
+    ...(warning ? { warning } : {}),
+  };
+}

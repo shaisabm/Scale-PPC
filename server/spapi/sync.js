@@ -321,10 +321,14 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
     if (timeUp()) return { errors, complete: false };
     const stmts = [{ sql: "DELETE FROM sp_bsr WHERE profile_id = ? AND date = ? AND asin = ?", args: [profileId, date, asin] }];
     try {
-      const item = await sp.request("GET", `/catalog/2022-04-01/items/${asin}`, { query: { marketplaceIds: sp.marketplaceId, includedData: "summaries,salesRanks,relationships,attributes" } });
+      const item = await sp.request("GET", `/catalog/2022-04-01/items/${asin}`, { query: { marketplaceIds: sp.marketplaceId, includedData: "summaries,salesRanks,relationships,attributes,images" } });
       if (item.status !== 200) throw new Error(`catalog HTTP ${item.status}`);
       const summary = (item.data.summaries || [])[0] || {};
       const parent = (item.data.relationships || []).flatMap(r => r.relationships || []).find(r => r.parentAsins?.length)?.parentAsins?.[0] || "";
+      const imageGroups = Array.isArray(item.data.images) ? item.data.images : [];
+      const marketImages = (imageGroups.find(g => g.marketplaceId === sp.marketplaceId) || imageGroups[0])?.images || [];
+      const mainImage = marketImages.find(img => img?.variant === "MAIN") || marketImages[0] || null;
+      const imageUrl = String(mainImage?.link || "");
       for (const ranks of item.data.salesRanks || []) {
         for (const r of ranks.classificationRanks || []) stmts.push({ sql: "INSERT OR REPLACE INTO sp_bsr VALUES (?, ?, ?, 'classification', ?, ?, ?)", args: [profileId, date, asin, String(r.classificationId), String(r.title || ""), num(r.rank)] });
         for (const r of ranks.displayGroupRanks || []) stmts.push({ sql: "INSERT OR REPLACE INTO sp_bsr VALUES (?, ?, ?, 'display_group', ?, ?, ?)", args: [profileId, date, asin, String(r.websiteDisplayGroup), String(r.title || ""), num(r.rank)] });
@@ -358,14 +362,16 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       const pkg = item.data.attributes?.item_package_dimensions?.[0] || null;
       const weight = item.data.attributes?.item_package_weight?.[0] || null;
       stmts.push({
-        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?)
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, image_url, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT (profile_id, asin, sku) DO UPDATE SET parent_asin = excluded.parent_asin, title = excluded.title, brand = excluded.brand,
               category = excluded.category, price = excluded.price, referral_fee = excluded.referral_fee, fba_fee = excluded.fba_fee,
-              other_fees = excluded.other_fees, fees_price = excluded.fees_price, package = excluded.package, updated_at = excluded.updated_at`,
+              other_fees = excluded.other_fees, fees_price = excluded.fees_price, package = excluded.package,
+              image_url = CASE WHEN excluded.image_url <> '' THEN excluded.image_url ELSE sp_products.image_url END,
+              updated_at = excluded.updated_at`,
         args: [profileId, asin, String(offer?.SellerSKU || ""), parent, String(summary.itemName || ""), String(summary.brand || ""),
           String(summary.browseClassification?.displayName || ""), price, fees.referral, fees.fba, fees.other, price,
-          pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, at],
+          pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, imageUrl, at],
       });
       stmts.push({ sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'done', NULL, ?)", args: [profileId, date, asin, at] });
       await db.batch(stmts, "write");

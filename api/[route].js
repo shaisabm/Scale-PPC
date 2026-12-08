@@ -1,4 +1,6 @@
-import { clearedSessionCookie, createSessionToken, isSignedIn, secretMatches, sessionCookie } from "../server/auth.js";
+import { createAdsClient } from "../server/amazon/ads.js";
+import { clearedSessionCookie, createSessionToken, isSignedIn, requireUser, secretMatches, sessionCookie } from "../server/auth.js";
+import { adsConfig } from "../server/config.js";
 import { getDb, migrate } from "../server/db.js";
 import { json } from "../server/http.js";
 import { createContext } from "../server/mcp/context.js";
@@ -6,6 +8,8 @@ import { handleMcpRequest } from "../server/mcp/http.js";
 import { authorizationServerMetadata, authorize, codeStore, originOf, protectedResourceMetadata, refreshStore, register, token } from "../server/mcp/oauth.js";
 import { approvalPage, connectorsPage } from "../server/mcp/pages.js";
 import { buildServer } from "../server/mcp/server.js";
+import { listProductPackages, refreshProductPackages, saveProductCarton } from "../server/products/package.js";
+import { createSpClient, hasSpCredentials, spConfig } from "../server/spapi/client.js";
 
 // One function for the single-segment routes, so the app stays within the Hobby plan's 12
 // functions: sign-in (/api/login, /api/logout, /api/session), the remote MCP server (/api/mcp)
@@ -52,6 +56,53 @@ async function issueToken(request) {
   return token(request, process.env, { codes: codeStore(lazy), refreshTokens: refreshStore(lazy) });
 }
 
+const hasAdsCreds = () => ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(k => process.env[k]);
+
+function sameOriginDenied(request) {
+  const reqUrl = new URL(request.url);
+  const origin = request.headers.get("origin");
+  const fetchSite = request.headers.get("sec-fetch-site");
+  if ((origin && origin !== reqUrl.origin) || (!origin && fetchSite && fetchSite !== "same-origin" && fetchSite !== "none")) {
+    return json({ error: "Cross-origin requests are forbidden." }, 403);
+  }
+  return null;
+}
+
+async function handleProducts(request) {
+  const denied = requireUser(request);
+  if (denied) return denied;
+  const view = new URL(request.url).searchParams.get("view") || "package";
+  if (view !== "package") return json({ error: "Invalid products view." }, 400);
+  const profileId = process.env.AMAZON_ADS_PROFILE_ID;
+  if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
+  if (request.method === "GET") return json(await listProductPackages(getDb(), { profileId }));
+  const crossOrigin = sameOriginDenied(request);
+  if (crossOrigin) return crossOrigin;
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== "object") return json({ error: "Invalid request body." }, 400);
+  if (request.method === "PUT" || body.action === "save-carton") {
+    try {
+      return json(await saveProductCarton(getDb(), { profileId, asin: body.asin, carton: body.carton ?? body }));
+    } catch (err) {
+      return json({ error: err.message }, 400);
+    }
+  }
+  if (request.method === "POST" && body.action === "refresh") {
+    if (!hasSpCredentials()) return json({ error: "Selling Partner API is not configured." }, 500);
+    const deadline = Date.now() + 45_000;
+    const ads = hasAdsCreds() ? createAdsClient(adsConfig()) : null;
+    const result = await refreshProductPackages(getDb(), {
+      profileId,
+      sp: createSpClient(spConfig(), { deadline }),
+      ads,
+      timeZone: process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles",
+      deadline,
+    });
+    return json(result);
+  }
+  return json({ error: "Unsupported products action." }, 400);
+}
+
 const ROUTES = {
   login: { POST: login },
   logout: { POST: () => json({ signedIn: false }, 200, { "Set-Cookie": clearedSessionCookie }) },
@@ -65,6 +116,7 @@ const ROUTES = {
     GET: request => connectorsPage(request, { grants: async () => refreshStore(await database()) }),
     POST: request => connectorsPage(request, { grants: async () => refreshStore(await database()) }),
   },
+  products: { GET: handleProducts, POST: handleProducts, PUT: handleProducts },
   "well-known": { GET: wellKnown },
 };
 
@@ -78,5 +130,6 @@ async function dispatch(request) {
 
 export const GET = dispatch;
 export const POST = dispatch;
+export const PUT = dispatch;
 export const DELETE = dispatch;
 export const OPTIONS = dispatch;

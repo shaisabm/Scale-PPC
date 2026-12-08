@@ -471,8 +471,20 @@ const SCHEMA = [
     profile_id TEXT NOT NULL, asin TEXT NOT NULL, sku TEXT NOT NULL DEFAULT '', parent_asin TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL DEFAULT '', brand TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
     price REAL, currency TEXT NOT NULL DEFAULT 'USD', referral_fee REAL, fba_fee REAL, other_fees REAL, fees_price REAL,
-    package TEXT, updated_at TEXT NOT NULL,
+    package TEXT, image_url TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, asin, sku)
+  )`,
+  // Master carton dimensions and units per carton entered by the seller per ASIN.
+  `CREATE TABLE IF NOT EXISTS product_cartons (
+    profile_id TEXT NOT NULL,
+    asin TEXT NOT NULL,
+    length_in REAL,
+    width_in REAL,
+    height_in REAL,
+    weight_lb REAL,
+    units_per_carton INTEGER,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, asin)
   )`,
   // Unit costs people enter: start_date '' is the default cost, other rows apply from start_date
   // through end_date ('' for open-ended).
@@ -648,6 +660,9 @@ export async function migrate(db) {
       }
       // When a stored period's refresh last failed, so it is tried again after a wait.
       if (!(await columns("sp_synced_periods")).includes("failed_at")) await tx.execute("ALTER TABLE sp_synced_periods ADD COLUMN failed_at TEXT");
+      if (!(await columns("sp_products")).includes("image_url")) {
+        await tx.execute("ALTER TABLE sp_products ADD COLUMN image_url TEXT NOT NULL DEFAULT ''");
+      }
       const sets = await columns("mcp_change_sets");
       const setColumns = ["claimed_at TEXT", "approved_at TEXT", "approved_for TEXT", "claim_id TEXT"].filter(c => !sets.includes(c.split(" ")[0]));
       if (setColumns.length) await tx.batch(setColumns.map(c => `ALTER TABLE mcp_change_sets ADD COLUMN ${c}`));

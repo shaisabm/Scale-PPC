@@ -11,7 +11,14 @@ export async function GET(request) {
   const asin = new URL(request.url).searchParams.get("asin") || "";
   if (!/^[A-Z0-9]{10}$/.test(asin) || !process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Unknown product." }, 404);
   const db = await migrate(getDb());
-  const { rows } = await db.execute({ sql: "SELECT image_url FROM ads_products WHERE profile_id = ? AND asin = ?", args: [process.env.AMAZON_ADS_PROFILE_ID, asin] });
+  const profileId = process.env.AMAZON_ADS_PROFILE_ID;
+  const { rows } = await db.execute({
+    sql: `SELECT image_url FROM ads_products WHERE profile_id = ? AND asin = ? AND image_url <> ''
+          UNION ALL
+          SELECT image_url FROM sp_products WHERE profile_id = ? AND asin = ? AND image_url <> ''
+          LIMIT 1`,
+    args: [profileId, asin, profileId, asin],
+  });
   const source = imageSource(rows[0]?.image_url);
   if (!source) return json({ error: "No image for this product." }, 404);
   // A redirect could lead away from the host imageSource checked, so it counts as a failure.

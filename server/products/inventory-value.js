@@ -1,0 +1,393 @@
+import { createAdsClient } from "../amazon/ads.js";
+import { refreshProducts } from "../ads/products.js";
+import { adsConfig } from "../config.js";
+import { requireUser } from "../auth.js";
+import { getDb, migrate } from "../db.js";
+import { addDays, json, todayIn } from "../http.js";
+import { round } from "../mcp/lib/metrics.js";
+import { createSpClient, hasSpCredentials, spConfig } from "../spapi/client.js";
+import { knownAsins, refreshCatalog, refreshInventory } from "../spapi/sync.js";
+
+const ASIN_RE = /^[A-Z0-9]{10}$/;
+const MAX_STOCK = 9_999_999;
+const REFRESH_DEADLINE_MS = 25_000;
+
+export const PIPELINE_FIELDS = [
+  ["prod", "production"],
+  ["freight", "freight"],
+  ["to3pl", "to_3pl"],
+  ["toawd", "to_awd"],
+  ["tpl", "tpl"],
+  ["tplfba", "tpl_to_fba"],
+];
+
+const hasAdsCreds = (env = process.env) =>
+  ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(k => env[k]);
+
+const cleanCount = (value, label) => {
+  if (value == null || value === "") return 0;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 0 || n > MAX_STOCK) {
+    throw new Error(`${label} must be a whole number between 0 and ${MAX_STOCK.toLocaleString("en-US")}.`);
+  }
+  return n;
+};
+
+/** Computes payout, stock totals, and payout values for one product row. */
+export function computeInventoryRow(row) {
+  const price = row.price == null ? null : round(Number(row.price));
+  const referralRate = row.referralRate == null ? null : Number(row.referralRate);
+  const fbaFee = row.fbaFee == null ? null : Number(row.fbaFee);
+  const otherFees = row.otherFees == null ? null : Number(row.otherFees);
+  const hasFees = referralRate != null && fbaFee != null && otherFees != null;
+  const payout = price != null && hasFees ? round(price - (price * referralRate + fbaFee + otherFees)) : null;
+
+  const prod = Number(row.prod || 0);
+  const freight = Number(row.freight || 0);
+  const to3pl = Number(row.to3pl || 0);
+  const toawd = Number(row.toawd || 0);
+  const tpl = Number(row.tpl || 0);
+  const tplfba = Number(row.tplfba || 0);
+  const avail = Number(row.avail || 0);
+  const transfer = Number(row.transfer || 0);
+  const awdToFba = Number(row.awdToFba || 0);
+  const awd = Number(row.awd || 0);
+
+  const incomingUnits = prod + freight + to3pl + toawd + tpl + tplfba;
+  const inAmazonUnits = avail + transfer + awdToFba + awd;
+  const totalStock = incomingUnits + inAmazonUnits;
+  const incomingValue = payout != null && incomingUnits > 0 ? round(incomingUnits * payout) : null;
+  const inAmazonValue = payout != null && inAmazonUnits > 0 ? round(inAmazonUnits * payout) : null;
+  const totalValue = payout != null && totalStock > 0 ? round((incomingValue || 0) + (inAmazonValue || 0)) : null;
+
+  return {
+    ...row,
+    price,
+    referralRate,
+    fbaFee,
+    otherFees,
+    hasFees,
+    payout,
+    prod,
+    freight,
+    to3pl,
+    toawd,
+    tpl,
+    tplfba,
+    avail,
+    transfer,
+    awdToFba,
+    awd,
+    totalStock,
+    incomingValue,
+    inAmazonValue,
+    totalValue,
+  };
+}
+
+/** Summarizes inventory counts and payout values across rows, leaving zero-sum columns null. */
+export function summarizeInventoryRows(rows) {
+  const sumInt = key => {
+    const total = rows.reduce((acc, r) => acc + Number(r[key] || 0), 0);
+    return total > 0 ? total : null;
+  };
+  const sumMoney = key => {
+    let any = false;
+    let total = 0;
+    for (const r of rows) {
+      if (r[key] == null) continue;
+      any = true;
+      total += Number(r[key]);
+    }
+    return any ? round(total) : null;
+  };
+  return {
+    prod: sumInt("prod"),
+    freight: sumInt("freight"),
+    to3pl: sumInt("to3pl"),
+    toawd: sumInt("toawd"),
+    tpl: sumInt("tpl"),
+    tplfba: sumInt("tplfba"),
+    avail: sumInt("avail"),
+    transfer: sumInt("transfer"),
+    awdToFba: sumInt("awdToFba"),
+    awd: sumInt("awd"),
+    totalStock: sumInt("totalStock"),
+    incomingValue: sumMoney("incomingValue"),
+    inAmazonValue: sumMoney("inAmazonValue"),
+    totalValue: sumMoney("totalValue"),
+  };
+}
+
+async function readInventoryState(db, { profileId, today }) {
+  const start = addDays(today, -30);
+  const [catalogRes, latestRes, aspRes, adsProdRes, locRes] = await db.batch([
+    {
+      sql: `SELECT asin, sku, parent_asin, title, price, referral_fee, fba_fee, other_fees, fees_price, image_url
+            FROM sp_products WHERE profile_id = ?
+            ORDER BY CASE WHEN price IS NOT NULL THEN 0 ELSE 1 END,
+                     CASE WHEN fees_price IS NOT NULL THEN 0 ELSE 1 END,
+                     CASE WHEN sku = '' THEN 1 ELSE 0 END,
+                     updated_at DESC`,
+      args: [profileId],
+    },
+    { sql: "SELECT MAX(date) AS d FROM sp_inventory WHERE profile_id = ?", args: [profileId] },
+    {
+      sql: `SELECT asin, SUM(ordered_sales) AS s, SUM(units) AS u
+            FROM sp_sales_traffic
+            WHERE profile_id = ? AND period = 'DAY' AND start_date BETWEEN ? AND ?
+            GROUP BY asin`,
+      args: [profileId, start, today],
+    },
+    { sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] },
+    { sql: "SELECT * FROM product_stock_locations WHERE profile_id = ?", args: [profileId] },
+  ], "read");
+
+  const snapshotDate = latestRes.rows[0]?.d ? String(latestRes.rows[0].d) : null;
+  const invRes = snapshotDate
+    ? await db.execute({ sql: "SELECT * FROM sp_inventory WHERE profile_id = ? AND date = ?", args: [profileId, snapshotDate] })
+    : { rows: [] };
+
+  const catalog = new Map();
+  for (const r of catalogRes.rows) {
+    const asin = String(r.asin || "").trim().toUpperCase();
+    if (!ASIN_RE.test(asin)) continue;
+    const prev = catalog.get(asin);
+    if (!prev) {
+      catalog.set(asin, { ...r });
+    } else {
+      if (!prev.sku && r.sku) prev.sku = r.sku;
+      if (!prev.title && r.title) prev.title = r.title;
+      if (!prev.image_url && r.image_url) prev.image_url = r.image_url;
+    }
+  }
+
+  const invByAsin = new Map();
+  let syncedAt = null;
+  for (const r of invRes.rows) {
+    const asin = String(r.asin || "").trim().toUpperCase();
+    if (!ASIN_RE.test(asin)) continue;
+    const prev = invByAsin.get(asin) || { sku: "", title: "", avail: 0, transfer: 0, awd: 0 };
+    if (!prev.sku && r.sku) prev.sku = String(r.sku);
+    if (!prev.title && r.product_name) prev.title = String(r.product_name);
+    prev.avail += Number(r.fulfillable || 0);
+    prev.transfer += Number(r.fc_transfer || 0);
+    prev.awd += Number(r.awd_on_hand || 0);
+    invByAsin.set(asin, prev);
+    const stamp = r.synced_at ? String(r.synced_at) : null;
+    if (stamp && (!syncedAt || stamp > syncedAt)) syncedAt = stamp;
+  }
+
+  const aspByAsin = new Map();
+  for (const r of aspRes.rows) {
+    const asin = String(r.asin || "").trim().toUpperCase();
+    const u = Number(r.u || 0);
+    if (ASIN_RE.test(asin) && u > 0) aspByAsin.set(asin, Number(r.s || 0) / u);
+  }
+
+  const adsProd = new Map();
+  for (const r of adsProdRes.rows) {
+    const asin = String(r.asin || "").trim().toUpperCase();
+    if (ASIN_RE.test(asin)) adsProd.set(asin, { title: String(r.title || ""), imageUrl: String(r.image_url || "") });
+  }
+
+  const locByAsin = new Map();
+  for (const r of locRes.rows) {
+    const asin = String(r.asin || "").trim().toUpperCase();
+    if (ASIN_RE.test(asin)) locByAsin.set(asin, r);
+  }
+
+  const allAsins = [...new Set([...catalog.keys(), ...invByAsin.keys(), ...locByAsin.keys()])].sort();
+  return { snapshotDate, syncedAt, allAsins, catalog, invByAsin, aspByAsin, adsProd, locByAsin };
+}
+
+function buildRows(state) {
+  const rows = state.allAsins.map(asin => {
+    const cat = state.catalog.get(asin);
+    const inv = state.invByAsin.get(asin);
+    const ads = state.adsProd.get(asin);
+    const loc = state.locByAsin.get(asin);
+
+    const title = String(cat?.title || ads?.title || inv?.title || "");
+    const sku = String(cat?.sku || inv?.sku || "");
+    const price = cat?.price != null ? Number(cat.price) : state.aspByAsin.get(asin) ?? null;
+    const referralRate = cat?.fees_price && cat?.referral_fee != null
+      ? Number(cat.referral_fee) / Number(cat.fees_price)
+      : null;
+    const fbaFee = cat?.fba_fee != null ? Number(cat.fba_fee) : null;
+    const otherFees = cat?.other_fees != null ? Number(cat.other_fees) : null;
+    const hasImage = Boolean(ads?.imageUrl || cat?.image_url);
+
+    return computeInventoryRow({
+      asin,
+      sku,
+      title,
+      image: hasImage ? `/api/ads/product-image?asin=${encodeURIComponent(asin)}` : null,
+      price,
+      referralRate,
+      fbaFee,
+      otherFees,
+      prod: Number(loc?.production || 0),
+      freight: Number(loc?.freight || 0),
+      to3pl: Number(loc?.to_3pl || 0),
+      toawd: Number(loc?.to_awd || 0),
+      tpl: Number(loc?.tpl || 0),
+      tplfba: Number(loc?.tpl_to_fba || 0),
+      avail: inv?.avail || 0,
+      transfer: inv?.transfer || 0,
+      awdToFba: 0,
+      awd: inv?.awd || 0,
+    });
+  });
+
+  rows.sort((a, b) => (b.totalStock - a.totalStock) || (b.avail - a.avail) || a.asin.localeCompare(b.asin));
+  return rows;
+}
+
+/** Loads current Inventory Value rows and totals from Turso (filling missing images via Ads metadata when available). */
+export async function getInventoryValue(db, { profileId, today = todayIn("America/Los_Angeles"), ads, hasSpCreds = hasSpCredentials() } = {}) {
+  await migrate(db);
+  let state = await readInventoryState(db, { profileId, today });
+  const missingImages = state.allAsins.filter(asin => !state.adsProd.get(asin)?.imageUrl && !state.catalog.get(asin)?.image_url);
+  if (ads && missingImages.length) {
+    try {
+      await refreshProducts(db, ads, profileId, new Date().toISOString(), { timeoutMs: 4000, missingOnly: true, extraAsins: missingImages });
+      state = await readInventoryState(db, { profileId, today });
+    } catch {
+      // Missing thumbnails are non-fatal; placeholders stay rendered cleanly.
+    }
+  }
+  const rows = buildRows(state);
+  return {
+    snapshotDate: state.snapshotDate,
+    syncedAt: state.syncedAt,
+    hasSpCreds,
+    rows,
+    totals: summarizeInventoryRows(rows),
+  };
+}
+
+/** Runs a read-only SP-API inventory & catalog refresh plus Ads image lookup, then returns updated rows. */
+export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfileId = profileId, today = todayIn("America/Los_Angeles"), at = new Date().toISOString(), deadline = Infinity } = {}) {
+  await migrate(db);
+  const errors = [];
+  const timeUp = () => Date.now() + 2000 >= deadline;
+
+  if (!timeUp()) {
+    try {
+      await refreshInventory(db, sp, profileId, today, at, { timeUp });
+    } catch (err) {
+      errors.push(`Inventory: ${err.message}`);
+    }
+  }
+  const asins = await knownAsins(db, profileId, adsProfileId);
+  if (asins.length && !timeUp()) {
+    try {
+      const { errors: catErrors, complete } = await refreshCatalog(db, sp, profileId, today, asins, at, { timeUp });
+      errors.push(...catErrors);
+      if (!complete && timeUp()) errors.push("Catalog refresh reached the time limit; remaining products can be refreshed again.");
+    } catch (err) {
+      errors.push(`Catalog: ${err.message}`);
+    }
+  }
+  if (ads && asins.length && !timeUp()) {
+    try {
+      await refreshProducts(db, ads, profileId, at, { timeoutMs: 5000, missingOnly: true, extraAsins: asins });
+    } catch {
+      // Non-fatal; catalog images or placeholders are still used.
+    }
+  }
+
+  const result = await getInventoryValue(db, { profileId, today, hasSpCreds: true });
+  return {
+    ...result,
+    ...(errors.length ? { warning: `Some product data could not be refreshed (${errors[0]}). Showing stored data.` } : {}),
+  };
+}
+
+/** Validates and stores manual pipeline stock counts per ASIN in Turso. */
+export async function saveProductStockLocations(db, { profileId, asin, locations, at = new Date().toISOString() }) {
+  const cleanAsin = String(asin || "").trim().toUpperCase();
+  if (!ASIN_RE.test(cleanAsin)) throw new Error("Choose a valid 10-character ASIN.");
+  const cleaned = {
+    prod: cleanCount(locations?.prod, "Production"),
+    freight: cleanCount(locations?.freight, "Freight"),
+    to3pl: cleanCount(locations?.to3pl, "To 3PL"),
+    toawd: cleanCount(locations?.toawd, "To AWD"),
+    tpl: cleanCount(locations?.tpl, "3PL"),
+    tplfba: cleanCount(locations?.tplfba, "3PL to FBA"),
+  };
+  await migrate(db);
+  const allZero = Object.values(cleaned).every(v => v === 0);
+  if (allZero) {
+    await db.execute({ sql: "DELETE FROM product_stock_locations WHERE profile_id = ? AND asin = ?", args: [profileId, cleanAsin] });
+  } else {
+    await db.execute({
+      sql: `INSERT INTO product_stock_locations (profile_id, asin, production, freight, to_3pl, to_awd, tpl, tpl_to_fba, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (profile_id, asin) DO UPDATE SET
+              production = excluded.production, freight = excluded.freight,
+              to_3pl = excluded.to_3pl, to_awd = excluded.to_awd,
+              tpl = excluded.tpl, tpl_to_fba = excluded.tpl_to_fba,
+              updated_at = excluded.updated_at`,
+      args: [profileId, cleanAsin, cleaned.prod, cleaned.freight, cleaned.to3pl, cleaned.toawd, cleaned.tpl, cleaned.tplfba, at],
+    });
+  }
+  return { asin: cleanAsin, ...cleaned };
+}
+
+function sameOriginError(request, reqUrl) {
+  const origin = request.headers.get("origin");
+  const fetchSite = request.headers.get("sec-fetch-site");
+  if ((origin && origin !== reqUrl.origin) || (!origin && fetchSite && fetchSite !== "same-origin" && fetchSite !== "none")) {
+    return json({ error: "Cross-origin requests are forbidden." }, 403);
+  }
+  return null;
+}
+
+/** HTTP handler for /api/products (mounted in api/[route].js). */
+export async function handleProductsRoute(request) {
+  const denied = requireUser(request);
+  if (denied) return denied;
+
+  const reqUrl = new URL(request.url);
+  const view = reqUrl.searchParams.get("view") || "inventory-value";
+  if (view !== "inventory-value") return json({ error: "Unknown products view." }, 404);
+
+  const profileId = process.env.AMAZON_ADS_PROFILE_ID;
+  if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
+  const timeZone = process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles";
+  const today = todayIn(timeZone);
+  const db = getDb();
+
+  if (request.method === "GET") {
+    const ads = hasAdsCreds() ? createAdsClient(adsConfig()) : undefined;
+    return json(await getInventoryValue(db, { profileId, today, ads, hasSpCreds: hasSpCredentials() }));
+  }
+
+  const crossOrigin = sameOriginError(request, reqUrl);
+  if (crossOrigin) return crossOrigin;
+
+  if (request.method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    if (body?.action !== "refresh") return json({ error: "Unsupported action." }, 400);
+    if (!hasSpCredentials()) return json({ error: "Selling Partner API is not configured." }, 500);
+    const deadline = Date.now() + REFRESH_DEADLINE_MS;
+    const sp = createSpClient(spConfig(), { deadline });
+    const ads = hasAdsCreds() ? createAdsClient(adsConfig()) : undefined;
+    return json(await refreshInventoryValue(db, { sp, ads, profileId, today, deadline }));
+  }
+
+  if (request.method === "PUT") {
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object") return json({ error: "Invalid request body." }, 400);
+    try {
+      const saved = await saveProductStockLocations(db, { profileId, asin: body.asin, locations: body });
+      return json(saved);
+    } catch (err) {
+      return json({ error: err.message }, 400);
+    }
+  }
+
+  return json({ error: "Method not allowed." }, 405, { Allow: "GET, POST, PUT" });
+}

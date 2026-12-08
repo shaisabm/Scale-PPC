@@ -1,0 +1,370 @@
+import { createClient } from "@libsql/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { GET as routeGet, POST as routePost, PUT as routePut } from "../../api/[route].js";
+import { GET as productImage } from "../../api/ads/product-image.js";
+import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
+import { migrate } from "../../server/db.js";
+import { getInventoryValue, refreshInventoryValue, saveProductStockLocations } from "../../server/products/inventory-value.js";
+
+const profileId = "111";
+const secret = "test-session-secret";
+const signedInHeaders = () => ({ cookie: `${SESSION_COOKIE}=${createSessionToken(secret)}` });
+
+describe("Inventory Value server service", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it("joins sp_products, latest sp_inventory snapshot, ASP fallback, ads_products, and manual pipeline counts", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      // Reference products + another profile's row that must stay excluded.
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0GWFSPMYQ', 'SLX-BLK-01', 'Black Jump Rope', 26.99, 4.05, 8.27, 0, 26.99, '2026-12-07T01:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0GV9B5Z8H', 'SLX-PNK-01', 'Pink Jump Rope', 26.99, 4.05, 8.27, 0, 26.99, '2026-12-07T01:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0HMPR79CZ', 'SLX-CNT-01', 'Counter Jump Rope', 14.99, 2.25, 5.53, 0, 14.99, '2026-12-07T01:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0ASP00001', 'SLX-ASP-01', 'ASP Product', NULL, 3.00, 5.00, 0, 20.00, '2026-12-07T01:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0NOFEES01', 'SLX-NF-01', 'No Fees Product', 19.99, 3.00, NULL, 0, 19.99, '2026-12-07T01:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES ('999', 'B0OTHER001', 'OTHER', 'Other Profile', 99.99, 10, 5, 0, 99.99, '2026-12-07T01:00:00Z')`,
+        args: [],
+      },
+      // Older snapshot + latest snapshot (multi-SKU for B0GWFSPMYQ).
+      {
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, fc_transfer, awd_on_hand, total, synced_at)
+              VALUES (?, '2026-12-05', 'SLX-BLK-01', 'B0GWFSPMYQ', 999, 0, 0, 999, '2026-12-05T10:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, fc_transfer, awd_on_hand, total, synced_at)
+              VALUES (?, '2026-12-07', 'SLX-BLK-01', 'B0GWFSPMYQ', 120, 1, 0, 121, '2026-12-07T14:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, fc_transfer, awd_on_hand, total, synced_at)
+              VALUES (?, '2026-12-07', 'SLX-BLK-02', 'B0GWFSPMYQ', 10, 0, 0, 10, '2026-12-07T14:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, fc_transfer, awd_on_hand, total, synced_at)
+              VALUES (?, '2026-12-07', 'SLX-PNK-01', 'B0GV9B5Z8H', 45, 2, 0, 47, '2026-12-07T14:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, fc_transfer, awd_on_hand, total, synced_at)
+              VALUES (?, '2026-12-07', 'SLX-CNT-01', 'B0HMPR79CZ', 0, 0, 0, 0, '2026-12-07T14:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, fc_transfer, awd_on_hand, total, synced_at)
+              VALUES (?, '2026-12-07', 'SLX-ASP-01', 'B0ASP00001', 2, 0, 3, 5, '2026-12-07T14:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, fc_transfer, awd_on_hand, total, synced_at)
+              VALUES (?, '2026-12-07', 'SLX-NF-01', 'B0NOFEES01', 4, 0, 0, 4, '2026-12-07T14:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, ordered_sales, units)
+              VALUES (?, 'DAY', '2026-12-01', '2026-12-01', 'SLX-ASP-01', 'B0ASP00001', 40.00, 2)`,
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, 'B0GWFSPMYQ', 'Black Jump Rope', 'https://m.media-amazon.com/images/I/blk.jpg', 't')",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO product_stock_locations (profile_id, asin, production, freight, to_3pl, to_awd, tpl, tpl_to_fba, updated_at) VALUES (?, 'B0ASP00001', 10, 5, 0, 0, 0, 0, 't')",
+        args: [profileId],
+      },
+    ], "write");
+
+    const result = await getInventoryValue(db, { profileId, today: "2026-12-07", hasSpCreds: true });
+    expect(result.snapshotDate).toBe("2026-12-07");
+    expect(result.syncedAt).toBe("2026-12-07T14:00:00Z");
+    expect(result.rows.map(r => r.asin)).toEqual(["B0GWFSPMYQ", "B0GV9B5Z8H", "B0ASP00001", "B0NOFEES01", "B0HMPR79CZ"]);
+
+    const blk = result.rows.find(r => r.asin === "B0GWFSPMYQ");
+    expect(blk).toMatchObject({
+      price: 26.99,
+      payout: 14.67,
+      avail: 130,
+      transfer: 1,
+      totalStock: 131,
+      incomingValue: null,
+      inAmazonValue: 1921.77,
+      totalValue: 1921.77,
+      image: "/api/ads/product-image?asin=B0GWFSPMYQ",
+    });
+
+    const pnk = result.rows.find(r => r.asin === "B0GV9B5Z8H");
+    expect(pnk).toMatchObject({ avail: 45, transfer: 2, totalStock: 47, inAmazonValue: 689.49, totalValue: 689.49 });
+
+    const asp = result.rows.find(r => r.asin === "B0ASP00001");
+    expect(asp).toMatchObject({
+      price: 20,
+      payout: 12,
+      prod: 10,
+      freight: 5,
+      avail: 2,
+      awd: 3,
+      totalStock: 20,
+      incomingValue: 180,
+      inAmazonValue: 60,
+      totalValue: 240,
+    });
+
+    const noFees = result.rows.find(r => r.asin === "B0NOFEES01");
+    expect(noFees).toMatchObject({ payout: null, incomingValue: null, inAmazonValue: null, totalValue: null });
+
+    const zeroStock = result.rows.find(r => r.asin === "B0HMPR79CZ");
+    expect(zeroStock).toMatchObject({ payout: 7.21, totalStock: 0, inAmazonValue: null, totalValue: null });
+
+    expect(result.totals).toMatchObject({
+      prod: 10,
+      freight: 5,
+      avail: 181,
+      transfer: 3,
+      awd: 3,
+      totalStock: 202,
+      incomingValue: 180,
+      inAmazonValue: 2671.26,
+      totalValue: 2851.26,
+    });
+  });
+
+  it("backfills missing thumbnails from Ads /product/metadata for sp_products ASINs", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.execute({
+      sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0HMPR79CZ', 'SKU-3', 'Jump Rope', 14.99, 't')",
+      args: [profileId],
+    });
+    const ads = {
+      request: vi.fn(async () => ({
+        status: 200,
+        data: { ProductMetadataList: [{ asin: "B0HMPR79CZ", title: "Jump Rope", imageUrl: "https://m.media-amazon.com/images/I/cnt.jpg" }] },
+      })),
+    };
+    const res = await getInventoryValue(db, { profileId, today: "2026-12-07", ads, hasSpCreds: true });
+    expect(ads.request).toHaveBeenCalledWith("POST", "/product/metadata", expect.objectContaining({
+      body: expect.objectContaining({ asins: ["B0HMPR79CZ"] }),
+    }));
+    expect(res.rows[0].image).toBe("/api/ads/product-image?asin=B0HMPR79CZ");
+  });
+
+  it("validates, persists, and cleans up zeroed manual pipeline stock locations", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await expect(saveProductStockLocations(db, { profileId, asin: "bad", locations: { prod: 1 } })).rejects.toThrow(/ASIN/);
+    await expect(saveProductStockLocations(db, { profileId, asin: "B0GWFSPMYQ", locations: { prod: -1 } })).rejects.toThrow(/whole number/);
+    await expect(saveProductStockLocations(db, { profileId, asin: "B0GWFSPMYQ", locations: { freight: 1.5 } })).rejects.toThrow(/whole number/);
+
+    await saveProductStockLocations(db, {
+      profileId,
+      asin: "b0gwfspmyq",
+      locations: { prod: 25, freight: 10, to3pl: 5, toawd: 2, tpl: 15, tplfba: 3 },
+      at: "2026-12-07T15:00:00Z",
+    });
+    const stored = await db.execute({ sql: "SELECT * FROM product_stock_locations WHERE profile_id = ?", args: [profileId] });
+    expect(stored.rows).toHaveLength(1);
+    expect(stored.rows[0]).toMatchObject({ asin: "B0GWFSPMYQ", production: 25, freight: 10, to_3pl: 5, to_awd: 2, tpl: 15, tpl_to_fba: 3 });
+
+    await saveProductStockLocations(db, {
+      profileId,
+      asin: "B0GWFSPMYQ",
+      locations: { prod: 0, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0 },
+    });
+    expect((await db.execute({ sql: "SELECT * FROM product_stock_locations WHERE profile_id = ?", args: [profileId] })).rows).toHaveLength(0);
+  });
+
+  it("refreshes inventory, catalog (with images), and Ads thumbnails read-only via refreshInventoryValue", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const spCalls = [];
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(method, path) {
+        spCalls.push([method, path]);
+        if (path === "/fba/inventory/v1/summaries") {
+          return {
+            status: 200,
+            data: {
+              payload: {
+                inventorySummaries: [{
+                  sellerSku: "SLX-1",
+                  asin: "B0GWFSPMYQ",
+                  productName: "Black Rope",
+                  totalQuantity: 131,
+                  inventoryDetails: {
+                    fulfillableQuantity: 130,
+                    reservedQuantity: { fcProcessingQuantity: 1, pendingTransshipmentQuantity: 0 },
+                  },
+                }],
+              },
+            },
+          };
+        }
+        if (path.startsWith("/awd/")) return { status: 404, data: {} };
+        if (path.startsWith("/catalog/")) {
+          return {
+            status: 200,
+            data: {
+              summaries: [{ itemName: "Black Rope" }],
+              images: [{ images: [{ variant: "MAIN", link: "https://m.media-amazon.com/images/I/blk.jpg" }] }],
+              relationships: [],
+              attributes: {},
+              salesRanks: [],
+            },
+          };
+        }
+        if (path.startsWith("/products/pricing")) {
+          return {
+            status: 200,
+            data: { payload: [{ Product: { Offers: [{ BuyingPrice: { ListingPrice: { Amount: 26.99 } }, FulfillmentChannel: "AMAZON", SellerSKU: "SLX-1" }] } }] },
+          };
+        }
+        if (path.includes("/feesEstimate")) {
+          return {
+            status: 200,
+            data: {
+              payload: {
+                FeesEstimateResult: {
+                  FeesEstimate: {
+                    TotalFeesEstimate: { Amount: 12.32 },
+                    FeeDetailList: [
+                      { FeeType: "ReferralFee", FinalFee: { Amount: 4.05 } },
+                      { FeeType: "FBAFees", FinalFee: { Amount: 8.27 } },
+                    ],
+                  },
+                },
+              },
+            },
+          };
+        }
+        return { status: 404, data: {} };
+      },
+    };
+    const ads = {
+      request: vi.fn(async () => ({ status: 200, data: { ProductMetadataList: [] } })),
+    };
+
+    const out = await refreshInventoryValue(db, { sp, ads, profileId, today: "2026-12-07" });
+    expect(out.warning).toBeUndefined();
+    expect(spCalls.some(([, p]) => p === "/fba/inventory/v1/summaries")).toBe(true);
+    expect(spCalls.some(([, p]) => p.startsWith("/catalog/"))).toBe(true);
+    expect(out.rows[0]).toMatchObject({
+      asin: "B0GWFSPMYQ",
+      price: 26.99,
+      payout: 14.67,
+      avail: 130,
+      transfer: 1,
+      totalStock: 131,
+      inAmazonValue: 1921.77,
+      image: "/api/ads/product-image?asin=B0GWFSPMYQ",
+    });
+
+    // Partial failure returns stored rows with a warning.
+    const failingSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 500, data: {} }; },
+    };
+    const partial = await refreshInventoryValue(db, { sp: failingSp, profileId, today: "2026-12-07" });
+    expect(partial.warning).toContain("Some product data could not be refreshed");
+    expect(partial.rows).toHaveLength(1);
+  });
+});
+
+describe("/api/products route and product-image fallback", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  function stubEnv() {
+    vi.stubEnv("SESSION_SECRET", secret);
+    vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", profileId);
+  }
+
+  it("enforces auth, origin checks, validation, and persists pipeline updates", async () => {
+    stubEnv();
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.execute({
+      sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, image_url, updated_at)
+            VALUES (?, 'B0GWFSPMYQ', 'SLX-1', 'Black Rope', 26.99, 4.05, 8.27, 0, 26.99, 'https://m.media-amazon.com/images/I/blk.jpg', 't')`,
+      args: [profileId],
+    });
+    const dbMod = await import("../../server/db.js");
+    vi.spyOn(dbMod, "getDb").mockReturnValue(db);
+
+    expect((await routeGet(new Request("https://app.test/api/products?view=inventory-value"))).status).toBe(401);
+    expect((await routePut(new Request("https://app.test/api/products?view=inventory-value", { method: "PUT", body: "{}" }))).status).toBe(401);
+    expect((await routePost(new Request("https://app.test/api/products?view=inventory-value", { method: "POST", body: "{}" }))).status).toBe(401);
+
+    expect((await routeGet(new Request("https://app.test/api/products?view=unknown", { headers: signedInHeaders() }))).status).toBe(404);
+
+    // Cross-origin writes are refused.
+    expect((await routePut(new Request("https://app.test/api/products?view=inventory-value", {
+      method: "PUT",
+      headers: { ...signedInHeaders(), origin: "https://evil.example" },
+      body: JSON.stringify({ asin: "B0GWFSPMYQ", prod: 10 }),
+    }))).status).toBe(403);
+
+    // Valid PUT saves to DB and GET reflects it.
+    const putRes = await routePut(new Request("https://app.test/api/products?view=inventory-value", {
+      method: "PUT",
+      headers: { ...signedInHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify({ asin: "B0GWFSPMYQ", prod: 10, freight: 5 }),
+    }));
+    expect(putRes.status).toBe(200);
+    expect(await putRes.json()).toMatchObject({ asin: "B0GWFSPMYQ", prod: 10, freight: 5 });
+
+    const getRes = await routeGet(new Request("https://app.test/api/products?view=inventory-value", { headers: signedInHeaders() }));
+    expect(getRes.status).toBe(200);
+    const body = await getRes.json();
+    expect(body.rows[0]).toMatchObject({ asin: "B0GWFSPMYQ", prod: 10, freight: 5, incomingValue: 220.05 });
+
+    // Invalid PUT returns 400.
+    const badPut = await routePut(new Request("https://app.test/api/products?view=inventory-value", {
+      method: "PUT",
+      headers: { ...signedInHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify({ asin: "B0GWFSPMYQ", prod: -2 }),
+    }));
+    expect(badPut.status).toBe(400);
+
+    // Refresh POST requires SP creds when unconfigured, or runs refresh when configured.
+    const noSpPost = await routePost(new Request("https://app.test/api/products?view=inventory-value", {
+      method: "POST",
+      headers: { ...signedInHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "refresh" }),
+    }));
+    expect(noSpPost.status).toBe(500);
+
+    // Fallback image proxy reads sp_products.image_url when ads_products has no row.
+    const fetch = vi.fn(async () => new Response(new Uint8Array([7, 8]), { headers: { "Content-Type": "image/jpeg" } }));
+    vi.stubGlobal("fetch", fetch);
+    const imgRes = await productImage(new Request("https://app.test/api/ads/product-image?asin=B0GWFSPMYQ", { headers: signedInHeaders() }));
+    expect(imgRes.status).toBe(200);
+    expect(fetch.mock.calls[0][0]).toBe("https://m.media-amazon.com/images/I/blk._SL160_.jpg");
+  });
+});

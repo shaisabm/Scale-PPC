@@ -6,12 +6,14 @@ import { handleMcpRequest } from "../server/mcp/http.js";
 import { authorizationServerMetadata, authorize, codeStore, originOf, protectedResourceMetadata, refreshStore, register, token } from "../server/mcp/oauth.js";
 import { approvalPage, connectorsPage } from "../server/mcp/pages.js";
 import { buildServer } from "../server/mcp/server.js";
+import { handleProductsRoute } from "../server/products/inventory-value.js";
 
 // One function for the single-segment routes, so the app stays within the Hobby plan's 12
 // functions: sign-in (/api/login, /api/logout, /api/session), the remote MCP server (/api/mcp)
 // and its OAuth endpoints (/api/authorize, /api/token, /api/register, and the
-// /.well-known documents, rewritten here as /api/well-known), and the pages a signed-in person uses
-// beside it: change-set approval (/api/approve) and connected apps (/api/connectors).
+// /.well-known documents, rewritten here as /api/well-known), the pages a signed-in person uses
+// beside it: change-set approval (/api/approve) and connected apps (/api/connectors), and
+// product views (/api/products).
 
 const routeOf = request => {
   const url = new URL(request.url);
@@ -66,6 +68,7 @@ const ROUTES = {
     POST: request => connectorsPage(request, { grants: async () => refreshStore(await database()) }),
   },
   "well-known": { GET: wellKnown },
+  products: { GET: handleProductsRoute, POST: handleProductsRoute, PUT: handleProductsRoute },
 };
 
 async function dispatch(request) {
@@ -78,5 +81,6 @@ async function dispatch(request) {
 
 export const GET = dispatch;
 export const POST = dispatch;
+export const PUT = dispatch;
 export const DELETE = dispatch;
 export const OPTIONS = dispatch;

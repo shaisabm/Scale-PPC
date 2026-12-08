@@ -112,7 +112,7 @@ describe("Product details server store and API", () => {
 
     const res = await listProducts(db, "111", { today: "2026-12-07" });
     expect(res.updatedAt).toBe("2026-12-02T06:30:00Z");
-    expect(res.products.map(p => p.asin)).toEqual(["B0BETA2222", "B0GAMMA333", "B0ALPHA111", "B0DELTA444"]);
+    expect(res.products.map(p => p.asin)).toEqual(["B0GAMMA333", "B0ALPHA111", "B0BETA2222", "B0DELTA444"]);
     expect(await knownAsins(db, "111", "111")).toEqual(["B0ALPHA111", "B0BETA2222", "B0DELTA444", "B0GAMMA333"]);
 
     const alpha = res.products.find(p => p.asin === "B0ALPHA111");
@@ -141,7 +141,7 @@ describe("Product details server store and API", () => {
 
     const beta = res.products.find(p => p.asin === "B0BETA2222");
     expect(beta).toMatchObject({
-      status: "Active",
+      status: "Inactive",
       parentAsin: "B0PARENT01",
       parentShortName: "Rope Family",
       preferredSku: "SKU-B1",
@@ -152,6 +152,64 @@ describe("Product details server store and API", () => {
     const delta = res.products.find(p => p.asin === "B0DELTA444");
     expect(delta.status).toBe("Inactive");
     expect(delta.image).toBeNull();
+  });
+
+  it("marks inactive, zero-inventory, historical-traffic, paused-ad, and blank-SKU catalog rows Inactive while keeping inbound inventory Active", async () => {
+    const db = await memDb();
+    await db.batch([
+      // Catalog list-price row with blank SKU and empty status + 0 FBA inventory -> Inactive
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES ('111', 'B000IZ8KTA', '', 'Incense', 5.14, '', '2026-12-07T10:00:00Z')",
+      },
+      {
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fn_sku, product_name, fulfillable, inbound_working, inbound_shipped, inbound_receiving, reserved, fc_transfer, researching, unfulfillable, awd_on_hand, awd_inbound, total, synced_at)
+              VALUES ('111', '2026-12-07', 'QN-F152-0EUA', 'B000IZ8KTA', '', 'Incense', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, '2026-12-07T10:00:00Z')`,
+      },
+      // Closed FBA SKU with 0 total inventory on latest date -> Inactive
+      {
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fn_sku, product_name, fulfillable, inbound_working, inbound_shipped, inbound_receiving, reserved, fc_transfer, researching, unfulfillable, awd_on_hand, awd_inbound, total, synced_at)
+              VALUES ('111', '2026-12-07', 'SLX-HGS-01', 'B0GV6FDPBD', '', 'Closed Rope', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, '2026-12-07T10:00:00Z')`,
+      },
+      // Old traffic row (0 units) -> Inactive
+      {
+        sql: `INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, parent_asin, ordered_sales, ordered_sales_b2b, units, units_b2b, order_items, order_items_b2b, units_refunded, sessions, sessions_b2b, browser_sessions, mobile_sessions, page_views, page_views_b2b, browser_page_views, mobile_page_views, buy_box_pct)
+              VALUES ('111', 'DAY', '2026-10-02', '2026-10-02', '', 'B0GV93VXQZ', '', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)`,
+      },
+      // Paused ad alone -> Inactive
+      {
+        sql: `INSERT INTO ads_product_ads (profile_id, ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at)
+              VALUES ('111', 'SP', 'ad-p', 'cmp-p', 'ag-p', 'B0PAUSED01', 'SKU-PAUSED', 'paused', '2026-12-07T10:00:00Z')`,
+      },
+      // Active FBA item with inbound/total inventory > 0 even when fulfillable is 0 -> Active
+      {
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fn_sku, product_name, fulfillable, inbound_working, inbound_shipped, inbound_receiving, reserved, fc_transfer, researching, unfulfillable, awd_on_hand, awd_inbound, total, synced_at)
+              VALUES ('111', '2026-12-07', 'SLX-CJR-01', 'B0HMPR79CZ', '', 'Counter Rope', 0, 50, 0, 0, 0, 0, 0, 0, 0, 0, 50, '2026-12-07T10:00:00Z')`,
+      },
+      // Active MFN/seller offer with non-empty SKU and price -> Active
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES ('111', 'B0MFNOFF01', 'SKU-MFN', 'FBM Rope', 19.99, '', '2026-12-07T10:00:00Z')",
+      },
+      // Explicit Inactive status wins even if ad/inventory existed previously
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES ('111', 'B0EXPINACT', 'SKU-EXP', 'Explicit Off', 22.0, 'Inactive', '2026-12-07T10:00:00Z')",
+      },
+      {
+        sql: `INSERT INTO ads_product_ads (profile_id, ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at)
+              VALUES ('111', 'SP', 'ad-e', 'cmp-e', 'ag-e', 'B0EXPINACT', 'SKU-EXP', 'enabled', '2026-12-07T10:00:00Z')`,
+      },
+    ]);
+
+    const { products } = await listProducts(db, "111", { today: "2026-12-07" });
+    const byAsin = Object.fromEntries(products.map(p => [p.asin, p.status]));
+    expect(byAsin).toEqual({
+      B000IZ8KTA: "Inactive",
+      B0GV6FDPBD: "Inactive",
+      B0GV93VXQZ: "Inactive",
+      B0PAUSED01: "Inactive",
+      B0EXPINACT: "Inactive",
+      B0HMPR79CZ: "Active",
+      B0MFNOFF01: "Active",
+    });
   });
 
   it("updates partial and full fields, propagates parent short name, clears default cost row, and validates input", async () => {
@@ -419,6 +477,46 @@ describe("Product details server store and API", () => {
     const partial = await refreshProductCatalog(db, { profileId: "111", sp: failingSp, ads: null, now: () => Date.UTC(2026, 11, 7, 13) });
     expect(partial.warnings.some(w => w.includes("SP throttled"))).toBe(true);
     expect(partial.products).toHaveLength(1);
+
+    // Skips permanent HTTP 404 snapshots from the same day and suppresses 404 warning noise
+    await db.execute("INSERT INTO sp_inventory (profile_id, date, sku, asin, fn_sku, product_name, fulfillable, inbound_working, inbound_shipped, inbound_receiving, reserved, fc_transfer, researching, unfulfillable, awd_on_hand, awd_inbound, total, synced_at) VALUES ('111', '2026-12-06', 'SKU-DEAD', 'B0DEAD0404', '', 'Dead Item', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, '2026-12-06T00:00:00Z')");
+    const seenCatalog = [];
+    const notFoundSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(method, path) {
+        if (path.startsWith("/fba/inventory/")) {
+          return {
+            status: 200,
+            data: {
+              payload: {
+                inventorySummaries: [{
+                  asin: "B0DEAD0404",
+                  fnSku: "",
+                  sellerSku: "SKU-DEAD",
+                  productName: "Dead Item",
+                  totalQuantity: 0,
+                  inventoryDetails: { fulfillableQuantity: 0 },
+                }],
+              },
+            },
+          };
+        }
+        if (path.startsWith("/catalog/")) {
+          seenCatalog.push(path);
+          if (path.includes("B0DEAD0404")) return { status: 404, data: {} };
+          return { status: 200, data: { summaries: [{ itemName: "Refreshed Jump Rope" }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+        }
+        if (path.startsWith("/products/pricing")) return { status: 200, data: { payload: [{ Product: { Offers: [] } }] } };
+        return { status: 200, data: { payload: { FeesEstimateResult: { FeesEstimate: { FeeDetailList: [] } } } } };
+      },
+    };
+    const r1 = await refreshProductCatalog(db, { profileId: "111", sp: notFoundSp, ads: null, now: () => Date.UTC(2026, 11, 7, 14) });
+    expect(r1.warnings).toEqual([]);
+    expect(seenCatalog.some(p => p.includes("B0DEAD0404"))).toBe(true);
+    seenCatalog.length = 0;
+    const r2 = await refreshProductCatalog(db, { profileId: "111", sp: notFoundSp, ads: null, now: () => Date.UTC(2026, 11, 7, 15) });
+    expect(r2.warnings).toEqual([]);
+    expect(seenCatalog.some(p => p.includes("B0DEAD0404"))).toBe(false);
   });
 
   it("enforces auth, same-origin CSRF check, API route registration, and image proxy fallback", async () => {

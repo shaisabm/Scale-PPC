@@ -210,6 +210,24 @@ describe("Selling Partner sync limits and recovery", () => {
       ["B0ACTIVE01", "https://m.media-amazon.com/images/I/main-a.jpg", "Active"],
       ["B0INACT002", "", "Inactive"],
     ]);
+
+    // Previously Active SKU row is marked Inactive if offers later disappear or catalog returns 404
+    const closedSp = {
+      ...sp,
+      async request(method, path) {
+        if (path.includes("B0INACT002") && path.startsWith("/catalog/")) return { status: 404, data: {} };
+        if (path.startsWith("/catalog/")) return sp.request(method, path, { query: {} });
+        if (path.startsWith("/products/pricing")) return { status: 200, data: { payload: [{ Product: { Offers: [] } }] } };
+        return sp.request(method, path, { query: {} });
+      },
+    };
+    await refreshCatalog(db, closedSp, "111", "2026-12-08", ["B0ACTIVE01", "B0INACT002"], "t2");
+    const afterClose = await db.execute("SELECT asin, sku, status FROM sp_products WHERE profile_id = '111' ORDER BY asin, sku");
+    expect(afterClose.rows.map(r => [r.asin, r.sku, r.status])).toEqual([
+      ["B0ACTIVE01", "", "Inactive"],
+      ["B0ACTIVE01", "SKU-ACT", "Inactive"],
+      ["B0INACT002", "", "Inactive"],
+    ]);
   });
 
   it("stores each catalog product as it goes, so a run stopped by its time limit or a throttle carries on next time", async () => {

@@ -156,7 +156,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
         rawImage: "",
         explicitStatus: "",
         hasInventory: false,
-        hasSales: false,
+        hasOffer: false,
         hasActiveAd: false,
         updatedAt: "",
         costs: [],
@@ -187,6 +187,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     if (e.price == null && r.price != null && Number.isFinite(Number(r.price))) e.price = Number(r.price);
     if (!e.rawImage && r.image_url) e.rawImage = String(r.image_url);
     if (!e.explicitStatus && r.status) e.explicitStatus = String(r.status);
+    if (String(r.sku || "").trim() && r.price != null) e.hasOffer = true;
     bumpUpdated(e, r.updated_at);
   }
   const latestInvDate = invRows.rows[0]?.date || "";
@@ -195,7 +196,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     if (!e) continue;
     addSku(e, r.sku);
     if (!e.title && r.product_name) e.title = String(r.product_name);
-    if (r.date === latestInvDate) e.hasInventory = true;
+    if (r.date === latestInvDate && Number(r.total) > 0) e.hasInventory = true;
     bumpUpdated(e, r.synced_at);
   }
   for (const r of salesRows.rows) {
@@ -205,7 +206,6 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     if (!e.parentAsin && r.parent_asin && String(r.parent_asin).trim().toUpperCase() !== e.asin) {
       e.parentAsin = String(r.parent_asin).trim().toUpperCase();
     }
-    e.hasSales = true;
   }
   for (const r of adsProdRows.rows) {
     const e = ensure(r.asin);
@@ -218,7 +218,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     const e = ensure(r.asin);
     if (!e) continue;
     addSku(e, r.sku);
-    if (r.state === "enabled" || r.state === "paused") e.hasActiveAd = true;
+    if (r.state === "enabled") e.hasActiveAd = true;
   }
   for (const r of adsDailyRows.rows) ensure(r.asin);
 
@@ -252,7 +252,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     const datedRaw = e.costs.filter(c => Boolean(c.start_date)).sort((a, b) => b.start_date.localeCompare(a.start_date));
     const activeDated = costOn(datedRaw, today);
     const preferredSku = String(s?.preferred_sku || "").trim() || e.skus[0] || "";
-    const status = e.explicitStatus || (e.price != null || e.hasInventory || e.hasActiveAd || e.hasSales ? "Active" : "Inactive");
+    const status = e.explicitStatus || (e.hasInventory || e.hasOffer || e.hasActiveAd ? "Active" : "Inactive");
     const obsolete = Boolean(s?.obsolete);
     const validImg = imageSource(e.rawImage);
 
@@ -491,11 +491,18 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
     } catch (err) {
       warnings.push(`Inventory refresh: ${err.message}`);
     }
-    const asins = await knownAsins(db, profileId, profileId);
+    const allAsins = await knownAsins(db, profileId, profileId);
+    const { rows: notFoundRows } = await db.execute({
+      sql: "SELECT asin FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND status = 'failed' AND error LIKE '%HTTP 404%'",
+      args: [profileId, today],
+    });
+    const missingToday = new Set(notFoundRows.map(r => String(r.asin)));
+    const asins = allAsins.filter(a => !missingToday.has(a));
     if (asins.length && now() + 3000 < deadline) {
       const cat = await refreshCatalog(db, sp, profileId, today, asins, at, { timeUp: () => now() + 2000 >= deadline });
-      summary.catalogErrors = cat.errors.length;
-      if (cat.errors.length) warnings.push(...cat.errors.slice(0, 5));
+      const realErrors = cat.errors.filter(e => !e.includes("catalog HTTP 404"));
+      summary.catalogErrors = realErrors.length;
+      if (realErrors.length) warnings.push(...realErrors.slice(0, 5));
     }
   }
 

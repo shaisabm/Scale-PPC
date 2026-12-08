@@ -368,6 +368,12 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       }
       const pkg = item.data.attributes?.item_package_dimensions?.[0] || null;
       const weight = item.data.attributes?.item_package_weight?.[0] || null;
+      if (status) {
+        stmts.push({
+          sql: "UPDATE sp_products SET status = ? WHERE profile_id = ? AND asin = ?",
+          args: [status, profileId, asin],
+        });
+      }
       stmts.push({
         sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, image_url, status, updated_at)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?, ?, ?)
@@ -388,6 +394,9 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       // Throttled, failing on Amazon's side, or cut off at the time limit: leave this ASIN and the
       // rest unmarked, for the next run.
       if (/HTTP (429|5\d\d)/.test(err.message) || err.name === "AbortError" || err.name === "TimeoutError" || timeUp()) return { errors, complete: false };
+      if (/HTTP 404\b/.test(err.message)) {
+        await db.execute({ sql: "UPDATE sp_products SET status = 'Inactive' WHERE profile_id = ? AND asin = ?", args: [profileId, asin] });
+      }
       await db.execute({ sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'failed', ?, ?)", args: [profileId, date, asin, err.message, at] });
     }
   }

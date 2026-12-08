@@ -209,9 +209,43 @@
     wire(root, data) {
       const grid = SP._grids.pd;
       const sampleList = data?.products || [];
-      const syncRows = products => {
+      let refreshCursor = null;
+      let deferredProducts = null;
+      const hasOtherInlineEditor = () => Boolean(document.querySelector('[data-grid="pd"] .pd-inline-in:not([data-committing="1"])'));
+      const applyRows = products => {
         grid.rows = (products || []).map(toGridRow);
         SP.refreshGrid("pd");
+      };
+      const flushDeferredSync = () => {
+        if (!deferredProducts || hasOtherInlineEditor()) return;
+        const next = deferredProducts;
+        deferredProducts = null;
+        applyRows(next);
+      };
+      const syncRows = products => {
+        if (hasOtherInlineEditor()) {
+          grid.rows = (products || []).map(toGridRow);
+          deferredProducts = products;
+          return;
+        }
+        deferredProducts = null;
+        applyRows(products);
+      };
+      const applyMutationResult = async (res, msg) => {
+        if (res?.refreshFailed) {
+          SP.toast(`${msg} Reloading list…`);
+          try {
+            const fresh = await SP.api.get("/api/products");
+            if (root.isConnected) syncRows(fresh.products);
+            return { reloaded: true };
+          } catch {
+            SP.toast(`${msg} Reload the page to see updates.`);
+            return { reloaded: false };
+          }
+        }
+        syncRows(res.products);
+        SP.toast(msg);
+        return { reloaded: true };
       };
       const refreshSampleCustomCosts = item => {
         const eff = effectiveDatedCost(item.landingCosts, SP.iso(SP.today));
@@ -245,29 +279,32 @@
           if (!item) throw new Error("Product not found.");
           if (!payload.startDate) throw new Error("Start date is required.");
           if (payload.endDate && payload.endDate < payload.startDate) throw new Error("End date must be on or after the start date.");
-          if (payload.productionCost == null && payload.freightCost == null) throw new Error("Enter a production cost, freight cost, or both.");
           const existingIdx = payload.oldStartDate ? item.landingCosts.findIndex(c => c.startDate === payload.oldStartDate) : -1;
           if (payload.oldStartDate && existingIdx < 0) throw new Error("Landing cost record was not found.");
+          const existing = existingIdx >= 0 ? item.landingCosts[existingIdx] : null;
+          const nextProd = Object.hasOwn(payload, "productionCost") ? (payload.productionCost ?? null) : (existing?.productionCost ?? null);
+          const nextFreight = Object.hasOwn(payload, "freightCost") ? (payload.freightCost ?? null) : (existing?.freightCost ?? null);
+          if (nextProd == null && nextFreight == null) throw new Error("Enter a production cost, freight cost, or both.");
           const clash = item.landingCosts.some((c, idx) => idx !== existingIdx && c.startDate === payload.startDate);
           if (clash) throw new Error("A landing cost already exists for that start date.");
           const record = {
             startDate: payload.startDate,
             endDate: payload.endDate || "",
-            productionCost: payload.productionCost ?? null,
-            freightCost: payload.freightCost ?? null,
+            productionCost: nextProd,
+            freightCost: nextFreight,
           };
           if (existingIdx >= 0) item.landingCosts[existingIdx] = record;
           else item.landingCosts.push(record);
           item.landingCosts.sort((a, b) => b.startDate.localeCompare(a.startDate));
           refreshSampleCustomCosts(item);
-          return { products: sampleList };
+          return { saved: true, products: sampleList };
         }
         if (payload.action === "delete-cost") {
           const item = findSample(payload.asin);
           if (!item) throw new Error("Product not found.");
           item.landingCosts = item.landingCosts.filter(c => c.startDate !== payload.startDate);
           refreshSampleCustomCosts(item);
-          return { products: sampleList };
+          return { saved: true, products: sampleList };
         }
         return { products: sampleList };
       };
@@ -278,7 +315,10 @@
           if (!trimmed) return { ok: true, value: null };
           const n = Number(trimmed);
           if (!Number.isFinite(n) || n < 0) return { ok: false, error: "Cost must be 0 or greater." };
-          return { ok: true, value: cents(n) };
+          if (n > 1_000_000_000) return { ok: false, error: "Cost is too large." };
+          const rounded = cents(n);
+          if (!Number.isFinite(rounded)) return { ok: false, error: "Cost is too large." };
+          return { ok: true, value: rounded };
         }
         if (field === "productionLeadTime" || field === "freightLeadTime") {
           if (!trimmed) return { ok: true, value: null };
@@ -318,6 +358,7 @@
           delete nextBtn.dataset.editing;
           input.replaceWith(nextBtn);
           if (focusTrigger) nextBtn.focus();
+          flushDeferredSync();
         };
         const finish = async save => {
           if (done) return;
@@ -338,9 +379,11 @@
             restore();
             return;
           }
+          input.dataset.committing = "1";
           input.disabled = true;
           try {
-            await onCommit(parsed.value);
+            const outcome = await onCommit(parsed.value);
+            if (outcome?.reloaded === false) restore();
           } catch (err) {
             SP.toast(err.message);
             restore();
@@ -411,7 +454,7 @@
             obsolete: $("[name=obsolete]", m).value === "true",
             preferredSku: $("[name=preferredSku]", m).value.trim(),
             shortName: $("[name=shortName]", m).value.trim(),
-            ...(row.parentAsin ? { parentShortName: $("[name=parentShortName]", m).value.trim() } : {}),
+            ...(row.parentAsin ? { parentShortName: $("[name=parentShortName]", m).value.trim(), expectedParentAsin: row.parentAsin } : {}),
             productionCost: prodCost.value,
             freightCost: frCost.value,
             productionLeadTime: prodLead.value,
@@ -421,8 +464,7 @@
           okBtn.disabled = true;
           postOrSample(payload).then(res => {
             m.remove();
-            syncRows(res.products);
-            SP.toast(`Saved product ${row.asin}.`);
+            return applyMutationResult(res, `Saved product ${row.asin}.`);
           }, err => {
             okBtn.disabled = false;
             showErr(err.message);
@@ -472,8 +514,7 @@
             freightCost: frCost.value,
           }).then(res => {
             m.remove();
-            syncRows(res.products);
-            SP.toast(existing ? "Landing cost updated." : "Landing cost added.");
+            return applyMutationResult(res, existing ? "Landing cost updated." : "Landing cost added.");
           }, err => {
             okBtn.disabled = false;
             showErr(err.message);
@@ -500,8 +541,18 @@
           }
           if (refreshBtn.disabled) return;
           refreshBtn.disabled = true;
-          SP.api.post("/api/products", { action: "refresh" }).then(res => {
+          const resetCycle = e.shiftKey;
+          const payload = {
+            action: "refresh",
+            ...(refreshCursor && !resetCycle ? { cursor: refreshCursor } : {}),
+            ...(resetCycle ? { reset: true } : {}),
+          };
+          SP.api.post("/api/products", payload).then(res => {
             if (!root.isConnected) return;
+            refreshCursor = res.summary?.nextCursor || null;
+            refreshBtn.title = refreshCursor
+              ? `Partially refreshed. Click to resume from ${refreshCursor} (Shift+click to restart).`
+              : "Refresh products";
             syncRows(res.products);
             SP.toast(res.warnings?.length ? `Products refreshed with warnings: ${res.warnings[0]}` : "Products refreshed.");
           }, err => {
@@ -533,9 +584,13 @@
             initialVal: row[field],
             numeric,
             onCommit: async nextVal => {
-              const res = await postOrSample({ action: "update", asin: row.asin, [field]: nextVal });
-              syncRows(res.products);
-              SP.toast(`Updated ${row.asin}.`);
+              const res = await postOrSample({
+                action: "update",
+                asin: row.asin,
+                [field]: nextVal,
+                ...(field === "parentShortName" ? { expectedParentAsin: row.parentAsin } : {}),
+              });
+              return applyMutationResult(res, `Updated ${row.asin}.`);
             },
           });
           return;
@@ -574,22 +629,15 @@
             initialVal: lc[field],
             numeric: true,
             onCommit: async nextVal => {
-              const nextProd = field === "productionCost" ? nextVal : lc.productionCost;
-              const nextFreight = field === "freightCost" ? nextVal : lc.freightCost;
-              if (nextProd == null && nextFreight == null) {
-                throw new Error("Enter a production cost, freight cost, or both.");
-              }
               const res = await postOrSample({
                 action: "save-cost",
                 asin: row.asin,
                 oldStartDate: lc.startDate,
                 startDate: lc.startDate,
                 endDate: lc.endDate || "",
-                productionCost: nextProd,
-                freightCost: nextFreight,
+                [field]: nextVal,
               });
-              syncRows(res.products);
-              SP.toast("Landing cost updated.");
+              return applyMutationResult(res, "Landing cost updated.");
             },
           });
           return;
@@ -604,8 +652,7 @@
             errEl.hidden = true;
             postOrSample({ action: "delete-cost", asin, startDate }).then(res => {
               m.remove();
-              syncRows(res.products);
-              SP.toast("Landing cost deleted.");
+              return applyMutationResult(res, "Landing cost deleted.");
             }, err => {
               okBtn.disabled = false;
               errEl.textContent = err.message;

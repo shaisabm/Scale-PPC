@@ -1,12 +1,12 @@
 import { createAdsClient } from "../amazon/ads.js";
-import { imageSource, refreshProducts } from "../ads/products.js";
+import { pickProductImage, refreshProducts } from "../ads/products.js";
 import { requireUser } from "../auth.js";
 import { adsConfig } from "../config.js";
 import { getDb, migrate } from "../db.js";
 import { isoDate, json, todayIn } from "../http.js";
 import { costOn } from "../mcp/lib/products.js";
 import { createSpClient, hasSpCredentials, spConfig } from "../spapi/client.js";
-import { knownAsins, refreshCatalog, refreshInventory } from "../spapi/sync.js";
+import { catalogAsins, refreshCatalog, refreshInventory } from "../spapi/sync.js";
 
 const ASIN_RE = /^[A-Z0-9]{10}$/;
 const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
@@ -38,7 +38,10 @@ const parseCost = (raw, label) => {
   if (typeof raw !== "number" && typeof raw !== "string") throw new ProductInputError(`${label} must be a number.`);
   const n = Number(raw);
   if (!Number.isFinite(n) || n < 0) throw new ProductInputError(`${label} must be 0 or greater.`);
-  return cents(n);
+  if (n > 1_000_000_000) throw new ProductInputError(`${label} is too large.`);
+  const out = cents(n);
+  if (!Number.isFinite(out)) throw new ProductInputError(`${label} is too large.`);
+  return out;
 };
 
 const parseLeadTime = (raw, label) => {
@@ -60,7 +63,10 @@ const parseText = (raw, label, maxLen) => {
 };
 
 const validDate = (raw, label, { required = false } = {}) => {
-  if (raw === undefined) return undefined;
+  if (raw === undefined) {
+    if (required) throw new ProductInputError(`${label} is required.`);
+    return undefined;
+  }
   const s = String(raw || "").trim();
   if (!s) {
     if (required) throw new ProductInputError(`${label} is required.`);
@@ -69,6 +75,15 @@ const validDate = (raw, label, { required = false } = {}) => {
   if (!isoDate(s)) throw new ProductInputError(`${label} must be a valid date (YYYY-MM-DD).`);
   return s;
 };
+
+async function refreshAfterMutation(db, profileId, asin, today) {
+  try {
+    const state = await listProducts(db, profileId, { today });
+    return { saved: true, ...state, product: state.products.find(p => p.asin === asin) || null };
+  } catch (err) {
+    return { saved: true, refreshFailed: true, refreshError: err.message };
+  }
+}
 
 async function parentAsinFor(db, profileId, asin) {
   const { rows } = await db.execute({
@@ -93,7 +108,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
   await migrate(db);
   const [spRows, invRows, salesRows, adsProdRows, productAdRows, adsDailyRows, costRows, settingRows, parentRows] = await db.batch([
     {
-      sql: `SELECT asin, sku, parent_asin, title, price, image_url, status, updated_at
+      sql: `SELECT asin, sku, parent_asin, title, price, image_url, status, status_updated_at, updated_at
             FROM sp_products WHERE profile_id = ? AND asin <> ''
             ORDER BY updated_at DESC, CASE WHEN sku = '' THEN 1 ELSE 0 END, sku ASC`,
       args: [profileId],
@@ -105,9 +120,10 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
       args: [profileId],
     },
     {
-      sql: `SELECT DISTINCT asin, sku, parent_asin, start_date
+      sql: `SELECT asin, sku, parent_asin, MAX(start_date) AS latest_date
             FROM sp_sales_traffic WHERE profile_id = ? AND asin <> ''
-            ORDER BY start_date DESC`,
+            GROUP BY asin, sku, parent_asin
+            ORDER BY latest_date DESC`,
       args: [profileId],
     },
     {
@@ -153,8 +169,10 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
         _skuSet: new Set(),
         title: "",
         price: null,
-        rawImage: "",
+        adsImages: [],
+        spImages: [],
         explicitStatus: "",
+        explicitStatusAt: "",
         hasInventory: false,
         hasOffer: false,
         hasActiveAd: false,
@@ -185,8 +203,14 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     }
     if (!e.title && r.title) e.title = String(r.title);
     if (e.price == null && r.price != null && Number.isFinite(Number(r.price))) e.price = Number(r.price);
-    if (!e.rawImage && r.image_url) e.rawImage = String(r.image_url);
-    if (!e.explicitStatus && r.status) e.explicitStatus = String(r.status);
+    if (r.image_url) e.spImages.push(String(r.image_url));
+    if (r.status) {
+      const obsAt = String(r.status_updated_at || r.updated_at || "");
+      if (!e.explicitStatus || obsAt > e.explicitStatusAt) {
+        e.explicitStatus = String(r.status);
+        e.explicitStatusAt = obsAt;
+      }
+    }
     if (String(r.sku || "").trim() && r.price != null) e.hasOffer = true;
     bumpUpdated(e, r.updated_at);
   }
@@ -211,7 +235,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     const e = ensure(r.asin);
     if (!e) continue;
     if (!e.title && r.title) e.title = String(r.title);
-    if (r.image_url && imageSource(r.image_url)) e.rawImage = String(r.image_url);
+    if (r.image_url) e.adsImages.push(String(r.image_url));
     bumpUpdated(e, r.updated_at);
   }
   for (const r of productAdRows.rows) {
@@ -254,7 +278,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     const preferredSku = String(s?.preferred_sku || "").trim() || e.skus[0] || "";
     const status = e.explicitStatus || (e.hasInventory || e.hasOffer || e.hasActiveAd ? "Active" : "Inactive");
     const obsolete = Boolean(s?.obsolete);
-    const validImg = imageSource(e.rawImage);
+    const validImg = pickProductImage(e.adsImages, e.spImages);
 
     products.push({
       asin: e.asin,
@@ -317,17 +341,21 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
   const productionLeadTime = parseLeadTime(input.productionLeadTime, "Production lead time");
   const freightLeadTime = parseLeadTime(input.freightLeadTime, "Freight lead time");
   const note = parseText(input.note, "Note", 1000);
+  const hasExpectedParent = has(input, "expectedParentAsin");
+  const expectedParentAsin = hasExpectedParent ? String(input.expectedParentAsin || "").trim().toUpperCase() : "";
 
   let parentAsin = "";
-  if (parentShortName !== undefined) {
-    parentAsin = await parentAsinFor(db, profileId, asin);
-    if (!parentAsin) {
-      throw new ProductInputError("Parent short name can only be set when Amazon reports a parent ASIN for this product.");
-    }
-  }
-
   const tx = await db.transaction("write");
   try {
+    if (parentShortName !== undefined) {
+      parentAsin = await parentAsinFor(tx, profileId, asin);
+      if (!parentAsin) {
+        throw new ProductInputError("Parent short name can only be set when Amazon reports a parent ASIN for this product.");
+      }
+      if (hasExpectedParent && expectedParentAsin !== parentAsin) {
+        throw new ProductInputError("This product's parent ASIN changed since the page loaded. Reload and try again.", 409);
+      }
+    }
     const touchesSettings = [obsolete, preferredSku, shortName, productionLeadTime, freightLeadTime, note].some(v => v !== undefined);
     if (touchesSettings) {
       const existing = (await tx.execute({
@@ -397,8 +425,7 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
     tx.close();
   }
 
-  const state = await listProducts(db, profileId, { today });
-  return { ...state, product: state.products.find(p => p.asin === asin) || null };
+  return refreshAfterMutation(db, profileId, asin, today);
 }
 
 /** Creates or updates a dated landing cost row in product_costs. */
@@ -412,20 +439,24 @@ export async function saveLandingCost(db, profileId, input, { today = todayIn(pr
     throw new ProductInputError("End date must be on or after the start date.");
   }
   const oldStartDate = has(input, "oldStartDate") && input.oldStartDate ? validDate(input.oldStartDate, "Previous start date", { required: true }) : "";
-  const productionCost = has(input, "productionCost") ? parseCost(input.productionCost, "Production cost") : null;
-  const freightCost = has(input, "freightCost") ? parseCost(input.freightCost, "Freight cost") : null;
-  if (productionCost == null && freightCost == null) {
-    throw new ProductInputError("Enter a production cost, freight cost, or both.");
-  }
+  const hasProd = has(input, "productionCost");
+  const hasFreight = has(input, "freightCost");
+  const parsedProd = hasProd ? parseCost(input.productionCost, "Production cost") : undefined;
+  const parsedFreight = hasFreight ? parseCost(input.freightCost, "Freight cost") : undefined;
 
   const tx = await db.transaction("write");
   try {
     if (oldStartDate) {
       const existing = (await tx.execute({
-        sql: "SELECT 1 FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ?",
+        sql: "SELECT production_cost, freight_cost FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ?",
         args: [profileId, asin, oldStartDate],
       })).rows[0];
       if (!existing) throw new ProductInputError("Landing cost record was not found.", 404);
+      const nextProd = hasProd ? parsedProd : (existing.production_cost != null ? Number(existing.production_cost) : null);
+      const nextFreight = hasFreight ? parsedFreight : (existing.freight_cost != null ? Number(existing.freight_cost) : null);
+      if (nextProd == null && nextFreight == null) {
+        throw new ProductInputError("Enter a production cost, freight cost, or both.");
+      }
       if (oldStartDate !== startDate) {
         const collision = (await tx.execute({
           sql: "SELECT 1 FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ?",
@@ -437,9 +468,14 @@ export async function saveLandingCost(db, profileId, input, { today = todayIn(pr
         sql: `UPDATE product_costs
               SET start_date = ?, end_date = ?, production_cost = ?, freight_cost = ?, updated_at = ?
               WHERE profile_id = ? AND asin = ? AND start_date = ?`,
-        args: [startDate, endDate, productionCost, freightCost, at, profileId, asin, oldStartDate],
+        args: [startDate, endDate, nextProd, nextFreight, at, profileId, asin, oldStartDate],
       });
     } else {
+      const nextProd = hasProd ? parsedProd : null;
+      const nextFreight = hasFreight ? parsedFreight : null;
+      if (nextProd == null && nextFreight == null) {
+        throw new ProductInputError("Enter a production cost, freight cost, or both.");
+      }
       const collision = (await tx.execute({
         sql: "SELECT 1 FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ?",
         args: [profileId, asin, startDate],
@@ -448,7 +484,7 @@ export async function saveLandingCost(db, profileId, input, { today = todayIn(pr
       await tx.execute({
         sql: `INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at)
               VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        args: [profileId, asin, startDate, endDate, productionCost, freightCost, at],
+        args: [profileId, asin, startDate, endDate, nextProd, nextFreight, at],
       });
     }
     await tx.commit();
@@ -456,8 +492,7 @@ export async function saveLandingCost(db, profileId, input, { today = todayIn(pr
     tx.close();
   }
 
-  const state = await listProducts(db, profileId, { today });
-  return { ...state, product: state.products.find(p => p.asin === asin) || null };
+  return refreshAfterMutation(db, profileId, asin, today);
 }
 
 /** Deletes a dated landing cost row from product_costs. */
@@ -470,45 +505,62 @@ export async function deleteLandingCost(db, profileId, input, { today = todayIn(
     sql: "DELETE FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ?",
     args: [profileId, asin, startDate],
   });
-  const state = await listProducts(db, profileId, { today });
-  return { ...state, product: state.products.find(p => p.asin === asin) || null };
+  return refreshAfterMutation(db, profileId, asin, today);
 }
 
 /**
  * Refreshes product inventory, catalog details (price, parent ASIN, status, image), and Ads
  * product metadata through read-only API clients, returning updated product details.
  */
-export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone = "America/Los_Angeles", deadline = Date.now() + 25_000, now = Date.now } = {}) {
+export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone = "America/Los_Angeles", deadline = Date.now() + 25_000, now = Date.now, cursor = "", reset = false } = {}) {
   await migrate(db);
   const today = todayIn(timeZone, now());
   const at = new Date(now()).toISOString();
   const warnings = [];
-  const summary = { inventoryCount: 0, catalogErrors: 0, metadataUpdated: 0 };
+  const summary = { inventoryCount: 0, catalogErrors: 0, metadataUpdated: 0, nextCursor: null };
+  const startFrom = reset ? "" : String(cursor || "").trim().toUpperCase();
 
   if (sp) {
-    try {
-      summary.inventoryCount = await refreshInventory(db, sp, profileId, today, at, { timeUp: () => now() + 3000 >= deadline });
-    } catch (err) {
-      warnings.push(`Inventory refresh: ${err.message}`);
+    if (!startFrom) {
+      try {
+        summary.inventoryCount = await refreshInventory(db, sp, profileId, today, at, { timeUp: () => now() + 3000 >= deadline });
+      } catch (err) {
+        warnings.push(`Inventory refresh: ${err.message}`);
+      }
     }
-    const allAsins = await knownAsins(db, profileId, profileId);
+    const allAsins = await catalogAsins(db, profileId, profileId);
     const { rows: notFoundRows } = await db.execute({
       sql: "SELECT asin FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND status = 'failed' AND error LIKE '%HTTP 404%'",
       args: [profileId, today],
     });
     const missingToday = new Set(notFoundRows.map(r => String(r.asin)));
-    const asins = allAsins.filter(a => !missingToday.has(a));
-    if (asins.length && now() + 3000 < deadline) {
-      const cat = await refreshCatalog(db, sp, profileId, today, asins, at, { timeUp: () => now() + 2000 >= deadline });
-      const realErrors = cat.errors.filter(e => !e.includes("catalog HTTP 404"));
-      summary.catalogErrors = realErrors.length;
-      if (realErrors.length) warnings.push(...realErrors.slice(0, 5));
+    const due = allAsins.filter(a => !missingToday.has(a));
+    const resumed = startFrom ? due.filter(a => a >= startFrom) : due;
+    const asins = resumed.length || !startFrom ? resumed : due;
+    if (asins.length) {
+      if (now() + 3000 >= deadline) {
+        summary.nextCursor = asins[0];
+        warnings.push("Catalog refresh stopped at the time limit; remaining products can be resumed.");
+      } else {
+        let stoppedAt = null;
+        const cat = await refreshCatalog(db, sp, profileId, today, asins, at, {
+          timeUp: () => now() + 2000 >= deadline,
+          onIncomplete: a => { stoppedAt = a; },
+        });
+        const realErrors = cat.errors.filter(e => !e.includes("catalog HTTP 404"));
+        summary.catalogErrors = realErrors.length;
+        if (realErrors.length) warnings.push(...realErrors.slice(0, 5));
+        if (!cat.complete) {
+          summary.nextCursor = stoppedAt || asins[0];
+          warnings.push("Catalog refresh stopped at the time limit; remaining products can be resumed.");
+        }
+      }
     }
   }
 
   if (ads) {
     try {
-      const asins = await knownAsins(db, profileId, profileId);
+      const asins = await catalogAsins(db, profileId, profileId);
       summary.metadataUpdated = await refreshProducts(db, ads, profileId, at, { timeoutMs: Math.max(2000, Math.min(8000, deadline - now())), extraAsins: asins });
     } catch (err) {
       warnings.push(`Ads metadata refresh: ${err.message}`);
@@ -610,7 +662,7 @@ export async function handleProductsRoute(request, { db: getDatabase = () => mig
       const sp = createSp ? createSp({ deadline }) : (hasSpCredentials() ? createSpClient(spConfig(), { deadline }) : null);
       const ads = createAds ? createAds() : (hasAdsCreds() ? createAdsClient(adsConfig()) : null);
       if (!sp && !ads) return json({ error: "Amazon API credentials are not configured." }, 500);
-      return json(await refreshProductCatalog(db, { profileId, sp, ads, timeZone, deadline }));
+      return json(await refreshProductCatalog(db, { profileId, sp, ads, timeZone, deadline, cursor: body.cursor, reset: Boolean(body.reset) }));
     }
     return json({ error: "Unsupported product action." }, 400);
   } catch (err) {

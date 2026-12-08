@@ -200,22 +200,46 @@ describe("/Products (Product details) page", () => {
   it("loads live data from /api/products, renders parent ASIN & image proxy, persists edits, refresh, and column order", async () => {
     const state = sampleLiveProducts();
     const posts = [];
+    let resolveSlowSave = null;
+    let simulateRefreshFail = false;
+    let failNextGet = false;
     const fetchSpy = stubFetch({
-      "GET /api/products": () => state,
-      "POST /api/products": init => {
+      "GET /api/products": () => {
+        if (failNextGet) {
+          failNextGet = false;
+          return { status: 500, json: { error: "Read failed" } };
+        }
+        return state;
+      },
+      "POST /api/products": async init => {
         const payload = JSON.parse(init.body);
         posts.push(payload);
+        if (payload.action === "update" && payload.shortName === "Live Black") {
+          const item = state.products.find(p => p.asin === payload.asin);
+          Object.assign(item, payload);
+          return await new Promise(resolve => {
+            resolveSlowSave = () => resolve({ ...state, products: state.products.map(p => ({ ...p })) });
+          });
+        }
         if (payload.action === "update") {
           const item = state.products.find(p => p.asin === payload.asin);
           Object.assign(item, payload);
         } else if (payload.action === "save-cost") {
           const item = state.products.find(p => p.asin === payload.asin);
-          item.landingCosts.unshift({
+          const idx = item.landingCosts.findIndex(c => c.startDate === (payload.oldStartDate || payload.startDate));
+          const existing = idx >= 0 ? item.landingCosts[idx] : null;
+          const next = {
             startDate: payload.startDate,
             endDate: payload.endDate || "",
-            productionCost: payload.productionCost,
-            freightCost: payload.freightCost,
-          });
+            productionCost: Object.hasOwn(payload, "productionCost") ? payload.productionCost : (existing?.productionCost ?? null),
+            freightCost: Object.hasOwn(payload, "freightCost") ? payload.freightCost : (existing?.freightCost ?? null),
+          };
+          if (idx >= 0) item.landingCosts[idx] = next;
+          else item.landingCosts.unshift(next);
+          if (simulateRefreshFail) {
+            simulateRefreshFail = false;
+            return { saved: true, refreshFailed: true, refreshError: "read timeout" };
+          }
         } else if (payload.action === "delete-cost") {
           const item = state.products.find(p => p.asin === payload.asin);
           item.landingCosts = item.landingCosts.filter(c => c.startDate !== payload.startDate);
@@ -252,13 +276,22 @@ describe("/Products (Product details) page", () => {
     expect(prodCell.textContent).toContain("$8.50");
     expect(prodCell.textContent).toContain("($9.25)");
 
-    // Inline update sends POST /api/products
+    // Inline update sends POST /api/products (deferring redraw while another cell editor is open)
     document.querySelector('[data-pd-edit="shortName"][data-asin="B0GWFSPMYQ"]').click();
-    const inlineIn = document.querySelector(".pd-inline-in");
+    const inlineIn = document.querySelector('.pd-inline-in:not([data-committing="1"])');
     inlineIn.value = "Live Black";
     inlineIn.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    // Start editing Note before first save finishes -> active input keeps draft across first save completion
+    document.querySelector('[data-pd-edit="note"][data-asin="B0GWFSPMYQ"]').click();
+    const noteIn = document.querySelector('.pd-inline-in:not([data-committing="1"])');
+    noteIn.value = "Drafting note";
+    resolveSlowSave();
     await flush();
-    expect(posts[0]).toEqual({ action: "update", asin: "B0GWFSPMYQ", shortName: "Live Black" });
+    expect(document.querySelector('.pd-inline-in:not([data-committing="1"])')).toBe(noteIn);
+    expect(noteIn.value).toBe("Drafting note");
+    noteIn.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await flush();
+    expect(document.querySelector('[data-pd-edit="shortName"][data-asin="B0GWFSPMYQ"]').textContent).toContain("Live Black");
 
     // Edit modal leaves disabled parentShortName out when product has no parentAsin
     document.querySelector('[data-pd-modal="B0SOLO0002"]').click();
@@ -267,13 +300,58 @@ describe("/Products (Product details) page", () => {
     soloModal.querySelector('[name="note"]').value = "Solo note";
     soloModal.querySelector('[data-ok]').click();
     await flush();
-    expect(posts[1].asin).toBe("B0SOLO0002");
-    expect("parentShortName" in posts[1]).toBe(false);
+    const soloPost = posts.find(p => p.asin === "B0SOLO0002");
+    expect("parentShortName" in soloPost).toBe(false);
+
+    // Inline landing cost edit sends only changed field (omits freightCost when editing productionCost)
+    document.querySelector('[data-gdet="B0GWFSPMYQ"]').click();
+    document.querySelector('[data-pd-lc-edit="productionCost"][data-asin="B0GWFSPMYQ"][data-start="2026-12-01"]').click();
+    const lcIn = document.querySelector('.pd-inline-in:not([data-committing="1"])');
+    lcIn.value = "10.25";
+    lcIn.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await flush();
+    const lcPost = posts.find(p => p.action === "save-cost");
+    expect(lcPost).toMatchObject({ action: "save-cost", asin: "B0GWFSPMYQ", startDate: "2026-12-01", productionCost: 10.25 });
+    expect("freightCost" in lcPost).toBe(false);
+
+    // Post-commit refreshFailed: closes landing-cost modal and reloads via GET /api/products without re-POSTing
+    simulateRefreshFail = true;
+    const beforeSaveCostPosts = posts.length;
+    document.querySelector('[data-pd-add-cost="B0GWFSPMYQ"]').click();
+    const addM = document.querySelector(".pd-edit-modal");
+    addM.querySelector('[name="startDate"]').value = "2027-01-01";
+    addM.querySelector('[name="productionCost"]').value = "12.00";
+    addM.querySelector('[data-ok]').click();
+    await flush();
+    await flush();
+    expect(document.querySelector(".pd-edit-modal")).toBeNull();
+    expect(posts).toHaveLength(beforeSaveCostPosts + 1);
+    expect(document.querySelector('[data-pd-del-cost="B0GWFSPMYQ"][data-start="2027-01-01"]')).not.toBeNull();
+
+    // When inline save-cost returns refreshFailed and fallback GET also fails, inline trigger restores enabled without repeating mutation
+    simulateRefreshFail = true;
+    failNextGet = true;
+    const postsBeforeDoubleFail = posts.length;
+    document.querySelector('[data-pd-lc-edit="productionCost"][data-asin="B0GWFSPMYQ"][data-start="2027-01-01"]').click();
+    const lcFailIn = document.querySelector('.pd-inline-in:not([data-committing="1"])');
+    lcFailIn.value = "13.00";
+    lcFailIn.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await flush();
+    await flush();
+    expect(posts).toHaveLength(postsBeforeDoubleFail + 1);
+    expect(document.body.textContent).toContain("Reload the page to see updates.");
+    expect(document.querySelector('.pd-inline-in')).toBeNull();
+    const restoredTrigger = document.querySelector('[data-pd-lc-edit="productionCost"][data-asin="B0GWFSPMYQ"][data-start="2027-01-01"]');
+    expect(restoredTrigger).not.toBeNull();
+    expect(restoredTrigger.dataset.editing).toBeUndefined();
+    restoredTrigger.click();
+    expect(document.querySelector('.pd-inline-in')).not.toBeNull();
+    document.querySelector('.pd-inline-in').dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
 
     // Refresh products posts action=refresh and updates table rows
     document.querySelector('[data-act="refresh"]').click();
     await flush();
-    expect(posts[2]).toEqual({ action: "refresh" });
+    expect(posts.some(p => p.action === "refresh")).toBe(true);
     expect(document.querySelector('tr[data-k="B0GWFSPMYQ"]').textContent).toContain("Fresh Catalog Title");
 
     // Column reorder persists to localStorage under sp-products-order

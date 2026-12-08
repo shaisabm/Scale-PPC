@@ -1,6 +1,3 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { createClient } from "@libsql/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GET as routeGet, POST as routePost } from "../../api/[route].js";
@@ -16,7 +13,7 @@ import {
   saveLandingCost,
   updateProduct,
 } from "../../server/products/details.js";
-import { knownAsins } from "../../server/spapi/sync.js";
+import { catalogAsins, knownAsins } from "../../server/spapi/sync.js";
 
 const memDb = async () => migrate(createClient({ url: ":memory:" }));
 
@@ -37,7 +34,6 @@ function makeReq(url, { method = "GET", cookie, origin, fetchSite, body } = {}) 
 
 describe("Product details server store and API", () => {
   const savedEnv = { ...process.env };
-  const tempDirs = [];
 
   afterEach(() => {
     vi.restoreAllMocks();
@@ -45,7 +41,6 @@ describe("Product details server store and API", () => {
       if (!(k in savedEnv)) delete process.env[k];
     }
     Object.assign(process.env, savedEnv);
-    while (tempDirs.length) rmSync(tempDirs.pop(), { recursive: true, force: true });
   });
 
   it("merges SP, Ads, cost schedules, settings, and parent short names with profile isolation", async () => {
@@ -63,7 +58,7 @@ describe("Product details server store and API", () => {
       },
       {
         sql: `INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, parent_asin, ordered_sales, ordered_sales_b2b, units, units_b2b, order_items, order_items_b2b, units_refunded, sessions, sessions_b2b, browser_sessions, mobile_sessions, page_views, page_views_b2b, browser_page_views, mobile_page_views, buy_box_pct)
-              VALUES (?, 'DAY', '2026-12-01', '2026-12-01', ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100)`,
+              VALUES (?, 'DAY', date('now', '-5 days'), date('now', '-5 days'), ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100)`,
         args: ["111", "SKU-B1", "B0BETA2222", "B0PARENT01"],
       },
       {
@@ -113,7 +108,8 @@ describe("Product details server store and API", () => {
     const res = await listProducts(db, "111", { today: "2026-12-07" });
     expect(res.updatedAt).toBe("2026-12-02T06:30:00Z");
     expect(res.products.map(p => p.asin)).toEqual(["B0GAMMA333", "B0ALPHA111", "B0BETA2222", "B0DELTA444"]);
-    expect(await knownAsins(db, "111", "111")).toEqual(["B0ALPHA111", "B0BETA2222", "B0DELTA444", "B0GAMMA333"]);
+    expect(await knownAsins(db, "111", "111")).toEqual(["B0ALPHA111", "B0BETA2222", "B0DELTA444"]);
+    expect(await catalogAsins(db, "111", "111")).toEqual(["B0ALPHA111", "B0BETA2222", "B0DELTA444", "B0GAMMA333"]);
 
     const alpha = res.products.find(p => p.asin === "B0ALPHA111");
     expect(alpha).toMatchObject({
@@ -300,6 +296,19 @@ describe("Product details server store and API", () => {
       asin: "B0CHILD111",
       productionLeadTime: 12.5,
     })).rejects.toThrow(/whole number/);
+
+    // Rejects overflow costs before returning Infinity
+    await expect(updateProduct(db, "111", {
+      asin: "B0CHILD111",
+      productionCost: "1e307",
+    })).rejects.toThrow(/too large/);
+
+    // Rejects stale expectedParentAsin with 409 conflict inside transaction
+    await expect(updateProduct(db, "111", {
+      asin: "B0CHILD111",
+      parentShortName: "New Name",
+      expectedParentAsin: "B0OTHERPAR",
+    })).rejects.toMatchObject({ status: 409 });
   });
 
   it("saves, edits start dates without collision, validates, and deletes landing costs", async () => {
@@ -341,6 +350,16 @@ describe("Product details server store and API", () => {
       startDate: "2026-12-10",
     })).rejects.toThrow(/Enter a production cost, freight cost, or both/);
 
+    // Omitted required startDate rejects with 400 ProductInputError on both save-cost and delete-cost
+    await expect(saveLandingCost(db, "111", {
+      asin: "B0COST1111",
+      productionCost: 5,
+    })).rejects.toMatchObject({ status: 400, message: "Start date is required." });
+
+    await expect(deleteLandingCost(db, "111", {
+      asin: "B0COST1111",
+    })).rejects.toMatchObject({ status: 400, message: "Start date is required." });
+
     // Editing startDate preserves row cleanly without PK collision
     const edited = await saveLandingCost(db, "111", {
       asin: "B0COST1111",
@@ -355,6 +374,32 @@ describe("Product details server store and API", () => {
     ]);
     expect(edited.product.customProductionCost).toBe(9.9);
     expect(edited.product.customFreightCost).toBeNull();
+
+    // Field-level update preserves omitted sibling cost field cleanly inside transaction
+    const freightOnly = await saveLandingCost(db, "111", {
+      asin: "B0COST1111",
+      oldStartDate: "2026-12-02",
+      startDate: "2026-12-02",
+      endDate: "",
+      freightCost: 2.25,
+    }, { today: "2026-12-07", at: "2026-12-07T02:30:00Z" });
+    expect(freightOnly.product.landingCosts).toEqual([
+      { startDate: "2026-12-02", endDate: "", productionCost: 9.9, freightCost: 2.25 },
+    ]);
+
+    // Post-commit listProducts failure returns saved: true, refreshFailed: true instead of failing the write
+    const origBatch = db.batch.bind(db);
+    vi.spyOn(db, "batch").mockRejectedValueOnce(new Error("transient read failure"));
+    const partialRes = await saveLandingCost(db, "111", {
+      asin: "B0COST1111",
+      oldStartDate: "2026-12-02",
+      startDate: "2026-12-02",
+      endDate: "",
+      productionCost: 10.5,
+    }, { today: "2026-12-07", at: "2026-12-07T02:45:00Z" });
+    expect(partialRes).toMatchObject({ saved: true, refreshFailed: true, refreshError: "transient read failure" });
+    db.batch = origBatch;
+    expect((await listProducts(db, "111", { today: "2026-12-07" })).products[0].landingCosts[0].productionCost).toBe(10.5);
 
     // Missing oldStartDate returns 404 ProductInputError
     await expect(saveLandingCost(db, "111", {
@@ -444,9 +489,10 @@ describe("Product details server store and API", () => {
       },
     };
     const ads = {
-      async request(method, path) {
+      async request(method, path, opts) {
         expect(method).toBe("POST");
         expect(path).toBe("/product/metadata");
+        expect(opts.body.asins).toContain("B0ROPE1111");
         return {
           status: 200,
           data: {
@@ -517,6 +563,27 @@ describe("Product details server store and API", () => {
     const r2 = await refreshProductCatalog(db, { profileId: "111", sp: notFoundSp, ads: null, now: () => Date.UTC(2026, 11, 7, 15) });
     expect(r2.warnings).toEqual([]);
     expect(seenCatalog.some(p => p.includes("B0DEAD0404"))).toBe(false);
+
+    // Resumes incomplete refresh with nextCursor and warns when stopped at deadline without errors
+    await db.execute("INSERT INTO sp_products (profile_id, asin, sku, title, updated_at) VALUES ('111', 'B0ZZLAST99', 'SKU-Z', 'Last Item', '2026-12-07T00:00:00Z')");
+    seenCatalog.length = 0;
+    let t = Date.UTC(2026, 11, 7, 16);
+    const pagedSp = {
+      ...notFoundSp,
+      async request(method, path) {
+        if (path.startsWith("/fba/inventory/")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path.startsWith("/catalog/")) t += 5_500;
+        return notFoundSp.request(method, path);
+      },
+    };
+    const part1 = await refreshProductCatalog(db, { profileId: "111", sp: pagedSp, ads: null, deadline: t + 7_000, now: () => t });
+    expect(part1.warnings.some(w => w.includes("time limit"))).toBe(true);
+    expect(part1.summary.nextCursor).toBe("B0ZZLAST99");
+    seenCatalog.length = 0;
+    t = Date.UTC(2026, 11, 7, 17);
+    const part2 = await refreshProductCatalog(db, { profileId: "111", sp: pagedSp, ads: null, deadline: t + 20_000, now: () => t, cursor: part1.summary.nextCursor });
+    expect(part2.summary.nextCursor).toBeNull();
+    expect(seenCatalog).toEqual(["/catalog/2022-04-01/items/B0ZZLAST99"]);
   });
 
   it("auto-hydrates legacy empty-status and missing-image products once on GET /api/products without repeating", async () => {
@@ -692,16 +759,19 @@ describe("Product details server store and API", () => {
     );
     expect(badAction.status).toBe(400);
 
-    // product-image.js falls back to sp_products.image_url when ads_products is empty
-    const dir = mkdtempSync(join(tmpdir(), "sp-img-"));
-    tempDirs.push(dir);
-    const dbUrl = `file:${join(dir, "products.db")}`;
-    const fileDb = await migrate(createClient({ url: dbUrl }));
-    await fileDb.execute({
-      sql: "INSERT INTO sp_products (profile_id, asin, sku, title, image_url, updated_at) VALUES ('111', 'B0HTTP1111', 'SKU-H1', 'Img', 'https://m.media-amazon.com/images/I/sp-only.jpg', '2026-12-07T00:00:00Z')",
-    });
-    fileDb.close();
-    process.env.TURSO_DATABASE_URL = dbUrl;
+    // product-image.js prefers valid Ads URL, then falls back past invalid URLs in SP order using in-memory DB
+    const imgDb = await memDb();
+    await imgDb.batch([
+      {
+        sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES ('111', 'B0HTTP1111', 'Img', 'http://evil.invalid/bad.jpg', '2026-12-07T02:00:00Z')",
+      },
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, image_url, updated_at) VALUES ('111', 'B0HTTP1111', 'SKU-NEW', 'Img', 'http://evil.invalid/sp-bad.jpg', '2026-12-07T03:00:00Z')",
+      },
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, image_url, updated_at) VALUES ('111', 'B0HTTP1111', 'SKU-H1', 'Img', 'https://m.media-amazon.com/images/I/sp-only.jpg', '2026-12-07T01:00:00Z')",
+      },
+    ]);
     const fetchSpy = vi.fn(async () => new Response(new Uint8Array([1, 2, 3]), {
       status: 200,
       headers: { "content-type": "image/jpeg" },
@@ -709,6 +779,7 @@ describe("Product details server store and API", () => {
     vi.stubGlobal("fetch", fetchSpy);
     const imgRes = await productImageGet(
       makeReq("https://app.test/api/ads/product-image?asin=B0HTTP1111", { cookie: signedCookie() }),
+      { db: async () => imgDb },
     );
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(String(fetchSpy.mock.calls[0][0])).toBe("https://m.media-amazon.com/images/I/sp-only._SL160_.jpg");

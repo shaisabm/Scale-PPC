@@ -471,7 +471,8 @@ const SCHEMA = [
     profile_id TEXT NOT NULL, asin TEXT NOT NULL, sku TEXT NOT NULL DEFAULT '', parent_asin TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL DEFAULT '', brand TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
     price REAL, currency TEXT NOT NULL DEFAULT 'USD', referral_fee REAL, fba_fee REAL, other_fees REAL, fees_price REAL,
-    package TEXT, image_url TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+    package TEXT, image_url TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '',
+    status_updated_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, asin, sku)
   )`,
   // User-managed product metadata per child ASIN (short name, preferred SKU, lead times, note, flags).
@@ -661,7 +662,7 @@ export async function migrate(db) {
       // When a stored period's refresh last failed, so it is tried again after a wait.
       if (!(await columns("sp_synced_periods")).includes("failed_at")) await tx.execute("ALTER TABLE sp_synced_periods ADD COLUMN failed_at TEXT");
       const spProductCols = await columns("sp_products");
-      const spMissing = ["image_url TEXT NOT NULL DEFAULT ''", "status TEXT NOT NULL DEFAULT ''"]
+      const spMissing = ["image_url TEXT NOT NULL DEFAULT ''", "status TEXT NOT NULL DEFAULT ''", "status_updated_at TEXT NOT NULL DEFAULT ''"]
         .filter(c => !spProductCols.includes(c.split(" ")[0]));
       if (spMissing.length) await tx.batch(spMissing.map(c => `ALTER TABLE sp_products ADD COLUMN ${c}`));
       const sets = await columns("mcp_change_sets");

@@ -669,3 +669,15 @@ export function imageSource(url) {
   u.pathname = u.pathname.replace(/^(\/images\/I\/[^./]+)(?:\.[^/]*)?(\.[a-z]+)$/i, "$1._SL160_$2");
   return u.href;
 }
+
+/**
+ * Selects the first valid Amazon thumbnail URL across prioritized Ads candidates then SP candidates,
+ * ensuring an invalid URL earlier in the list never discards a valid fallback.
+ */
+export function pickProductImage(adsUrls = [], spUrls = []) {
+  for (const raw of [...adsUrls, ...spUrls]) {
+    const valid = imageSource(raw);
+    if (valid) return valid;
+  }
+  return null;
+}

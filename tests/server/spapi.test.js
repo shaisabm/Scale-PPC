@@ -171,6 +171,7 @@ describe("Selling Partner sync limits and recovery", () => {
       marketplaceId: "M",
       async request(method, path, opts) {
         if (path.startsWith("/catalog/")) {
+          expect(String(opts?.query?.includedData || "")).toContain("images");
           const isA = path.includes("B0ACTIVE01");
           return {
             status: 200,
@@ -214,19 +215,45 @@ describe("Selling Partner sync limits and recovery", () => {
     // Previously Active SKU row is marked Inactive if offers later disappear or catalog returns 404
     const closedSp = {
       ...sp,
-      async request(method, path) {
+      async request(method, path, opts) {
         if (path.includes("B0INACT002") && path.startsWith("/catalog/")) return { status: 404, data: {} };
-        if (path.startsWith("/catalog/")) return sp.request(method, path, { query: {} });
+        if (path.startsWith("/catalog/")) return sp.request(method, path, opts);
         if (path.startsWith("/products/pricing")) return { status: 200, data: { payload: [{ Product: { Offers: [] } }] } };
-        return sp.request(method, path, { query: {} });
+        return sp.request(method, path, opts);
       },
     };
-    await refreshCatalog(db, closedSp, "111", "2026-12-08", ["B0ACTIVE01", "B0INACT002"], "t2");
-    const afterClose = await db.execute("SELECT asin, sku, status FROM sp_products WHERE profile_id = '111' ORDER BY asin, sku");
-    expect(afterClose.rows.map(r => [r.asin, r.sku, r.status])).toEqual([
-      ["B0ACTIVE01", "", "Inactive"],
-      ["B0ACTIVE01", "SKU-ACT", "Inactive"],
-      ["B0INACT002", "", "Inactive"],
+    await refreshCatalog(db, closedSp, "111", "2026-12-08", ["B0ACTIVE01", "B0INACT002"], "2026-12-08T10:00:00Z");
+    const afterClose = await db.execute("SELECT asin, sku, status, status_updated_at FROM sp_products WHERE profile_id = '111' ORDER BY asin, sku");
+    expect(afterClose.rows.map(r => [r.asin, r.sku, r.status, r.status_updated_at])).toEqual([
+      ["B0ACTIVE01", "", "Inactive", "2026-12-08T10:00:00Z"],
+      ["B0ACTIVE01", "SKU-ACT", "Inactive", "2026-12-08T10:00:00Z"],
+      ["B0INACT002", "", "Inactive", "2026-12-08T10:00:00Z"],
+    ]);
+
+    // Older observation or status-less pricing response (e.g. HTTP 400) preserves newer status, status_updated_at, and image_url
+    const unconfirmedSp = {
+      ...sp,
+      async request(method, path, opts) {
+        if (path.startsWith("/catalog/")) {
+          return {
+            status: 200,
+            data: { summaries: [{ itemName: "Stale" }], images: [{ images: [{ variant: "MAIN", link: "https://m.media-amazon.com/images/I/older.jpg" }] }], salesRanks: [], relationships: [], attributes: {} },
+          };
+        }
+        if (path.startsWith("/products/pricing")) return { status: 400, data: {} };
+        return sp.request(method, path, opts);
+      },
+    };
+    await refreshCatalog(db, unconfirmedSp, "111", "2026-12-08", ["B0ACTIVE01"], "2026-12-08T09:00:00Z");
+    const staleRow = (await db.execute("SELECT image_url, status, status_updated_at, updated_at FROM sp_products WHERE profile_id = '111' AND asin = 'B0ACTIVE01' AND sku = ''")).rows[0];
+    expect([staleRow.image_url, staleRow.status, staleRow.status_updated_at, staleRow.updated_at]).toEqual([
+      "https://m.media-amazon.com/images/I/main-a.jpg", "Inactive", "2026-12-08T10:00:00Z", "2026-12-08T10:00:00Z",
+    ]);
+    // Newer run with HTTP 400 pricing advances updated_at but preserves retained status and status_updated_at
+    await refreshCatalog(db, unconfirmedSp, "111", "2026-12-08", ["B0ACTIVE01"], "2026-12-08T11:00:00Z");
+    const newerRetained = (await db.execute("SELECT image_url, status, status_updated_at, updated_at FROM sp_products WHERE profile_id = '111' AND asin = 'B0ACTIVE01' AND sku = ''")).rows[0];
+    expect([newerRetained.image_url, newerRetained.status, newerRetained.status_updated_at, newerRetained.updated_at]).toEqual([
+      "https://m.media-amazon.com/images/I/older.jpg", "Inactive", "2026-12-08T10:00:00Z", "2026-12-08T11:00:00Z",
     ]);
   });
 

@@ -13,6 +13,12 @@ Scale PPC is a static web app with Vercel Functions behind it. `app/build.mjs` c
 - `api/[route].js` serves every single-segment route: sign-in (`/api/login`, `/api/logout`, `/api/session`), the remote MCP server (`/api/mcp`) and its OAuth endpoints (`/api/authorize`, `/api/token`, `/api/register`, and `/.well-known/*`, rewritten to it in `vercel.json`).
 - `scripts/` are local tools; `tests/` are the Vitest suites.
 
+## Hosting
+
+- The site also runs self-hosted on Coolify (Oracle VM), built from `Dockerfile`. `server/standalone.js` stands in for Vercel there: it serves `app/dist`, calls the `api/` functions at the paths Vercel gives them (a file beats a `[dynamic]` segment), applies `vercel.json`'s `rewrites` and runs its `crons` (UTC, production only, with `CRON_SECRET`). `vercel.json` stays the one place rewrites and crons are written, so a new rewrite or cron needs no change to the server.
+- Coolify sets `VERCEL_ENV=production` as both a build and a runtime variable, so the build marks pages `production` and the Amazon write guards behave as on Vercel production. A container without it builds as `development`.
+- To run the same server locally: `cd app && npm run build && cd .. && node --env-file=.env.local server/standalone.js` (port 3000).
+
 ## Commands
 
 In `app/`:

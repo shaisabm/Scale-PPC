@@ -1,0 +1,19 @@
+# Only package*.json, vercel.json, api/, server/ and app/ (build.mjs, src/) go into the image.
+**/node_modules
+.git
+.github
+.claude
+.vercel
+.env*
+app/dist
+tests
+capture
+checks
+attachments
+investigation.cany
+inbox
+*.log
+*.jsonl
+feed.json
+craft.json
+usage.json

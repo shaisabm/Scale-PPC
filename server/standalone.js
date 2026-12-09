@@ -199,19 +199,23 @@ export function createNodeServer(handle, { log = console } = {}) {
 
 /**
  * Runs vercel.json's crons against `handle`, as Vercel Cron does: production only, UTC, a GET with
- * "Authorization: Bearer <CRON_SECRET>". Returns a function that stops them.
+ * "Authorization: Bearer <CRON_SECRET>". Returns a function that stops them: no run starts after
+ * it is called, and the promise it returns settles once the runs already going have finished.
  */
 export function startCrons({ crons = [], handle, env = process.env, origin = "http://localhost", log = console, now = () => new Date(), intervalMs = 15_000 }) {
-  if (!crons.length) return () => {};
+  const off = () => Promise.resolve();
+  if (!crons.length) return off;
   if (env.VERCEL_ENV !== "production") {
     log.info(`Scheduled jobs are off outside production (VERCEL_ENV=${env.VERCEL_ENV || "unset"}).`);
-    return () => {};
+    return off;
   }
   if (!env.CRON_SECRET) {
     log.warn("Scheduled jobs are off: CRON_SECRET is not set.");
-    return () => {};
+    return off;
   }
   let lastMinute = "";
+  // The runs call `handle` directly, not through the HTTP server, so closing the server doesn't wait for them.
+  const active = new Set();
   const run = async ({ path }) => {
     const started = Date.now();
     try {
@@ -227,12 +231,35 @@ export function startCrons({ crons = [], handle, env = process.env, origin = "ht
     const minute = date.toISOString().slice(0, 16);
     if (minute === lastMinute) return;
     lastMinute = minute;
-    for (const cron of crons) if (cronMatches(cron.schedule, date)) run(cron);
+    for (const cron of crons) {
+      if (!cronMatches(cron.schedule, date)) continue;
+      const job = run(cron).finally(() => active.delete(job));
+      active.add(job);
+    }
   };
   const timer = setInterval(tick, intervalMs);
   timer.unref?.();
   log.info(`Scheduled jobs: ${crons.map(c => `${c.schedule} ${c.path}`).join("; ")} (UTC)`);
-  return () => clearInterval(timer);
+  return () => {
+    clearInterval(timer);
+    return Promise.allSettled([...active]).then(() => {});
+  };
+}
+
+/**
+ * Stops taking requests and scheduled jobs, then exits once the open requests and the jobs already
+ * running have both finished, or after `deadlineMs` at the latest.
+ */
+export function closeGracefully({ server, stopCrons, exit = code => process.exit(code), deadlineMs = 25_000 }) {
+  const jobsDone = stopCrons();
+  const requestsDone = new Promise(resolve => server.close(() => resolve()));
+  server.closeIdleConnections();
+  const deadline = setTimeout(() => exit(0), deadlineMs);
+  deadline.unref?.();
+  return Promise.all([requestsDone, jobsDone]).then(() => {
+    clearTimeout(deadline);
+    exit(0);
+  });
 }
 
 export function start({ root = ROOT, env = process.env, log = console } = {}) {
@@ -242,15 +269,12 @@ export function start({ root = ROOT, env = process.env, log = console } = {}) {
   const crons = JSON.parse(readFileSync(join(root, "vercel.json"), "utf8")).crons || [];
   const stopCrons = startCrons({ crons, handle, env, origin: `http://localhost:${port}`, log });
   server.listen(port, env.HOST || "0.0.0.0", () => log.info(`Scale PPC listening on port ${port} (VERCEL_ENV=${env.VERCEL_ENV || "unset"})`));
-  const shutdown = signal => {
+  const onSignal = signal => {
     log.info(`${signal}: shutting down`);
-    stopCrons();
-    server.close(() => process.exit(0));
-    server.closeIdleConnections();
-    setTimeout(() => process.exit(0), 25_000).unref();
+    closeGracefully({ server, stopCrons });
   };
-  process.once("SIGTERM", shutdown);
-  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", onSignal);
+  process.once("SIGINT", onSignal);
   return server;
 }
 

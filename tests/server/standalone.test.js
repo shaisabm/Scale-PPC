@@ -2,8 +2,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { apiRoutes, compileRewrite, createApp, createNodeServer, cronMatches, matchApi, startCrons } from "../../server/standalone.js";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { apiRoutes, closeGracefully, compileRewrite, createApp, createNodeServer, cronMatches, matchApi, startCrons } from "../../server/standalone.js";
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
 const quiet = { info() {}, warn() {}, error() {} };
@@ -220,5 +220,88 @@ describe("startCrons", () => {
   it("stays off outside production and without a cron secret", () => {
     expect(run({ VERCEL_ENV: "preview", CRON_SECRET: "s3cret" }, ["2026-12-09T13:00:00Z"])).not.toHaveBeenCalled();
     expect(run({ VERCEL_ENV: "production" }, ["2026-12-09T13:00:00Z"])).not.toHaveBeenCalled();
+  });
+
+  it("stops new runs at once, but settles only when the run already going has finished", async () => {
+    vi.useFakeTimers();
+    let finish;
+    const handle = vi.fn(() => new Promise(resolve => (finish = () => resolve(new Response("{}")))));
+    const times = ["2026-12-09T13:00:05Z", "2026-12-09T14:00:05Z"];
+    let i = 0;
+    const stop = startCrons({ crons, handle, env: { VERCEL_ENV: "production", CRON_SECRET: "s3cret" }, log: quiet, now: () => at(times[Math.min(i++, 1)]), intervalMs: 1000 });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(handle).toHaveBeenCalledTimes(1);
+    let settled = false;
+    const stopped = stop().then(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(handle).toHaveBeenCalledTimes(1);
+    expect(settled).toBe(false);
+    finish();
+    await stopped;
+    expect(settled).toBe(true);
+    vi.useRealTimers();
+  });
+
+  it("settles at once when nothing is running or the jobs are off", async () => {
+    const stop = startCrons({ crons, handle: vi.fn(), env: { VERCEL_ENV: "production", CRON_SECRET: "s3cret" }, log: quiet, now: () => at("2026-12-09T12:00:00Z") });
+    await expect(stop()).resolves.toBeUndefined();
+    await expect(startCrons({ crons, handle: vi.fn(), env: { VERCEL_ENV: "preview" }, log: quiet })()).resolves.toBeUndefined();
+  });
+});
+
+describe("closeGracefully", () => {
+  afterEach(() => vi.useRealTimers());
+
+  function fakeServer() {
+    let onClosed;
+    return { close: vi.fn(cb => (onClosed = cb)), closeIdleConnections: vi.fn(), requestsFinish: () => onClosed() };
+  }
+
+  function deferred() {
+    let resolve;
+    return { promise: new Promise(r => (resolve = r)), resolve };
+  }
+
+  it("exits only once the open requests and the running jobs have both finished", async () => {
+    vi.useFakeTimers();
+    const server = fakeServer();
+    const jobs = deferred();
+    const stopCrons = vi.fn(() => jobs.promise);
+    const exit = vi.fn();
+    const closed = closeGracefully({ server, stopCrons, exit });
+    expect(stopCrons).toHaveBeenCalledTimes(1);
+    expect(server.closeIdleConnections).toHaveBeenCalledTimes(1);
+    server.requestsFinish();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(exit).not.toHaveBeenCalled();
+    jobs.resolve();
+    await closed;
+    expect(exit).toHaveBeenCalledTimes(1);
+    expect(exit).toHaveBeenCalledWith(0);
+  });
+
+  it("waits for open requests even when no job is running", async () => {
+    vi.useFakeTimers();
+    const server = fakeServer();
+    const exit = vi.fn();
+    const closed = closeGracefully({ server, stopCrons: () => Promise.resolve(), exit });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(exit).not.toHaveBeenCalled();
+    server.requestsFinish();
+    await closed;
+    expect(exit).toHaveBeenCalledTimes(1);
+  });
+
+  it("exits at the deadline when a job is still running", async () => {
+    vi.useFakeTimers();
+    const server = fakeServer();
+    const exit = vi.fn();
+    closeGracefully({ server, stopCrons: () => new Promise(() => {}), exit, deadlineMs: 25_000 });
+    server.requestsFinish();
+    await vi.advanceTimersByTimeAsync(24_999);
+    expect(exit).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(exit).toHaveBeenCalledTimes(1);
+    expect(exit).toHaveBeenCalledWith(0);
   });
 });

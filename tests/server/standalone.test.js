@@ -1,9 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { apiRoutes, closeGracefully, compileRewrite, createApp, createNodeServer, cronMatches, matchApi, startCrons } from "../../server/standalone.js";
+import { apiRoutes, closeGracefully, compileRewrite, createApp, createNodeServer, cronMatches, loadCrons, matchApi, startCrons } from "../../server/standalone.js";
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
 const quiet = { info() {}, warn() {}, error() {} };
@@ -303,5 +303,33 @@ describe("closeGracefully", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(exit).toHaveBeenCalledTimes(1);
     expect(exit).toHaveBeenCalledWith(0);
+  });
+});
+
+describe("crons.json", () => {
+  it("holds the daily Ads sync, at paths a real function serves", () => {
+    const crons = loadCrons(REPO);
+    expect(crons).toEqual([
+      { path: "/api/sync/ads?run=request", schedule: "0 13 * * *" },
+      { path: "/api/sync/ads?run=collect", schedule: "0 14 * * *" },
+    ]);
+    const routes = apiRoutes(join(REPO, "api"));
+    for (const { path } of crons) expect(matchApi(routes, new URL(path, "http://x").pathname)).toMatch(/api[/\\]sync[/\\]ads\.js$/);
+  });
+
+  it("keeps vercel.json free of crons, so Vercel never runs the sync a second time", () => {
+    expect(JSON.parse(readFileSync(join(REPO, "vercel.json"), "utf8"))).not.toHaveProperty("crons");
+  });
+
+  it("refuses a malformed file instead of starting with no jobs", () => {
+    const root = mkdtempSync(join(tmpdir(), "scale-ppc-crons-"));
+    try {
+      for (const bad of [{}, { crons: "0 13 * * *" }, { crons: [{ path: "api/sync/ads", schedule: "0 13 * * *" }] }, { crons: [{ path: "/api/sync/ads", schedule: "0 13 * *" }] }]) {
+        writeFileSync(join(root, "crons.json"), JSON.stringify(bad));
+        expect(() => loadCrons(root)).toThrow(/crons\.json must hold/);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

@@ -11,16 +11,6 @@
       "maxDuration": 60
     }
   },
-  "crons": [
-    {
-      "path": "/api/sync/ads?run=request",
-      "schedule": "0 13 * * *"
-    },
-    {
-      "path": "/api/sync/ads?run=collect",
-      "schedule": "0 14 * * *"
-    }
-  ],
   "rewrites": [
     {
       "source": "/.well-known/:doc",

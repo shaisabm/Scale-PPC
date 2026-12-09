@@ -7,8 +7,9 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 // Runs Scale PPC as one Node process outside Vercel (Docker, Coolify): app/dist as static files, the
-// api/ functions at the paths Vercel gives them, and vercel.json's rewrites and crons, so vercel.json
-// stays the one place they are written down. `node server/standalone.js` starts it on PORT (3000).
+// api/ functions at the paths Vercel gives them, vercel.json's rewrites, and the scheduled jobs in
+// crons.json. The jobs live outside vercel.json so that Vercel never schedules them: this server is
+// the only one that runs the daily sync. `node server/standalone.js` starts it on PORT (3000).
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
@@ -198,7 +199,7 @@ export function createNodeServer(handle, { log = console } = {}) {
 }
 
 /**
- * Runs vercel.json's crons against `handle`, as Vercel Cron does: production only, UTC, a GET with
+ * Runs crons.json's jobs against `handle`, as Vercel Cron did: production only, UTC, a GET with
  * "Authorization: Bearer <CRON_SECRET>". Returns a function that stops them: no run starts after
  * it is called, and the promise it returns settles once the runs already going have finished.
  */
@@ -262,12 +263,20 @@ export function closeGracefully({ server, stopCrons, exit = code => process.exit
   });
 }
 
+/** The scheduled jobs ({ path, schedule }) in crons.json, in the format vercel.json used. */
+export function loadCrons(root = ROOT) {
+  const crons = JSON.parse(readFileSync(join(root, "crons.json"), "utf8")).crons;
+  if (!Array.isArray(crons) || !crons.every(c => typeof c?.path === "string" && c.path.startsWith("/") && typeof c.schedule === "string" && c.schedule.trim().split(/\s+/).length === 5)) {
+    throw new Error("crons.json must hold { crons: [{ path: \"/...\", schedule: \"m h dom mon dow\" }] }");
+  }
+  return crons;
+}
+
 export function start({ root = ROOT, env = process.env, log = console } = {}) {
   const handle = createApp({ root, log });
   const port = Number(env.PORT) || 3000;
   const server = createNodeServer(handle, { log });
-  const crons = JSON.parse(readFileSync(join(root, "vercel.json"), "utf8")).crons || [];
-  const stopCrons = startCrons({ crons, handle, env, origin: `http://localhost:${port}`, log });
+  const stopCrons = startCrons({ crons: loadCrons(root), handle, env, origin: `http://localhost:${port}`, log });
   server.listen(port, env.HOST || "0.0.0.0", () => log.info(`Scale PPC listening on port ${port} (VERCEL_ENV=${env.VERCEL_ENV || "unset"})`));
   const onSignal = signal => {
     log.info(`${signal}: shutting down`);

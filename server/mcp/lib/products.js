@@ -46,6 +46,16 @@ export function costOn(records, date) {
   return dated[0] || records.find(r => !r.start_date) || null;
 }
 
+const statusRank = s => (s === "Active" ? 0 : s ? 1 : 2);
+
+/** Shared ordering for selecting the primary listing row per ASIN across portal and economics. */
+export const compareCatalogListings = (a, b) =>
+  statusRank(a.status) - statusRank(b.status)
+  || (b.sku ? 1 : 0) - (a.sku ? 1 : 0)
+  || (b.price != null ? 1 : 0) - (a.price != null ? 1 : 0)
+  || String(b.updated_at || "").localeCompare(String(a.updated_at || ""))
+  || String(a.sku || "").localeCompare(String(b.sku || ""));
+
 /**
  * Unit economics per ASIN: price (average selling price over the window, else the current offer),
  * Amazon's fees at that price, unit costs, unit profit before ads and break-even ACOS. Without
@@ -54,10 +64,10 @@ export function costOn(records, date) {
 export async function economics(db, profileId, { start, end, asOf = end } = {}) {
   const [sales, catalog, costs, inv] = await db.batch([
     { sql: "SELECT asin, SUM(ordered_sales) s, SUM(units) u FROM sp_sales_traffic WHERE profile_id = ? AND period = 'DAY' AND start_date BETWEEN ? AND ? GROUP BY asin", args: [profileId, start || addDays(end, -29), end] },
-    { sql: "SELECT asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, status, fulfillment_channel, channel_updated_at, fees_channel, updated_at FROM sp_products WHERE profile_id = ?", args: [profileId] },
+    { sql: "SELECT asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, status, fulfillment_channel, fees_channel, updated_at FROM sp_products WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT * FROM product_costs WHERE profile_id = ?", args: [profileId] },
     {
-      sql: `SELECT sku, synced_at FROM sp_inventory
+      sql: `SELECT DISTINCT sku FROM sp_inventory
             WHERE profile_id = ? AND sku <> ''
               AND date = (
                 SELECT MAX(d) FROM (
@@ -71,29 +81,14 @@ export async function economics(db, profileId, { start, end, asOf = end } = {}) 
   ], "read");
   const out = new Map();
   const asp = new Map(sales.rows.filter(r => Number(r.u) > 0).map(r => [r.asin, Number(r.s) / Number(r.u)]));
-  const fbaSyncedAt = new Map();
-  for (const r of inv.rows) {
-    const sku = String(r.sku || "").trim();
-    if (!sku) continue;
-    const prev = fbaSyncedAt.get(sku) || "";
-    const cur = String(r.synced_at || "");
-    if (!fbaSyncedAt.has(sku) || cur > prev) fbaSyncedAt.set(sku, cur);
-  }
+  const fbaSkus = new Set(inv.rows.map(r => String(r.sku || "").trim()).filter(Boolean));
   const recordsOf = asin => costs.rows.filter(r => r.asin === asin);
   const hasCompleteFees = r => Boolean(r.fees_price && r.referral_fee != null && r.fba_fee != null && r.other_fees != null);
   const channelOf = r => {
-    const sku = String(r?.sku || "").trim();
     const ch = String(r?.fulfillment_channel || "").toUpperCase();
-    const normCh = ch === "AMAZON" || ch === "MERCHANT" ? ch : "";
-    if (sku && fbaSyncedAt.has(sku)) {
-      if (normCh === "MERCHANT") {
-        const chAt = Date.parse(r?.channel_updated_at || r?.updated_at || "");
-        const invAt = Date.parse(fbaSyncedAt.get(sku) || "");
-        if (Number.isFinite(chAt) && Number.isFinite(invAt) && chAt > invAt) return "MERCHANT";
-      }
-      return "AMAZON";
-    }
-    return normCh;
+    if (ch === "AMAZON" || ch === "MERCHANT") return ch;
+    const sku = String(r?.sku || "").trim();
+    return sku && fbaSkus.has(sku) ? "AMAZON" : "";
   };
   const estimateChannelOf = r => {
     const fc = String(r?.fees_channel || "").toUpperCase();
@@ -108,14 +103,6 @@ export async function economics(db, profileId, { start, end, asOf = end } = {}) 
     if (cur === "MERCHANT" && r.fba_fee != null && Number(r.fba_fee) > 0) return false;
     return true;
   };
-  const statusRank = s => (s === "Active" ? 0 : s === "Inactive" ? 2 : s ? 1 : 2);
-  const listingRank = (a, b) =>
-    statusRank(a.status) - statusRank(b.status)
-    || (b.sku ? 1 : 0) - (a.sku ? 1 : 0)
-    || (b.price != null ? 1 : 0) - (a.price != null ? 1 : 0)
-    || (hasCompleteFees(b) ? 1 : 0) - (hasCompleteFees(a) ? 1 : 0)
-    || String(b.updated_at || "").localeCompare(String(a.updated_at || ""))
-    || String(a.sku || "").localeCompare(String(b.sku || ""));
   const feeCompatible = (listing, candidate) => {
     if (!listing || !candidate) return false;
     if (candidate === listing) return ownFeesValid(listing);
@@ -132,7 +119,7 @@ export async function economics(db, profileId, { start, end, asOf = end } = {}) 
     byAsin.get(row.asin).push(row);
   }
   for (const [asin, group] of byAsin) {
-    const sorted = [...group].sort(listingRank);
+    const sorted = [...group].sort(compareCatalogListings);
     const c = sorted[0];
     const ownValid = ownFeesValid(c);
     const fallback = hasCompleteFees(c) && ownValid

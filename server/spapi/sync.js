@@ -371,15 +371,61 @@ export async function recordListingsCancelled(db, { profileId, reportId, at, now
   }
 }
 
-/** Requests a report and promotes the reservation; preserves Amazon's ID if saving fails and enforces cooldown on rejection. */
+const isDefiniteReportRejection = err => {
+  const status = err?.httpStatus;
+  if (typeof status === "number") return status >= 400 && status < 502;
+  return /\bHTTP (?:4\d\d|500|501)\b/.test(String(err?.message || ""));
+};
+
+/** Atomically reserves a report request slot when no matching open request or cooldown blocks it. */
+export async function reserveReportRequest(db, { placeholder, profileId, reportType, period, start, end, optionsJson, nowMs, at, blockUnreconciled = false }) {
+  const reserveCutoff = new Date(nowMs - (blockUnreconciled ? GIVE_UP_MS : RESERVE_MS)).toISOString();
+  const staleCutoff = new Date(nowMs - STALE_MS).toISOString();
+  const retryCutoff = new Date(nowMs - RETRY_AFTER_MS).toISOString();
+  const giveUpCutoff = new Date(nowMs - GIVE_UP_MS).toISOString();
+  const res = await db.execute({
+    sql: `INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at)
+          SELECT ?, ?, ?, ?, ?, ?, ?, 'REQUESTING', ?, ?
+          WHERE NOT EXISTS (
+            SELECT 1 FROM sp_report_requests
+            WHERE profile_id = ? AND report_type = ? AND period = ? AND start_date = ? AND (report_type <> ? OR options = ?)
+              AND (status IN ('IN_QUEUE', 'IN_PROGRESS') OR (status = 'REQUESTING' AND requested_at > ?))
+          )
+          AND (? <> ? OR NOT EXISTS (
+            SELECT 1 FROM sp_synced_periods
+            WHERE profile_id = ? AND report_type = ? AND period = 'SNAPSHOT' AND start_date = ''
+              AND (
+                (status = 'failed' AND COALESCE(failed_at, synced_at) > CASE WHEN attempts >= ? THEN ? ELSE ? END)
+                OR (status <> 'failed' AND attempts > 0 AND failed_at IS NOT NULL AND failed_at > CASE WHEN attempts >= ? THEN ? ELSE ? END)
+                OR (status <> 'failed' AND (attempts = 0 OR failed_at IS NULL) AND synced_at > ?)
+              )
+          ))`,
+    args: [
+      placeholder, profileId, reportType, period, start, end, optionsJson, at, at,
+      profileId, reportType, period, start, SQP, optionsJson, reserveCutoff,
+      reportType, MERCHANT_LISTINGS, profileId, MERCHANT_LISTINGS,
+      MAX_ATTEMPTS, giveUpCutoff, retryCutoff,
+      MAX_ATTEMPTS, giveUpCutoff, retryCutoff,
+      staleCutoff,
+    ],
+  });
+  return Boolean(res.rowsAffected);
+}
+
+/** Requests a report and promotes the reservation; keeps unknown outcomes for reconciliation and atomically records cooldowns on definite rejections. */
 export async function createAndRecordReport(db, { sp, placeholder, profileId, reportType, period, start, end, optionsJson, createArgs, at }) {
   let reportId;
   try {
     reportId = await sp.createReport(createArgs);
   } catch (err) {
-    await db.execute({ sql: "DELETE FROM sp_report_requests WHERE report_id = ?", args: [placeholder] }).catch(() => {});
-    if (reportType === MERCHANT_LISTINGS && !/HTTP 429/.test(err.message)) {
-      await recordListingsFailure(db, { profileId, at, error: err.message }).catch(() => {});
+    if (isDefiniteReportRejection(err)) {
+      const stmts = [{ sql: "DELETE FROM sp_report_requests WHERE report_id = ?", args: [placeholder] }];
+      if (reportType === MERCHANT_LISTINGS && !/HTTP 429/.test(err.message)) {
+        stmts.push(markSynced(profileId, MERCHANT_LISTINGS, "SNAPSHOT", "", "", "failed", at, err.message));
+      }
+      await db.batch(stmts, "write").catch(() => {});
+    } else {
+      err.unknownSubmissionOutcome = true;
     }
     throw err;
   }
@@ -407,21 +453,22 @@ export async function createAndRecordReport(db, { sp, placeholder, profileId, re
   return reportId;
 }
 
-/** Reconciles leftover REQUESTING placeholders against Amazon when a prior promotion write failed. */
-export async function reconcileRequestingReports(db, sp, { profileId, reportType = null, at, timeUp = () => false }) {
-  if (typeof sp?.request !== "function") return 0;
+/** Reconciles leftover REQUESTING placeholders against Amazon after a complete report search; retires expired orphan reservations. */
+export async function reconcileRequestingReports(db, sp, { profileId, reportType = null, at, nowMs = Date.parse(at), timeUp = () => false }) {
+  if (typeof sp?.request !== "function") return { recovered: 0, complete: true };
   const sql = reportType
     ? "SELECT report_id, report_type, period, start_date, end_date, options, requested_at FROM sp_report_requests WHERE profile_id = ? AND report_type = ? AND status = 'REQUESTING' ORDER BY requested_at ASC"
     : "SELECT report_id, report_type, period, start_date, end_date, options, requested_at FROM sp_report_requests WHERE profile_id = ? AND status = 'REQUESTING' ORDER BY requested_at ASC";
   const { rows: placeholders } = await db.execute({ sql, args: reportType ? [profileId, reportType] : [profileId] });
-  if (!placeholders.length) return 0;
+  if (!placeholders.length) return { recovered: 0, complete: true };
   const types = [...new Set(placeholders.map(r => r.report_type).filter(Boolean))];
   const earliestMs = Math.min(...placeholders.map(r => Date.parse(r.requested_at)).filter(Number.isFinite));
-  if (!types.length || !Number.isFinite(earliestMs)) return 0;
+  if (!types.length || !Number.isFinite(earliestMs)) return { recovered: 0, complete: true };
   const amazonReports = [];
   let nextToken = null;
+  let searchComplete = true;
   do {
-    if (timeUp()) break;
+    if (timeUp()) { searchComplete = false; break; }
     let res;
     try {
       res = await sp.request("GET", "/reports/2021-06-30/reports", {
@@ -435,57 +482,77 @@ export async function reconcileRequestingReports(db, sp, { profileId, reportType
             },
       });
     } catch {
+      searchComplete = false;
       break;
     }
-    if (res?.status !== 200) break;
+    if (res?.status !== 200) { searchComplete = false; break; }
     if (Array.isArray(res.data?.reports)) amazonReports.push(...res.data.reports);
     nextToken = res.data?.nextToken || null;
   } while (nextToken);
-  if (!amazonReports.length) return 0;
+  if (!searchComplete || nextToken) return { recovered: 0, complete: false };
   const existing = await db.execute({
     sql: "SELECT report_id FROM sp_report_requests WHERE profile_id = ? AND status <> 'REQUESTING'",
     args: [profileId],
   });
   const knownIds = new Set(existing.rows.map(r => String(r.report_id)));
+  const groups = new Map();
+  for (const p of placeholders) {
+    const k = `${p.report_type}\0${p.period}\0${p.start_date}\0${p.end_date}\0${p.report_type === SQP ? p.options : ""}`;
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push({ ...p, reqMs: Date.parse(p.requested_at) });
+  }
   let recovered = 0;
-  for (const req of placeholders) {
-    const reqMs = Date.parse(req.requested_at);
-    if (!Number.isFinite(reqMs)) continue;
-    const sameIdentityCount = placeholders.filter(p => (
-      p.report_type === req.report_type && p.period === req.period && p.start_date === req.start_date && p.end_date === req.end_date && p.options === req.options
-    )).length;
-    if (sameIdentityCount !== 1) continue;
-    const reqMeta = JSON.parse(req.options || "{}");
-    const reqAsins = Array.isArray(reqMeta.asins) ? reqMeta.asins.join(" ") : "";
-    const candidates = amazonReports.filter(r => {
-      const id = String(r?.reportId || "");
-      if (!id || knownIds.has(id) || r.reportType !== req.report_type) return false;
-      if (sp.marketplaceId && (!Array.isArray(r.marketplaceIds) || !r.marketplaceIds.includes(sp.marketplaceId))) return false;
-      const createdMs = Date.parse(r.createdTime || "");
-      if (Number.isFinite(createdMs) && createdMs < reqMs - 60_000) return false;
-      if (req.period !== "SNAPSHOT") {
-        if (!String(r.dataStartTime || "").startsWith(req.start_date) || !String(r.dataEndTime || "").startsWith(req.end_date)) return false;
+  for (const group of groups.values()) {
+    group.sort((a, b) => (Number.isFinite(a.reqMs) ? a.reqMs : 0) - (Number.isFinite(b.reqMs) ? b.reqMs : 0));
+    let prevUpper = -Infinity;
+    for (let i = 0; i < group.length; i++) {
+      const req = group[i];
+      if (!Number.isFinite(req.reqMs)) continue;
+      const next = group[i + 1];
+      const nextValidMs = next && Number.isFinite(next.reqMs) ? next.reqMs : null;
+      const lower = Math.max(req.reqMs - 60_000, Number.isFinite(prevUpper) ? prevUpper + 1 : -Infinity);
+      const upper = nextValidMs != null ? Math.min(req.reqMs + RESERVE_MS, nextValidMs - 1) : req.reqMs + RESERVE_MS;
+      prevUpper = upper;
+      if (lower > upper) continue;
+      const reqMeta = JSON.parse(req.options || "{}");
+      const reqAsins = Array.isArray(reqMeta.asins) ? reqMeta.asins.join(" ") : "";
+      const candidates = amazonReports.filter(r => {
+        const id = String(r?.reportId || "");
+        if (!id || knownIds.has(id) || r.reportType !== req.report_type) return false;
+        if (sp.marketplaceId && (!Array.isArray(r.marketplaceIds) || !r.marketplaceIds.includes(sp.marketplaceId))) return false;
+        const createdMs = Date.parse(r.createdTime || "");
+        if (group.length > 1 && !Number.isFinite(createdMs)) return false;
+        if (Number.isFinite(createdMs) && (createdMs < lower || createdMs > upper)) return false;
+        if (req.period !== "SNAPSHOT") {
+          if (!String(r.dataStartTime || "").startsWith(req.start_date) || !String(r.dataEndTime || "").startsWith(req.end_date)) return false;
+        }
+        if (req.report_type === SQP) {
+          const candAsin = typeof r.reportOptions?.asin === "string" ? r.reportOptions.asin.trim() : "";
+          if (!candAsin || !reqAsins || candAsin !== reqAsins) return false;
+        }
+        return true;
+      });
+      if (candidates.length === 1) {
+        const match = candidates[0];
+        const nextId = String(match.reportId);
+        const nextStatus = match.processingStatus === "IN_PROGRESS" ? "IN_PROGRESS" : "IN_QUEUE";
+        const upd = await db.execute({
+          sql: "UPDATE sp_report_requests SET report_id = ?, status = ?, updated_at = ? WHERE report_id = ? AND status = 'REQUESTING'",
+          args: [nextId, nextStatus, at, req.report_id],
+        });
+        if (upd.rowsAffected) {
+          knownIds.add(nextId);
+          recovered++;
+        }
+      } else if (candidates.length === 0 && Number.isFinite(nowMs) && nowMs - req.reqMs > RESERVE_MS) {
+        await db.execute({
+          sql: "DELETE FROM sp_report_requests WHERE report_id = ? AND status = 'REQUESTING'",
+          args: [req.report_id],
+        });
       }
-      if (req.report_type === SQP) {
-        const candAsin = typeof r.reportOptions?.asin === "string" ? r.reportOptions.asin.trim() : "";
-        if (!candAsin || !reqAsins || candAsin !== reqAsins) return false;
-      }
-      return true;
-    });
-    if (candidates.length !== 1) continue;
-    const match = candidates[0];
-    const nextId = String(match.reportId);
-    const nextStatus = match.processingStatus === "IN_PROGRESS" ? "IN_PROGRESS" : "IN_QUEUE";
-    const upd = await db.execute({
-      sql: "UPDATE sp_report_requests SET report_id = ?, status = ?, updated_at = ? WHERE report_id = ? AND status = 'REQUESTING'",
-      args: [nextId, nextStatus, at, req.report_id],
-    });
-    if (upd.rowsAffected) {
-      knownIds.add(nextId);
-      recovered++;
     }
   }
-  return recovered;
+  return { recovered, complete: true };
 }
 
 /** Shared retry and staleness eligibility for `MERCHANT_LISTINGS` snapshots. */
@@ -886,9 +953,11 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
     }
   }
 
+  let reconcileComplete;
   try {
-    await reconcileRequestingReports(db, sp, { profileId, at: iso(), timeUp });
+    ({ complete: reconcileComplete } = await reconcileRequestingReports(db, sp, { profileId, at: iso(), nowMs: now(), timeUp }));
   } catch (err) {
+    reconcileComplete = false;
     summary.errors.push(`Reconcile requesting: ${err.message}`);
   }
   await collect();
@@ -973,13 +1042,19 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
     // One left by a run cut off mid-request expires after RESERVE_MS.
     const options = JSON.stringify({ ...w.options, ...(w.asins ? { asins: w.asins } : {}) });
     const placeholder = `reserved:${randomUUID()}`;
-    const reserved = await db.execute({
-      sql: `INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at)
-            SELECT ?, ?, ?, ?, ?, ?, ?, 'REQUESTING', ?, ? WHERE NOT EXISTS (SELECT 1 FROM sp_report_requests WHERE profile_id = ? AND report_type = ? AND period = ? AND start_date = ? AND options = ?
-              AND (status IN ('IN_QUEUE', 'IN_PROGRESS') OR (status = 'REQUESTING' AND requested_at > ?)))`,
-      args: [placeholder, profileId, w.type, w.period, w.start, w.end, options, iso(), iso(), profileId, w.type, w.period, w.start, options, new Date(now() - RESERVE_MS).toISOString()],
+    const reserved = await reserveReportRequest(db, {
+      placeholder,
+      profileId,
+      reportType: w.type,
+      period: w.period,
+      start: w.start,
+      end: w.end,
+      optionsJson: options,
+      nowMs: now(),
+      at: iso(),
+      blockUnreconciled: !reconcileComplete,
     });
-    if (!reserved.rowsAffected) continue;
+    if (!reserved) continue;
     try {
       await createAndRecordReport(db, {
         sp,

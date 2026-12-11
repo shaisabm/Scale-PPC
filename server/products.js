@@ -2,10 +2,11 @@ import { randomUUID } from "node:crypto";
 import { imageSource, refreshProducts } from "./ads/products.js";
 import { migrate } from "./db.js";
 import { todayIn } from "./http.js";
+import { compareCatalogListings } from "./mcp/lib/products.js";
 import {
-  LISTINGS_GIVE_UP_MS, MERCHANT_LISTINGS, MERCHANT_LISTINGS_OPTIONS, RESERVE_MS,
+  LISTINGS_GIVE_UP_MS, MERCHANT_LISTINGS, MERCHANT_LISTINGS_OPTIONS,
   catalogRemaining, createAndRecordReport, failMerchantListingsReport, importMerchantListings, isListingsDue, knownAsins,
-  reconcileRequestingReports, recordListingsCancelled, refreshCatalog, refreshInventory, reportObservedAt,
+  reconcileRequestingReports, recordListingsCancelled, refreshCatalog, refreshInventory, reportObservedAt, reserveReportRequest,
 } from "./spapi/sync.js";
 
 // Scale PPC product catalog, visibility (hide/show), and product-level settings (COGS, lead
@@ -154,7 +155,8 @@ export async function listProducts(db, profileId, { includeHidden = true } = {})
             ORDER BY CASE WHEN status = 'Active' THEN 0 WHEN status <> '' THEN 1 ELSE 2 END,
                      CASE WHEN sku = '' THEN 1 ELSE 0 END,
                      CASE WHEN price IS NOT NULL THEN 0 ELSE 1 END,
-                     updated_at DESC`,
+                     updated_at DESC,
+                     sku ASC`,
       args: [profileId],
     },
     {
@@ -245,7 +247,7 @@ export async function listProducts(db, profileId, { includeHidden = true } = {})
     if (ts && String(ts) > entry.updatedAt) entry.updatedAt = String(ts);
   };
 
-  for (const r of spRows.rows) {
+  for (const r of [...spRows.rows].sort(compareCatalogListings)) {
     const entry = ensure(r.asin);
     if (!entry) continue;
     const sku = normSku(r.sku);
@@ -581,9 +583,11 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
     // Collect any pending merchant listings report, or request one when none is open/fresh.
     if (!timeUp()) {
       try {
+        let reconcileComplete = true;
         try {
-          await reconcileRequestingReports(db, sp, { profileId, reportType: MERCHANT_LISTINGS, at: iso(), timeUp });
+          ({ complete: reconcileComplete } = await reconcileRequestingReports(db, sp, { profileId, reportType: MERCHANT_LISTINGS, at: iso(), nowMs: now(), timeUp }));
         } catch (err) {
+          reconcileComplete = false;
           warnings.push(`Listings reconciliation: ${err.message}`);
         }
         const { rows: openReqs } = await db.execute({
@@ -603,19 +607,20 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
           if (isListingsDue(ls, now())) {
             const placeholder = `reserved:${randomUUID()}`;
             const optionsJson = JSON.stringify(MERCHANT_LISTINGS_OPTIONS);
-            const reserveCutoff = new Date(now() - RESERVE_MS).toISOString();
             const reqAt = iso();
-            const reserved = await db.execute({
-              sql: `INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at)
-                    SELECT ?, ?, ?, 'SNAPSHOT', '', '', ?, 'REQUESTING', ?, ?
-                    WHERE NOT EXISTS (
-                      SELECT 1 FROM sp_report_requests
-                      WHERE profile_id = ? AND report_type = ?
-                        AND (status IN ('IN_QUEUE', 'IN_PROGRESS') OR (status = 'REQUESTING' AND requested_at > ?))
-                    )`,
-              args: [placeholder, profileId, MERCHANT_LISTINGS, optionsJson, reqAt, reqAt, profileId, MERCHANT_LISTINGS, reserveCutoff],
+            const reserved = await reserveReportRequest(db, {
+              placeholder,
+              profileId,
+              reportType: MERCHANT_LISTINGS,
+              period: "SNAPSHOT",
+              start: "",
+              end: "",
+              optionsJson,
+              nowMs: now(),
+              at: reqAt,
+              blockUnreconciled: !reconcileComplete,
             });
-            if (reserved.rowsAffected) {
+            if (reserved) {
               reportId = await createAndRecordReport(db, {
                 sp,
                 placeholder,

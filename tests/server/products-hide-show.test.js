@@ -13,7 +13,20 @@ import {
   refreshProductCatalog,
   saveProductDetails,
 } from "../../server/products.js";
-import { MERCHANT_LISTINGS, SALES_TRAFFIC, catalogRemaining, parseMerchantListings, refreshCatalog, refreshInventory, storeMerchantListings, syncSellingPartner } from "../../server/spapi/sync.js";
+import {
+  MERCHANT_LISTINGS,
+  RESERVE_MS,
+  SALES_TRAFFIC,
+  catalogRemaining,
+  createAndRecordReport,
+  parseMerchantListings,
+  reconcileRequestingReports,
+  refreshCatalog,
+  refreshInventory,
+  reserveReportRequest,
+  storeMerchantListings,
+  syncSellingPartner,
+} from "../../server/spapi/sync.js";
 
 const SECRET = "test-session-secret";
 const PROFILE = "111";
@@ -503,12 +516,18 @@ describe("review-fix edge cases", () => {
     await db.execute({ sql: "UPDATE sp_products SET fulfillment_channel = '' WHERE profile_id = ? AND sku = 'SLX-NEW'", args: [PROFILE] });
     const econUnknown = await economics(db, PROFILE, { end: "2026-12-07" });
     expect(econUnknown.get("B0GWFSPMYQ")).toMatchObject({ sku: "SLX-NEW", price: 28.99, amazonFees: null, fbaFee: null });
-    // Own FBM fee estimate invalidated when SKU moves to FBA inventory before fees refresh.
+    // Explicit MERCHANT keeps FBM fees even with residual FBA inventory; unknown or AMAZON channel invalidates stale FBM fees.
     await db.execute({ sql: "UPDATE sp_products SET fulfillment_channel = 'MERCHANT', fees_channel = 'MERCHANT', referral_fee = 4.35, fba_fee = 0, other_fees = 0, fees_price = 28.99 WHERE profile_id = ? AND sku = 'SLX-NEW'", args: [PROFILE] });
     await db.execute({ sql: "INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, total, synced_at) VALUES (?, '2026-12-07', 'SLX-NEW', 'B0GWFSPMYQ', 5, 5, 't')", args: [PROFILE] });
     await db.execute({ sql: "UPDATE sp_products SET fba_fee = 0, fees_channel = 'MERCHANT' WHERE profile_id = ? AND sku = 'SLX-OLD'", args: [PROFILE] });
+    const econExplicitMerch = await economics(db, PROFILE, { end: "2026-12-07" });
+    expect(econExplicitMerch.get("B0GWFSPMYQ")).toMatchObject({ sku: "SLX-NEW", fbaFee: 0 });
+    expect(econExplicitMerch.get("B0GWFSPMYQ").amazonFees).toBeGreaterThan(0);
+    await db.execute({ sql: "UPDATE sp_products SET fulfillment_channel = '' WHERE profile_id = ? AND sku = 'SLX-NEW'", args: [PROFILE] });
     const econMoved = await economics(db, PROFILE, { end: "2026-12-07" });
     expect(econMoved.get("B0GWFSPMYQ")).toMatchObject({ sku: "SLX-NEW", amazonFees: null, fbaFee: null });
+    await db.execute({ sql: "UPDATE sp_products SET fulfillment_channel = 'AMAZON' WHERE profile_id = ? AND sku = 'SLX-NEW'", args: [PROFILE] });
+    expect((await economics(db, PROFILE, { end: "2026-12-07" })).get("B0GWFSPMYQ")).toMatchObject({ sku: "SLX-NEW", amazonFees: null, fbaFee: null });
     await db.execute({ sql: "UPDATE sp_products SET fulfillment_channel = 'AMAZON', fees_channel = '', referral_fee = NULL, fba_fee = NULL, other_fees = NULL, fees_price = NULL WHERE profile_id = ? AND sku = 'SLX-NEW'", args: [PROFILE] });
     await db.execute({ sql: "UPDATE sp_products SET fba_fee = 5.1, fees_channel = 'AMAZON' WHERE profile_id = ? AND sku = 'SLX-OLD'", args: [PROFILE] });
     await db.execute({ sql: "DELETE FROM sp_inventory WHERE profile_id = ?", args: [PROFILE] });
@@ -707,22 +726,22 @@ describe("review-fix edge cases", () => {
     const listedPrice = await listProducts(db, PROFILE);
     expect(listedPrice.products.find(p => p.asin === "B0PRICE001")).toMatchObject({ sku: "SKU-ACT", price: null });
 
-    // 5. Resolved channel in ownFeesValid + channel freshness + empty sp_inventory_snapshots.
+    // 5. Inventory infers AMAZON only when channel is unknown; explicit MERCHANT is not overridden by inventory timestamps.
     await db.execute({
-      sql: "INSERT INTO sp_products (profile_id, asin, sku, price, referral_fee, fba_fee, other_fees, fees_price, status, status_source, fulfillment_channel, channel_updated_at, fees_channel, updated_at) VALUES (?, 'B0CHAN0001', 'SKU-CH', 30, 4.5, 5.2, 0, 30, 'Active', 'report', 'MERCHANT', '2026-12-07T08:00:00Z', 'AMAZON', '2026-12-07T08:00:00Z')",
+      sql: "INSERT INTO sp_products (profile_id, asin, sku, price, referral_fee, fba_fee, other_fees, fees_price, status, status_source, fulfillment_channel, channel_updated_at, fees_channel, updated_at) VALUES (?, 'B0CHAN0001', 'SKU-CH', 30, 4.5, 5.2, 0, 30, 'Active', 'report', '', '', 'AMAZON', '2026-12-07T08:00:00Z')",
       args: [PROFILE],
     });
     await db.execute({ sql: "INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, total, synced_at) VALUES (?, '2026-12-07', 'SKU-CH', 'B0CHAN0001', 4, 4, '2026-12-07T10:00:00Z')", args: [PROFILE] });
-    // Resolved channel is AMAZON (inventory), so own AMAZON fees remain valid even before fulfillment_channel updates.
+    // Unknown channel infers AMAZON from inventory, keeping own AMAZON fees valid.
     expect((await economics(db, PROFILE, { end: "2026-12-08" })).get("B0CHAN0001")).toMatchObject({ fbaFee: 5.2, amazonFees: 9.7 });
-    // Newer MERCHANT channel observation beats stale FBA row from previous day.
+    // Explicit MERCHANT stays authoritative even with an older observation timestamp than sp_inventory.synced_at.
     await db.execute({
-      sql: "UPDATE sp_products SET fulfillment_channel = 'MERCHANT', channel_updated_at = '2026-12-08T09:00:00Z', fees_channel = 'MERCHANT', fba_fee = 0 WHERE profile_id = ? AND sku = 'SKU-CH'",
+      sql: "UPDATE sp_products SET fulfillment_channel = 'MERCHANT', channel_updated_at = '2026-12-06T08:00:00Z', fees_channel = 'MERCHANT', fba_fee = 0 WHERE profile_id = ? AND sku = 'SKU-CH'",
       args: [PROFILE],
     });
     expect((await economics(db, PROFILE, { end: "2026-12-08" })).get("B0CHAN0001")).toMatchObject({ fbaFee: 0, amazonFees: 4.5 });
-    // Empty inventory sync on 2026-12-08 records sp_inventory_snapshots so stale 2026-12-07 FBA rows no longer override older MERCHANT offers either.
-    await db.execute({ sql: "UPDATE sp_products SET channel_updated_at = '2026-12-06T08:00:00Z' WHERE profile_id = ? AND sku = 'SKU-CH'", args: [PROFILE] });
+    // Empty inventory sync on 2026-12-08 clears stale FBA rows so even unknown channel falls back to MERCHANT fees.
+    await db.execute({ sql: "UPDATE sp_products SET fulfillment_channel = '' WHERE profile_id = ? AND sku = 'SKU-CH'", args: [PROFILE] });
     await refreshInventory(db, { async request(m, p) { return p.startsWith("/fba") ? { status: 200, data: { payload: { inventorySummaries: [] } } } : { status: 404, data: {} }; } }, PROFILE, "2026-12-08", "2026-12-08T11:00:00Z");
     expect((await economics(db, PROFILE, { end: "2026-12-08" })).get("B0CHAN0001")).toMatchObject({ fbaFee: 0, amazonFees: 4.5 });
 
@@ -936,10 +955,14 @@ describe("review-fix edge cases", () => {
     await syncSellingPartner({ db, sp: obsSp, profileId: PROFILE, now: () => Date.parse("2026-12-09T11:00:00Z"), budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, listings: true });
     const obsProd = await db.execute({ sql: "SELECT channel_updated_at, updated_at FROM sp_products WHERE profile_id = ? AND sku = 'SKU-OBS'", args: [PROFILE] });
     expect(obsProd.rows[0]).toMatchObject({ channel_updated_at: "2026-12-09T09:00:00.000Z", updated_at: "2026-12-09T11:00:00.000Z" });
-    // Channel resolves to AMAZON because 10:00 inventory is newer than 09:00 report end time; empty FBA snapshot then honors MERCHANT.
+    // Explicit MERCHANT stays authoritative over newer FBA inventory poll timestamps; unknown channel infers AMAZON from inventory until cleared.
     await db.execute({ sql: "UPDATE sp_products SET referral_fee = 3.75, fba_fee = 0, other_fees = 0, fees_price = 25, fees_channel = 'MERCHANT' WHERE profile_id = ? AND sku = 'SKU-OBS'", args: [PROFILE] });
+    expect((await economics(db, PROFILE, { end: "2026-12-09" })).get("B0OBS00001")).toMatchObject({ fbaFee: 0, amazonFees: 3.75 });
+    await db.execute({ sql: "UPDATE sp_products SET fulfillment_channel = '' WHERE profile_id = ? AND sku = 'SKU-OBS'", args: [PROFILE] });
     expect((await economics(db, PROFILE, { end: "2026-12-09" })).get("B0OBS00001")).toMatchObject({ fbaFee: null, amazonFees: null });
     await refreshInventory(db, { async request(m, p) { return p.startsWith("/fba") ? { status: 200, data: { payload: { inventorySummaries: [] } } } : { status: 404, data: {} }; } }, PROFILE, "2026-12-10", "2026-12-10T10:00:00Z");
+    expect((await economics(db, PROFILE, { end: "2026-12-10" })).get("B0OBS00001")).toMatchObject({ fbaFee: 0, amazonFees: 3.75 });
+    await db.execute({ sql: "UPDATE sp_products SET fulfillment_channel = 'MERCHANT' WHERE profile_id = ? AND sku = 'SKU-OBS'", args: [PROFILE] });
     const listedEmptyInv = await listProducts(db, PROFILE);
     await db.execute({
       sql: "INSERT INTO ads_product_ads (profile_id, ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at) VALUES (?, 'SP', 'ad-1', 'c1', 'ag1', 'B0ADSONLY1', 'SKU-ADS', 'enabled', '2026-12-10T00:00:00Z')",
@@ -1130,5 +1153,358 @@ describe("review-fix edge cases", () => {
     const committedOnly = await saveProductDetails(reloadFailDb, PROFILE, "B0COMMIT01", { hidden: true }, iso0);
     expect(committedOnly).toMatchObject({ committed: true, reloadError: "read replica down" });
     expect([...await hiddenAsinSet(db, PROFILE)]).toContain("B0COMMIT01");
+  });
+});
+
+describe("SP-API reservation, reconciliation, and listing priority regressions", () => {
+  async function freshDb() {
+    const db = createClient({ url: ":memory:" });
+    await migrate(db);
+    return db;
+  }
+
+  it("reconcileRequestingReports uses non-overlapping windows and retires expired orphans", async () => {
+    const db = await freshDb();
+    const expiredAt = "2026-12-10T09:40:00.000Z";
+    const freshAt = "2026-12-10T09:58:00.000Z";
+    const nowAt = "2026-12-10T10:00:00.000Z";
+    await db.batch([
+      {
+        sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES (?, ?, ?, 'SNAPSHOT', '', '', '{}', 'REQUESTING', ?, ?)",
+        args: ["reserved:expired", PROFILE, MERCHANT_LISTINGS, expiredAt, expiredAt],
+      },
+      {
+        sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES (?, ?, ?, 'SNAPSHOT', '', '', '{}', 'REQUESTING', ?, ?)",
+        args: ["reserved:fresh", PROFILE, MERCHANT_LISTINGS, freshAt, freshAt],
+      },
+    ], "write");
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() {
+        return {
+          status: 200,
+          data: {
+            reports: [{
+              reportId: "amz-rep-2",
+              reportType: MERCHANT_LISTINGS,
+              marketplaceIds: ["ATVPDKIKX0DER"],
+              processingStatus: "IN_PROGRESS",
+              createdTime: "2026-12-10T09:58:05.000Z",
+            }],
+          },
+        };
+      },
+    };
+    const res = await reconcileRequestingReports(db, sp, { profileId: PROFILE, reportType: MERCHANT_LISTINGS, at: nowAt, nowMs: Date.parse(nowAt) });
+    expect(res).toEqual({ recovered: 1, complete: true });
+    const rows = await db.execute({ sql: "SELECT report_id, status FROM sp_report_requests WHERE profile_id = ?", args: [PROFILE] });
+    expect(rows.rows).toEqual([{ report_id: "amz-rep-2", status: "IN_PROGRESS" }]);
+  });
+
+  it("incomplete paginated search skips promotion and blockUnreconciled prevents duplicates in refreshProductCatalog", async () => {
+    const db = await freshDb();
+    const staleReqAt = "2026-12-10T09:40:00.000Z";
+    const nowAt = "2026-12-10T10:00:00.000Z";
+    const nowMs = Date.parse(nowAt);
+    await db.execute({
+      sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES (?, ?, ?, 'SNAPSHOT', '', '', '{}', 'REQUESTING', ?, ?)",
+      args: ["reserved:unreconciled", PROFILE, MERCHANT_LISTINGS, staleReqAt, staleReqAt],
+    });
+    const paginatedSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(_m, path, opts) {
+        if (path === "/reports/2021-06-30/reports") {
+          if (!opts?.query?.nextToken) {
+            return {
+              status: 200,
+              data: {
+                reports: [{
+                  reportId: "amz-partial",
+                  reportType: MERCHANT_LISTINGS,
+                  marketplaceIds: ["ATVPDKIKX0DER"],
+                  processingStatus: "IN_QUEUE",
+                  createdTime: "2026-12-10T09:40:05.000Z",
+                }],
+                nextToken: "page-2",
+              },
+            };
+          }
+          return { status: 500, data: {} };
+        }
+        return { status: 200, data: { payload: { inventorySummaries: [] } } };
+      },
+    };
+    const partial = await reconcileRequestingReports(db, paginatedSp, { profileId: PROFILE, reportType: MERCHANT_LISTINGS, at: nowAt, nowMs });
+    expect(partial).toEqual({ recovered: 0, complete: false });
+    const stillReq = await db.execute({ sql: "SELECT report_id, status FROM sp_report_requests WHERE profile_id = ?", args: [PROFILE] });
+    expect(stillReq.rows).toEqual([{ report_id: "reserved:unreconciled", status: "REQUESTING" }]);
+    expect(await reserveReportRequest(db, {
+      placeholder: "reserved:dup-blocked",
+      profileId: PROFILE,
+      reportType: MERCHANT_LISTINGS,
+      period: "SNAPSHOT",
+      start: "",
+      end: "",
+      optionsJson: "{}",
+      nowMs,
+      at: nowAt,
+      blockUnreconciled: true,
+    })).toBe(false);
+
+    let createCalls = 0;
+    const result = await refreshProductCatalog(db, {
+      profileId: PROFILE,
+      sp: {
+        ...paginatedSp,
+        async createReport() {
+          createCalls++;
+          return "should-not-create";
+        },
+      },
+      now: () => nowMs,
+      deadline: nowMs + 25_000,
+    });
+    expect(createCalls).toBe(0);
+    expect(result.warnings.some(w => w.includes("still processing"))).toBe(true);
+    expect(await reserveReportRequest(db, {
+      placeholder: "reserved:sqp-1",
+      profileId: PROFILE,
+      reportType: "GET_BRAND_ANALYTICS_SEARCH_QUERY_PERFORMANCE_REPORT",
+      period: "WEEK",
+      start: "2026-12-01",
+      end: "2026-12-07",
+      optionsJson: JSON.stringify({ asins: ["B001"] }),
+      nowMs,
+      at: nowAt,
+    })).toBe(true);
+    expect(await reserveReportRequest(db, {
+      placeholder: "reserved:sqp-2",
+      profileId: PROFILE,
+      reportType: "GET_BRAND_ANALYTICS_SEARCH_QUERY_PERFORMANCE_REPORT",
+      period: "WEEK",
+      start: "2026-12-01",
+      end: "2026-12-07",
+      optionsJson: JSON.stringify({ asins: ["B002"] }),
+      nowMs,
+      at: nowAt,
+    })).toBe(true);
+    expect(await reserveReportRequest(db, {
+      placeholder: "reserved:sqp-1-dup",
+      profileId: PROFILE,
+      reportType: "GET_BRAND_ANALYTICS_SEARCH_QUERY_PERFORMANCE_REPORT",
+      period: "WEEK",
+      start: "2026-12-01",
+      end: "2026-12-07",
+      optionsJson: JSON.stringify({ asins: ["B001"] }),
+      nowMs,
+      at: nowAt,
+    })).toBe(false);
+  });
+
+  it("retains unknown-outcome TimeoutError reservations without cooldown until reconciliation recovers them", async () => {
+    const db = await freshDb();
+    const at0 = "2026-12-10T10:00:00.000Z";
+    const t0 = Date.parse(at0);
+    const placeholder = "reserved:timeout";
+    expect(await reserveReportRequest(db, {
+      placeholder,
+      profileId: PROFILE,
+      reportType: MERCHANT_LISTINGS,
+      period: "SNAPSHOT",
+      start: "",
+      end: "",
+      optionsJson: "{}",
+      nowMs: t0,
+      at: at0,
+    })).toBe(true);
+
+    let caught;
+    try {
+      await createAndRecordReport(db, {
+        sp: {
+          async createReport() {
+            throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+          },
+        },
+        placeholder,
+        profileId: PROFILE,
+        reportType: MERCHANT_LISTINGS,
+        period: "SNAPSHOT",
+        start: "",
+        end: "",
+        optionsJson: "{}",
+        createArgs: { reportType: MERCHANT_LISTINGS },
+        at: at0,
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught?.unknownSubmissionOutcome).toBe(true);
+    const reqs = await db.execute({ sql: "SELECT report_id, status FROM sp_report_requests WHERE profile_id = ?", args: [PROFILE] });
+    expect(reqs.rows).toEqual([{ report_id: placeholder, status: "REQUESTING" }]);
+    const synced = await db.execute({ sql: "SELECT status FROM sp_synced_periods WHERE profile_id = ?", args: [PROFILE] });
+    expect(synced.rows).toEqual([]);
+    expect(await reserveReportRequest(db, {
+      placeholder: "reserved:too-soon",
+      profileId: PROFILE,
+      reportType: MERCHANT_LISTINGS,
+      period: "SNAPSHOT",
+      start: "",
+      end: "",
+      optionsJson: "{}",
+      nowMs: t0 + RESERVE_MS - 1_000,
+      at: new Date(t0 + RESERVE_MS - 1_000).toISOString(),
+    })).toBe(false);
+
+    const rec = await reconcileRequestingReports(db, {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() {
+        return {
+          status: 200,
+          data: {
+            reports: [{
+              reportId: "amz-late-ok",
+              reportType: MERCHANT_LISTINGS,
+              marketplaceIds: ["ATVPDKIKX0DER"],
+              processingStatus: "IN_QUEUE",
+              createdTime: at0,
+            }],
+          },
+        };
+      },
+    }, { profileId: PROFILE, reportType: MERCHANT_LISTINGS, at: "2026-12-10T10:02:00.000Z", nowMs: t0 + 120_000 });
+    expect(rec).toEqual({ recovered: 1, complete: true });
+    const after = await db.execute({ sql: "SELECT report_id, status FROM sp_report_requests WHERE profile_id = ?", args: [PROFILE] });
+    expect(after.rows).toEqual([{ report_id: "amz-late-ok", status: "IN_QUEUE" }]);
+  });
+
+  it("keeps identical Suppressed vs Inactive and priced listing priority across listProducts and economics", async () => {
+    const db = await freshDb();
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, status, fulfillment_channel, fees_channel, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0PRIO0001', 'SKU-SUP', 'Suppressed Offer', 24.99, 'Suppressed', 'AMAZON', 'AMAZON', 3.75, 4.0, 0, 24.99, '2026-12-09T10:00:00Z')`,
+        args: [PROFILE],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, status, fulfillment_channel, fees_channel, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0PRIO0001', 'SKU-INACT', 'Newer Inactive Offer', 29.99, 'Inactive', 'AMAZON', 'AMAZON', 4.5, 5.0, 0, 29.99, '2026-12-10T10:00:00Z')`,
+        args: [PROFILE],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, status, fulfillment_channel, updated_at)
+              VALUES (?, 'B0PRIO0002', 'SKU-STAT', 'Suppressed Without Price', NULL, 'Suppressed', 'AMAZON', '2026-12-09T10:00:00Z')`,
+        args: [PROFILE],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, status, fulfillment_channel, updated_at)
+              VALUES (?, 'B0PRIO0002', 'SKU-UNKN', 'Unknown Status With Price', 19.99, '', 'AMAZON', '2026-12-10T10:00:00Z')`,
+        args: [PROFILE],
+      },
+    ], "write");
+
+    const listed = await listProducts(db, PROFILE);
+    const econ = await economics(db, PROFILE, { end: "2026-12-10" });
+    const p1 = listed.products.find(p => p.asin === "B0PRIO0001");
+    const e1 = econ.get("B0PRIO0001");
+    expect(p1).toMatchObject({ sku: "SKU-INACT", price: 29.99 });
+    expect(e1).toMatchObject({ sku: p1.sku, price: p1.price, fbaFee: 5.0 });
+
+    const p2 = listed.products.find(p => p.asin === "B0PRIO0002");
+    const e2 = econ.get("B0PRIO0002");
+    expect(p2).toMatchObject({ sku: "SKU-STAT", price: null });
+    expect(e2).toMatchObject({ sku: p2.sku, price: p2.price });
+  });
+
+  it("clears reservation and atomically records cooldown on definite non-429 rejection, leaving 429 cooldown-free", async () => {
+    const db = await freshDb();
+    const at0 = "2026-12-10T10:00:00.000Z";
+    const t0 = Date.parse(at0);
+    expect(await reserveReportRequest(db, {
+      placeholder: "reserved:rej-400",
+      profileId: PROFILE,
+      reportType: MERCHANT_LISTINGS,
+      period: "SNAPSHOT",
+      start: "",
+      end: "",
+      optionsJson: "{}",
+      nowMs: t0,
+      at: at0,
+    })).toBe(true);
+
+    let err400;
+    try {
+      await createAndRecordReport(db, {
+        sp: {
+          async createReport() {
+            throw Object.assign(new Error("Invalid report options"), { httpStatus: 400 });
+          },
+        },
+        placeholder: "reserved:rej-400",
+        profileId: PROFILE,
+        reportType: MERCHANT_LISTINGS,
+        period: "SNAPSHOT",
+        start: "",
+        end: "",
+        optionsJson: "{}",
+        createArgs: { reportType: MERCHANT_LISTINGS },
+        at: at0,
+      });
+    } catch (err) {
+      err400 = err;
+    }
+    expect(err400?.httpStatus).toBe(400);
+    expect(err400?.unknownSubmissionOutcome).toBeUndefined();
+    expect((await db.execute({ sql: "SELECT report_id FROM sp_report_requests WHERE profile_id = ?", args: [PROFILE] })).rows).toEqual([]);
+    const synced = await db.execute({ sql: "SELECT status, attempts, failed_at FROM sp_synced_periods WHERE profile_id = ? AND report_type = ?", args: [PROFILE, MERCHANT_LISTINGS] });
+    expect(synced.rows).toEqual([{ status: "failed", attempts: 1, failed_at: at0 }]);
+    expect(await reserveReportRequest(db, {
+      placeholder: "reserved:retry-blocked",
+      profileId: PROFILE,
+      reportType: MERCHANT_LISTINGS,
+      period: "SNAPSHOT",
+      start: "",
+      end: "",
+      optionsJson: "{}",
+      nowMs: t0 + 300_000,
+      at: new Date(t0 + 300_000).toISOString(),
+    })).toBe(false);
+
+    await db.execute({ sql: "DELETE FROM sp_synced_periods WHERE profile_id = ?", args: [PROFILE] });
+    expect(await reserveReportRequest(db, {
+      placeholder: "reserved:rej-429",
+      profileId: PROFILE,
+      reportType: MERCHANT_LISTINGS,
+      period: "SNAPSHOT",
+      start: "",
+      end: "",
+      optionsJson: "{}",
+      nowMs: t0,
+      at: at0,
+    })).toBe(true);
+    let err429;
+    try {
+      await createAndRecordReport(db, {
+        sp: {
+          async createReport() {
+            throw Object.assign(new Error("HTTP 429 QuotaExceeded"), { httpStatus: 429 });
+          },
+        },
+        placeholder: "reserved:rej-429",
+        profileId: PROFILE,
+        reportType: MERCHANT_LISTINGS,
+        period: "SNAPSHOT",
+        start: "",
+        end: "",
+        optionsJson: "{}",
+        createArgs: { reportType: MERCHANT_LISTINGS },
+        at: at0,
+      });
+    } catch (err) {
+      err429 = err;
+    }
+    expect(err429?.httpStatus).toBe(429);
+    expect((await db.execute({ sql: "SELECT report_id FROM sp_report_requests WHERE profile_id = ?", args: [PROFILE] })).rows).toEqual([]);
+    expect((await db.execute({ sql: "SELECT status FROM sp_synced_periods WHERE profile_id = ?", args: [PROFILE] })).rows).toEqual([]);
   });
 });

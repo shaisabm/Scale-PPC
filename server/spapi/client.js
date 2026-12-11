@@ -102,7 +102,10 @@ export function createSpClient(cfg, { fetch: rawFetch = globalThis.fetch, sleep 
     }
   }
 
-  const fail = (what, { status, data }) => new Error(`${what} failed: HTTP ${status} ${JSON.stringify(data?.errors || data).slice(0, 300)}`);
+  const fail = (what, { status, data }) => Object.assign(
+    new Error(`${what} failed: HTTP ${status} ${JSON.stringify(data?.errors || data).slice(0, 300)}`),
+    { httpStatus: status },
+  );
 
   return {
     request,

@@ -395,7 +395,7 @@ describe("Inventory Value server service", () => {
                     inboundWorkingQuantity: 40,
                     inboundShippedQuantity: 5,
                     inboundReceivingQuantity: 3,
-                    reservedQuantity: { fcProcessingQuantity: 1, pendingTransshipmentQuantity: 0 },
+                    reservedQuantity: { fcProcessingQuantity: 1, pendingTransshipmentQuantity: 2 },
                   },
                 }],
               },
@@ -459,15 +459,20 @@ describe("Inventory Value server service", () => {
       args: [profileId],
     });
     expect(storedProd.rows[0]?.image_url).toBe("https://m.media-amazon.com/images/I/blk.jpg");
+    const storedInv = await db.execute({
+      sql: "SELECT fc_transfer FROM sp_inventory WHERE profile_id = ? AND asin = 'B0GWFSPMYQ'",
+      args: [profileId],
+    });
+    expect(Number(storedInv.rows[0]?.fc_transfer)).toBe(3);
     expect(out.rows[0]).toMatchObject({
       asin: "B0GWFSPMYQ",
       price: 26.99,
       payout: 14.67,
       inbound: 8,
       avail: 130,
-      transfer: 1,
-      totalStock: 139,
-      inAmazonValue: 2039.13,
+      transfer: 3,
+      totalStock: 141,
+      inAmazonValue: 2068.47,
       image: "/api/ads/product-image?asin=B0GWFSPMYQ",
     });
 
@@ -505,6 +510,35 @@ describe("Inventory Value server service", () => {
       const catTimedOut = await refreshInventoryValue(db, { sp: slowSp, ads, profileId, today: "2026-12-07", deadline: 6000 });
       expect(catTimedOut.warning).toContain("Catalog refresh reached the time limit");
       expect(ads.request).not.toHaveBeenCalled();
+
+      // Re-checking remaining budget after missingImageAsins skips Ads when depleted and bounds the signal when kept.
+      const imagelessSp = {
+        marketplaceId: "ATVPDKIKX0DER",
+        async request() { return { status: 404, data: {} }; },
+      };
+      const dbMissing = await migrate(createClient({ url: ":memory:" }));
+      await dbMissing.execute({
+        sql: "INSERT INTO product_stock_locations (profile_id, asin, production, updated_at) VALUES (?, 'B0NOIMG001', 1, 't')",
+        args: [profileId],
+      });
+      const origBatch = dbMissing.batch.bind(dbMissing);
+      let advanceBy = 1800;
+      vi.spyOn(dbMissing, "batch").mockImplementation(async (stmts, mode) => {
+        if (Array.isArray(stmts) && stmts.length === 2 && String(stmts[0]?.sql || "").includes("product_stock_locations")) {
+          nowMs += advanceBy;
+        }
+        return origBatch(stmts, mode);
+      });
+      nowMs = 1000;
+      await refreshInventoryValue(dbMissing, { sp: imagelessSp, ads, profileId, today: "2026-12-07", deadline: 5000 });
+      expect(ads.request).not.toHaveBeenCalled();
+
+      advanceBy = 1600;
+      nowMs = 1000;
+      const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+      await refreshInventoryValue(dbMissing, { sp: imagelessSp, ads, profileId, today: "2026-12-07", deadline: 5000 });
+      expect(timeoutSpy).toHaveBeenCalledWith(400);
+      expect(ads.request).toHaveBeenCalledTimes(1);
     } finally {
       nowSpy.mockRestore();
     }
@@ -574,15 +608,29 @@ describe("Inventory Value server service", () => {
     });
   });
 
-  it("looks up thumbnails on Refresh for products entered only through manual stock counts", async () => {
+  it("looks up thumbnails on Refresh only for imageless products, including ones entered only through manual stock counts", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     await saveProductStockLocations(db, { profileId, asin: "B0STOCK001", locations: { prod: 50 } });
+    await db.batch([
+      // Known through ads: one with a catalog image, one with an Ads image, one with neither.
+      ...["B0IMAGED01", "B0ADSIMG01", "B0NOIMG001"].map(asin => ({
+        sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, asin) VALUES (?, 'SP', '2026-12-01', 'c1', ?)",
+        args: [profileId, asin],
+      })),
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, image_url, updated_at) VALUES (?, 'B0IMAGED01', 'IMG-1', 'Imaged', 'https://m.media-amazon.com/images/I/cat.jpg', 't')",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, 'B0ADSIMG01', 'Ads Imaged', 'https://m.media-amazon.com/images/I/ads.jpg', '2026-12-01T00:00:00Z')",
+        args: [profileId],
+      },
+    ], "write");
     const sp = {
       marketplaceId: "ATVPDKIKX0DER",
       async request(_m, path) {
         if (path === "/fba/inventory/v1/summaries") return { status: 200, data: { payload: { inventorySummaries: [] } } };
-        if (path.startsWith("/awd/")) return { status: 404, data: {} };
-        throw new Error(`unexpected ${path}`);
+        return { status: 404, data: {} };
       },
     };
     const ads = {
@@ -593,12 +641,39 @@ describe("Inventory Value server service", () => {
     };
 
     const out = await refreshInventoryValue(db, { sp, ads, profileId, today: "2026-12-07" });
-    expect(out.warning).toBeUndefined();
+    expect(ads.request).toHaveBeenCalledTimes(1);
     expect(ads.request).toHaveBeenCalledWith("POST", "/product/metadata", expect.objectContaining({
-      body: expect.objectContaining({ asins: ["B0STOCK001"] }),
+      body: expect.objectContaining({ asins: ["B0NOIMG001", "B0STOCK001"] }),
     }));
-    expect(out.rows).toHaveLength(1);
-    expect(out.rows[0]).toMatchObject({ asin: "B0STOCK001", prod: 50, title: "Stock Only", image: "/api/ads/product-image?asin=B0STOCK001" });
+    expect(out.rows.find(r => r.asin === "B0STOCK001")).toMatchObject({ prod: 50, title: "Stock Only", image: "/api/ads/product-image?asin=B0STOCK001" });
+  });
+
+  it("returns stored rows with a warning when Refresh's catalog or image queries fail", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await saveProductStockLocations(db, { profileId, asin: "B0STOCK001", locations: { prod: 50 } });
+    await db.execute({ sql: "INSERT INTO ads_daily (profile_id, ad_product, date, campaign_id, asin) VALUES (?, 'SP', '2026-12-01', 'c1', 'B0KNOWN001')", args: [profileId] });
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      request: vi.fn(async (_m, path) => {
+        if (path === "/fba/inventory/v1/summaries") return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        return { status: 404, data: {} };
+      }),
+    };
+    const ads = { request: vi.fn(async () => ({ status: 200, data: { ProductMetadataList: [] } })) };
+    const execute = db.execute.bind(db);
+    const batch = db.batch.bind(db);
+    vi.spyOn(db, "execute").mockImplementation(stmt => String(stmt?.sql ?? stmt).includes("FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND")
+      ? Promise.reject(new Error("catalog query failed"))
+      : execute(stmt));
+    vi.spyOn(db, "batch").mockImplementation((stmts, mode) => String(stmts?.[0]?.sql ?? "").includes("FROM product_stock_locations WHERE profile_id = ?") && stmts.length === 2
+      ? Promise.reject(new Error("image query failed"))
+      : batch(stmts, mode));
+
+    const out = await refreshInventoryValue(db, { sp, ads, profileId, today: "2026-12-07" });
+    expect(out.warning).toContain("Catalog: catalog query failed");
+    expect(sp.request.mock.calls.some(([, path]) => path.startsWith("/catalog/"))).toBe(false);
+    expect(ads.request).not.toHaveBeenCalled();
+    expect(out.rows.map(r => r.asin)).toEqual(["B0STOCK001"]);
   });
 
   it("advances past completed catalog ASINs after a deadline stop and ignores older catalog overwrites", async () => {

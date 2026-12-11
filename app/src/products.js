@@ -46,6 +46,8 @@
   const INV_LOC_KEYS = INV_LOCATIONS.map(([key]) => key);
   const snapshotLocations = row => Object.fromEntries(INV_LOC_KEYS.map(key => [key, row[key] ?? null]));
   const invRound = v => Math.round((v + Number.EPSILON * Math.sign(v)) * 100) / 100;
+  // Keeps every simulated valuation (price × up to ~110 million units, in cents) finite.
+  const INV_MAX_PRICE = 1_000_000;
   const invHue = asin => [...String(asin || "")].reduce((n, c) => n + c.charCodeAt(0), 0) % 360;
   const zeroNull = v => (v != null && Number(v) > 0 ? Number(v) : null);
 
@@ -312,10 +314,43 @@
 
       let nextOpId = 0;
       let suspendingBlur = false;
+      const refreshGridKeepingDraft = updateRows => {
+        if (!root.isConnected) return;
+        const draftInput = editing ? $("[data-inv-input]", root) : null;
+        const draftBadInput = Boolean(draftInput?.validity?.badInput);
+        const draft = draftInput && !draftBadInput ? draftInput.value : null;
+        const draftEdit = editing && !draftBadInput ? { ...editing } : null;
+        const wasFocused = Boolean(draftInput && document.activeElement === draftInput);
+        updateRows?.();
+        if (draftBadInput) SP.toast(editing?.key === "price" ? "Enter a valid non-negative price." : "Enter a whole number of 0 or more.");
+        const keepDraft = Boolean(draftEdit && g.rows.some(r => r.asin === draftEdit.asin));
+        editing = keepDraft ? draftEdit : null;
+        suspendingBlur = true;
+        try {
+          SP.refreshGrid("inv");
+        } finally {
+          suspendingBlur = false;
+        }
+        if (keepDraft && draft != null) {
+          const newInput = $("[data-inv-input]", root);
+          if (newInput) {
+            newInput.value = draft;
+            if (wasFocused) newInput.focus();
+          }
+        }
+      };
       const committed = new Map(g.rows.map(r => [r.asin, snapshotLocations(r)]));
       const confirmedOp = new Map();
       const owners = new Map();
       const saveChains = new Map();
+
+      // A row the server no longer returns, kept or recreated here for counts saved since: no stock but
+      // those counts. A rollback that leaves it empty removes it.
+      const localStockRow = prevRow => {
+        const row = inventoryRowFrom({ ...prevRow, prod: 0, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0, inbound: 0, avail: 0, transfer: 0, awdToFba: 0, awd: 0 });
+        row._local = true;
+        return row;
+      };
 
       const mergeRefreshedRow = (raw, prevRow, refreshStartOp) => {
         const row = inventoryRowFrom(raw);
@@ -388,8 +423,7 @@
             }
             confirmedOp.set(asin, conf);
             if (reconciled && liveRow) {
-              recalcInventoryRow(liveRow);
-              if (root.isConnected) SP.refreshGrid("inv");
+              refreshGridKeepingDraft(() => recalcInventoryRow(liveRow));
             }
           } catch (err) {
             const liveRow = g.rows.find(x => x.asin === asin);
@@ -405,8 +439,10 @@
               }
             }
             if (rolledBack && liveRow) {
-              recalcInventoryRow(liveRow);
-              if (root.isConnected) SP.refreshGrid("inv");
+              refreshGridKeepingDraft(() => {
+                recalcInventoryRow(liveRow);
+                if (liveRow._local && liveRow.totalStock == null) g.rows = g.rows.filter(r => r !== liveRow);
+              });
             }
             SP.toast(err.message);
           }
@@ -440,6 +476,11 @@
             const rounded = invRound(val);
             if (!Number.isFinite(val) || val < 0 || !Number.isFinite(rounded)) {
               SP.toast("Enter a valid non-negative price.");
+              if (!skipRefresh) SP.refreshGrid("inv");
+              return;
+            }
+            if (val > INV_MAX_PRICE) {
+              SP.toast("Enter a price of $1,000,000 or less.");
               if (!skipRefresh) SP.refreshGrid("inv");
               return;
             }
@@ -561,8 +602,15 @@
               const val = n > 0 ? n : null;
               if (val !== opening[key]) patch[key] = val;
             }
-            const liveRow = g.rows.find(x => x.asin === targetAsin);
-            if (liveRow) applyLocationChanges(liveRow, patch);
+            let liveRow = g.rows.find(x => x.asin === targetAsin);
+            if (!liveRow) {
+              // A refresh dropped this product (its counts were cleared elsewhere) while the modal was
+              // open: the changed counts still apply, to an empty row, as they would to the live one.
+              if (!INV_LOC_KEYS.some(key => patch[key] != null)) return;
+              liveRow = localStockRow(row);
+              g.rows.push(liveRow);
+            }
+            applyLocationChanges(liveRow, patch);
           });
           return;
         }
@@ -592,50 +640,36 @@
             const prevRows = new Map(g.rows.map(r => [r.asin, r]));
             const res = await SP.api.post("/api/products?view=inventory-value", { action: "refresh" });
             if (!root.isConnected) return;
-            const draftInput = editing ? $("[data-inv-input]", root) : null;
-            const draftBadInput = Boolean(draftInput?.validity?.badInput);
-            const draft = draftInput && !draftBadInput ? draftInput.value : null;
-            const draftEdit = editing && !draftBadInput ? { ...editing } : null;
-            const wasFocused = Boolean(draftInput && document.activeElement === draftInput);
-            const nextRows = (res.rows || []).map(raw => mergeRefreshedRow(raw, prevRows.get(raw.asin), refreshStartOp));
-            const seenAsins = new Set(nextRows.map(r => r.asin));
-            for (const [asin, prevRow] of prevRows) {
-              if (seenAsins.has(asin)) continue;
-              const own = owners.get(asin) || {};
-              const conf = confirmedOp.get(asin) || {};
-              const base = committed.get(asin) || {};
-              const hasNewerStock = INV_LOC_KEYS.some(key =>
-                ((own[key] || 0) > refreshStartOp && (prevRow[key] || 0) > 0) ||
-                ((conf[key] || 0) > refreshStartOp && (base[key] || 0) > 0)
-              );
-              if (!hasNewerStock) continue;
-              const kept = inventoryRowFrom({ ...prevRow, prod: 0, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0, inbound: 0, avail: 0, transfer: 0, awdToFba: 0, awd: 0 });
-              for (const key of INV_LOC_KEYS) {
-                if ((own[key] || 0) > refreshStartOp) kept[key] = prevRow[key] ?? null;
-                else if ((conf[key] || 0) > refreshStartOp) kept[key] = base[key] ?? null;
-                else base[key] = null;
+            refreshGridKeepingDraft(() => {
+              const currentRows = new Map([...prevRows, ...g.rows.map(r => [r.asin, r])]);
+              const nextRows = (res.rows || []).map(raw => mergeRefreshedRow(raw, currentRows.get(raw.asin), refreshStartOp));
+              const seenAsins = new Set(nextRows.map(r => r.asin));
+              for (const [asin, prevRow] of currentRows) {
+                if (seenAsins.has(asin)) continue;
+                const own = owners.get(asin) || {};
+                const conf = confirmedOp.get(asin) || {};
+                const base = committed.get(asin) || {};
+                // The server has no stock for it now, so that is the baseline a failed save rolls back to,
+                // except for counts confirmed since the refresh started. Pending counts stay on the row.
+                for (const key of INV_LOC_KEYS) {
+                  if ((conf[key] || 0) <= refreshStartOp) base[key] = null;
+                }
+                committed.set(asin, base);
+                const hasNewerStock = INV_LOC_KEYS.some(key =>
+                  ((own[key] || 0) > refreshStartOp && (prevRow[key] || 0) > 0) ||
+                  ((conf[key] || 0) > refreshStartOp && (base[key] || 0) > 0)
+                );
+                if (!hasNewerStock) continue;
+                const kept = localStockRow(prevRow);
+                for (const key of INV_LOC_KEYS) {
+                  if ((own[key] || 0) > refreshStartOp) kept[key] = prevRow[key] ?? null;
+                  else if ((conf[key] || 0) > refreshStartOp) kept[key] = base[key] ?? null;
+                }
+                recalcInventoryRow(kept);
+                nextRows.push(kept);
               }
-              committed.set(asin, base);
-              recalcInventoryRow(kept);
-              nextRows.push(kept);
-            }
-            g.rows = nextRows;
-            if (draftBadInput) SP.toast(editing?.key === "price" ? "Enter a valid non-negative price." : "Enter a whole number of 0 or more.");
-            const keepDraft = Boolean(draftEdit && g.rows.some(r => r.asin === draftEdit.asin));
-            editing = keepDraft ? draftEdit : null;
-            suspendingBlur = true;
-            try {
-              SP.refreshGrid("inv");
-            } finally {
-              suspendingBlur = false;
-            }
-            if (keepDraft && draft != null) {
-              const newInput = $("[data-inv-input]", root);
-              if (newInput) {
-                newInput.value = draft;
-                if (wasFocused) newInput.focus();
-              }
-            }
+              g.rows = nextRows;
+            });
             paintStatus(res);
             SP.toast(res.warning ? res.warning : "Products refreshed.");
           })().catch(err => {

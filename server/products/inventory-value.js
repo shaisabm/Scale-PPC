@@ -321,6 +321,27 @@ export async function getInventoryValue(db, { profileId, today = todayIn("Americ
   };
 }
 
+/**
+ * Refresh's candidates for the Ads image lookup: the known ASINs plus products entered only through
+ * manual stock counts (on the grid but in none of the synced tables), skipping any that already have
+ * an Ads or catalog image, as the page load does.
+ */
+async function missingImageAsins(db, profileId, knownList) {
+  const [stockRes, imagedRes] = await db.batch([
+    { sql: "SELECT asin FROM product_stock_locations WHERE profile_id = ?", args: [profileId] },
+    {
+      sql: `SELECT asin FROM sp_products WHERE profile_id = ? AND TRIM(image_url) <> ''
+            UNION SELECT asin FROM ads_products WHERE profile_id = ? AND TRIM(image_url) <> ''`,
+      args: [profileId, profileId],
+    },
+  ], "read");
+  const norm = v => String(v || "").trim().toUpperCase();
+  const imaged = new Set(imagedRes.rows.map(r => norm(r.asin)));
+  return [...new Set([...knownList, ...stockRes.rows.map(r => norm(r.asin))])]
+    .filter(a => ASIN_RE.test(a) && !imaged.has(a))
+    .sort();
+}
+
 /** Runs a read-only SP-API inventory & catalog refresh plus Ads image lookup, then returns updated rows. */
 export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfileId = profileId, today = todayIn("America/Los_Angeles"), at = new Date().toISOString(), deadline = Infinity } = {}) {
   await migrate(db);
@@ -336,15 +357,20 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
       errors.push(`Inventory: ${err.message}`);
     }
   }
-  const asins = await knownAsins(db, profileId, adsProfileId);
+  let asins = [];
+  try {
+    asins = await knownAsins(db, profileId, adsProfileId);
+  } catch (err) {
+    errors.push(`Catalog: ${err.message}`);
+  }
   if (asins.length) {
     if (timeUp()) {
       errors.push("Catalog refresh reached the time limit; remaining products can be refreshed again.");
     } else {
-      const due = await catalogRemaining(db, profileId, today, asins);
-      const dueSet = new Set(due);
-      const orderedAsins = [...due, ...asins.filter(a => !dueSet.has(a))];
       try {
+        const due = await catalogRemaining(db, profileId, today, asins);
+        const dueSet = new Set(due);
+        const orderedAsins = [...due, ...asins.filter(a => !dueSet.has(a))];
         const { errors: catErrors, complete } = await refreshCatalog(db, sp, profileId, today, orderedAsins, at, { timeUp });
         errors.push(...catErrors);
         if (!complete && timeUp()) errors.push("Catalog refresh reached the time limit; remaining products can be refreshed again.");
@@ -353,15 +379,19 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
       }
     }
   }
-  // Products entered only through manual stock counts are on the grid but in none of the synced tables.
-  const stockRes = await db.execute({ sql: "SELECT asin FROM product_stock_locations WHERE profile_id = ?", args: [profileId] });
-  const imageAsins = [...new Set([...asins, ...stockRes.rows.map(r => String(r.asin || "").trim().toUpperCase())])]
-    .filter(a => ASIN_RE.test(a))
-    .sort();
-  const adsBudgetMs = deadline === Infinity ? 5000 : Math.min(5000, Math.floor(deadline - Date.now() - 2000));
-  if (ads && imageAsins.length && adsBudgetMs >= 250) {
+  const remainingAdsMs = () => (deadline === Infinity ? 5000 : Math.min(5000, Math.floor(deadline - Date.now() - 2000)));
+  if (ads && remainingAdsMs() >= 250) {
     try {
-      await refreshProducts(db, ads, profileId, at, { timeoutMs: adsBudgetMs, missingImageOnly: true, extraOnly: true, extraAsins: imageAsins });
+      const imageAsins = await missingImageAsins(db, profileId, asins);
+      const adsBudgetMs = remainingAdsMs();
+      if (imageAsins.length && adsBudgetMs >= 250) {
+        await refreshProducts(db, ads, profileId, at, {
+          signal: AbortSignal.timeout(adsBudgetMs),
+          missingImageOnly: true,
+          extraOnly: true,
+          extraAsins: imageAsins,
+        });
+      }
     } catch {
       // Non-fatal; catalog images or placeholders are still used.
     }

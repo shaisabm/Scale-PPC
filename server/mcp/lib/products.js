@@ -103,7 +103,7 @@ export async function economics(db, profileId, { start, end, asOf = end } = {}) 
     if (cur === "MERCHANT" && r.fba_fee != null && Number(r.fba_fee) > 0) return false;
     return true;
   };
-  const feeCompatible = (listing, candidate) => {
+  const feeCompatible = (listing, candidate, targetPrice = null) => {
     if (!listing || !candidate) return false;
     if (candidate === listing) return ownFeesValid(listing);
     const listingChan = channelOf(listing);
@@ -111,7 +111,8 @@ export async function economics(db, profileId, { start, end, asOf = end } = {}) 
     if (!listingChan || !candChan || listingChan !== candChan) return false;
     if (listingChan === "AMAZON" && Number(candidate.fba_fee) === 0) return false;
     if (listingChan === "MERCHANT" && Number(candidate.fba_fee) > 0) return false;
-    return true;
+    if (targetPrice == null || candidate.fees_price == null || Number(candidate.fees_price) <= 0) return false;
+    return round(Number(candidate.fees_price)) === targetPrice;
   };
   const byAsin = new Map();
   for (const row of catalog.rows) {
@@ -121,17 +122,17 @@ export async function economics(db, profileId, { start, end, asOf = end } = {}) 
   for (const [asin, group] of byAsin) {
     const sorted = [...group].sort(compareCatalogListings);
     const c = sorted[0];
-    const ownValid = ownFeesValid(c);
-    const fallback = hasCompleteFees(c) && ownValid
-      ? c
-      : sorted.find(r => hasCompleteFees(r) && feeCompatible(c, r)) || null;
-    const feeRow = fallback || (ownValid ? c : null);
     const sku = c.sku || sorted.find(r => r.sku)?.sku || "";
     const title = c.title || sorted.find(r => r.title)?.title || "";
     const catalogPrice = c.price != null ? c.price : null;
     // A unit is priced at the listing's current price, as Seller Central and Scale Insights do;
     // the average selling price stands in while the catalog has no price.
     const price = round(catalogPrice != null ? Number(catalogPrice) : asp.get(asin) ?? null);
+    const ownValid = ownFeesValid(c);
+    const fallback = hasCompleteFees(c) && ownValid
+      ? c
+      : sorted.find(r => hasCompleteFees(r) && feeCompatible(c, r, price)) || null;
+    const feeRow = fallback || (ownValid ? c : null);
     // The referral fee is a share of the price; the FBA fee doesn't depend on it. Fees come only from
     // Amazon's estimate: any part it didn't give (referral, FBA or other) leaves the total unknown, so
     // unit profit and break-even stay unknown rather than resting on a guessed rate. A merchant-

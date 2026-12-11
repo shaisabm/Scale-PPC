@@ -51,19 +51,20 @@
   // ---------- Server API ----------
   // JSON calls to this site's /api routes. A 401 sends the person to sign in, then back here.
   SP.signInPath = "/Identity/Login";
-  const apiCall = async (method, path, body) => {
+  const apiCall = async (method, path, body, opts = {}) => {
     const res = await fetch(path, {
       method,
       credentials: "same-origin",
       headers: body === undefined ? {} : { "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
+      ...(opts.signal ? { signal: opts.signal } : {}),
     });
     const data = await res.json().catch(() => ({}));
     if (res.status === 401 && path !== "/api/login") location.assign(`${SP.signInPath}?next=${encodeURIComponent(location.pathname)}`);
     if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (HTTP ${res.status})`), { status: res.status });
     return data;
   };
-  SP.api = { get: path => apiCall("GET", path), post: (path, body = {}) => apiCall("POST", path, body), put: (path, body = {}) => apiCall("PUT", path, body), delete: path => apiCall("DELETE", path) };
+  SP.api = { get: (path, opts) => apiCall("GET", path, undefined, opts), post: (path, body = {}, opts) => apiCall("POST", path, body, opts), put: (path, body = {}, opts) => apiCall("PUT", path, body, opts), delete: (path, opts) => apiCall("DELETE", path, undefined, opts) };
 
   // ---------- Data source ----------
   // Production always shows the real account. Preview deployments and local development start on
@@ -291,6 +292,32 @@
     const m = document.createElement("div");
     m.className = "modal-wrap";
     m.innerHTML = `<div class="modal" role="dialog" aria-label="${SP.esc(title)}"><div class="modal-head"><h3>${title}</h3><button class="note-x" data-close aria-label="Close">✕</button></div><div class="modal-body">${body}</div><div class="modal-foot"><button class="btn-outline" data-close>Cancel</button>${onOk ? `<button class="btn-dark" data-ok>${okLabel}</button>` : ""}</div></div>`;
+    const inerted = [];
+    for (const el of [...document.body.children]) {
+      if (el instanceof HTMLElement && !el.classList.contains("modal-wrap") && el.id !== "toast" && !el.hasAttribute("inert")) {
+        el.setAttribute("inert", "");
+        if ("inert" in el) el.inert = true;
+        inerted.push(el);
+      }
+    }
+    let obs = null;
+    const restoreInert = () => {
+      for (const el of inerted) {
+        if ("inert" in el) el.inert = false;
+        el.removeAttribute("inert");
+      }
+      inerted.length = 0;
+      obs?.disconnect();
+    };
+    if (typeof MutationObserver === "function") {
+      obs = new MutationObserver(() => { if (!m.isConnected) restoreInert(); });
+      obs.observe(document.body, { childList: true });
+    }
+    const origRemove = m.remove.bind(m);
+    m.remove = () => {
+      origRemove();
+      restoreInert();
+    };
     document.body.appendChild(m);
     m.addEventListener("click", e => {
       if (m.dataset.saving === "1") return;

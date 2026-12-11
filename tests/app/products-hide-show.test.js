@@ -410,4 +410,83 @@ describe("/Products/HideShow (live mode)", () => {
     openApp("/Products/HideShow", { env: "production" });
     await vi.waitFor(() => expect(assign).toHaveBeenCalledWith("/Identity/Login?next=%2FProducts%2FHideShow"));
   });
+
+  it("makes background inert while [role=dialog] is open, traps Tab/Shift+Tab inside dialog, and restores inertness on dismissal", async () => {
+    stubFetch({ "GET /api/products": () => ({ products: structuredClone(LIVE_PRODUCTS) }) });
+    stubNavigation();
+    openApp("/Products/HideShow", { env: "production" });
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="hs"] tbody tr[data-k]')).toHaveLength(3));
+
+    const trigger = document.querySelector('[data-edit-product="B0GWFSPMYQ"]');
+    const shell = document.querySelector(".shell");
+    expect(shell.hasAttribute("inert")).toBe(false);
+    trigger.click();
+
+    const modal = document.querySelector(".prod-edit-modal");
+    const dialog = modal.querySelector('[role="dialog"]');
+    const closeBtn = modal.querySelector(".modal-head [data-close]");
+    const okBtn = modal.querySelector("[data-ok]");
+    expect(shell.hasAttribute("inert")).toBe(true);
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    expect(modal.contains(document.activeElement)).toBe(true);
+
+    // Shift+Tab from first focusable wraps to Save; Shift+Tab from dialog wraps to Save.
+    closeBtn.focus();
+    const shiftTabFirst = new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, cancelable: true, bubbles: true });
+    modal.dispatchEvent(shiftTabFirst);
+    expect(shiftTabFirst.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(okBtn);
+
+    dialog.focus();
+    const shiftTabDialog = new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, cancelable: true, bubbles: true });
+    modal.dispatchEvent(shiftTabDialog);
+    expect(shiftTabDialog.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(okBtn);
+
+    // Forward Tab from outside element returns focus inside dialog rather than background.
+    dialog.blur();
+    const tabOutside = new KeyboardEvent("keydown", { key: "Tab", cancelable: true, bubbles: true });
+    document.body.dispatchEvent(tabOutside);
+    expect(tabOutside.defaultPrevented).toBe(true);
+    expect(modal.contains(document.activeElement)).toBe(true);
+
+    modal.querySelector(".modal-head [data-close]").click();
+    expect(document.querySelector(".prod-edit-modal")).toBeNull();
+    expect(shell.hasAttribute("inert")).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("restores modal controls on save timeout without losing draft, reports unknown outcome, and requires reload before retrying", async () => {
+    const fetch = stubFetch({
+      "GET /api/products": () => ({ products: structuredClone(LIVE_PRODUCTS) }),
+      "POST /api/products": () => new Promise(() => {}),
+    });
+    stubNavigation();
+    const sp = openApp("/Products/HideShow", { env: "production" });
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="hs"] tbody tr[data-k]')).toHaveLength(3));
+    sp.PRODUCTS_SAVE_TIMEOUT_MS = 20;
+
+    document.querySelector('[data-edit-product="B0GWFSPMYQ"]').click();
+    const modal = document.querySelector(".prod-edit-modal");
+    const costIn = modal.querySelector('[name="productionCost"]');
+    const cancelBtn = modal.querySelector('.modal-foot [data-close]');
+    const okBtn = modal.querySelector("[data-ok]");
+    costIn.value = "12.34";
+    okBtn.click();
+
+    await vi.waitFor(() => expect(modal.querySelector("[data-prod-edit-err]").textContent).toMatch(/outcome is unknown.*Reload/i));
+    expect(document.querySelector(".prod-edit-modal")).not.toBeNull();
+    expect(costIn.value).toBe("12.34");
+    expect(costIn.disabled).toBe(false);
+    expect(cancelBtn.disabled).toBe(false);
+    expect(okBtn.disabled).toBe(true);
+
+    // Submitting form directly is blocked until reload without firing another POST.
+    modal.querySelector("[data-prod-edit-form]").dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+
+    // Restored dialog controls allow dismissing the modal via Cancel.
+    cancelBtn.click();
+    expect(document.querySelector(".prod-edit-modal")).toBeNull();
+  });
 });

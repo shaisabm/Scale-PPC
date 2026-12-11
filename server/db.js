@@ -445,6 +445,13 @@ const SCHEMA = [
     end_date TEXT NOT NULL, status TEXT NOT NULL, synced_at TEXT NOT NULL, error TEXT, attempts INTEGER NOT NULL DEFAULT 0, failed_at TEXT,
     PRIMARY KEY (profile_id, report_type, period, start_date)
   )`,
+  `CREATE TABLE IF NOT EXISTS sp_listings_order (
+    profile_id TEXT PRIMARY KEY,
+    report_id TEXT NOT NULL DEFAULT '',
+    requested_at TEXT NOT NULL,
+    request_seq INTEGER NOT NULL DEFAULT 0,
+    applied_at TEXT NOT NULL
+  )`,
   // Which ASINs today's catalog snapshot has covered, so a run stopped part-way carries on.
   `CREATE TABLE IF NOT EXISTS sp_catalog_snapshots (
     profile_id TEXT NOT NULL, date TEXT NOT NULL, asin TEXT NOT NULL, status TEXT NOT NULL, error TEXT, synced_at TEXT NOT NULL,

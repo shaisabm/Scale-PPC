@@ -229,14 +229,61 @@ export async function storeMerchantListings(db, { profileId, text, at, channelAt
   const tx = await db.transaction("write");
   try {
     const stmts = [];
+    let reqOrderAt = at;
+    let reqOrderSeq = 0;
     if (reportId) {
+      const reqRes = await tx.execute({
+        sql: "SELECT rowid AS request_seq, requested_at, status FROM sp_report_requests WHERE report_id = ?",
+        args: [reportId],
+      });
+      const reqRow = reqRes.rows[0];
+      if (!reqRow || !["IN_QUEUE", "IN_PROGRESS"].includes(String(reqRow.status))) {
+        await tx.rollback().catch(() => {});
+        return null;
+      }
+      reqOrderAt = String(reqRow.requested_at || "");
+      reqOrderSeq = Number(reqRow.request_seq || 0);
+      const lastOrderRes = await tx.execute({
+        sql: "SELECT requested_at, request_seq FROM sp_listings_order WHERE profile_id = ?",
+        args: [profileId],
+      });
+      const lastOrder = lastOrderRes.rows[0] || null;
+      let isOlder = false;
+      if (lastOrder) {
+        const curMs = Date.parse(reqOrderAt);
+        const lastMs = Date.parse(String(lastOrder.requested_at || ""));
+        const lastSeq = Number(lastOrder.request_seq || 0);
+        if (Number.isFinite(curMs) && Number.isFinite(lastMs)) {
+          isOlder = curMs < lastMs || (curMs === lastMs && reqOrderSeq < lastSeq);
+        } else if (reqOrderAt === String(lastOrder.requested_at || "") && reqOrderSeq < lastSeq) {
+          isOlder = true;
+        }
+      }
       const claimed = await tx.execute({
-        sql: "UPDATE sp_report_requests SET status = 'DONE', updated_at = ? WHERE report_id = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS')",
-        args: [at, reportId],
+        sql: "UPDATE sp_report_requests SET status = 'DONE', error = ?, updated_at = ? WHERE report_id = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS')",
+        args: [isOlder ? "Superseded by newer listings snapshot" : null, at, reportId],
       });
       if (!claimed.rowsAffected) {
         await tx.rollback().catch(() => {});
         return null;
+      }
+      if (isOlder) {
+        await tx.commit();
+        return null;
+      }
+    } else if (!partial) {
+      const lastOrderRes = await tx.execute({
+        sql: "SELECT requested_at FROM sp_listings_order WHERE profile_id = ?",
+        args: [profileId],
+      });
+      const lastOrder = lastOrderRes.rows[0] || null;
+      if (lastOrder) {
+        const curMs = Date.parse(at);
+        const lastMs = Date.parse(String(lastOrder.requested_at || ""));
+        if (Number.isFinite(curMs) && Number.isFinite(lastMs) && curMs < lastMs) {
+          await tx.rollback().catch(() => {});
+          return null;
+        }
       }
     }
     if (!partial) {
@@ -270,6 +317,12 @@ export async function storeMerchantListings(db, { profileId, text, at, channelAt
         args: [profileId, r.asin, r.sku, r.title, r.price, r.status, r.status ? "report" : "", r.fulfillmentChannel || "", r.fulfillmentChannel ? channelAt : "", at],
       });
     }
+    if (reportId && !partial && Number.isFinite(Date.parse(reqOrderAt))) {
+      stmts.push({
+        sql: "INSERT OR REPLACE INTO sp_listings_order (profile_id, report_id, requested_at, request_seq, applied_at) VALUES (?, ?, ?, ?, ?)",
+        args: [profileId, reportId, reqOrderAt, reqOrderSeq, at],
+      });
+    }
     stmts.push(markSynced(profileId, MERCHANT_LISTINGS, "SNAPSHOT", "", "", rows.length ? "done" : "empty", at));
     await tx.batch(stmts);
     await tx.commit();
@@ -282,8 +335,8 @@ export async function storeMerchantListings(db, { profileId, text, at, channelAt
   return rows.length;
 }
 
-/** Atomically claims a pending listings request as FATAL so concurrent collectors count one failure. */
-export async function failMerchantListingsReport(db, { profileId, reportId, at, error }) {
+/** Atomically claims an open report request as FATAL and records period failure in one transaction. */
+export async function failReportRequest(db, { profileId, syncedReportType, period, startDate, endDate, reportId, at, error }) {
   const tx = await db.transaction("write");
   try {
     const claimed = await tx.execute({
@@ -291,7 +344,7 @@ export async function failMerchantListingsReport(db, { profileId, reportId, at, 
       args: [error, at, reportId],
     });
     if (claimed.rowsAffected) {
-      await tx.execute(markSynced(profileId, MERCHANT_LISTINGS, "SNAPSHOT", "", "", "failed", at, error));
+      await tx.execute(markSynced(profileId, syncedReportType, period, startDate, endDate, "failed", at, error));
     }
     await tx.commit();
     return Boolean(claimed.rowsAffected);
@@ -301,6 +354,20 @@ export async function failMerchantListingsReport(db, { profileId, reportId, at, 
   } finally {
     tx.close();
   }
+}
+
+/** Atomically claims a pending listings request as FATAL so concurrent collectors count one failure. */
+export async function failMerchantListingsReport(db, { profileId, reportId, at, error }) {
+  return failReportRequest(db, {
+    profileId,
+    syncedReportType: MERCHANT_LISTINGS,
+    period: "SNAPSHOT",
+    startDate: "",
+    endDate: "",
+    reportId,
+    at,
+    error,
+  });
 }
 
 /** Records a listings snapshot failure while keeping any cached snapshot intact. */
@@ -809,6 +876,7 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
                   brand = COALESCE(NULLIF(excluded.brand, ''), sp_products.brand),
                   category = COALESCE(NULLIF(excluded.category, ''), sp_products.category),
                   price = COALESCE(excluded.price, sp_products.price),
+                  package = COALESCE(excluded.package, sp_products.package),
                   status = CASE WHEN sp_products.status <> '' AND sp_products.status_source NOT IN ('pricing', 'report_inferred') THEN sp_products.status ELSE 'Active' END,
                   status_source = CASE WHEN sp_products.status <> '' AND sp_products.status_source NOT IN ('pricing', 'report_inferred') THEN sp_products.status_source ELSE 'pricing' END,
                   fulfillment_channel = CASE WHEN excluded.fulfillment_channel <> '' AND (sp_products.channel_updated_at = '' OR excluded.channel_updated_at >= sp_products.channel_updated_at) THEN excluded.fulfillment_channel ELSE sp_products.fulfillment_channel END,
@@ -890,13 +958,19 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
           } catch (err) {
             if (expired) {
               const reason = "Not ready after 24 hours";
-              if (req.report_type === MERCHANT_LISTINGS) {
-                if (await failMerchantListingsReport(db, { profileId, reportId: req.report_id, at: iso(), error: reason })) summary.failed++;
-              } else {
-                await db.batch([markSynced(profileId, req.report_type === SALES_TRAFFIC ? SALES_TRAFFIC : `${SQP}|${(options.asins || []).join(",")}`, req.period, req.start_date, req.end_date, "failed", iso(), reason)], "write");
-                await setStatus(req.report_id, "FATAL", reason);
-                summary.failed++;
-              }
+              const syncedType = req.report_type === MERCHANT_LISTINGS
+                ? MERCHANT_LISTINGS
+                : req.report_type === SALES_TRAFFIC ? SALES_TRAFFIC : `${SQP}|${(options.asins || []).join(",")}`;
+              if (await failReportRequest(db, {
+                profileId,
+                syncedReportType: syncedType,
+                period: req.period,
+                startDate: req.start_date,
+                endDate: req.end_date,
+                reportId: req.report_id,
+                at: iso(),
+                error: reason,
+              })) summary.failed++;
             }
             throw err;
           }
@@ -930,13 +1004,19 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
         } else if (state === "FATAL" || expired) {
           let reason = state === "FATAL" ? "Amazon could not produce the report" : "Not ready after 24 hours";
           if (report.reportDocumentId) reason = await sp.getDocument(report.reportDocumentId).then(t => JSON.parse(t).errorDetails || reason).catch(() => reason);
-          if (req.report_type === MERCHANT_LISTINGS) {
-            if (await failMerchantListingsReport(db, { profileId, reportId: req.report_id, at: iso(), error: reason })) summary.failed++;
-          } else {
-            await db.batch([markSynced(profileId, req.report_type === SALES_TRAFFIC ? SALES_TRAFFIC : `${SQP}|${(options.asins || []).join(",")}`, req.period, req.start_date, req.end_date, "failed", iso(), reason)], "write");
-            await setStatus(req.report_id, "FATAL", reason);
-            summary.failed++;
-          }
+          const syncedType = req.report_type === MERCHANT_LISTINGS
+            ? MERCHANT_LISTINGS
+            : req.report_type === SALES_TRAFFIC ? SALES_TRAFFIC : `${SQP}|${(options.asins || []).join(",")}`;
+          if (await failReportRequest(db, {
+            profileId,
+            syncedReportType: syncedType,
+            period: req.period,
+            startDate: req.start_date,
+            endDate: req.end_date,
+            reportId: req.report_id,
+            at: iso(),
+            error: reason,
+          })) summary.failed++;
         } else if (state && state !== req.status) {
           await setStatus(req.report_id, state);
         }
@@ -973,21 +1053,9 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
     catch (err) { if (err instanceof DeadlineReached) stop(); else summary.errors.push(`Inventory: ${err.message}`); }
   }
   const coreAsins = await knownAsins(db, profileId, adsProfileId);
-  let catalogAsins = coreAsins;
-  if (listings) {
-    const spProdRows = await db.execute({ sql: "SELECT asin FROM sp_products WHERE profile_id = ? AND asin <> ''", args: [profileId] });
-    catalogAsins = [...new Set([...coreAsins, ...spProdRows.rows.map(r => String(r.asin).trim().toUpperCase()).filter(a => /^[A-Z0-9]{10}$/.test(a))])].sort();
-  }
-  const catalogDue = await catalogRemaining(db, profileId, today, catalogAsins);
-  if (catalogDue.length && !timeUp()) {
-    try {
-      const { errors, complete } = await refreshCatalog(db, sp, profileId, today, catalogDue, iso(), { timeUp });
-      summary.errors.push(...errors.map(e => `Catalog ${e}`));
-      if (!complete && timeUp()) stop();
-    } catch (err) { summary.errors.push(`Catalog: ${err.message}`); }
-  }
 
-  // Request what is missing, newest first, a few per run.
+  // Plan missing/due reports before catalog enrichment so we can reserve time for due report requests
+  // and defer optional enrichment of listings-only ASINs until report requests have been placed.
   const open = await pending();
   const isOpen = (type, period, start) => open.some(r => r.report_type === type && r.period === period && r.start_date === start);
   const syncedRows = await syncedPeriods(db, profileId, now());
@@ -1034,8 +1102,24 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
   const deferredSnapshot = wanted.filter(w => w.type === MERCHANT_LISTINGS && !listingsPriority);
   const rest = wanted.filter(w => w.type !== MERCHANT_LISTINGS);
   const recent = rest.filter(w => w.period === "DAY").slice(0, Math.ceil(Math.max(0, maxRequests - snapshot.length) / 2));
-  const queue = [...snapshot, ...recent, ...rest.filter(w => !recent.includes(w)), ...deferredSnapshot];
-  for (const w of queue.slice(0, maxRequests)) {
+  const queue = [...snapshot, ...recent, ...rest.filter(w => !recent.includes(w)), ...deferredSnapshot].slice(0, maxRequests);
+
+  const reportReserveMs = queue.length ? Math.min(STEP_MS, queue.length * 1_500) : 0;
+  const catalogTimeUp = () => timeUp(STEP_MS + reportReserveMs);
+  const coreDue = await catalogRemaining(db, profileId, today, coreAsins);
+  let catalogBlocked = false;
+  if (coreDue.length && !catalogTimeUp()) {
+    try {
+      const { errors, complete } = await refreshCatalog(db, sp, profileId, today, coreDue, iso(), { timeUp: catalogTimeUp });
+      summary.errors.push(...errors.map(e => `Catalog ${e}`));
+      if (!complete && !catalogTimeUp()) catalogBlocked = true;
+    } catch (err) {
+      summary.errors.push(`Catalog: ${err.message}`);
+      catalogBlocked = true;
+    }
+  }
+
+  for (const w of queue) {
     if (timeUp()) { stop(); break; }
     // The request is reserved before it goes to Amazon, so an overlapping run doesn't send the same
     // one; the reservation becomes the request when Amazon gives its id, and is dropped if it fails.
@@ -1072,6 +1156,26 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
     } catch (err) {
       summary.errors.push(`${w.type.split("|")[0]} ${w.period} ${w.start}: ${err.message}`);
       if (/HTTP 429/.test(err.message)) break;
+    }
+  }
+
+  if (!catalogBlocked) {
+    let catalogAsins = coreAsins;
+    if (listings) {
+      const spProdRows = await db.execute({ sql: "SELECT asin FROM sp_products WHERE profile_id = ? AND asin <> ''", args: [profileId] });
+      catalogAsins = [...new Set([...coreAsins, ...spProdRows.rows.map(r => String(r.asin).trim().toUpperCase()).filter(a => /^[A-Z0-9]{10}$/.test(a))])].sort();
+    }
+    const catalogDue = await catalogRemaining(db, profileId, today, catalogAsins);
+    if (catalogDue.length) {
+      if (timeUp()) {
+        stop();
+      } else {
+        try {
+          const { errors, complete } = await refreshCatalog(db, sp, profileId, today, catalogDue, iso(), { timeUp });
+          summary.errors.push(...errors.map(e => `Catalog ${e}`));
+          if (!complete && timeUp()) stop();
+        } catch (err) { summary.errors.push(`Catalog: ${err.message}`); }
+      }
     }
   }
 

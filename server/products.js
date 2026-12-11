@@ -675,6 +675,7 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
             }
             if (state === "CANCELLED") {
               await recordListingsCancelled(db, { profileId, reportId, at: iso(), nowMs: now() });
+              warnings.push("Listings report was cancelled by Amazon; cached listings shown until the next refresh.");
               listingsHandled = true;
               break;
             }

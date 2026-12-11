@@ -439,7 +439,7 @@ describe("review-fix edge cases", () => {
     });
     pollState = "CANCELLED";
     const cancelRes = await refreshProductCatalog(db, { profileId: PROFILE, sp, now: () => baseMs + 15_000, deadline: baseMs + 40_000 });
-    expect(cancelRes.warnings).toEqual([]);
+    expect(cancelRes.warnings).toEqual(["Listings report was cancelled by Amazon; cached listings shown until the next refresh."]);
   });
 
   it("validates headers & rows, reconciles removed SKUs, keeps Suppressed status, honors cooldown/expiry, and preserves price/fees in economics()", async () => {
@@ -499,15 +499,19 @@ describe("review-fix edge cases", () => {
     const oldRow = await db.execute({ sql: "SELECT status, title, package, referral_fee FROM sp_products WHERE profile_id = ? AND sku = 'SLX-OLD'", args: [PROFILE] });
     expect(oldRow.rows[0]).toMatchObject({ status: "Inactive", title: "Battle Ropes", referral_fee: 4.05 });
 
-    // Current listing price (28.99) and SKU (SLX-NEW) win while compatible AMAZON fallback fees compute from SLX-OLD estimate.
+    // Cross-price donor (26.99 vs 28.99) is not borrowed; compatible same-price AMAZON donor (28.99) is borrowed cleanly.
+    const econMismatch = await economics(db, PROFILE, { end: "2026-12-07" });
+    expect(econMismatch.get("B0GWFSPMYQ")).toMatchObject({ sku: "SLX-NEW", price: 28.99, amazonFees: null, fbaFee: null });
+    await db.execute({ sql: "UPDATE sp_products SET fees_price = 28.99, referral_fee = 4.35 WHERE profile_id = ? AND sku = 'SLX-OLD'", args: [PROFILE] });
     const econ = await economics(db, PROFILE, { end: "2026-12-07" });
     expect(econ.get("B0GWFSPMYQ")).toMatchObject({
       sku: "SLX-NEW",
       price: 28.99,
       fbaFee: 5.1,
       amazonFees: 9.45,
-      referralRate: 4.05 / 26.99,
+      referralRate: 4.35 / 28.99,
     });
+    await db.execute({ sql: "UPDATE sp_products SET fees_price = 26.99, referral_fee = 4.05 WHERE profile_id = ? AND sku = 'SLX-OLD'", args: [PROFILE] });
 
     // Leave borrowed fees unknown when selected SKU is merchant-fulfilled or unknown channel, or own FBM SKU moved to FBA.
     await db.execute({ sql: "UPDATE sp_products SET fulfillment_channel = 'MERCHANT' WHERE profile_id = ? AND sku = 'SLX-NEW'", args: [PROFILE] });
@@ -1506,5 +1510,213 @@ describe("SP-API reservation, reconciliation, and listing priority regressions",
     expect(err429?.httpStatus).toBe(429);
     expect((await db.execute({ sql: "SELECT report_id FROM sp_report_requests WHERE profile_id = ?", args: [PROFILE] })).rows).toEqual([]);
     expect((await db.execute({ sql: "SELECT status FROM sp_synced_periods WHERE profile_id = ?", args: [PROFILE] })).rows).toEqual([]);
+  });
+
+  it("rejects out-of-order older storeMerchantListings snapshots inside the transaction before mutating statuses or coverage", async () => {
+    const db = await freshDb();
+    const tOld = "2026-12-10T10:00:00.000Z";
+    const tNew = "2026-12-10T10:15:00.000Z";
+    await db.batch([
+      {
+        sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('rep-old', ?, ?, 'SNAPSHOT', '', '', '{}', 'IN_QUEUE', ?, ?)",
+        args: [PROFILE, MERCHANT_LISTINGS, tOld, tOld],
+      },
+      {
+        sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('rep-new', ?, ?, 'SNAPSHOT', '', '', '{}', 'IN_QUEUE', ?, ?)",
+        args: [PROFILE, MERCHANT_LISTINGS, tNew, tNew],
+      },
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, status_source, updated_at) VALUES (?, 'B0OLD00001', 'SKU-OLD', 'Old Item', 19.99, 'Active', 'report', ?)",
+        args: [PROFILE, tOld],
+      },
+    ], "write");
+
+    const newerTsv = [
+      "item-name\tseller-sku\tprice\tasin1\tstatus\tfulfillment-channel",
+      "New Item\tSKU-NEW\t24.99\tB0NEW00001\tActive\tAMAZON_NA",
+    ].join("\n");
+    const olderTsv = [
+      "item-name\tseller-sku\tprice\tasin1\tstatus\tfulfillment-channel",
+      "Old Item\tSKU-OLD\t19.99\tB0OLD00001\tActive\tAMAZON_NA",
+    ].join("\n");
+
+    // Apply newer report first: SKU-OLD becomes Inactive, SKU-NEW is Active.
+    expect(await storeMerchantListings(db, { profileId: PROFILE, text: newerTsv, at: "2026-12-10T10:16:00.000Z", reportId: "rep-new" })).toBe(1);
+    // Older report arrives late: rejected cleanly, retired in sp_report_requests, and newer catalog + statuses stay intact.
+    expect(await storeMerchantListings(db, { profileId: PROFILE, text: olderTsv, at: "2026-12-10T10:20:00.000Z", reportId: "rep-old" })).toBeNull();
+
+    const oldReq = await db.execute({ sql: "SELECT status, error FROM sp_report_requests WHERE report_id = 'rep-old'" });
+    expect(oldReq.rows[0]).toMatchObject({ status: "DONE", error: "Superseded by newer listings snapshot" });
+    const prods = await db.execute({ sql: "SELECT sku, status, status_source FROM sp_products WHERE profile_id = ? ORDER BY sku", args: [PROFILE] });
+    expect(prods.rows).toEqual([
+      { sku: "SKU-NEW", status: "Active", status_source: "report" },
+      { sku: "SKU-OLD", status: "Inactive", status_source: "report_inferred" },
+    ]);
+    const synced = await db.execute({ sql: "SELECT synced_at FROM sp_synced_periods WHERE profile_id = ? AND report_type = ?", args: [PROFILE, MERCHANT_LISTINGS] });
+    expect(synced.rows[0].synced_at).toBe("2026-12-10T10:16:00.000Z");
+
+    // Equal-millisecond reports break ties by request insertion order (rowid).
+    await db.batch([
+      {
+        sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('rep-eq-1', ?, ?, 'SNAPSHOT', '', '', '{}', 'IN_QUEUE', '2026-12-10T11:00:00.000Z', '2026-12-10T11:00:00.000Z')",
+        args: [PROFILE, MERCHANT_LISTINGS],
+      },
+      {
+        sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('rep-eq-2', ?, ?, 'SNAPSHOT', '', '', '{}', 'IN_QUEUE', '2026-12-10T11:00:00.000Z', '2026-12-10T11:00:00.000Z')",
+        args: [PROFILE, MERCHANT_LISTINGS],
+      },
+    ], "write");
+    expect(await storeMerchantListings(db, { profileId: PROFILE, text: newerTsv, at: "2026-12-10T11:01:00.000Z", reportId: "rep-eq-2" })).toBe(1);
+    expect(await storeMerchantListings(db, { profileId: PROFILE, text: olderTsv, at: "2026-12-10T11:02:00.000Z", reportId: "rep-eq-1" })).toBeNull();
+  });
+
+  it("refreshes additional-offer package when catalog supplies it and preserves stored package when omitted", async () => {
+    const db = await freshDb();
+    let dims = { length: { value: 10, unit: "inches" }, width: { value: 5, unit: "inches" }, height: { value: 2, unit: "inches" } };
+    let weight = { value: 1.5, unit: "pounds" };
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(_m, path) {
+        if (path.startsWith("/catalog/")) {
+          return {
+            status: 200,
+            data: {
+              summaries: [{ itemName: "Multi Offer" }],
+              salesRanks: [],
+              relationships: [],
+              attributes: {
+                ...(dims ? { item_package_dimensions: [dims] } : {}),
+                ...(weight ? { item_package_weight: [weight] } : {}),
+              },
+            },
+          };
+        }
+        if (path === "/products/pricing/v0/price") {
+          return {
+            status: 200,
+            data: {
+              payload: [{
+                Product: {
+                  Offers: [
+                    { SellerSKU: "SKU-MAIN", BuyingPrice: { ListingPrice: { Amount: 20 } }, FulfillmentChannel: "AMAZON" },
+                    { SellerSKU: "SKU-EXTRA", BuyingPrice: { ListingPrice: { Amount: 22 } }, FulfillmentChannel: "MERCHANT" },
+                  ],
+                },
+              }],
+            },
+          };
+        }
+        return { status: 404, data: {} };
+      },
+    };
+    await refreshCatalog(db, sp, PROFILE, "2026-12-10", ["B0EXTRA001"], "2026-12-10T10:00:00Z");
+    const firstExtra = await db.execute({ sql: "SELECT package FROM sp_products WHERE profile_id = ? AND sku = 'SKU-EXTRA'", args: [PROFILE] });
+    expect(JSON.parse(firstExtra.rows[0].package)).toMatchObject({ dimensions: dims, weight });
+
+    dims = null;
+    weight = null;
+    await refreshCatalog(db, sp, PROFILE, "2026-12-11", ["B0EXTRA001"], "2026-12-11T10:00:00Z");
+    const keptExtra = await db.execute({ sql: "SELECT package FROM sp_products WHERE profile_id = ? AND sku = 'SKU-EXTRA'", args: [PROFILE] });
+    expect(JSON.parse(keptExtra.rows[0].package).dimensions.length.value).toBe(10);
+
+    dims = { length: { value: 12, unit: "inches" }, width: { value: 6, unit: "inches" }, height: { value: 3, unit: "inches" } };
+    weight = { value: 2.0, unit: "pounds" };
+    await refreshCatalog(db, sp, PROFILE, "2026-12-12", ["B0EXTRA001"], "2026-12-12T10:00:00Z");
+    const updatedExtra = await db.execute({ sql: "SELECT package FROM sp_products WHERE profile_id = ? AND sku = 'SKU-EXTRA'", args: [PROFILE] });
+    expect(JSON.parse(updatedExtra.rows[0].package)).toMatchObject({ dimensions: dims, weight });
+  });
+
+  it("claims expired/FATAL non-listings reports atomically so already-completed reports do not record failure metadata", async () => {
+    const db = await freshDb();
+    const t0 = Date.parse("2026-12-10T12:00:00Z");
+    await db.batch([
+      {
+        sql: "INSERT INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at, attempts) VALUES (?, ?, 'DAY', '2026-12-08', '2026-12-08', 'done', ?, 0)",
+        args: [PROFILE, SALES_TRAFFIC, new Date(t0 - 10 * 3600_000).toISOString()],
+      },
+      {
+        sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('rep-race', ?, ?, 'DAY', '2026-12-08', '2026-12-08', '{}', 'IN_QUEUE', ?, ?)",
+        args: [PROFILE, SALES_TRAFFIC, new Date(t0 - 25 * 3600_000).toISOString(), new Date(t0).toISOString()],
+      },
+    ], "write");
+
+    const racingSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async getReport(id) {
+        // Simulate another collector finishing this report before this pass claims FATAL/expired.
+        await db.execute({ sql: "UPDATE sp_report_requests SET status = 'DONE', updated_at = ? WHERE report_id = ?", args: [new Date(t0).toISOString(), id] });
+        return { processingStatus: "IN_PROGRESS" };
+      },
+      async request() { return { status: 200, data: { payload: { inventorySummaries: [] } } }; },
+    };
+    const res = await syncSellingPartner({ db, sp: racingSp, profileId: PROFILE, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, maxRequests: 0, now: () => t0 });
+    expect(res.failed).toBe(0);
+    const synced = await db.execute({ sql: "SELECT status, attempts, error FROM sp_synced_periods WHERE profile_id = ? AND start_date = '2026-12-08'", args: [PROFILE] });
+    expect(synced.rows[0]).toEqual({ status: "done", attempts: 0, error: null });
+  });
+
+  it("collects open reports and reserves report request time before optional enrichment of listings-only ASINs", async () => {
+    const db = await freshDb();
+    let t = Date.parse("2026-12-10T12:00:00Z");
+    const deadline = t + 8_000;
+    const callOrder = [];
+    await db.batch([
+      {
+        sql: "INSERT INTO sp_inventory_snapshots (profile_id, date, status, synced_at) VALUES (?, '2026-12-10', 'done', '2026-12-10T01:00:00Z')",
+        args: [PROFILE],
+      },
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, updated_at) VALUES (?, 'B0LIST0001', 'SKU-L1', 'Listing Only 1', 't')",
+        args: [PROFILE],
+      },
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, updated_at) VALUES (?, 'B0LIST0002', 'SKU-L2', 'Listing Only 2', 't')",
+        args: [PROFILE],
+      },
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, updated_at) VALUES (?, 'B0LIST0003', 'SKU-L3', 'Listing Only 3', 't')",
+        args: [PROFILE],
+      },
+    ], "write");
+
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(_m, path) {
+        if (path.startsWith("/catalog/")) {
+          callOrder.push(`catalog:${path.split("/").at(-1)}`);
+          t += 2_000;
+          return { status: 200, data: { summaries: [{ itemName: "Item" }], salesRanks: [], relationships: [], attributes: {} } };
+        }
+        return { status: 404, data: {} };
+      },
+      async createReport(spec) {
+        callOrder.push(`report:${spec.reportType}`);
+        t += 500;
+        return `rep-${callOrder.length}`;
+      },
+    };
+
+    const summary = await syncSellingPartner({
+      db,
+      sp,
+      profileId: PROFILE,
+      budgetMs: 8_000,
+      maxRequests: 4,
+      days: 1,
+      weeks: 0,
+      months: 0,
+      sqpWeeks: 0,
+      sqpMonths: 0,
+      listings: true,
+      deadline,
+      now: () => t,
+    });
+    expect(summary.requested).toBeGreaterThanOrEqual(1);
+    const firstReportIdx = callOrder.findIndex(c => c.startsWith("report:"));
+    const firstListingCatalogIdx = callOrder.findIndex(c => c.startsWith("catalog:B0LIST"));
+    expect(firstReportIdx).toBeGreaterThanOrEqual(0);
+    if (firstListingCatalogIdx !== -1) {
+      expect(firstReportIdx).toBeLessThan(firstListingCatalogIdx);
+    }
   });
 });

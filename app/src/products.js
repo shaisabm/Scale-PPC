@@ -198,6 +198,7 @@
       const updateBtn = $("[data-update]", root);
       let products = real ? [] : sampleProducts;
       let busy = false;
+      let reloadRequired = false;
       let opGen = 0;
       let completedGen = 0;
 
@@ -326,6 +327,11 @@
           const form = $("[data-prod-edit-form]", modal);
           const errEl = $("[data-prod-edit-err]", modal);
           errEl.hidden = true;
+          if (reloadRequired) {
+            errEl.textContent = "Previous save timed out with an unknown outcome. Reload the page before retrying.";
+            errEl.hidden = false;
+            return false;
+          }
           if (real && busy) {
             errEl.textContent = "Wait for the current update to finish before saving.";
             errEl.hidden = false;
@@ -401,15 +407,38 @@
             saving = on;
             if (on) modal.dataset.saving = "1";
             else delete modal.dataset.saving;
-            if (okBtn) { okBtn.disabled = on; okBtn.textContent = on ? "Saving…" : "Save"; }
+            if (okBtn) {
+              okBtn.disabled = on || reloadRequired;
+              okBtn.textContent = on ? "Saving…" : (reloadRequired ? "Reload to retry" : "Save");
+            }
             for (const b of cancelBtns) b.disabled = on;
             for (const el of formInputs) el.disabled = on;
             setBusy(on);
           };
           const seq = ++opGen;
           setSaving(true);
-          SP.api.post("/api/products", { action: "update", asin: p.asin, ...payload }).then(
+          const ac = typeof AbortController === "function" ? new AbortController() : null;
+          const waitMs = Number(SP.PRODUCTS_SAVE_TIMEOUT_MS) > 0 ? Number(SP.PRODUCTS_SAVE_TIMEOUT_MS) : 30_000;
+          let timeoutErr = null;
+          let timeoutId;
+          const timeoutPromise = new Promise((_, reject) => {
+            timeoutId = setTimeout(() => {
+              reloadRequired = true;
+              timeoutErr = Object.assign(
+                new Error("Save timed out; the server outcome is unknown. Reload the page before retrying."),
+                { name: "SaveTimeoutError" },
+              );
+              reject(timeoutErr);
+              ac?.abort();
+            }, waitMs);
+          });
+          Promise.race([
+            SP.api.post("/api/products", { action: "update", asin: p.asin, ...payload }, ac ? { signal: ac.signal } : undefined),
+            timeoutPromise,
+          ]).then(
             res => {
+              clearTimeout(timeoutId);
+              if (timeoutErr) return;
               setSaving(false);
               dismissedBySave = true;
               modal.remove();
@@ -422,10 +451,15 @@
               if (!res.products && res.reloadError) void load({ focusAsin: p.asin, statusPrefix: `Saved ${p.asin}, but couldn't refresh list: ` });
             },
             err => {
+              clearTimeout(timeoutId);
+              if (timeoutErr && err !== timeoutErr) return;
               setSaving(false);
               if (!modal.isConnected) return;
               errEl.textContent = err.message;
               errEl.hidden = false;
+              if (err === timeoutErr) {
+                (cancelBtns[cancelBtns.length - 1] || cancelBtns[0])?.focus();
+              }
             },
           );
           return false;
@@ -439,6 +473,17 @@
         if (okBtn) {
           okBtn.type = "submit";
           okBtn.setAttribute("form", formId);
+          if (reloadRequired) {
+            okBtn.disabled = true;
+            okBtn.textContent = "Reload to retry";
+          }
+        }
+        if (reloadRequired) {
+          const errEl = $("[data-prod-edit-err]", m);
+          if (errEl) {
+            errEl.textContent = "Previous save timed out with an unknown outcome. Reload the page before retrying.";
+            errEl.hidden = false;
+          }
         }
         m.classList.add("prod-edit-modal");
         const dialog = $('[role="dialog"]', m);
@@ -447,8 +492,8 @@
         const restoreFocus = () => {
           if (trigger?.isConnected) trigger.focus();
         };
-        m.addEventListener("click", () => { if (!m.isConnected && !dismissedBySave) restoreFocus(); });
-        m.addEventListener("keydown", e => {
+        const handleKeydown = e => {
+          if (!m.isConnected) return false;
           if (e.key === "Escape") {
             e.preventDefault();
             e.stopPropagation();
@@ -456,22 +501,42 @@
               m.remove();
               restoreFocus();
             }
-            return;
+            return true;
           }
-          if (e.key !== "Tab") return;
+          if (e.key !== "Tab") return false;
           const focusable = $$("button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex='-1'])", m);
           if (!focusable.length) {
             e.preventDefault();
             dialog.focus();
-            return;
+            return true;
           }
           const first = focusable[0];
           const last = focusable.at(-1);
-          if ((!e.shiftKey && document.activeElement === last) || (e.shiftKey && (document.activeElement === first || !m.contains(document.activeElement)))) {
+          const active = document.activeElement;
+          if (!m.contains(active) || (e.shiftKey && active === dialog)) {
             e.preventDefault();
             (e.shiftKey ? last : first).focus();
+            return true;
           }
-        });
+          if ((!e.shiftKey && active === last) || (e.shiftKey && active === first)) {
+            e.preventDefault();
+            (e.shiftKey ? last : first).focus();
+            return true;
+          }
+          return true;
+        };
+        const onDocKeydown = e => {
+          if (!m.isConnected) { document.removeEventListener("keydown", onDocKeydown); return; }
+          if (!m.contains(e.target)) handleKeydown(e);
+        };
+        document.addEventListener("keydown", onDocKeydown);
+        const origCloseModal = m.remove;
+        m.remove = () => {
+          document.removeEventListener("keydown", onDocKeydown);
+          origCloseModal();
+        };
+        m.addEventListener("click", () => { if (!m.isConnected && !dismissedBySave) restoreFocus(); });
+        m.addEventListener("keydown", e => { handleKeydown(e); });
         $("[data-prod-edit-form]", m).addEventListener("submit", e => {
           e.preventDefault();
           if (!handledInClick) submitEdit(m);
@@ -517,6 +582,7 @@
         }
         if (e.target.closest("[data-update]")) {
           if (busy) return;
+          if (reloadRequired) return SP.toast("Previous save outcome is unknown. Reload the page before retrying.");
           const v = $("[data-select]", root).dataset.value;
           const sel = SP.gridChecked("hs");
           if (!v) return SP.toast("Choose Yes or No first.");

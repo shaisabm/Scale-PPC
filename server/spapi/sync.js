@@ -709,7 +709,40 @@ export async function syncedPeriods(db, profileId, now) {
   return rows;
 }
 
-export async function storeSalesTraffic(db, { profileId, period, start, end, text, at }) {
+/**
+ * Writes a report's statements. With `reportId`, in one transaction that also closes that open request
+ * as DONE: the request leaves the pending list only once the period is stored, so no overlapping run
+ * sees it neither pending nor synced and requests it again. False when the request was no longer open
+ * (another run failed or stored it), and nothing is written.
+ */
+async function writeReport(db, stmts, { reportId = null, at }) {
+  if (!reportId) {
+    await db.batch(stmts, "write");
+    return true;
+  }
+  const tx = await db.transaction("write");
+  try {
+    const claimed = await tx.execute({
+      sql: "UPDATE sp_report_requests SET status = 'DONE', error = NULL, updated_at = ? WHERE report_id = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS')",
+      args: [at, reportId],
+    });
+    if (!claimed.rowsAffected) {
+      await tx.rollback();
+      return false;
+    }
+    await tx.batch(stmts);
+    await tx.commit();
+    return true;
+  } catch (err) {
+    await tx.rollback().catch(() => {});
+    throw err;
+  } finally {
+    tx.close();
+  }
+}
+
+/** Stores a Sales and Traffic report; null when `reportId` was given and is no longer open. */
+export async function storeSalesTraffic(db, { profileId, period, start, end, text, at, reportId = null }) {
   const { rows, totals, hasDates } = parseSalesTraffic(text);
   const stmts = [
     { sql: "DELETE FROM sp_sales_traffic WHERE profile_id = ? AND period = ? AND start_date = ?", args: [profileId, period, start] },
@@ -741,11 +774,11 @@ export async function storeSalesTraffic(db, { profileId, period, start, end, tex
     });
   }
   stmts.push(markSynced(profileId, SALES_TRAFFIC, period, start, end, hasDates || merged.size ? "done" : "empty", at));
-  await db.batch(stmts, "write");
-  return merged.size;
+  return (await writeReport(db, stmts, { reportId, at })) ? merged.size : null;
 }
 
-export async function storeSqp(db, { profileId, period, start, end, asins, reportType, text, at }) {
+/** Stores a Search Query Performance report; null when `reportId` was given and is no longer open. */
+export async function storeSqp(db, { profileId, period, start, end, asins, reportType, text, at, reportId = null }) {
   const rows = parseSqp(text);
   const stmts = asins.map(asin => ({ sql: "DELETE FROM sp_sqp WHERE profile_id = ? AND period = ? AND start_date = ? AND asin = ?", args: [profileId, period, start, asin] }));
   for (const r of rows) {
@@ -758,8 +791,7 @@ export async function storeSqp(db, { profileId, period, start, end, asins, repor
     });
   }
   stmts.push(markSynced(profileId, reportType, period, start, end, rows.length ? "done" : "empty", at));
-  await db.batch(stmts, "write");
-  return rows.length;
+  return (await writeReport(db, stmts, { reportId, at })) ? rows.length : null;
 }
 
 /**
@@ -1045,18 +1077,12 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
               throw err;
             }
           } else {
-            // Claim the request first, so an overlapping run that already failed it (or stored it)
-            // isn't overwritten; a store that fails reopens it for the next pass.
-            if (!(await setStatus(req.report_id, "DONE")).rowsAffected) continue;
-            let stored;
-            try {
-              stored = req.report_type === SALES_TRAFFIC
-                ? await storeSalesTraffic(db, { profileId, period: req.period, start: req.start_date, end: req.end_date, text, at: iso() })
-                : await storeSqp(db, { profileId, period: req.period, start: req.start_date, end: req.end_date, asins: options.asins || [], reportType: `${SQP}|${(options.asins || []).join(",")}`, text, at: iso() });
-            } catch (err) {
-              await db.execute({ sql: "UPDATE sp_report_requests SET status = ?, updated_at = ? WHERE report_id = ? AND status = 'DONE'", args: [req.status, iso(), req.report_id] }).catch(() => {});
-              throw err;
-            }
+            // Stored together with the request's DONE (see writeReport): null when an overlapping run
+            // already closed the request, so nothing was written.
+            const stored = req.report_type === SALES_TRAFFIC
+              ? await storeSalesTraffic(db, { profileId, period: req.period, start: req.start_date, end: req.end_date, text, at: iso(), reportId: req.report_id })
+              : await storeSqp(db, { profileId, period: req.period, start: req.start_date, end: req.end_date, asins: options.asins || [], reportType: `${SQP}|${(options.asins || []).join(",")}`, text, at: iso(), reportId: req.report_id });
+            if (stored === null) continue;
             if (stored) summary.stored++; else summary.empty++;
           }
         } else if (state === "CANCELLED") {

@@ -1985,7 +1985,7 @@ describe("offer fees, unresolved reservations, request slots, collector claims, 
     expect(summary.requested).toBe(1);
   });
 
-  it("stores a finished report only after claiming its request, and reopens the request if storing fails", async () => {
+  it("stores a finished report only while its request is open, and leaves the request open if storing fails", async () => {
     const db = await freshDb();
     const t0 = Date.parse("2026-12-10T12:00:00Z");
     const at = new Date(t0 - 3600_000).toISOString();
@@ -2013,6 +2013,48 @@ describe("offer fees, unresolved reservations, request slots, collector claims, 
     expect((await db.execute({ sql: "SELECT COUNT(*) AS n FROM sp_sales_traffic WHERE profile_id = ?", args: [PROFILE] })).rows[0].n).toBe(0);
     const reqs = await db.execute({ sql: "SELECT report_id, status FROM sp_report_requests WHERE profile_id = ? ORDER BY report_id", args: [PROFILE] });
     expect(reqs.rows).toEqual([{ report_id: "st-bad", status: "IN_QUEUE" }, { report_id: "st-raced", status: "FATAL" }]);
+  });
+
+  it("never closes a report request before its period is stored", async () => {
+    const raw = await freshDb();
+    const t0 = Date.parse("2026-12-10T12:00:00Z");
+    const at = new Date(t0 - 3600_000).toISOString();
+    await raw.execute({
+      sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('st-1', ?, ?, 'DAY', '2026-12-08', '2026-12-08', '{}', 'IN_QUEUE', ?, ?)",
+      args: [PROFILE, SALES_TRAFFIC, at, at],
+    });
+    // Between the collector's database calls (where an overlapping run could read), a request that has
+    // left the pending list must have its period stored; otherwise that run would request it again.
+    const exposed = [];
+    const check = async () => {
+      const { rows } = await raw.execute({
+        sql: `SELECT r.report_id FROM sp_report_requests r WHERE r.profile_id = ? AND r.report_type = ? AND r.status = 'DONE'
+              AND NOT EXISTS (SELECT 1 FROM sp_synced_periods s WHERE s.profile_id = r.profile_id AND s.report_type = r.report_type
+                AND s.period = r.period AND s.start_date = r.start_date AND s.status IN ('done', 'empty'))`,
+        args: [PROFILE, SALES_TRAFFIC],
+      });
+      exposed.push(...rows.map(r => r.report_id));
+    };
+    const db = new Proxy(raw, {
+      get(target, key) {
+        if (key === "execute" || key === "batch" || key === "transaction") return async (...args) => { await check(); return target[key](...args); };
+        const value = target[key];
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() { return { processingStatus: "DONE", reportDocumentId: "doc-1" }; },
+      async getDocument() {
+        return JSON.stringify({ salesAndTrafficByAsin: [{ parentAsin: "B0P", childAsin: "B0C", sku: "S", salesByAsin: { orderedProductSales: { amount: 10 }, unitsOrdered: 1 }, trafficByAsin: { sessions: 5 } }] });
+      },
+    };
+    const summary = await syncSellingPartner({ db, sp, profileId: PROFILE, now: () => t0, budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0 });
+    await check();
+    expect(exposed).toEqual([]);
+    expect(summary.stored).toBe(1);
+    expect((await raw.execute("SELECT status FROM sp_report_requests WHERE report_id = 'st-1'")).rows[0].status).toBe("DONE");
   });
 
   it("warns which refresh steps the time limit skipped", async () => {

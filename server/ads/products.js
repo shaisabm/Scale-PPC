@@ -24,12 +24,12 @@ const normalizeAdState = value => {
  * Titles and image URLs for every ASIN the stored ads data mentions, from the read-only product
  * metadata lookup. Products Amazon doesn't return keep whatever was stored before.
  */
-export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, missingImageOnly = false, extraAsins = [] } = {}) {
+export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, missingImageOnly = false, extraAsins = [], extraOnly = false } = {}) {
   await migrate(db);
   const deadline = signal ?? AbortSignal.timeout(timeoutMs);
   // History rows list an ad group's ASINs comma-separated; a group advertising several needs them all.
-  const [known, existingRows, attemptRows] = await db.batch([
-    {
+  const batches = [
+    ...(extraOnly ? [] : [{
       sql: `SELECT DISTINCT asin FROM ads_daily WHERE profile_id = ? AND asin <> ''
             UNION SELECT asins FROM ads_search_product_history WHERE profile_id = ?
             UNION SELECT asin FROM ads_sd_product_ads WHERE profile_id = ?
@@ -37,14 +37,19 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
             UNION SELECT asin FROM ads_product_ads_daily WHERE profile_id = ? AND asin <> ''
             UNION SELECT asins AS asin FROM ads_sb_ad_product_history WHERE profile_id = ? AND ad_format = 'video' AND asins <> '' AND instr(asins, ',') = 0`,
       args: [profileId, profileId, profileId, profileId, profileId, profileId],
-    },
+    }]),
     { sql: "SELECT asin, image_url, updated_at FROM ads_products WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT asin, attempted_at FROM ads_product_metadata_attempts WHERE profile_id = ?", args: [profileId] },
-  ], "read");
+  ];
+  const results = await db.batch(batches, "read");
+  const known = extraOnly ? { rows: [] } : results[0];
+  const existingRows = results[extraOnly ? 0 : 1];
+  const attemptRows = results[extraOnly ? 1 : 2];
   const updatedByAsin = new Map(existingRows.rows.map(r => [String(r.asin), String(r.updated_at || "")]));
   const hasImageByAsin = new Set(existingRows.rows.filter(r => String(r.image_url || "").trim() !== "").map(r => String(r.asin)));
   const attemptedByAsin = new Map(attemptRows.rows.map(r => [String(r.asin), String(r.attempted_at || "")]));
-  const allAsins = [...new Set([...known.rows.flatMap(r => String(r.asin).split(",")), ...extraAsins.map(a => String(a || "").trim().toUpperCase())])].filter(Boolean);
+  const normalizedExtra = extraAsins.map(a => String(a || "").trim().toUpperCase());
+  const allAsins = [...new Set(extraOnly ? normalizedExtra : [...known.rows.flatMap(r => String(r.asin).split(",")), ...normalizedExtra])].filter(Boolean);
   const isIso = ts => /^\d{4}-/.test(ts);
   const byOldestStamp = stampMap => (a, b) => {
     const ta = stampMap.get(a) || "", tb = stampMap.get(b) || "";
@@ -81,7 +86,7 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
     const pageStmts = [];
     for (const p of data?.ProductMetadataList || []) {
       const asin = String(p.asin);
-      const imageUrl = String(p.imageUrl || "");
+      const imageUrl = String(p.imageUrl || "").trim();
       returned.add(asin);
       pageStmts.push({
         sql: `INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, ?, ?, ?, ?)
@@ -92,12 +97,12 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
               WHERE ${isOlderSnapshot("ads_products.updated_at", "excluded.updated_at")}`,
         args: [profileId, asin, String(p.title || ""), imageUrl, at],
       });
-      if (!missingImageOnly || imageUrl !== "") {
+      if (imageUrl !== "") {
         pageStmts.push({
           sql: "DELETE FROM ads_product_metadata_attempts WHERE profile_id = ? AND asin = ?",
           args: [profileId, asin],
         });
-      } else {
+      } else if (missingImageOnly) {
         pageStmts.push({
           sql: `INSERT INTO ads_product_metadata_attempts (profile_id, asin, attempted_at) VALUES (?, ?, ?)
                 ON CONFLICT (profile_id, asin) DO UPDATE SET attempted_at = excluded.attempted_at

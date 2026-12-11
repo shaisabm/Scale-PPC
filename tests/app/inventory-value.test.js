@@ -428,5 +428,123 @@ describe("/Products/InventoryValue", () => {
       headers: { "Content-Type": "application/json" },
     }));
     await Promise.resolve();
+
+    // Delayed PUT response must not clobber newer Freight returned by an intervening refresh.
+    document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').click();
+    input = document.querySelector("[data-inv-input]");
+    input.value = "21";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await vi.waitFor(() => expect(putQueue).toHaveLength(7));
+    document.querySelector('[data-act="refresh"]').click();
+    // Refresh waits for PUT[6] to finish, so hold an earlier refresh open? Instead test:
+    // modal opened with pending inline prod=21 that later rolls back while modal stays open, editing only Freight.
+    document.querySelector('[data-inv-edit="B0GWFSPMYQ"]').click();
+    const modalPartial = document.querySelector(".modal");
+    expect(modalPartial.querySelector('[name="prod"]').value).toBe("21");
+    putQueue[6].resolve(new Response(JSON.stringify({ error: "Inline failed." }), {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
+    }));
+    await vi.waitFor(() => expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("19"));
+    modalPartial.querySelector('[name="freight"]').value = "30";
+    modalPartial.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(putQueue).toHaveLength(8));
+    expect(putQueue[7].body).toEqual({ asin: "B0GWFSPMYQ", freight: 30 });
+    expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("19");
+    putQueue[7].resolve(new Response(JSON.stringify({ asin: "B0GWFSPMYQ", prod: 19, freight: 30 }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }));
+    await Promise.resolve();
+
+    // Pending refresh POST (sent once inline PUT[6] settled) must preserve the newer modal freight=30 saved in flight.
+    await vi.waitFor(() => expect(postQueue).toHaveLength(3));
+    postQueue[2].resolve(new Response(JSON.stringify({
+      rows: [{ ...baseRow, avail: 16, prod: 19, freight: 40 }],
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    await vi.waitFor(() => expect(gridRows()[0].children[11].textContent).toBe("16"));
+    expect(document.querySelector('[data-inv-loc="freight"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("30");
+
+    // Simulated price that overflows invRound (1e308 -> Infinity) is rejected cleanly.
+    document.querySelector('[data-inv-price][data-asin="B0GWFSPMYQ"]').click();
+    const bigPrice = document.querySelector("[data-inv-input]");
+    bigPrice.value = "1e308";
+    bigPrice.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(document.querySelector("#toast").textContent).toContain("Enter a valid non-negative price.");
+    expect(gridRows()[0].children[3].textContent).toBe("$14.67");
+  });
+
+  it("ignores unrelated fields from delayed PUT responses, drops invalid refresh drafts, and keeps recreated stock-only rows", async () => {
+    function deferred() {
+      let resolve, reject;
+      const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+      return { promise, resolve, reject };
+    }
+    const stockOnly = {
+      asin: "B0STOCK001", sku: "STK-1", title: "Stock Only",
+      price: 20, referralRate: 0.15, fbaFee: 5, otherFees: 0, hasFees: true,
+      prod: 5, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0, inbound: 0, avail: 0, transfer: 0,
+    };
+    const putQueue = [];
+    const postQueue = [];
+    const fetch = vi.fn((url, init = {}) => {
+      const m = init.method || "GET";
+      if (m === "GET") return Promise.resolve(new Response(JSON.stringify({ rows: [stockOnly] }), { status: 200, headers: { "Content-Type": "application/json" } }));
+      const d = deferred();
+      if (m === "PUT") putQueue.push({ body: JSON.parse(init.body), ...d });
+      else if (m === "POST") postQueue.push(d);
+      return d.promise;
+    });
+    vi.stubGlobal("fetch", fetch);
+    stubNavigation();
+    openApp("/Products/InventoryValue", { env: "production" });
+    await vi.waitFor(() => expect(gridRows()).toHaveLength(1));
+
+    // Start refresh while badInput draft is open on prod; redraw cancels invalid draft instead of clearing prod=5.
+    document.querySelector('[data-act="refresh"]').click();
+    await vi.waitFor(() => expect(postQueue).toHaveLength(1));
+    document.querySelector('[data-inv-loc="prod"][data-asin="B0STOCK001"]').click();
+    const badDraft = document.querySelector("[data-inv-input]");
+    badDraft.value = "";
+    Object.defineProperty(badDraft, "validity", { value: { badInput: true }, configurable: true });
+    postQueue[0].resolve(new Response(JSON.stringify({
+      rows: [{ ...stockOnly, prod: 5, freight: 10 }],
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    await vi.waitFor(() => expect(document.querySelector('[data-inv-loc="freight"][data-asin="B0STOCK001"]').textContent.trim()).toBe("10"));
+    expect(document.querySelector("[data-inv-input]")).toBeNull();
+    expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0STOCK001"]').textContent.trim()).toBe("5");
+
+    // Recreating a stock-only row during an in-flight refresh keeps the row when res.rows omits it.
+    document.querySelector('[data-act="refresh"]').click();
+    await vi.waitFor(() => expect(postQueue).toHaveLength(2));
+    document.querySelector('[data-inv-loc="prod"][data-asin="B0STOCK001"]').click();
+    const recreateInput = document.querySelector("[data-inv-input]");
+    recreateInput.value = "9";
+    recreateInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await vi.waitFor(() => expect(putQueue).toHaveLength(1));
+
+    // Queue another edit while keeping refresh deferred; PUT[1] only starts after PUT[0] finishes applying JSON.
+    document.querySelector('[data-inv-loc="to3pl"][data-asin="B0STOCK001"]').click();
+    const nextEditInput = document.querySelector("[data-inv-input]");
+    nextEditInput.value = "4";
+    nextEditInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+
+    // Resolve PUT[0] with stale freight=2 alongside prod=9, wait for PUT[1] to start (proving PUT[0] finished), and check freight stays 10.
+    putQueue[0].resolve(new Response(JSON.stringify({ asin: "B0STOCK001", prod: 9, freight: 2 }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }));
+    await vi.waitFor(() => expect(putQueue).toHaveLength(2));
+    expect(document.querySelector('[data-inv-loc="freight"][data-asin="B0STOCK001"]').textContent.trim()).toBe("10");
+    putQueue[1].resolve(new Response(JSON.stringify({ error: "Revert to3pl" }), {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
+    }));
+    await vi.waitFor(() => expect(document.querySelector('[data-inv-loc="to3pl"][data-asin="B0STOCK001"]').textContent.trim()).toBe(".."));
+
+    postQueue[1].resolve(new Response(JSON.stringify({ rows: [] }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    await vi.waitFor(() => expect(document.querySelector('[data-inv-loc="freight"][data-asin="B0STOCK001"]').textContent.trim()).toBe(".."));
+    expect(gridRows()).toHaveLength(1);
+    expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0STOCK001"]').textContent.trim()).toBe("9");
   });
 });

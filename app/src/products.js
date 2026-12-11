@@ -367,22 +367,23 @@
           for (const key of changedKeys) payload[key] = changes[key] || 0;
           try {
             const res = await SP.api.put("/api/products?view=inventory-value", payload);
-            const merged = { ...base, ...changes };
-            for (const key of INV_LOC_KEYS) {
-              if (res && Object.prototype.hasOwnProperty.call(res, key)) {
-                merged[key] = zeroNull(res[key]);
-              }
+            const latestBase = committed.get(asin) || base;
+            const merged = { ...latestBase };
+            for (const key of changedKeys) {
+              merged[key] = res && Object.prototype.hasOwnProperty.call(res, key) ? zeroNull(res[key]) : changes[key];
             }
             committed.set(asin, merged);
             const conf = confirmedOp.get(asin) || {};
             const liveRow = g.rows.find(x => x.asin === asin);
             let reconciled = false;
-            for (const key of INV_LOC_KEYS) {
-              if (changedKeys.includes(key)) conf[key] = opId;
-              if (own[key] === opId) delete own[key];
-              if (!own[key] && liveRow && liveRow[key] !== merged[key]) {
-                liveRow[key] = merged[key] ?? null;
-                reconciled = true;
+            for (const key of changedKeys) {
+              conf[key] = opId;
+              if (own[key] === opId) {
+                delete own[key];
+                if (liveRow && liveRow[key] !== merged[key]) {
+                  liveRow[key] = merged[key] ?? null;
+                  reconciled = true;
+                }
               }
             }
             confirmedOp.set(asin, conf);
@@ -436,12 +437,13 @@
             row.price = null;
           } else {
             const val = Number(raw);
-            if (!Number.isFinite(val) || val < 0) {
+            const rounded = invRound(val);
+            if (!Number.isFinite(val) || val < 0 || !Number.isFinite(rounded)) {
               SP.toast("Enter a valid non-negative price.");
               if (!skipRefresh) SP.refreshGrid("inv");
               return;
             }
-            row.price = invRound(val);
+            row.price = rounded;
           }
           recalcInventoryRow(row);
           if (!skipRefresh) SP.refreshGrid("inv");
@@ -537,8 +539,9 @@
               `<label class="field"><span>${label}</span><input type="number" step="1" min="0" name="${key}" value="${row[key] ?? ""}"></label>`
             ).join("")}</div>`;
           const targetAsin = row.asin;
+          const opening = snapshotLocations(row);
           SP.modal(`Edit stock locations — ${SP.esc(targetAsin)}`, body, m => {
-            const next = {};
+            const patch = {};
             for (const [key, label] of INV_LOCATIONS) {
               const el = $(`[name=${key}]`, m);
               const raw = el.value.trim();
@@ -546,16 +549,20 @@
                 SP.toast(`${label} must be a whole number of 0 or more.`);
                 return false;
               }
-              if (raw === "") { next[key] = null; continue; }
+              if (raw === "") {
+                if (opening[key] !== null) patch[key] = null;
+                continue;
+              }
               const n = Number(raw);
               if (!Number.isInteger(n) || n < 0 || n > 9_999_999) {
                 SP.toast(`${label} must be a whole number of 0 or more.`);
                 return false;
               }
-              next[key] = n > 0 ? n : null;
+              const val = n > 0 ? n : null;
+              if (val !== opening[key]) patch[key] = val;
             }
             const liveRow = g.rows.find(x => x.asin === targetAsin);
-            if (liveRow) applyLocationChanges(liveRow, next);
+            if (liveRow) applyLocationChanges(liveRow, patch);
           });
           return;
         }
@@ -586,10 +593,34 @@
             const res = await SP.api.post("/api/products?view=inventory-value", { action: "refresh" });
             if (!root.isConnected) return;
             const draftInput = editing ? $("[data-inv-input]", root) : null;
-            const draft = draftInput ? draftInput.value : null;
-            const draftEdit = editing ? { ...editing } : null;
+            const draftBadInput = Boolean(draftInput?.validity?.badInput);
+            const draft = draftInput && !draftBadInput ? draftInput.value : null;
+            const draftEdit = editing && !draftBadInput ? { ...editing } : null;
             const wasFocused = Boolean(draftInput && document.activeElement === draftInput);
-            g.rows = (res.rows || []).map(raw => mergeRefreshedRow(raw, prevRows.get(raw.asin), refreshStartOp));
+            const nextRows = (res.rows || []).map(raw => mergeRefreshedRow(raw, prevRows.get(raw.asin), refreshStartOp));
+            const seenAsins = new Set(nextRows.map(r => r.asin));
+            for (const [asin, prevRow] of prevRows) {
+              if (seenAsins.has(asin)) continue;
+              const own = owners.get(asin) || {};
+              const conf = confirmedOp.get(asin) || {};
+              const base = committed.get(asin) || {};
+              const hasNewerStock = INV_LOC_KEYS.some(key =>
+                ((own[key] || 0) > refreshStartOp && (prevRow[key] || 0) > 0) ||
+                ((conf[key] || 0) > refreshStartOp && (base[key] || 0) > 0)
+              );
+              if (!hasNewerStock) continue;
+              const kept = inventoryRowFrom({ ...prevRow, prod: 0, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0, inbound: 0, avail: 0, transfer: 0, awdToFba: 0, awd: 0 });
+              for (const key of INV_LOC_KEYS) {
+                if ((own[key] || 0) > refreshStartOp) kept[key] = prevRow[key] ?? null;
+                else if ((conf[key] || 0) > refreshStartOp) kept[key] = base[key] ?? null;
+                else base[key] = null;
+              }
+              committed.set(asin, base);
+              recalcInventoryRow(kept);
+              nextRows.push(kept);
+            }
+            g.rows = nextRows;
+            if (draftBadInput) SP.toast(editing?.key === "price" ? "Enter a valid non-negative price." : "Enter a whole number of 0 or more.");
             const keepDraft = Boolean(draftEdit && g.rows.some(r => r.asin === draftEdit.asin));
             editing = keepDraft ? draftEdit : null;
             suspendingBlur = true;

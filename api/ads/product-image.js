@@ -13,9 +13,9 @@ export async function GET(request) {
   const db = await migrate(getDb());
   const profileId = process.env.AMAZON_ADS_PROFILE_ID;
   const { rows } = await db.execute({
-    sql: `SELECT 1 AS pri, updated_at, image_url FROM ads_products WHERE profile_id = ? AND asin = ? AND image_url <> ''
+    sql: `SELECT 1 AS pri, updated_at, image_url FROM ads_products WHERE profile_id = ? AND asin = ? AND TRIM(image_url) <> ''
           UNION ALL
-          SELECT 2 AS pri, updated_at, image_url FROM sp_products WHERE profile_id = ? AND asin = ? AND image_url <> ''
+          SELECT 2 AS pri, updated_at, image_url FROM sp_products WHERE profile_id = ? AND asin = ? AND TRIM(image_url) <> ''
           ORDER BY pri ASC, updated_at DESC`,
     args: [profileId, asin, profileId, asin],
   });
@@ -28,8 +28,9 @@ export async function GET(request) {
     const res = await fetch(source, { redirect: "manual", signal: deadline }).catch(() => null);
     const type = res?.headers.get("content-type") || "";
     if (res?.ok && type.startsWith("image/")) {
+      const body = await res.arrayBuffer().catch(() => null);
       // no-cache makes the browser ask again each time, so a signed-out viewer gets requireUser's 401.
-      return new Response(await res.arrayBuffer(), { headers: { "Content-Type": type, "Cache-Control": "private, no-cache" } });
+      if (body) return new Response(body, { headers: { "Content-Type": type, "Cache-Control": "private, no-cache" } });
     }
   }
   return json({ error: "The product image is unavailable." }, 502);

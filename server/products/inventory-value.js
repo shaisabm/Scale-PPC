@@ -6,7 +6,7 @@ import { getDb, migrate } from "../db.js";
 import { addDays, json, todayIn } from "../http.js";
 import { round } from "../mcp/lib/metrics.js";
 import { createSpClient, hasSpCredentials, spConfig } from "../spapi/client.js";
-import { knownAsins, refreshCatalog, refreshInventory } from "../spapi/sync.js";
+import { catalogRemaining, knownAsins, refreshCatalog, refreshInventory } from "../spapi/sync.js";
 
 const ASIN_RE = /^[A-Z0-9]{10}$/;
 const MAX_STOCK = 9_999_999;
@@ -35,6 +35,9 @@ const hasAdsCreds = (env = process.env) =>
 
 const cleanCount = (value, label) => {
   if (value == null || value === "") return 0;
+  if (typeof value !== "number" && (typeof value !== "string" || value.trim() === "")) {
+    throw new Error(`${label} must be a whole number between 0 and ${MAX_STOCK.toLocaleString("en-US")}.`);
+  }
   const n = Number(value);
   if (!Number.isInteger(n) || n < 0 || n > MAX_STOCK) {
     throw new Error(`${label} must be a whole number between 0 and ${MAX_STOCK.toLocaleString("en-US")}.`);
@@ -135,12 +138,8 @@ async function readInventoryState(db, { profileId, today }) {
   const start = addDays(today, -30);
   const [catalogRes, latestRes, aspRes, adsProdRes, locRes] = await db.batch([
     {
-      sql: `SELECT asin, sku, parent_asin, title, price, referral_fee, fba_fee, other_fees, fees_price, image_url
-            FROM sp_products WHERE profile_id = ?
-            ORDER BY CASE WHEN price IS NOT NULL THEN 0 ELSE 1 END,
-                     CASE WHEN fees_price IS NOT NULL THEN 0 ELSE 1 END,
-                     CASE WHEN sku = '' THEN 1 ELSE 0 END,
-                     updated_at DESC`,
+      sql: `SELECT asin, sku, parent_asin, title, price, referral_fee, fba_fee, other_fees, fees_price, image_url, updated_at
+            FROM sp_products WHERE profile_id = ?`,
       args: [profileId],
     },
     { sql: "SELECT MAX(date) AS d FROM sp_inventory WHERE profile_id = ?", args: [profileId] },
@@ -160,27 +159,15 @@ async function readInventoryState(db, { profileId, today }) {
     ? await db.execute({ sql: "SELECT * FROM sp_inventory WHERE profile_id = ? AND date = ?", args: [profileId, snapshotDate] })
     : { rows: [] };
 
-  const catalog = new Map();
-  for (const r of catalogRes.rows) {
-    const asin = String(r.asin || "").trim().toUpperCase();
-    if (!ASIN_RE.test(asin)) continue;
-    const prev = catalog.get(asin);
-    if (!prev) {
-      catalog.set(asin, { ...r });
-    } else {
-      if (!prev.sku && r.sku) prev.sku = r.sku;
-      if (!prev.title && r.title) prev.title = r.title;
-      if (!prev.image_url && r.image_url) prev.image_url = r.image_url;
-    }
-  }
-
   const invByAsin = new Map();
   let syncedAt = null;
   for (const r of invRes.rows) {
     const asin = String(r.asin || "").trim().toUpperCase();
     if (!ASIN_RE.test(asin)) continue;
-    const prev = invByAsin.get(asin) || { sku: "", title: "", inbound: 0, avail: 0, transfer: 0, awd: 0 };
-    if (!prev.sku && r.sku) prev.sku = String(r.sku);
+    const sku = String(r.sku || "").trim();
+    const prev = invByAsin.get(asin) || { sku: "", skus: new Set(), title: "", inbound: 0, avail: 0, transfer: 0, awd: 0 };
+    if (sku) prev.skus.add(sku);
+    if (!prev.sku && sku) prev.sku = sku;
     if (!prev.title && r.product_name) prev.title = String(r.product_name);
     prev.inbound += Number(r.inbound_shipped || 0) + Number(r.inbound_receiving || 0);
     prev.avail += Number(r.fulfillable || 0);
@@ -189,6 +176,42 @@ async function readInventoryState(db, { profileId, today }) {
     invByAsin.set(asin, prev);
     const stamp = r.synced_at ? String(r.synced_at) : null;
     if (stamp && (!syncedAt || stamp > syncedAt)) syncedAt = stamp;
+  }
+
+  const catalogRowsByAsin = new Map();
+  for (const r of catalogRes.rows) {
+    const asin = String(r.asin || "").trim().toUpperCase();
+    if (!ASIN_RE.test(asin)) continue;
+    if (!catalogRowsByAsin.has(asin)) catalogRowsByAsin.set(asin, []);
+    catalogRowsByAsin.get(asin).push({ ...r, image_url: String(r.image_url || "").trim() });
+  }
+  const catalog = new Map();
+  for (const [asin, list] of catalogRowsByAsin) {
+    const activeSkus = invByAsin.get(asin)?.skus;
+    list.sort((a, b) => {
+      if (activeSkus?.size) {
+        const aCur = activeSkus.has(String(a.sku || "").trim()) ? 0 : 1;
+        const bCur = activeSkus.has(String(b.sku || "").trim()) ? 0 : 1;
+        if (aCur !== bCur) return aCur - bCur;
+      }
+      const aPrice = a.price != null ? 0 : 1;
+      const bPrice = b.price != null ? 0 : 1;
+      if (aPrice !== bPrice) return aPrice - bPrice;
+      const aFees = a.fees_price != null ? 0 : 1;
+      const bFees = b.fees_price != null ? 0 : 1;
+      if (aFees !== bFees) return aFees - bFees;
+      const aSku = a.sku ? 0 : 1;
+      const bSku = b.sku ? 0 : 1;
+      if (aSku !== bSku) return aSku - bSku;
+      return String(b.updated_at || "").localeCompare(String(a.updated_at || ""));
+    });
+    const best = { ...list[0] };
+    for (const other of list.slice(1)) {
+      if (!best.sku && other.sku) best.sku = other.sku;
+      if (!best.title && other.title) best.title = other.title;
+      if (!best.image_url && other.image_url) best.image_url = other.image_url;
+    }
+    catalog.set(asin, best);
   }
 
   const aspByAsin = new Map();
@@ -201,7 +224,7 @@ async function readInventoryState(db, { profileId, today }) {
   const adsProd = new Map();
   for (const r of adsProdRes.rows) {
     const asin = String(r.asin || "").trim().toUpperCase();
-    if (ASIN_RE.test(asin)) adsProd.set(asin, { title: String(r.title || ""), imageUrl: String(r.image_url || "") });
+    if (ASIN_RE.test(asin)) adsProd.set(asin, { title: String(r.title || ""), imageUrl: String(r.image_url || "").trim() });
   }
 
   const locByAsin = new Map();
@@ -265,10 +288,14 @@ export async function getInventoryValue(db, { profileId, today = todayIn("Americ
   const missingImages = state.allAsins.filter(asin => !state.adsProd.get(asin)?.imageUrl && !state.catalog.get(asin)?.image_url);
   if (ads && missingImages.length) {
     try {
-      await refreshProducts(db, ads, profileId, new Date().toISOString(), { timeoutMs: 4000, missingImageOnly: true, extraAsins: missingImages });
+      await refreshProducts(db, ads, profileId, new Date().toISOString(), { timeoutMs: 4000, missingImageOnly: true, extraOnly: true, extraAsins: missingImages });
+    } catch {
+      // Missing thumbnails are non-fatal; any earlier pages stored in Turso are still read below.
+    }
+    try {
       state = await readInventoryState(db, { profileId, today });
     } catch {
-      // Missing thumbnails are non-fatal; placeholders stay rendered cleanly.
+      // Retain prior snapshot if reread fails.
     }
   }
   const rows = buildRows(state);
@@ -287,7 +314,9 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
   const errors = [];
   const timeUp = () => Date.now() + 2000 >= deadline;
 
-  if (!timeUp()) {
+  if (timeUp()) {
+    errors.push("Inventory refresh reached the time limit.");
+  } else {
     try {
       await refreshInventory(db, sp, profileId, today, at, { timeUp });
     } catch (err) {
@@ -299,8 +328,11 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
     if (timeUp()) {
       errors.push("Catalog refresh reached the time limit; remaining products can be refreshed again.");
     } else {
+      const due = await catalogRemaining(db, profileId, today, asins);
+      const dueSet = new Set(due);
+      const orderedAsins = [...due, ...asins.filter(a => !dueSet.has(a))];
       try {
-        const { errors: catErrors, complete } = await refreshCatalog(db, sp, profileId, today, asins, at, { timeUp });
+        const { errors: catErrors, complete } = await refreshCatalog(db, sp, profileId, today, orderedAsins, at, { timeUp });
         errors.push(...catErrors);
         if (!complete && timeUp()) errors.push("Catalog refresh reached the time limit; remaining products can be refreshed again.");
       } catch (err) {
@@ -308,9 +340,10 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
       }
     }
   }
-  if (ads && asins.length && !timeUp()) {
+  const adsBudgetMs = deadline === Infinity ? 5000 : Math.min(5000, Math.floor(deadline - Date.now() - 2000));
+  if (ads && asins.length && adsBudgetMs >= 250) {
     try {
-      await refreshProducts(db, ads, profileId, at, { timeoutMs: 5000, missingImageOnly: true, extraAsins: asins });
+      await refreshProducts(db, ads, profileId, at, { timeoutMs: adsBudgetMs, missingImageOnly: true, extraOnly: true, extraAsins: asins });
     } catch {
       // Non-fatal; catalog images or placeholders are still used.
     }

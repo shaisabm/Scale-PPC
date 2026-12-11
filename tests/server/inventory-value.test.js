@@ -5,6 +5,8 @@ import { GET as productImage } from "../../api/ads/product-image.js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
 import { migrate } from "../../server/db.js";
 import { getInventoryValue, refreshInventoryValue, saveProductStockLocations } from "../../server/products/inventory-value.js";
+import { refreshProducts } from "../../server/ads/products.js";
+import { refreshCatalog } from "../../server/spapi/sync.js";
 
 const profileId = "111";
 const secret = "test-session-secret";
@@ -224,6 +226,57 @@ describe("Inventory Value server service", () => {
     // Immediately reloading must not re-query B0TITLE002 because an empty-image attempt was recorded.
     await getInventoryValue(db, { profileId, today: "2026-12-07", ads, hasSpCreds: true });
     expect(ads.request).toHaveBeenCalledTimes(1);
+
+    // A full refresh returning no image must preserve B0TITLE002's cooldown attempt.
+    await db.execute({ sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'ad-t2', 'c1', 'g1', 'B0TITLE002', '', 'enabled', 't')", args: [profileId] });
+    await refreshProducts(db, ads, profileId, "2026-12-07T00:05:00Z");
+    const cooled = await refreshProducts(db, ads, profileId, "2026-12-07T00:06:00Z", { missingImageOnly: true, extraOnly: true, extraAsins: ["B0TITLE002"] });
+    expect(cooled).toBe(0);
+    expect(ads.request).toHaveBeenCalledTimes(2);
+  });
+
+  it("restricts inventory thumbnail backfill to inventory ASINs, trims blank URLs, and keeps partial Ads pages", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const adOnly = Array.from({ length: 300 }, (_, i) => ({
+      sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', ?, 'c1', 'g1', ?, '', 'enabled', 't')",
+      args: [profileId, `ad-${i}`, `B00AD${String(i).padStart(5, "0")}`],
+    }));
+    const invAsins = Array.from({ length: 301 }, (_, i) => `B0ZZ${String(i).padStart(6, "0")}`);
+    await db.batch([
+      ...adOnly,
+      ...invAsins.map((asin, i) => ({
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, ?, ?, ?, 15, 't')",
+        args: [profileId, asin, `S-${i}`, `Inv ${i}`],
+      })),
+    ], "write");
+
+    let page = 0;
+    const requested = [];
+    const ads = {
+      request: vi.fn(async (_m, _p, opts) => {
+        page++;
+        requested.push(opts.body.asins);
+        if (page === 1) {
+          return {
+            status: 200,
+            data: {
+              ProductMetadataList: [
+                { asin: invAsins[0], title: "Inv 0", imageUrl: "https://m.media-amazon.com/images/I/z0.jpg" },
+                { asin: invAsins[1], title: "Inv 1", imageUrl: "   " },
+              ],
+            },
+          };
+        }
+        return { status: 500, data: {} };
+      }),
+    };
+    const res = await getInventoryValue(db, { profileId, today: "2026-12-07", ads, hasSpCreds: true });
+    expect(requested).toEqual([invAsins.slice(0, 300), invAsins.slice(300)]);
+    // Page 1 image survives page 2 failure; whitespace-only URL is normalized away and recorded in attempts.
+    expect(res.rows.find(r => r.asin === invAsins[0])?.image).toBe("/api/ads/product-image?asin=" + invAsins[0]);
+    expect(res.rows.find(r => r.asin === invAsins[1])?.image).toBeNull();
+    const attempt = await db.execute({ sql: "SELECT attempted_at FROM ads_product_metadata_attempts WHERE profile_id = ? AND asin = ?", args: [profileId, invAsins[1]] });
+    expect(attempt.rows).toHaveLength(1);
   });
 
   it("merges partial stock location updates atomically and cleans up zeroed rows", async () => {
@@ -231,6 +284,9 @@ describe("Inventory Value server service", () => {
     await expect(saveProductStockLocations(db, { profileId, asin: "bad", locations: { prod: 1 } })).rejects.toThrow(/ASIN/);
     await expect(saveProductStockLocations(db, { profileId, asin: "B0GWFSPMYQ", locations: { prod: -1 } })).rejects.toThrow(/whole number/);
     await expect(saveProductStockLocations(db, { profileId, asin: "B0GWFSPMYQ", locations: { freight: 1.5 } })).rejects.toThrow(/whole number/);
+    for (const bad of [true, false, [], [1], "   "]) {
+      await expect(saveProductStockLocations(db, { profileId, asin: "B0GWFSPMYQ", locations: { prod: bad } })).rejects.toThrow(/whole number/);
+    }
 
     await saveProductStockLocations(db, {
       profileId,
@@ -366,9 +422,141 @@ describe("Inventory Value server service", () => {
     expect(partial.warning).toContain("Some product data could not be refreshed");
     expect(partial.rows).toHaveLength(1);
 
-    // Skipping catalog due to deadline emits a warning instead of claiming a full refresh.
-    const timedOut = await refreshInventoryValue(db, { sp: failingSp, profileId, today: "2026-12-07", deadline: Date.now() + 500 });
-    expect(timedOut.warning).toContain("Catalog refresh reached the time limit");
+    // Skipping inventory (even with 0 ASINs) or catalog due to deadline emits a warning, and Ads lookup stays bounded.
+    const emptyDb = await migrate(createClient({ url: ":memory:" }));
+    const emptyTimeout = await refreshInventoryValue(emptyDb, { sp: failingSp, profileId, today: "2026-12-07", deadline: Date.now() + 500 });
+    expect(emptyTimeout.warning).toContain("Inventory refresh reached the time limit");
+
+    let nowMs = 1000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    ads.request.mockClear();
+    try {
+      const slowSp = {
+        marketplaceId: "ATVPDKIKX0DER",
+        async request(_m, path) {
+          if (path === "/fba/inventory/v1/summaries") {
+            return { status: 200, data: { payload: { inventorySummaries: [{ sellerSku: "S", asin: "B0GWFSPMYQ", totalQuantity: 1, inventoryDetails: { fulfillableQuantity: 1 } }] } } };
+          }
+          if (path.startsWith("/awd/")) {
+            nowMs = 4500;
+            return { status: 404, data: {} };
+          }
+          throw new Error(`unexpected ${path}`);
+        },
+      };
+      const catTimedOut = await refreshInventoryValue(db, { sp: slowSp, ads, profileId, today: "2026-12-07", deadline: 6000 });
+      expect(catTimedOut.warning).toContain("Catalog refresh reached the time limit");
+      expect(ads.request).not.toHaveBeenCalled();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("prioritizes current inventory SKU over retired priced SKU and uses ASP fallback", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0REPL0001', 'OLD-SKU', 'Replaced Product', 29.99, 4.5, 8.0, 0, 29.99, '2026-12-01T00:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0REPL0001', 'NEW-SKU', 'Replaced Product', NULL, NULL, NULL, 0, NULL, '2026-12-07T00:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, total, synced_at)
+              VALUES (?, '2026-12-07', 'NEW-SKU', 'B0REPL0001', 10, 10, '2026-12-07T14:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, ordered_sales, units)
+              VALUES (?, 'DAY', '2026-12-01', '2026-12-01', 'NEW-SKU', 'B0REPL0001', 44.00, 2)`,
+        args: [profileId],
+      },
+    ], "write");
+
+    const res = await getInventoryValue(db, { profileId, today: "2026-12-07", hasSpCreds: true });
+    expect(res.rows[0]).toMatchObject({ asin: "B0REPL0001", sku: "NEW-SKU", price: 22, payout: null, avail: 10 });
+  });
+
+  it("advances past completed catalog ASINs after a deadline stop and ignores older catalog overwrites", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0AAA00001', 'S1', 'One', 10, 't')", args: [profileId] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0BBB00002', 'S2', 'Two', 10, 't')", args: [profileId] },
+    ], "write");
+
+    let nowMs = 1000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    const catalogOrder = [];
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(_m, path) {
+        if (path === "/fba/inventory/v1/summaries") {
+          return {
+            status: 200,
+            data: {
+              payload: {
+                inventorySummaries: [
+                  { sellerSku: "S1", asin: "B0AAA00001", totalQuantity: 1, inventoryDetails: { fulfillableQuantity: 1 } },
+                  { sellerSku: "S2", asin: "B0BBB00002", totalQuantity: 1, inventoryDetails: { fulfillableQuantity: 1 } },
+                ],
+              },
+            },
+          };
+        }
+        if (path.startsWith("/awd/")) return { status: 404, data: {} };
+        if (path.startsWith("/catalog/")) {
+          const asin = path.split("/").at(-1);
+          catalogOrder.push(asin);
+          return {
+            status: 200,
+            data: {
+              summaries: [{ itemName: asin }],
+              images: [{ images: [{ variant: "MAIN", link: `https://m.media-amazon.com/images/I/${asin}.jpg` }] }],
+              relationships: [],
+              attributes: {},
+              salesRanks: [],
+            },
+          };
+        }
+        if (path.startsWith("/products/pricing")) {
+          nowMs = 4500; // Cross timeUp after first catalog ASIN completes pricing & stores snapshot.
+          return { status: 200, data: { payload: [] } };
+        }
+        return { status: 404, data: {} };
+      },
+    };
+    try {
+      const first = await refreshInventoryValue(db, { sp, profileId, today: "2026-12-07", at: "2026-12-07T12:00:00Z", deadline: 6000 });
+      expect(first.warning).toContain("Catalog refresh reached the time limit");
+      expect(catalogOrder).toEqual(["B0AAA00001"]);
+
+      nowMs = 1000;
+      await refreshInventoryValue(db, { sp, profileId, today: "2026-12-07", at: "2026-12-07T12:05:00Z", deadline: 6000 });
+      expect(catalogOrder).toEqual(["B0AAA00001", "B0BBB00002"]);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    // Older overlapping catalog refresh must not overwrite a newer image or updated_at.
+    const olderSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(_m, path) {
+        if (path.startsWith("/catalog/")) {
+          return { status: 200, data: { summaries: [{ itemName: "Old" }], images: [{ images: [{ variant: "MAIN", link: "https://m.media-amazon.com/images/I/old.jpg" }] }], relationships: [], attributes: {}, salesRanks: [] } };
+        }
+        return { status: 200, data: { payload: [] } };
+      },
+    };
+    await refreshCatalog(db, olderSp, profileId, "2026-12-07", ["B0AAA00001"], "2026-12-07T10:00:00Z");
+    const kept = await db.execute({ sql: "SELECT image_url, updated_at FROM sp_products WHERE profile_id = ? AND asin = 'B0AAA00001'", args: [profileId] });
+    expect(kept.rows[0]).toMatchObject({
+      image_url: "https://m.media-amazon.com/images/I/B0AAA00001.jpg",
+      updated_at: "2026-12-07T12:00:00Z",
+    });
   });
 });
 
@@ -382,6 +570,9 @@ describe("/api/products route and product-image fallback", () => {
     vi.stubEnv("SESSION_SECRET", secret);
     vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
     vi.stubEnv("AMAZON_ADS_PROFILE_ID", profileId);
+    vi.stubEnv("SP_API_PROD_CLIENT_ID", "");
+    vi.stubEnv("SP_API_PROD_CLIENT_SECRET", "");
+    vi.stubEnv("SP_API_PROD_REFRESH_TOKEN", "");
   }
 
   it("enforces auth, origin checks, validation, and persists pipeline updates", async () => {
@@ -437,10 +628,16 @@ describe("/api/products route and product-image fallback", () => {
       body: JSON.stringify({ action: "refresh" }),
     }));
     expect(noSpPost.status).toBe(500);
+    expect(await noSpPost.json()).toEqual({ error: "Selling Partner API is not configured." });
 
-    // Fallback image proxy reads sp_products.image_url when ads_products has no row, or when the Ads image fails.
+    // Fallback image proxy reads sp_products.image_url when ads_products fails (404 or truncated body).
+    let brokenCalls = 0;
     const fetch = vi.fn(async url => {
-      if (String(url).includes("broken")) return new Response("missing", { status: 404 });
+      if (String(url).includes("broken")) {
+        brokenCalls++;
+        if (brokenCalls === 1) return new Response("missing", { status: 404 });
+        return { ok: true, headers: new Headers({ "content-type": "image/jpeg" }), arrayBuffer: () => Promise.reject(new Error("stream reset")) };
+      }
       return new Response(new Uint8Array([7, 8]), { headers: { "Content-Type": "image/jpeg" } });
     });
     vi.stubGlobal("fetch", fetch);
@@ -454,7 +651,11 @@ describe("/api/products route and product-image fallback", () => {
     });
     const fallbackRes = await productImage(new Request("https://app.test/api/ads/product-image?asin=B0GWFSPMYQ", { headers: signedInHeaders() }));
     expect(fallbackRes.status).toBe(200);
+    const bodyErrFallback = await productImage(new Request("https://app.test/api/ads/product-image?asin=B0GWFSPMYQ", { headers: signedInHeaders() }));
+    expect(bodyErrFallback.status).toBe(200);
     expect(fetch.mock.calls.slice(1).map(c => c[0])).toEqual([
+      "https://m.media-amazon.com/images/I/broken._SL160_.jpg",
+      "https://m.media-amazon.com/images/I/blk._SL160_.jpg",
       "https://m.media-amazon.com/images/I/broken._SL160_.jpg",
       "https://m.media-amazon.com/images/I/blk._SL160_.jpg",
     ]);

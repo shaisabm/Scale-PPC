@@ -365,7 +365,8 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
               ON CONFLICT (profile_id, asin, sku) DO UPDATE SET parent_asin = excluded.parent_asin, title = excluded.title, brand = excluded.brand,
               category = excluded.category, price = excluded.price, referral_fee = excluded.referral_fee, fba_fee = excluded.fba_fee,
               other_fees = excluded.other_fees, fees_price = excluded.fees_price, package = excluded.package,
-              image_url = CASE WHEN excluded.image_url <> '' THEN excluded.image_url ELSE sp_products.image_url END, updated_at = excluded.updated_at`,
+              image_url = CASE WHEN excluded.image_url <> '' THEN excluded.image_url ELSE sp_products.image_url END, updated_at = excluded.updated_at
+              WHERE (sp_products.updated_at NOT GLOB '[0-9][0-9][0-9][0-9]-*' OR excluded.updated_at NOT GLOB '[0-9][0-9][0-9][0-9]-*' OR sp_products.updated_at <= excluded.updated_at)`,
         args: [profileId, asin, String(offer?.SellerSKU || ""), parent, String(summary.itemName || ""), String(summary.brand || ""),
           String(summary.browseClassification?.displayName || ""), price, fees.referral, fees.fba, fees.other, price,
           pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, imageUrl, at],

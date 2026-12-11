@@ -232,9 +232,15 @@
         statusEl.hidden = !msg;
         statusEl.className = isError ? "zero-status" : "muted";
       };
-      const load = async () => {
+      const mergeProductUpdate = (item, patch) => ({
+        ...item,
+        ...patch,
+        ...(patch.stocks ? { stocks: { ...item.stocks, ...patch.stocks } } : {}),
+        ...(patch.carton ? { carton: { ...item.carton, ...patch.carton } } : {}),
+      });
+      const load = async ({ focusAsin = null, statusPrefix = "" } = {}) => {
         if (!real) {
-          syncProducts(sampleProducts);
+          syncProducts(sampleProducts, { focusAsin });
           showStatus("");
           return;
         }
@@ -244,11 +250,11 @@
         try {
           const data = await SP.api.get("/api/products");
           applyResponse(seq, () => {
-            syncProducts(data.products || []);
+            syncProducts(data.products || [], { focusAsin });
             showStatus("");
           });
         } catch (err) {
-          applyResponse(seq, () => showStatus(err.message, true));
+          applyResponse(seq, () => showStatus(statusPrefix ? `${statusPrefix}${err.message}` : err.message, true));
         } finally {
           if (root.isConnected) setBusy(false);
         }
@@ -383,12 +389,7 @@
           if (!real) {
             dismissedBySave = true;
             modal.remove();
-            sampleProducts = sampleProducts.map(item => (item.asin === p.asin ? {
-              ...item,
-              ...payload,
-              ...(payload.stocks ? { stocks: { ...item.stocks, ...payload.stocks } } : {}),
-              ...(payload.carton ? { carton: { ...item.carton, ...payload.carton } } : {}),
-            } : item));
+            sampleProducts = sampleProducts.map(item => (item.asin === p.asin ? mergeProductUpdate(item, payload) : item));
             syncProducts(sampleProducts, { focusAsin: p.asin });
             SP.toast(`Saved ${p.asin}.`);
             return false;
@@ -412,11 +413,13 @@
               setSaving(false);
               dismissedBySave = true;
               modal.remove();
-              const nextList = res.products || (res.product ? products.map(item => (item.asin === p.asin ? res.product : item)) : null);
-              if (!nextList || !applyResponse(seq, () => syncProducts(nextList, { focusAsin: p.asin }))) {
+              const optimisticList = products.map(item => (item.asin === p.asin ? mergeProductUpdate(item, payload) : item));
+              const nextList = res.products || (res.product ? products.map(item => (item.asin === p.asin ? res.product : item)) : optimisticList);
+              if (!applyResponse(seq, () => syncProducts(nextList, { focusAsin: p.asin }))) {
                 focusAfterSave(p.asin);
               }
-              SP.toast(`Saved ${p.asin}.`);
+              SP.toast(res.reloadError ? `Saved ${p.asin}; reloading list…` : `Saved ${p.asin}.`);
+              if (!res.products && res.reloadError) void load({ focusAsin: p.asin, statusPrefix: `Saved ${p.asin}, but couldn't refresh list: ` });
             },
             err => {
               setSaving(false);
@@ -438,16 +441,35 @@
           okBtn.setAttribute("form", formId);
         }
         m.classList.add("prod-edit-modal");
-        $('[role="dialog"]', m).setAttribute("aria-modal", "true");
+        const dialog = $('[role="dialog"]', m);
+        dialog.setAttribute("aria-modal", "true");
+        dialog.setAttribute("tabindex", "-1");
         const restoreFocus = () => {
           if (trigger?.isConnected) trigger.focus();
         };
         m.addEventListener("click", () => { if (!m.isConnected && !dismissedBySave) restoreFocus(); });
         m.addEventListener("keydown", e => {
-          if (e.key === "Escape" && !saving) {
+          if (e.key === "Escape") {
+            e.preventDefault();
             e.stopPropagation();
-            m.remove();
-            restoreFocus();
+            if (!saving) {
+              m.remove();
+              restoreFocus();
+            }
+            return;
+          }
+          if (e.key !== "Tab") return;
+          const focusable = $$("button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex='-1'])", m);
+          if (!focusable.length) {
+            e.preventDefault();
+            dialog.focus();
+            return;
+          }
+          const first = focusable[0];
+          const last = focusable.at(-1);
+          if ((!e.shiftKey && document.activeElement === last) || (e.shiftKey && (document.activeElement === first || !m.contains(document.activeElement)))) {
+            e.preventDefault();
+            (e.shiftKey ? last : first).focus();
           }
         });
         $("[data-prod-edit-form]", m).addEventListener("submit", e => {
@@ -509,15 +531,20 @@
           }
           const seq = ++opGen;
           setBusy(true);
+          let reloadNeeded = false;
           try {
             const res = await SP.api.post("/api/products", { action: "bulkHide", asins: sel, hidden });
-            applyResponse(seq, () => syncProducts(res.products || [], { clearChecked: true }));
+            const selected = new Set(sel);
+            const nextList = res.products || products.map(p => (selected.has(p.asin) ? { ...p, hidden } : p));
+            applyResponse(seq, () => syncProducts(nextList, { clearChecked: true }));
             if (root.isConnected) SP.toast(`${sel.length} product${sel.length > 1 ? "s" : ""} updated.`);
+            reloadNeeded = !res.products && Boolean(res.reloadError);
           } catch (err) {
             if (root.isConnected) SP.toast(err.message);
           } finally {
             setBusy(false);
           }
+          if (reloadNeeded) void load({ statusPrefix: "Changes saved, but couldn't refresh list: " });
         }
       });
 

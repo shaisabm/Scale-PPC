@@ -215,7 +215,14 @@ export function parseMerchantListings(text) {
   return parseMerchantListingsReport(text).rows;
 }
 
-export async function storeMerchantListings(db, { profileId, text, at, reportId = null }) {
+/** Normalizes Amazon's report completion/creation timestamp for channel freshness checks. */
+export const reportObservedAt = (report, fallbackAt) => {
+  const raw = report?.processingEndTime || report?.createdTime;
+  const parsed = raw ? Date.parse(raw) : NaN;
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : fallbackAt;
+};
+
+export async function storeMerchantListings(db, { profileId, text, at, channelAt = at, reportId = null }) {
   if (!String(text || "").trim()) throw invalidListingsError("Merchant listings report is empty.");
   const { rows, partial } = parseMerchantListingsReport(text);
   const seen = new Set(rows.map(r => `${r.asin}\t${r.sku}`));
@@ -257,10 +264,10 @@ export async function storeMerchantListings(db, { profileId, text, at, reportId 
                 price = COALESCE(excluded.price, sp_products.price),
                 status = CASE WHEN excluded.status <> '' THEN excluded.status ELSE sp_products.status END,
                 status_source = CASE WHEN excluded.status <> '' THEN excluded.status_source ELSE sp_products.status_source END,
-                fulfillment_channel = CASE WHEN excluded.fulfillment_channel <> '' THEN excluded.fulfillment_channel ELSE sp_products.fulfillment_channel END,
-                channel_updated_at = CASE WHEN excluded.fulfillment_channel <> '' THEN excluded.channel_updated_at ELSE sp_products.channel_updated_at END,
+                fulfillment_channel = CASE WHEN excluded.fulfillment_channel <> '' AND (sp_products.channel_updated_at = '' OR excluded.channel_updated_at >= sp_products.channel_updated_at) THEN excluded.fulfillment_channel ELSE sp_products.fulfillment_channel END,
+                channel_updated_at = CASE WHEN excluded.fulfillment_channel <> '' AND (sp_products.channel_updated_at = '' OR excluded.channel_updated_at >= sp_products.channel_updated_at) THEN excluded.channel_updated_at ELSE sp_products.channel_updated_at END,
                 updated_at = excluded.updated_at`,
-        args: [profileId, r.asin, r.sku, r.title, r.price, r.status, r.status ? "report" : "", r.fulfillmentChannel || "", r.fulfillmentChannel ? at : "", at],
+        args: [profileId, r.asin, r.sku, r.title, r.price, r.status, r.status ? "report" : "", r.fulfillmentChannel || "", r.fulfillmentChannel ? channelAt : "", at],
       });
     }
     stmts.push(markSynced(profileId, MERCHANT_LISTINGS, "SNAPSHOT", "", "", rows.length ? "done" : "empty", at));
@@ -302,9 +309,9 @@ export async function recordListingsFailure(db, { profileId, at, error }) {
 }
 
 /** Imports a listings report; keeps valid documents retryable if local persistence fails before expiry. */
-export async function importMerchantListings(db, { profileId, text, at, reportId, expired = false }) {
+export async function importMerchantListings(db, { profileId, text, at, channelAt = at, reportId, expired = false }) {
   try {
-    return await storeMerchantListings(db, { profileId, text, at, reportId });
+    return await storeMerchantListings(db, { profileId, text, at, channelAt, reportId });
   } catch (err) {
     if (err?.invalidListingsDocument || expired) {
       err.recordedFailure = await failMerchantListingsReport(db, { profileId, reportId, at, error: err.message }).catch(() => false);
@@ -315,50 +322,65 @@ export async function importMerchantListings(db, { profileId, text, at, reportId
   }
 }
 
-/** Counts recent CANCELLED listings requests since the last stored snapshot. */
-export async function recentListingsCancels(db, { profileId, since = "", nowMs }) {
+/** Counts recent CANCELLED listings requests since the last stored snapshot, along with the latest timestamp. */
+async function recentListingsCancelState(db, { profileId, since = "", nowMs }) {
   const cutoff = new Date(nowMs - GIVE_UP_MS).toISOString();
   const after = since && String(since) > cutoff ? String(since) : cutoff;
   const { rows } = await db.execute({
-    sql: `SELECT COUNT(*) AS n FROM sp_report_requests
+    sql: `SELECT COUNT(*) AS n, MAX(updated_at) AS latest FROM sp_report_requests
           WHERE profile_id = ? AND report_type = ? AND status = 'CANCELLED' AND updated_at > ?`,
     args: [profileId, MERCHANT_LISTINGS, after],
   });
-  return Number(rows[0]?.n || 0);
+  return { count: Number(rows[0]?.n || 0), latest: rows[0]?.latest ? String(rows[0].latest) : "" };
 }
 
-/** Claims a CANCELLED listings request and enters failure cooldown on repeat cancellations. */
+/** Claims a CANCELLED listings request and enters failure cooldown atomically on repeat cancellations. */
 export async function recordListingsCancelled(db, { profileId, reportId, at, nowMs }) {
-  const claimed = await db.execute({
-    sql: "UPDATE sp_report_requests SET status = 'CANCELLED', updated_at = ? WHERE report_id = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS')",
-    args: [at, reportId],
-  });
-  if (!claimed.rowsAffected) return false;
-  const { rows } = await db.execute({
-    sql: "SELECT synced_at FROM sp_synced_periods WHERE profile_id = ? AND report_type = ? AND period = 'SNAPSHOT' AND start_date = ''",
-    args: [profileId, MERCHANT_LISTINGS],
-  });
-  const since = rows[0]?.synced_at || "";
-  const cutoff = new Date(nowMs - GIVE_UP_MS).toISOString();
-  const after = since && String(since) > cutoff ? String(since) : cutoff;
-  const prior = await db.execute({
-    sql: `SELECT COUNT(*) AS n FROM sp_report_requests
-          WHERE profile_id = ? AND report_type = ? AND status = 'CANCELLED' AND report_id <> ? AND updated_at > ?`,
-    args: [profileId, MERCHANT_LISTINGS, reportId, after],
-  });
-  if (Number(prior.rows[0]?.n || 0) >= 1) {
-    await recordListingsFailure(db, { profileId, at, error: "Report repeatedly cancelled by Amazon" });
+  const tx = await db.transaction("write");
+  try {
+    const claimed = await tx.execute({
+      sql: "UPDATE sp_report_requests SET status = 'CANCELLED', updated_at = ? WHERE report_id = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS')",
+      args: [at, reportId],
+    });
+    if (!claimed.rowsAffected) {
+      await tx.rollback().catch(() => {});
+      return false;
+    }
+    const { rows } = await tx.execute({
+      sql: "SELECT synced_at FROM sp_synced_periods WHERE profile_id = ? AND report_type = ? AND period = 'SNAPSHOT' AND start_date = ''",
+      args: [profileId, MERCHANT_LISTINGS],
+    });
+    const since = rows[0]?.synced_at || "";
+    const cutoff = new Date(nowMs - GIVE_UP_MS).toISOString();
+    const after = since && String(since) > cutoff ? String(since) : cutoff;
+    const prior = await tx.execute({
+      sql: `SELECT COUNT(*) AS n FROM sp_report_requests
+            WHERE profile_id = ? AND report_type = ? AND status = 'CANCELLED' AND report_id <> ? AND updated_at > ?`,
+      args: [profileId, MERCHANT_LISTINGS, reportId, after],
+    });
+    if (Number(prior.rows[0]?.n || 0) >= 1) {
+      await tx.execute(markSynced(profileId, MERCHANT_LISTINGS, "SNAPSHOT", "", "", "failed", at, "Report repeatedly cancelled by Amazon"));
+    }
+    await tx.commit();
+    return true;
+  } catch (err) {
+    await tx.rollback().catch(() => {});
+    throw err;
+  } finally {
+    tx.close();
   }
-  return true;
 }
 
-/** Requests a report and promotes the reservation; preserves Amazon's ID if saving transiently fails. */
+/** Requests a report and promotes the reservation; preserves Amazon's ID if saving fails and enforces cooldown on rejection. */
 export async function createAndRecordReport(db, { sp, placeholder, profileId, reportType, period, start, end, optionsJson, createArgs, at }) {
   let reportId;
   try {
     reportId = await sp.createReport(createArgs);
   } catch (err) {
     await db.execute({ sql: "DELETE FROM sp_report_requests WHERE report_id = ?", args: [placeholder] }).catch(() => {});
+    if (reportType === MERCHANT_LISTINGS && !/HTTP 429/.test(err.message)) {
+      await recordListingsFailure(db, { profileId, at, error: err.message }).catch(() => {});
+    }
     throw err;
   }
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -386,29 +408,39 @@ export async function createAndRecordReport(db, { sp, placeholder, profileId, re
 }
 
 /** Reconciles leftover REQUESTING placeholders against Amazon when a prior promotion write failed. */
-export async function reconcileRequestingReports(db, sp, { profileId, reportType = null, at }) {
+export async function reconcileRequestingReports(db, sp, { profileId, reportType = null, at, timeUp = () => false }) {
   if (typeof sp?.request !== "function") return 0;
   const sql = reportType
-    ? "SELECT report_id, report_type, period, start_date, end_date, requested_at FROM sp_report_requests WHERE profile_id = ? AND report_type = ? AND status = 'REQUESTING' ORDER BY requested_at ASC"
-    : "SELECT report_id, report_type, period, start_date, end_date, requested_at FROM sp_report_requests WHERE profile_id = ? AND status = 'REQUESTING' ORDER BY requested_at ASC";
+    ? "SELECT report_id, report_type, period, start_date, end_date, options, requested_at FROM sp_report_requests WHERE profile_id = ? AND report_type = ? AND status = 'REQUESTING' ORDER BY requested_at ASC"
+    : "SELECT report_id, report_type, period, start_date, end_date, options, requested_at FROM sp_report_requests WHERE profile_id = ? AND status = 'REQUESTING' ORDER BY requested_at ASC";
   const { rows: placeholders } = await db.execute({ sql, args: reportType ? [profileId, reportType] : [profileId] });
   if (!placeholders.length) return 0;
   const types = [...new Set(placeholders.map(r => r.report_type).filter(Boolean))];
   const earliestMs = Math.min(...placeholders.map(r => Date.parse(r.requested_at)).filter(Number.isFinite));
   if (!types.length || !Number.isFinite(earliestMs)) return 0;
-  let res;
-  try {
-    res = await sp.request("GET", "/reports/2021-06-30/reports", {
-      query: {
-        reportTypes: types.join(","),
-        processingStatuses: "IN_QUEUE,IN_PROGRESS,DONE",
-        createdSince: new Date(earliestMs - 60_000).toISOString(),
-      },
-    });
-  } catch {
-    return 0;
-  }
-  const amazonReports = res?.status === 200 && Array.isArray(res.data?.reports) ? res.data.reports : [];
+  const amazonReports = [];
+  let nextToken = null;
+  do {
+    if (timeUp()) break;
+    let res;
+    try {
+      res = await sp.request("GET", "/reports/2021-06-30/reports", {
+        query: nextToken
+          ? { nextToken }
+          : {
+              reportTypes: types.join(","),
+              processingStatuses: "IN_QUEUE,IN_PROGRESS,DONE",
+              createdSince: new Date(earliestMs - 60_000).toISOString(),
+              ...(sp.marketplaceId ? { marketplaceIds: sp.marketplaceId } : {}),
+            },
+      });
+    } catch {
+      break;
+    }
+    if (res?.status !== 200) break;
+    if (Array.isArray(res.data?.reports)) amazonReports.push(...res.data.reports);
+    nextToken = res.data?.nextToken || null;
+  } while (nextToken);
   if (!amazonReports.length) return 0;
   const existing = await db.execute({
     sql: "SELECT report_id FROM sp_report_requests WHERE profile_id = ? AND status <> 'REQUESTING'",
@@ -419,17 +451,29 @@ export async function reconcileRequestingReports(db, sp, { profileId, reportType
   for (const req of placeholders) {
     const reqMs = Date.parse(req.requested_at);
     if (!Number.isFinite(reqMs)) continue;
-    const match = amazonReports.find(r => {
+    const sameIdentityCount = placeholders.filter(p => (
+      p.report_type === req.report_type && p.period === req.period && p.start_date === req.start_date && p.end_date === req.end_date && p.options === req.options
+    )).length;
+    if (sameIdentityCount !== 1) continue;
+    const reqMeta = JSON.parse(req.options || "{}");
+    const reqAsins = Array.isArray(reqMeta.asins) ? reqMeta.asins.join(" ") : "";
+    const candidates = amazonReports.filter(r => {
       const id = String(r?.reportId || "");
       if (!id || knownIds.has(id) || r.reportType !== req.report_type) return false;
+      if (sp.marketplaceId && (!Array.isArray(r.marketplaceIds) || !r.marketplaceIds.includes(sp.marketplaceId))) return false;
       const createdMs = Date.parse(r.createdTime || "");
       if (Number.isFinite(createdMs) && createdMs < reqMs - 60_000) return false;
       if (req.period !== "SNAPSHOT") {
         if (!String(r.dataStartTime || "").startsWith(req.start_date) || !String(r.dataEndTime || "").startsWith(req.end_date)) return false;
       }
+      if (req.report_type === SQP) {
+        const candAsin = typeof r.reportOptions?.asin === "string" ? r.reportOptions.asin.trim() : "";
+        if (!candAsin || !reqAsins || candAsin !== reqAsins) return false;
+      }
       return true;
     });
-    if (!match) continue;
+    if (candidates.length !== 1) continue;
+    const match = candidates[0];
     const nextId = String(match.reportId);
     const nextStatus = match.processingStatus === "IN_PROGRESS" ? "IN_PROGRESS" : "IN_QUEUE";
     const upd = await db.execute({
@@ -637,12 +681,13 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       const pricingOk = pricing.status === 200;
       const offers = pricingOk ? (pricingItem.Product?.Offers || []) : [];
       const offer = offers[0];
+      const offerChannel = offer?.FulfillmentChannel ? String(offer.FulfillmentChannel).toUpperCase() : "";
       const listPrice = optional(item.data.attributes?.list_price?.[0]?.value);
       const price = optional(offer?.BuyingPrice?.ListingPrice) ?? listPrice;
       let fees = { referral: null, fba: null, other: null };
       if (price) {
         const est = await sp.request("POST", `/products/fees/v0/items/${asin}/feesEstimate`, { body: { FeesEstimateRequest: {
-          MarketplaceId: sp.marketplaceId, IsAmazonFulfilled: (offer?.FulfillmentChannel || "AMAZON") === "AMAZON",
+          MarketplaceId: sp.marketplaceId, IsAmazonFulfilled: (offerChannel || "AMAZON") === "AMAZON",
           PriceToEstimateFees: { ListingPrice: { CurrencyCode: "USD", Amount: price } }, Identifier: `scale-ppc-${asin}`,
         } } });
         if (est.status === 429 || est.status >= 500) throw new Error(`fees HTTP ${est.status}`);
@@ -654,7 +699,7 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
         };
         const total = optional(est.data?.payload?.FeesEstimateResult?.FeesEstimate?.TotalFeesEstimate);
         // A merchant-fulfilled offer has no FBA fee: zero, known.
-        const merchant = offer?.FulfillmentChannel === "MERCHANT";
+        const merchant = offerChannel === "MERCHANT";
         const referral = fee("ReferralFee"), fba = fee("FBAFees") ?? (merchant ? 0 : null);
         if (list.length) fees = { referral, fba, other: total == null ? null : Math.max(0, total - (referral || 0) - (fba || 0)) };
       }
@@ -662,7 +707,6 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       const weight = item.data.attributes?.item_package_weight?.[0] || null;
       const offerStatus = pricingOk ? (offer ? "Active" : "Inactive") : "";
       const offerSku = String(offer?.SellerSKU || "");
-      const offerChannel = offer?.FulfillmentChannel ? String(offer.FulfillmentChannel).toUpperCase() : "";
       const feesChannel = (fees.referral != null || fees.fba != null) ? (offerChannel || "AMAZON") : "";
       stmts.push({
         sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, status, status_source, fulfillment_channel, channel_updated_at, fees_channel, updated_at)
@@ -672,8 +716,8 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
               other_fees = excluded.other_fees, fees_price = excluded.fees_price, package = excluded.package,
               status = CASE WHEN sp_products.status <> '' AND sp_products.status_source NOT IN ('pricing', 'report_inferred') THEN sp_products.status ELSE CASE WHEN excluded.status <> '' THEN excluded.status ELSE sp_products.status END END,
               status_source = CASE WHEN sp_products.status <> '' AND sp_products.status_source NOT IN ('pricing', 'report_inferred') THEN sp_products.status_source WHEN excluded.status <> '' THEN excluded.status_source ELSE sp_products.status_source END,
-              fulfillment_channel = CASE WHEN excluded.fulfillment_channel <> '' THEN excluded.fulfillment_channel ELSE sp_products.fulfillment_channel END,
-              channel_updated_at = CASE WHEN excluded.fulfillment_channel <> '' THEN excluded.channel_updated_at ELSE sp_products.channel_updated_at END,
+              fulfillment_channel = CASE WHEN excluded.fulfillment_channel <> '' AND (sp_products.channel_updated_at = '' OR excluded.channel_updated_at >= sp_products.channel_updated_at) THEN excluded.fulfillment_channel ELSE sp_products.fulfillment_channel END,
+              channel_updated_at = CASE WHEN excluded.fulfillment_channel <> '' AND (sp_products.channel_updated_at = '' OR excluded.channel_updated_at >= sp_products.channel_updated_at) THEN excluded.channel_updated_at ELSE sp_products.channel_updated_at END,
               fees_channel = CASE WHEN excluded.fees_channel <> '' THEN excluded.fees_channel ELSE sp_products.fees_channel END,
               updated_at = excluded.updated_at`,
         args: [profileId, asin, offerSku, parent, String(summary.itemName || ""), String(summary.brand || ""),
@@ -700,8 +744,8 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
                   price = COALESCE(excluded.price, sp_products.price),
                   status = CASE WHEN sp_products.status <> '' AND sp_products.status_source NOT IN ('pricing', 'report_inferred') THEN sp_products.status ELSE 'Active' END,
                   status_source = CASE WHEN sp_products.status <> '' AND sp_products.status_source NOT IN ('pricing', 'report_inferred') THEN sp_products.status_source ELSE 'pricing' END,
-                  fulfillment_channel = CASE WHEN excluded.fulfillment_channel <> '' THEN excluded.fulfillment_channel ELSE sp_products.fulfillment_channel END,
-                  channel_updated_at = CASE WHEN excluded.fulfillment_channel <> '' THEN excluded.channel_updated_at ELSE sp_products.channel_updated_at END,
+                  fulfillment_channel = CASE WHEN excluded.fulfillment_channel <> '' AND (sp_products.channel_updated_at = '' OR excluded.channel_updated_at >= sp_products.channel_updated_at) THEN excluded.fulfillment_channel ELSE sp_products.fulfillment_channel END,
+                  channel_updated_at = CASE WHEN excluded.fulfillment_channel <> '' AND (sp_products.channel_updated_at = '' OR excluded.channel_updated_at >= sp_products.channel_updated_at) THEN excluded.channel_updated_at ELSE sp_products.channel_updated_at END,
                   updated_at = excluded.updated_at`,
           args: [profileId, asin, sku, parent, String(summary.itemName || ""), String(summary.brand || ""), String(summary.browseClassification?.displayName || ""), oPrice, pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, oChannel, oChannel ? at : "", at],
         });
@@ -791,7 +835,7 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
           }
           if (req.report_type === MERCHANT_LISTINGS) {
             try {
-              const stored = await importMerchantListings(db, { profileId, text, at: iso(), reportId: req.report_id, expired });
+              const stored = await importMerchantListings(db, { profileId, text, at: iso(), channelAt: reportObservedAt(report, iso()), reportId: req.report_id, expired });
               if (stored !== null) {
                 if (stored) summary.stored++; else summary.empty++;
               }
@@ -842,7 +886,11 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
     }
   }
 
-  await reconcileRequestingReports(db, sp, { profileId, at: iso() });
+  try {
+    await reconcileRequestingReports(db, sp, { profileId, at: iso(), timeUp });
+  } catch (err) {
+    summary.errors.push(`Reconcile requesting: ${err.message}`);
+  }
   await collect();
 
   // Today's snapshots, once a day. The catalog carries on from where a stopped run left it.
@@ -888,17 +936,33 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
   }
   // Interleave so a long daily backfill doesn't hold back the weekly and SQP reports.
   wanted.sort((a, b) => (a.period === "DAY" ? 1 : 0) - (b.period === "DAY" ? 1 : 0) || (b.start < a.start ? -1 : 1));
-  let listingsFirstAttempt = true;
+  let listingsPriority = true;
   if (listings && !isOpen(MERCHANT_LISTINGS, "SNAPSHOT", "")) {
     const ls = syncedFor(MERCHANT_LISTINGS).get("SNAPSHOT|");
     if (isListingsDue(ls, now())) {
-      const cancels = await recentListingsCancels(db, { profileId, since: ls?.synced_at || "", nowMs: now() });
-      listingsFirstAttempt = !Number(ls?.attempts) && !ls?.failed_at && cancels === 0;
+      const cancels = await recentListingsCancelState(db, { profileId, since: ls?.synced_at || "", nowMs: now() });
+      if (Number(ls?.attempts) > 0 || ls?.failed_at || cancels.count > 0) {
+        const failedReadyAt = Number(ls?.attempts) > 0 || ls?.failed_at
+          ? Date.parse(ls?.failed_at || ls?.synced_at || "") + (Number(ls?.attempts) >= MAX_ATTEMPTS ? GIVE_UP_MS : RETRY_AFTER_MS)
+          : NaN;
+        const cancelReadyAt = cancels.latest ? Date.parse(cancels.latest) : NaN;
+        const eligibleSince = Math.max(Number.isFinite(failedReadyAt) ? failedReadyAt : 0, Number.isFinite(cancelReadyAt) ? cancelReadyAt : 0);
+        if (eligibleSince > 0) {
+          const { rows: laterRows } = await db.execute({
+            sql: `SELECT COUNT(*) AS n FROM sp_report_requests
+                  WHERE profile_id = ? AND report_type <> ? AND status <> 'REQUESTING' AND requested_at > ?`,
+            args: [profileId, MERCHANT_LISTINGS, new Date(eligibleSince).toISOString()],
+          });
+          listingsPriority = Number(laterRows[0]?.n || 0) >= 2 || now() - eligibleSince >= STALE_MS;
+        } else {
+          listingsPriority = false;
+        }
+      }
       wanted.unshift({ period: "SNAPSHOT", start: "", end: "", type: MERCHANT_LISTINGS, options: MERCHANT_LISTINGS_OPTIONS });
     }
   }
-  const snapshot = wanted.filter(w => w.type === MERCHANT_LISTINGS && listingsFirstAttempt);
-  const deferredSnapshot = wanted.filter(w => w.type === MERCHANT_LISTINGS && !listingsFirstAttempt);
+  const snapshot = wanted.filter(w => w.type === MERCHANT_LISTINGS && listingsPriority);
+  const deferredSnapshot = wanted.filter(w => w.type === MERCHANT_LISTINGS && !listingsPriority);
   const rest = wanted.filter(w => w.type !== MERCHANT_LISTINGS);
   const recent = rest.filter(w => w.period === "DAY").slice(0, Math.ceil(Math.max(0, maxRequests - snapshot.length) / 2));
   const queue = [...snapshot, ...recent, ...rest.filter(w => !recent.includes(w)), ...deferredSnapshot];
@@ -931,9 +995,6 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
       });
       summary.requested++;
     } catch (err) {
-      if (w.type === MERCHANT_LISTINGS && !err.acceptedReportId && !/HTTP 429/.test(err.message)) {
-        await recordListingsFailure(db, { profileId, at: iso(), error: err.message }).catch(() => {});
-      }
       summary.errors.push(`${w.type.split("|")[0]} ${w.period} ${w.start}: ${err.message}`);
       if (/HTTP 429/.test(err.message)) break;
     }

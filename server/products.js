@@ -5,7 +5,7 @@ import { todayIn } from "./http.js";
 import {
   LISTINGS_GIVE_UP_MS, MERCHANT_LISTINGS, MERCHANT_LISTINGS_OPTIONS, RESERVE_MS,
   catalogRemaining, createAndRecordReport, failMerchantListingsReport, importMerchantListings, isListingsDue, knownAsins,
-  reconcileRequestingReports, recordListingsCancelled, refreshCatalog, refreshInventory,
+  reconcileRequestingReports, recordListingsCancelled, refreshCatalog, refreshInventory, reportObservedAt,
 } from "./spapi/sync.js";
 
 // Scale PPC product catalog, visibility (hide/show), and product-level settings (COGS, lead
@@ -160,9 +160,16 @@ export async function listProducts(db, profileId, { includeHidden = true } = {})
     {
       sql: `SELECT asin, sku, product_name, total, fulfillable, synced_at
             FROM sp_inventory
-            WHERE profile_id = ? AND asin <> '' AND date = (SELECT MAX(date) FROM sp_inventory WHERE profile_id = ?)
+            WHERE profile_id = ? AND asin <> ''
+              AND date = (
+                SELECT MAX(d) FROM (
+                  SELECT MAX(date) AS d FROM sp_inventory WHERE profile_id = ?
+                  UNION ALL
+                  SELECT MAX(date) AS d FROM sp_inventory_snapshots WHERE profile_id = ?
+                )
+              )
             ORDER BY total DESC, sku ASC`,
-      args: [profileId, profileId],
+      args: [profileId, profileId, profileId],
     },
     {
       sql: "SELECT asin, title, image_url, updated_at FROM ads_products WHERE profile_id = ? AND asin <> ''",
@@ -358,6 +365,15 @@ function logProductChangeStmts(profileId, asin, changes, at) {
   }));
 }
 
+async function reloadProductsAfterSave(db, profileId) {
+  try {
+    const { products, updatedAt } = await listProducts(db, profileId);
+    return { products, updatedAt, reloadError: null };
+  } catch (err) {
+    return { products: null, updatedAt: null, reloadError: err.message || "Could not reload products." };
+  }
+}
+
 /** Sets `hidden` (Yes/No) in `product_settings` for one or more ASINs. */
 export async function bulkSetProductHidden(db, profileId, { asins, hidden }, at = new Date().toISOString()) {
   if (!Array.isArray(asins) || !asins.length) throw new ValidationError("Select at least one product.");
@@ -392,8 +408,8 @@ export async function bulkSetProductHidden(db, profileId, { asins, hidden }, at 
   } finally {
     tx.close();
   }
-  const { products, updatedAt } = await listProducts(db, profileId);
-  return { updated: normalized.length, products, updatedAt };
+  const { products, updatedAt, reloadError } = await reloadProductsAfterSave(db, profileId);
+  return { committed: true, updated: normalized.length, products, updatedAt, ...(reloadError ? { reloadError } : {}) };
 }
 
 /** Validates and saves full or partial product settings + default unit costs from the Edit product modal. */
@@ -537,8 +553,8 @@ export async function saveProductDetails(db, profileId, rawAsin, input = {}, at 
     tx.close();
   }
 
-  const { products, updatedAt } = await listProducts(db, profileId);
-  return { product: products.find(p => p.asin === asin) || null, products, updatedAt };
+  const { products, updatedAt, reloadError } = await reloadProductsAfterSave(db, profileId);
+  return { committed: true, product: products ? products.find(p => p.asin === asin) || null : null, products, updatedAt, ...(reloadError ? { reloadError } : {}) };
 }
 
 /**
@@ -565,7 +581,11 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
     // Collect any pending merchant listings report, or request one when none is open/fresh.
     if (!timeUp()) {
       try {
-        await reconcileRequestingReports(db, sp, { profileId, reportType: MERCHANT_LISTINGS, at: iso() });
+        try {
+          await reconcileRequestingReports(db, sp, { profileId, reportType: MERCHANT_LISTINGS, at: iso(), timeUp });
+        } catch (err) {
+          warnings.push(`Listings reconciliation: ${err.message}`);
+        }
         const { rows: openReqs } = await db.execute({
           sql: "SELECT report_id, requested_at FROM sp_report_requests WHERE profile_id = ? AND report_type = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS') ORDER BY requested_at DESC LIMIT 1",
           args: [profileId, MERCHANT_LISTINGS],
@@ -644,7 +664,7 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
                 }
                 throw err;
               }
-              await importMerchantListings(db, { profileId, text, at: iso(), reportId, expired });
+              await importMerchantListings(db, { profileId, text, at: iso(), channelAt: reportObservedAt(report, iso()), reportId, expired });
               listingsHandled = true;
               break;
             }
@@ -693,8 +713,9 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
         const due = await catalogRemaining(db, profileId, today, allAsins);
         const target = due.length ? due : allAsins;
         if (target.length) {
-          const { errors } = await refreshCatalog(db, sp, profileId, today, target, iso(), { timeUp });
+          const { errors, complete } = await refreshCatalog(db, sp, profileId, today, target, iso(), { timeUp });
           if (errors.length) warnings.push(...errors);
+          if (!complete) warnings.push("Catalog refresh stopped before covering all products; refresh again to finish the rest.");
         }
       } catch (err) {
         warnings.push(`Catalog refresh: ${err.message}`);

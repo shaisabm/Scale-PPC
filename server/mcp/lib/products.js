@@ -111,8 +111,8 @@ export async function economics(db, profileId, { start, end, asOf = end } = {}) 
   const statusRank = s => (s === "Active" ? 0 : s === "Inactive" ? 2 : s ? 1 : 2);
   const listingRank = (a, b) =>
     statusRank(a.status) - statusRank(b.status)
-    || (b.price != null ? 1 : 0) - (a.price != null ? 1 : 0)
     || (b.sku ? 1 : 0) - (a.sku ? 1 : 0)
+    || (b.price != null ? 1 : 0) - (a.price != null ? 1 : 0)
     || (hasCompleteFees(b) ? 1 : 0) - (hasCompleteFees(a) ? 1 : 0)
     || String(b.updated_at || "").localeCompare(String(a.updated_at || ""))
     || String(a.sku || "").localeCompare(String(b.sku || ""));

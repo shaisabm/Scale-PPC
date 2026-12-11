@@ -832,7 +832,7 @@ describe("review-fix edge cases", () => {
       marketplaceId: "ATVPDKIKX0DER",
       async request(m, p) {
         if (p === "/reports/2021-06-30/reports") {
-          return { status: 200, data: { reports: [{ reportId: "rep-created-2", reportType: MERCHANT_LISTINGS, processingStatus: "IN_QUEUE", createdTime: new Date(t0 + 20_000).toISOString() }] } };
+          return { status: 200, data: { reports: [{ reportId: "rep-created-2", reportType: MERCHANT_LISTINGS, processingStatus: "IN_QUEUE", createdTime: new Date(t0 + 20_000).toISOString(), marketplaceIds: ["ATVPDKIKX0DER"] }] } };
         }
         return { status: 404, data: {} };
       },
@@ -879,5 +879,256 @@ describe("review-fix edge cases", () => {
     await syncSellingPartner({ db, sp: createFailSp, profileId: PROFILE, now: () => t0 + 40_000, budgetMs: 0, maxRequests: 1, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, listings: true });
     const snapAfterCreateFail = await db.execute({ sql: "SELECT status, attempts FROM sp_synced_periods WHERE profile_id = ? AND report_type = ?", args: [PROFILE, MERCHANT_LISTINGS] });
     expect(snapAfterCreateFail.rows[0]).toMatchObject({ status: "done", attempts: 1 });
+  });
+
+  it("covers post-commit reload failures, empty inventory in listProducts, blank-SKU ranking, report processingEndTime, paginated/non-ambiguous recovery, mixed-case channels, bounded retry slot, and partial catalog warning", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const t0 = Date.parse("2026-12-09T12:00:00Z");
+    const iso0 = new Date(t0).toISOString();
+
+    // 1. Blank-SKU inactive catalog row price does not pair with named SKU without price; blank-SKU-only catalog ASIN keeps price.
+    await db.batch([
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, price, status, updated_at) VALUES (?, 'B0BLANK001', 'SKU-NAMED', NULL, 'Inactive', ?)", args: [PROFILE, iso0] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, price, status, updated_at) VALUES (?, 'B0BLANK001', '', 49.99, 'Inactive', ?)", args: [PROFILE, iso0] },
+      { sql: "INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, ordered_sales, units) VALUES (?, 'DAY', '2026-12-08', '2026-12-08', 'SKU-NAMED', 'B0BLANK001', 22, 1)", args: [PROFILE] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, price, status, updated_at) VALUES (?, 'B0ONLYBLNK', '', 39.99, 'Inactive', ?)", args: [PROFILE, iso0] },
+    ], "write");
+    const econBlank = await economics(db, PROFILE, { end: "2026-12-09" });
+    expect(econBlank.get("B0BLANK001")).toMatchObject({ sku: "SKU-NAMED", price: 22 });
+    expect(econBlank.get("B0ONLYBLNK")).toMatchObject({ sku: "", price: 39.99 });
+
+    // 2. Mixed-case FulfillmentChannel ('Amazon' / 'Merchant') normalizes before Fees API request and FBA-0 fallback.
+    const feeBodies = [];
+    const mixedSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(method, path, opts) {
+        if (path.startsWith("/catalog/")) return { status: 200, data: { summaries: [{ itemName: "Item" }], salesRanks: [], relationships: [], attributes: {} } };
+        if (path === "/products/pricing/v0/price") {
+          const ch = opts.query.Asins === "B0MIXAMZ01" ? "Amazon" : "Merchant";
+          const sku = opts.query.Asins === "B0MIXAMZ01" ? "SKU-AMZ" : "SKU-MER";
+          return { status: 200, data: { payload: [{ status: "Success", Product: { Offers: [{ SellerSKU: sku, BuyingPrice: { ListingPrice: { Amount: 20 } }, FulfillmentChannel: ch }] } }] } };
+        }
+        if (path.includes("/feesEstimate")) {
+          feeBodies.push({ path, isAmz: opts.body.FeesEstimateRequest.IsAmazonFulfilled });
+          return { status: 200, data: { payload: { FeesEstimateResult: { FeesEstimate: { TotalFeesEstimate: { Amount: 3 }, FeeDetailList: [{ FeeType: "ReferralFee", FinalFee: { Amount: 3 } }] } } } } };
+        }
+        return { status: 404, data: {} };
+      },
+    };
+    await refreshCatalog(db, mixedSp, PROFILE, "2026-12-09", ["B0MIXAMZ01", "B0MIXMER01"], iso0);
+    expect(feeBodies).toEqual([
+      { path: "/products/fees/v0/items/B0MIXAMZ01/feesEstimate", isAmz: true },
+      { path: "/products/fees/v0/items/B0MIXMER01/feesEstimate", isAmz: false },
+    ]);
+    const mixMerRow = await db.execute({ sql: "SELECT fba_fee, fees_channel FROM sp_products WHERE profile_id = ? AND sku = 'SKU-MER'", args: [PROFILE] });
+    expect(mixMerRow.rows[0]).toMatchObject({ fba_fee: 0, fees_channel: "MERCHANT" });
+
+    // 3. Report processingEndTime sets channel_updated_at separately from import time so newer FBA inventory is not overridden.
+    await db.execute({ sql: "DELETE FROM sp_inventory WHERE profile_id = ?", args: [PROFILE] });
+    await db.execute({ sql: "INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, total, synced_at) VALUES (?, '2026-12-09', 'SKU-OBS', 'B0OBS00001', 5, 5, '2026-12-09T10:00:00Z')", args: [PROFILE] });
+    await db.execute({ sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('rep-obs', ?, ?, 'SNAPSHOT', '', '', '{}', 'IN_QUEUE', '2026-12-09T08:50:00Z', '2026-12-09T08:50:00Z')", args: [PROFILE, MERCHANT_LISTINGS] });
+    const obsSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() { return { processingStatus: "DONE", reportDocumentId: "doc-obs", processingEndTime: "2026-12-09T09:00:00Z" }; },
+      async getDocument() { return "item-name\tseller-sku\tprice\tasin1\tstatus\tfulfillment-channel\nObs\tSKU-OBS\t25\tB0OBS00001\tActive\tDEFAULT"; },
+    };
+    await syncSellingPartner({ db, sp: obsSp, profileId: PROFILE, now: () => Date.parse("2026-12-09T11:00:00Z"), budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, listings: true });
+    const obsProd = await db.execute({ sql: "SELECT channel_updated_at, updated_at FROM sp_products WHERE profile_id = ? AND sku = 'SKU-OBS'", args: [PROFILE] });
+    expect(obsProd.rows[0]).toMatchObject({ channel_updated_at: "2026-12-09T09:00:00.000Z", updated_at: "2026-12-09T11:00:00.000Z" });
+    // Channel resolves to AMAZON because 10:00 inventory is newer than 09:00 report end time; empty FBA snapshot then honors MERCHANT.
+    await db.execute({ sql: "UPDATE sp_products SET referral_fee = 3.75, fba_fee = 0, other_fees = 0, fees_price = 25, fees_channel = 'MERCHANT' WHERE profile_id = ? AND sku = 'SKU-OBS'", args: [PROFILE] });
+    expect((await economics(db, PROFILE, { end: "2026-12-09" })).get("B0OBS00001")).toMatchObject({ fbaFee: null, amazonFees: null });
+    await refreshInventory(db, { async request(m, p) { return p.startsWith("/fba") ? { status: 200, data: { payload: { inventorySummaries: [] } } } : { status: 404, data: {} }; } }, PROFILE, "2026-12-10", "2026-12-10T10:00:00Z");
+    const listedEmptyInv = await listProducts(db, PROFILE);
+    await db.execute({
+      sql: "INSERT INTO ads_product_ads (profile_id, ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at) VALUES (?, 'SP', 'ad-1', 'c1', 'ag1', 'B0ADSONLY1', 'SKU-ADS', 'enabled', '2026-12-10T00:00:00Z')",
+      args: [PROFILE],
+    });
+    await db.execute({ sql: "INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, total, synced_at) VALUES (?, '2026-12-09', 'SKU-OLD-FBA', 'B0ADSONLY1', 3, 3, '2026-12-09T10:00:00Z')", args: [PROFILE] });
+    const listedAfterEmpty = await listProducts(db, PROFILE);
+    expect(listedEmptyInv.products.length).toBeGreaterThan(0);
+    expect(listedAfterEmpty.products.find(p => p.asin === "B0ADSONLY1")?.sku).toBe("SKU-ADS");
+
+    // 4. recordListingsCancelled rolls back atomically if cooldown write fails; manual createReport failure applies cooldown.
+    await db.batch([
+      { sql: "DELETE FROM sp_report_requests WHERE profile_id = ?", args: [PROFILE] },
+      { sql: "INSERT OR REPLACE INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at, attempts, failed_at) VALUES (?, ?, 'SNAPSHOT', '', '', 'done', ?, 0, NULL)", args: [PROFILE, MERCHANT_LISTINGS, new Date(t0 - 30 * 3600_000).toISOString()] },
+      { sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('rep-c1', ?, ?, 'SNAPSHOT', '', '', '{}', 'CANCELLED', ?, ?)", args: [PROFILE, MERCHANT_LISTINGS, iso0, iso0] },
+      { sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('rep-c2', ?, ?, 'SNAPSHOT', '', '', '{}', 'IN_QUEUE', ?, ?)", args: [PROFILE, MERCHANT_LISTINGS, iso0, iso0] },
+    ], "write");
+    const origTx2 = db.transaction.bind(db);
+    let failSecondMark = true;
+    const cancelFlakyDb = new Proxy(db, {
+      get(target, prop) {
+        if (prop === "transaction") {
+          return async mode => {
+            const tx = await origTx2(mode);
+            return new Proxy(tx, {
+              get(t, p) {
+                if (p === "execute") {
+                  return async arg => {
+                    if (failSecondMark && typeof arg?.sql === "string" && arg.sql.includes("INSERT INTO sp_synced_periods")) {
+                      failSecondMark = false;
+                      throw new Error("cooldown write failed");
+                    }
+                    return t.execute(arg);
+                  };
+                }
+                return typeof t[p] === "function" ? t[p].bind(t) : t[p];
+              },
+            });
+          };
+        }
+        return typeof target[prop] === "function" ? target[prop].bind(target) : target[prop];
+      },
+    });
+    await syncSellingPartner({ db: cancelFlakyDb, sp: { marketplaceId: "ATVPDKIKX0DER", async getReport() { return { processingStatus: "CANCELLED" }; }, async request() { return { status: 404, data: {} }; } }, profileId: PROFILE, now: () => t0 + 1_000, budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, listings: true });
+    expect((await db.execute({ sql: "SELECT status FROM sp_report_requests WHERE report_id = 'rep-c2'" })).rows[0].status).toBe("IN_QUEUE");
+
+    // Manual refresh non-429 createReport rejection enforces cooldown on the next manual click.
+    await db.batch([
+      { sql: "DELETE FROM sp_report_requests WHERE profile_id = ?", args: [PROFILE] },
+      { sql: "DELETE FROM sp_synced_periods WHERE profile_id = ? AND report_type = ?", args: [PROFILE, MERCHANT_LISTINGS] },
+    ], "write");
+    let manualCreates = 0;
+    const manualRejectSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async createReport() { manualCreates++; throw new Error("Report request failed: HTTP 400 Invalid"); },
+    };
+    await refreshProductCatalog(db, { profileId: PROFILE, sp: manualRejectSp, now: () => t0 + 2_000, deadline: t0 + 27_000 });
+    const deferredManual = await refreshProductCatalog(db, { profileId: PROFILE, sp: manualRejectSp, now: () => t0 + 5_000, deadline: t0 + 30_000 });
+    expect(manualCreates).toBe(1);
+    expect(deferredManual.warnings.some(w => w.includes("retrying later"))).toBe(true);
+
+    // 5. Reconcile write error logs to summary without blocking collect(), nextToken pagination finds page 2, and SQP ambiguity stays unmatched.
+    await db.batch([
+      { sql: "DELETE FROM sp_report_requests WHERE profile_id = ?", args: [PROFILE] },
+      { sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('reserved:sqp', ?, 'GET_BRAND_ANALYTICS_SEARCH_QUERY_PERFORMANCE_REPORT', 'WEEK', '2026-11-29', '2026-12-05', '{\"asins\":[\"B01\",\"B02\"]}', 'REQUESTING', '2026-12-09T11:55:00Z', '2026-12-09T11:55:00Z')", args: [PROFILE] },
+      { sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('reserved:page2', ?, ?, 'SNAPSHOT', '', '', '{}', 'REQUESTING', '2026-12-09T11:55:00Z', '2026-12-09T11:55:00Z')", args: [PROFILE, MERCHANT_LISTINGS] },
+      { sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('rep-sales-done', ?, ?, 'DAY', '2026-12-01', '2026-12-01', '{}', 'IN_QUEUE', '2026-12-09T11:55:00Z', '2026-12-09T11:55:00Z')", args: [PROFILE, SALES_TRAFFIC] },
+    ], "write");
+    const listQueries = [];
+    const pageSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(m, p, opts) {
+        if (p === "/reports/2021-06-30/reports") {
+          listQueries.push(opts.query);
+          if (!opts.query.nextToken) {
+            return {
+              status: 200,
+              data: {
+                nextToken: "tok-2",
+                reports: [
+                  { reportId: "rep-wrong-mkt", reportType: MERCHANT_LISTINGS, processingStatus: "IN_QUEUE", createdTime: "2026-12-09T11:56:00Z", marketplaceIds: ["OTHER"] },
+                  { reportId: "rep-sqp-ambig", reportType: "GET_BRAND_ANALYTICS_SEARCH_QUERY_PERFORMANCE_REPORT", processingStatus: "IN_QUEUE", dataStartTime: "2026-11-29", dataEndTime: "2026-12-05", createdTime: "2026-12-09T11:56:00Z", marketplaceIds: ["ATVPDKIKX0DER"] },
+                ],
+              },
+            };
+          }
+          return {
+            status: 200,
+            data: {
+              reports: [
+                { reportId: "rep-on-p2", reportType: MERCHANT_LISTINGS, processingStatus: "IN_QUEUE", createdTime: "2026-12-09T11:56:00Z", marketplaceIds: ["ATVPDKIKX0DER"] },
+              ],
+            },
+          };
+        }
+        return { status: 404, data: {} };
+      },
+      async getReport(id) {
+        if (id === "rep-sales-done") return { processingStatus: "DONE", reportDocumentId: "doc-st" };
+        return { processingStatus: "IN_QUEUE" };
+      },
+      async getDocument() {
+        return JSON.stringify({ salesAndTrafficByAsin: [{ parentAsin: "B0P", childAsin: "B0C", sku: "S", salesByAsin: { orderedProductSales: { amount: 10 }, unitsOrdered: 1 }, trafficByAsin: { sessions: 5 } }] });
+      },
+    };
+    const origExec2 = db.execute.bind(db);
+    let failReconcileUpdate = true;
+    const recErrDb = new Proxy(db, {
+      get(target, prop) {
+        if (prop === "execute") {
+          return async arg => {
+            if (failReconcileUpdate && typeof arg?.sql === "string" && arg.sql.includes("WHERE report_id = ? AND status = 'REQUESTING'")) {
+              failReconcileUpdate = false;
+              throw new Error("reconcile update boom");
+            }
+            return origExec2(arg);
+          };
+        }
+        return typeof target[prop] === "function" ? target[prop].bind(target) : target[prop];
+      },
+    });
+    const recSummary = await syncSellingPartner({ db: recErrDb, sp: pageSp, profileId: PROFILE, now: () => t0 + 10_000, budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, listings: true });
+    expect(recSummary.errors.some(e => e.includes("Reconcile requesting"))).toBe(true);
+    expect(recSummary.stored).toBe(1);
+    expect(listQueries[1]).toEqual({ nextToken: "tok-2" });
+    await syncSellingPartner({ db, sp: pageSp, profileId: PROFILE, now: () => t0 + 12_000, budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, listings: true });
+    expect((await db.execute({ sql: "SELECT status FROM sp_report_requests WHERE report_id = 'rep-on-p2'" })).rows[0].status).toBe("IN_QUEUE");
+    expect((await db.execute({ sql: "SELECT report_id FROM sp_report_requests WHERE report_id = 'reserved:sqp'" })).rows).toHaveLength(1);
+
+    // 6. Bounded deferral promotes eligible listings retry after 2 non-listings requests under maxRequests:1.
+    await db.batch([
+      { sql: "DELETE FROM sp_report_requests WHERE profile_id = ?", args: [PROFILE] },
+      { sql: "INSERT OR REPLACE INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at, attempts, failed_at) VALUES (?, ?, 'SNAPSHOT', '', '', 'done', ?, 1, ?)", args: [PROFILE, MERCHANT_LISTINGS, new Date(t0 - 30 * 3600_000).toISOString(), new Date(t0 - 7 * 3600_000).toISOString()] },
+    ], "write");
+    const boundedCalls = [];
+    const boundedSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async createReport(arg) { boundedCalls.push(arg.reportType); return `rep-b-${boundedCalls.length}`; },
+    };
+    await syncSellingPartner({ db, sp: boundedSp, profileId: PROFILE, now: () => t0, budgetMs: 0, maxRequests: 1, days: 3, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, listings: true });
+    await syncSellingPartner({ db, sp: boundedSp, profileId: PROFILE, now: () => t0 + 1_000, budgetMs: 0, maxRequests: 1, days: 3, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, listings: true });
+    await syncSellingPartner({ db, sp: boundedSp, profileId: PROFILE, now: () => t0 + 2_000, budgetMs: 0, maxRequests: 1, days: 3, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, listings: true });
+    expect(boundedCalls).toEqual([SALES_TRAFFIC, SALES_TRAFFIC, MERCHANT_LISTINGS]);
+
+    // 7. Partial catalog refresh warning (complete: false without errors) & post-commit listProducts reload failure.
+    await db.batch([
+      { sql: "DELETE FROM sp_report_requests WHERE profile_id = ?", args: [PROFILE] },
+      { sql: "INSERT OR REPLACE INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at, attempts, failed_at) VALUES (?, ?, 'SNAPSHOT', '', '', 'done', ?, 0, NULL)", args: [PROFILE, MERCHANT_LISTINGS, iso0] },
+    ], "write");
+    let partNow = t0;
+    const partialCat = await refreshProductCatalog(db, {
+      profileId: PROFILE,
+      sp: {
+        marketplaceId: "ATVPDKIKX0DER",
+        async request(method, path) {
+          if (path.startsWith("/catalog/")) {
+            partNow += 600;
+            return { status: 200, data: { summaries: [{ itemName: "Item" }], salesRanks: [], relationships: [], attributes: {} } };
+          }
+          if (path === "/products/pricing/v0/price") return { status: 200, data: { payload: [{ status: "Success" }] } };
+          return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        },
+      },
+      now: () => partNow,
+      deadline: t0 + 2_000,
+    });
+    expect(partialCat.warnings).toEqual(["Catalog refresh stopped before covering all products; refresh again to finish the rest."]);
+
+    // Post-commit reload failure returns committed: true + reloadError while persisting settings and audit log.
+    let failReload = true;
+    const origBatch = db.batch.bind(db);
+    const reloadFailDb = new Proxy(db, {
+      get(target, prop) {
+        if (prop === "batch") {
+          return async (stmts, mode) => {
+            if (failReload && mode === "read") {
+              failReload = false;
+              throw new Error("read replica down");
+            }
+            return origBatch(stmts, mode);
+          };
+        }
+        return typeof target[prop] === "function" ? target[prop].bind(target) : target[prop];
+      },
+    });
+    const committedOnly = await saveProductDetails(reloadFailDb, PROFILE, "B0COMMIT01", { hidden: true }, iso0);
+    expect(committedOnly).toMatchObject({ committed: true, reloadError: "read replica down" });
+    expect([...await hiddenAsinSet(db, PROFILE)]).toContain("B0COMMIT01");
   });
 });

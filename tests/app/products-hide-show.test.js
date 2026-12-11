@@ -345,6 +345,65 @@ describe("/Products/HideShow (live mode)", () => {
     expect(document.querySelector("[data-hs-status]").textContent).toContain("Latest refresh note");
   });
 
+  it("traps Tab/Escape in the edit modal during saves and reloads committed edits when server list read fails", async () => {
+    let resolveDelayed;
+    const rows = structuredClone(LIVE_PRODUCTS);
+    let getCount = 0;
+    const calls = [];
+    stubFetch({
+      "GET /api/products": () => {
+        getCount++;
+        return { products: rows };
+      },
+      "POST /api/products": async init => {
+        const body = JSON.parse(init.body);
+        calls.push(body);
+        if (body.action === "update" && body.preferredSku === "TRAP-WAIT") {
+          return new Promise(resolve => { resolveDelayed = resolve; });
+        }
+        if (body.action === "update" && body.hidden === true) {
+          rows[0].hidden = true;
+          return { committed: true, reloadError: "Temporary read failure" };
+        }
+        return { status: 400, json: { error: "Unexpected" } };
+      },
+    });
+    stubNavigation();
+    openApp("/Products/HideShow", { env: "production" });
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="hs"] tbody tr[data-k]')).toHaveLength(3));
+
+    document.querySelector('[data-edit-product="B0GWFSPMYQ"]').click();
+    const modal = document.querySelector(".prod-edit-modal");
+    const closeBtn = modal.querySelector(".modal-head [data-close]");
+    const okBtn = modal.querySelector("[data-ok]");
+    okBtn.focus();
+    const tabForward = new KeyboardEvent("keydown", { key: "Tab", cancelable: true, bubbles: true });
+    modal.dispatchEvent(tabForward);
+    expect(tabForward.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(closeBtn);
+
+    // While saving is in flight, Escape leaves the modal open and Tab stays on the dialog.
+    modal.querySelector('[name="preferredSku"]').value = "TRAP-WAIT";
+    okBtn.click();
+    const escWhileSaving = new KeyboardEvent("keydown", { key: "Escape", cancelable: true, bubbles: true });
+    modal.dispatchEvent(escWhileSaving);
+    expect(escWhileSaving.defaultPrevented).toBe(true);
+    expect(document.querySelector(".prod-edit-modal")).not.toBeNull();
+    const tabWhileSaving = new KeyboardEvent("keydown", { key: "Tab", cancelable: true, bubbles: true });
+    modal.dispatchEvent(tabWhileSaving);
+    expect(tabWhileSaving.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(modal.querySelector('[role="dialog"]'));
+
+    // When commit succeeds with reloadError, modal closes cleanly and GET reloads once without retrying POST.
+    rows[0].preferredSku = "TRAP-WAIT";
+    rows[0].hidden = true;
+    resolveDelayed({ committed: true, reloadError: "Read timeout" });
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+    await vi.waitFor(() => expect(getCount).toBe(2));
+    expect(calls).toHaveLength(1);
+    expect(document.querySelector('tr[data-k="B0GWFSPMYQ"] td:nth-child(2)').textContent).toBe("Yes");
+  });
+
   it("redirects signed-out users to sign-in on 401", async () => {
     stubFetch({ "GET /api/products": { status: 401, json: { error: "Sign in required." } } });
     const assign = stubNavigation();

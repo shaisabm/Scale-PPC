@@ -594,3 +594,18 @@ body.hero .topbar { padding: 0 24px; }
 .popover.bulkmenu .bdot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 8px; vertical-align: middle; background: #c9ced6; }
 .popover.bulkmenu .bdot.on { background: #61ad98; }
 .popover.bulkmenu .bdot.off { background: #e5dda0; }
+
+/* Package & carton */
+.grid-wrap.pkg-grid thead tr.ghead th.grp { border-bottom: 1px solid var(--line); padding-bottom: 8px; }
+.grid-wrap.pkg-grid thead tr.ghead th + th { border-left: 1px solid var(--line); }
+.pkg-info { margin-right: 4px; }
+.grid .pkg-info svg { margin-left: 0; vertical-align: -2px; }
+.pkg-edit-btn { display: inline-flex; align-items: center; justify-content: center; padding: 4px; border: 0; border-radius: 5px; background: none; color: #3aa55d; cursor: pointer; }
+.pkg-edit-btn:hover { background: #eaf7ef; }
+.pkg-edit-btn svg { width: 20px; height: 20px; stroke-width: 1.7; }
+.pkg-modal-meta { margin: 0 0 12px; color: var(--muted); font-size: .875rem; }
+.pkg-modal-ref { margin: 0 0 14px; padding: 10px 12px; background: #f7f8fa; border: 1px solid var(--line); border-radius: .625rem; font-size: .875rem; }
+.pkg-modal-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; }
+.pkg-modal-grid .field { margin-bottom: 0; }
+.pkg-modal-error { color: #b42318; margin: 12px 0 0; font-size: .875rem; }
+@media (max-width: 520px) { .pkg-modal-grid { grid-template-columns: minmax(0, 1fr); } }

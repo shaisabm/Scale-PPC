@@ -460,6 +460,12 @@ const SCHEMA = [
     profile_id TEXT NOT NULL, date TEXT NOT NULL, asin TEXT NOT NULL, status TEXT NOT NULL, error TEXT, synced_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, date, asin)
   )`,
+  // Cursor for resuming an interrupted on-demand catalog refresh before starting a new full cycle.
+  `CREATE TABLE IF NOT EXISTS sp_catalog_refresh_state (
+    profile_id TEXT PRIMARY KEY,
+    next_asin TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+  )`,
   // FBA (and AWD) stock per SKU as listed on a day.
   `CREATE TABLE IF NOT EXISTS sp_inventory (
     profile_id TEXT NOT NULL, date TEXT NOT NULL, sku TEXT NOT NULL, asin TEXT NOT NULL, fn_sku TEXT NOT NULL DEFAULT '',
@@ -506,6 +512,18 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS parent_product_settings (
     profile_id TEXT NOT NULL, parent_asin TEXT NOT NULL, short_name TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, parent_asin)
+  )`,
+  // Master carton dimensions and units per carton entered by the seller per ASIN.
+  `CREATE TABLE IF NOT EXISTS product_cartons (
+    profile_id TEXT NOT NULL,
+    asin TEXT NOT NULL,
+    length_in REAL,
+    width_in REAL,
+    height_in REAL,
+    weight_lb REAL,
+    units_per_carton INTEGER,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, asin)
   )`,
   // Unit costs people enter: start_date '' is the default cost, other rows apply from start_date
   // through end_date ('' for open-ended).

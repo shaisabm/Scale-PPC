@@ -473,11 +473,7 @@
     return `<span class="entity-dot ${state}" role="img" aria-label="${label}" title="${SP.esc(`${labelPrefix}: ${label}`)}"></span>`;
   };
   const withStateDot = (state, labelPrefix, html) => `<span class="state-cell">${entityStateDot(state, labelPrefix)}<span class="state-cell-text">${html}</span></span>`;
-  const orderCols = (cols, order = []) => {
-    if (!order?.length) return cols;
-    const rank = c => (order.includes(c.key) ? order.indexOf(c.key) : order.length);
-    return cols.map((c, i) => ({ c, i })).sort((a, b) => rank(a.c) - rank(b.c) || a.i - b.i).map(x => x.c);
-  };
+  const orderCols = SP.orderCols;
   const insightCols = (s, base, metrics) => {
     const cols = [...base, ...(s.showTracked ? metrics.filter(([k]) => s.track.includes(k)) : []).map(([key, , label, f]) => ({ key, label, align: "r", fmt: v => (v == null || (v === 0 && BLANK_ZERO.has(key)) ? "" : f(v)) }))];
     return orderCols(cols, s.order);
@@ -2110,37 +2106,8 @@
       campaignId: "", adGroupId, sponsoredType, adType, portfolioId };
   };
 
-  const validOrder = order => (Array.isArray(order) && order.every(k => typeof k === "string") ? order : []);
-  const mergeColumnOrder = (cols, hidden, visibleKeys) => {
-    let index = 0;
-    return cols.map(c => (hidden?.has(c.key) ? c.key : visibleKeys[index++])).filter(Boolean);
-  };
-  const createColumnOrderStore = storageKey => {
-    const memory = {};
-    const readStored = () => {
-      try {
-        const saved = JSON.parse(localStorage.getItem(storageKey) || "{}");
-        return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
-      } catch {
-        return {};
-      }
-    };
-    const readAll = () => ({ ...readStored(), ...memory });
-    return {
-      get: key => validOrder(readAll()[key]),
-      save(key, order) {
-        const next = validOrder(order);
-        memory[key] = next;
-        try {
-          localStorage.setItem(storageKey, JSON.stringify({ ...readStored(), [key]: next }));
-          delete memory[key];
-        } catch {
-          SP.toast("Could not save the column order in this browser, so it won't be remembered after you leave or reload this page.");
-        }
-        return next;
-      },
-    };
-  };
+  const mergeColumnOrder = SP.mergeColumnOrder;
+  const createColumnOrderStore = SP.columnOrderStore;
   const applyGridReorder = (grid, order) => {
     if (!grid) return;
     grid.cols = orderCols(grid.cols, order);
@@ -3652,10 +3619,6 @@
     ...searchMetricCols(["cpc", "impressions", "clicks", "orders", "sales", "conversion", "spend", "ctr", "acos", "roas"])
       .map(col => (col.key === "acos" ? { ...col, blankZero: false, fmt: v => (v == null ? "" : pct(v)) } : col)),
   ];
-  const bestMetricsCsvText = value => {
-    const text = String(value ?? "");
-    return /^[\s\u00a0]*[=+\-@]|^[\t\r]/.test(text) ? `'${text}` : text;
-  };
   const bestMetricsCsvCell = (col, row) => {
     const v = row[col.key];
     if (col.key === "state") return adGroupStateName(v);
@@ -3663,7 +3626,7 @@
     if (v == null) return "";
     if (["cpc", "sales", "spend", "roas"].includes(col.key)) return Number(v).toFixed(2);
     if (["conversion", "ctr", "acos"].includes(col.key)) return `${Number(v).toFixed(2)}%`;
-    return bestMetricsCsvText(v);
+    return SP.csvCell(v);
   };
   const bestMetricsLabel = col => (col.ariaLabel || String(col.label || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() || col.key);
   SP.pages["/Ads/BestMetrics"] = {

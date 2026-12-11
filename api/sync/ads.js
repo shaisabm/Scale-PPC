@@ -37,7 +37,7 @@ async function run(startedAt) {
   // at the deadline, and the next run carries on.
   if (hasSpCredentials()) {
     const deadline = startedAt + SP_DEADLINE_MS;
-    const work = Promise.resolve().then(() => syncSellingPartner({ db: getDb(), sp: createSpClient(spConfig(), { deadline }), profileId: cfg.profileId, timeZone: cfg.timeZone, budgetMs: 8_000, maxRequests: 4, listings: true, deadline }))
+    const work = Promise.resolve().then(() => syncSellingPartner({ db: getDb(), sp: createSpClient(spConfig(), { deadline }), profileId: cfg.profileId, timeZone: cfg.timeZone, budgetMs: 8_000, maxRequests: 4, deadline }))
       .catch(err => ({ errors: [err.message] }));
     summary.sellingPartner = await settleBy(work, startedAt + SP_ANSWER_MS, { stopped: "time_limit", errors: ["Seller Central work was still running at the time limit; the next run carries on."] });
   }

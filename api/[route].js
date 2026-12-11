@@ -8,14 +8,16 @@ import { handleMcpRequest } from "../server/mcp/http.js";
 import { authorizationServerMetadata, authorize, codeStore, originOf, protectedResourceMetadata, refreshStore, register, token } from "../server/mcp/oauth.js";
 import { approvalPage, connectorsPage } from "../server/mcp/pages.js";
 import { buildServer } from "../server/mcp/server.js";
-import { ValidationError, bulkSetProductHidden, listProducts, refreshProductCatalog, saveProductDetails } from "../server/products.js";
+import { handleProductsRoute } from "../server/products/details.js";
+import { listProductPackages, refreshProductPackages, saveProductCarton } from "../server/products/package.js";
 import { createSpClient, hasSpCredentials, spConfig } from "../server/spapi/client.js";
 
 // One function for the single-segment routes, so the app stays within the Hobby plan's 12
 // functions: sign-in (/api/login, /api/logout, /api/session), the remote MCP server (/api/mcp)
 // and its OAuth endpoints (/api/authorize, /api/token, /api/register, and the
-// /.well-known documents, rewritten here as /api/well-known), and the pages a signed-in person uses
-// beside it: change-set approval (/api/approve) and connected apps (/api/connectors).
+// /.well-known documents, rewritten here as /api/well-known), the pages a signed-in person uses
+// beside it: change-set approval (/api/approve) and connected apps (/api/connectors), and
+// product views (/api/products).
 
 const routeOf = request => {
   const url = new URL(request.url);
@@ -56,51 +58,57 @@ async function issueToken(request) {
   return token(request, process.env, { codes: codeStore(lazy), refreshTokens: refreshStore(lazy) });
 }
 
-const hasAdsCreds = () => ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(name => process.env[name]);
+const hasAdsCreds = () => ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(k => process.env[k]);
 
-async function getProducts(request) {
-  const denied = requireUser(request);
-  if (denied) return denied;
-  const profileId = process.env.AMAZON_ADS_PROFILE_ID;
-  if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
-  const includeHidden = new URL(request.url).searchParams.get("includeHidden") !== "0";
-  return json(await listProducts(getDb(), profileId, { includeHidden }));
-}
-
-async function postProducts(request) {
-  const denied = requireUser(request);
-  if (denied) return denied;
+function sameOriginDenied(request) {
   const reqUrl = new URL(request.url);
   const origin = request.headers.get("origin");
   const fetchSite = request.headers.get("sec-fetch-site");
   if ((origin && origin !== reqUrl.origin) || (!origin && fetchSite && fetchSite !== "same-origin" && fetchSite !== "none")) {
     return json({ error: "Cross-origin requests are forbidden." }, 403);
   }
+  return null;
+}
+
+async function handleProducts(request) {
+  const denied = requireUser(request);
+  if (denied) return denied;
+  if (new URL(request.url).searchParams.get("view") !== "package") return json({ error: "Invalid products view." }, 400);
   const profileId = process.env.AMAZON_ADS_PROFILE_ID;
   if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
+  if (request.method === "GET") return json(await listProductPackages(getDb(), { profileId }));
+  const crossOrigin = sameOriginDenied(request);
+  if (crossOrigin) return crossOrigin;
   const body = await request.json().catch(() => null);
-  if (!body || typeof body !== "object") return json({ error: "Invalid request body." }, 400);
-  const db = getDb();
-  try {
-    if (body.action === "bulkHide") {
-      return json(await bulkSetProductHidden(db, profileId, { asins: body.asins, hidden: body.hidden }));
+  if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "Invalid request body." }, 400);
+  if (request.method === "PUT" || body.action === "save-carton") {
+    try {
+      const carton = Object.hasOwn(body, "carton") ? body.carton : body;
+      return json(await saveProductCarton(getDb(), { profileId, asin: body.asin, carton }));
+    } catch (err) {
+      return json({ error: err.message }, 400);
     }
-    if (body.action === "update") {
-      return json(await saveProductDetails(db, profileId, body.asin, body));
-    }
-    if (body.action === "refresh") {
-      const deadline = Date.now() + 25_000;
-      const ads = hasAdsCreds() ? createAdsClient(adsConfig()) : null;
-      const sp = hasSpCredentials() ? createSpClient(spConfig(), { deadline }) : null;
-      const timeZone = process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles";
-      return json(await refreshProductCatalog(db, { profileId, timeZone, ads, sp, deadline }));
-    }
-    return json({ error: "Unsupported action." }, 400);
-  } catch (err) {
-    if (err instanceof ValidationError) return json({ error: err.message }, 400);
-    return json({ error: err.message || "Request failed." }, 502);
   }
+  if (request.method === "POST" && body.action === "refresh") {
+    if (!hasSpCredentials()) return json({ error: "Selling Partner API is not configured." }, 500);
+    const deadline = Date.now() + 45_000;
+    const ads = hasAdsCreds() ? createAdsClient(adsConfig()) : null;
+    const result = await refreshProductPackages(getDb(), {
+      profileId,
+      sp: createSpClient(spConfig(), { deadline }),
+      ads,
+      timeZone: process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles",
+      deadline,
+    });
+    return json(result);
+  }
+  return json({ error: "Unsupported products action." }, 400);
 }
+
+// /api/products serves the Products page; with ?view=package, the Package & carton page.
+const products = request => (new URL(request.url).searchParams.has("view")
+  ? handleProducts(request)
+  : handleProductsRoute(request, { db: database }));
 
 const ROUTES = {
   login: { POST: login },
@@ -115,7 +123,7 @@ const ROUTES = {
     GET: request => connectorsPage(request, { grants: async () => refreshStore(await database()) }),
     POST: request => connectorsPage(request, { grants: async () => refreshStore(await database()) }),
   },
-  products: { GET: getProducts, POST: postProducts },
+  products: { GET: products, POST: products, PUT: products },
   "well-known": { GET: wellKnown },
 };
 
@@ -129,5 +137,6 @@ async function dispatch(request) {
 
 export const GET = dispatch;
 export const POST = dispatch;
+export const PUT = dispatch;
 export const DELETE = dispatch;
 export const OPTIONS = dispatch;

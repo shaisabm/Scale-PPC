@@ -5,7 +5,7 @@ import { openApp, stubFetch, stubNavigation } from "./load-app.js";
 const LIVE_PRODUCTS = [
   {
     asin: "B0GWFSPMYQ",
-    sku: "SLX-HGS-01-New",
+    skus: ["SLX-HGS-01-New"],
     title: "Cordless Battle Ropes for Home Gym, Weighted Ropeless Jump Rope for Women",
     price: 26.99,
     status: "Active",
@@ -15,15 +15,15 @@ const LIVE_PRODUCTS = [
     unitWeight: 4.3439,
     productionCost: 8.5,
     freightCost: null,
-    productionTime: null,
-    freightTime: null,
+    productionLeadTime: null,
+    freightLeadTime: null,
     stocks: { production: 0, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
     carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null },
     preferredSku: "",
   },
   {
     asin: "B0GV9B5Z8H",
-    sku: "SLX-HGS-02",
+    skus: ["SLX-HGS-02"],
     title: "Cordless Battle Ropes for Home Gym, Weighted Ropeless Jump Rope for Women",
     price: 26.99,
     status: "Active",
@@ -33,15 +33,15 @@ const LIVE_PRODUCTS = [
     unitWeight: 4.5,
     productionCost: null,
     freightCost: null,
-    productionTime: null,
-    freightTime: null,
+    productionLeadTime: null,
+    freightLeadTime: null,
     stocks: { production: 0, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
     carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null },
     preferredSku: "",
   },
   {
     asin: "B0HMPR79CZ",
-    sku: "SLX-CJR-01",
+    skus: ["SLX-CJR-01"],
     title: "Ropeless Jump Rope with Counter, Weighted Cordless for Women",
     price: 14.99,
     status: "Active",
@@ -51,8 +51,8 @@ const LIVE_PRODUCTS = [
     unitWeight: null,
     productionCost: null,
     freightCost: null,
-    productionTime: null,
-    freightTime: null,
+    productionLeadTime: null,
+    freightLeadTime: null,
     stocks: { production: 0, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
     carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null },
     preferredSku: "",
@@ -215,7 +215,7 @@ describe("/Products/HideShow (live mode)", () => {
             });
           }
           rowsState = rowsState.map(p => (p.asin === body.asin ? { ...p, ...body } : p));
-          return { product: rowsState.find(p => p.asin === body.asin), products: rowsState };
+          return { saved: true, product: rowsState.find(p => p.asin === body.asin), products: rowsState };
         }
         if (body.action === "refresh") {
           return new Promise(resolve => { resolveRefresh = resolve; });
@@ -257,6 +257,18 @@ describe("/Products/HideShow (live mode)", () => {
     await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
     expect(postBodies.at(-1)).toEqual({ action: "update", asin: "B0GWFSPMYQ", productionCost: 9.25 });
     expect(document.activeElement).toBe(document.querySelector('[data-edit-product="B0GWFSPMYQ"]'));
+
+    // Lead times go out, and come back, under the Products API's names; the SKU shown is the first known one.
+    expect(document.querySelector('tr[data-k="B0GWFSPMYQ"]').textContent).toContain("SLX-HGS-01-New");
+    document.querySelector('[data-edit-product="B0GWFSPMYQ"]').click();
+    modal = document.querySelector(".prod-edit-modal");
+    modal.querySelector('[name="productionTime"]').value = "21";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+    expect(postBodies.at(-1)).toEqual({ action: "update", asin: "B0GWFSPMYQ", productionLeadTime: 21 });
+    document.querySelector('[data-edit-product="B0GWFSPMYQ"]').click();
+    expect(document.querySelector('.prod-edit-modal [name="productionTime"]').value).toBe("21");
+    document.querySelector(".prod-edit-modal [data-close]").click();
 
     // While save is in flight, inputs & backdrop dismissal are locked; once settled, values stay and backdrop works.
     document.querySelector('[data-edit-product="B0GWFSPMYQ"]').click();
@@ -363,7 +375,7 @@ describe("/Products/HideShow (live mode)", () => {
         }
         if (body.action === "update" && body.hidden === true) {
           rows[0].hidden = true;
-          return { committed: true, reloadError: "Temporary read failure" };
+          return { saved: true, refreshFailed: true, refreshError: "Temporary read failure" };
         }
         return { status: 400, json: { error: "Unexpected" } };
       },
@@ -394,10 +406,10 @@ describe("/Products/HideShow (live mode)", () => {
     expect(tabWhileSaving.defaultPrevented).toBe(true);
     expect(document.activeElement).toBe(modal.querySelector('[role="dialog"]'));
 
-    // When commit succeeds with reloadError, modal closes cleanly and GET reloads once without retrying POST.
+    // When the save commits but the list reload fails, modal closes cleanly and GET reloads once without retrying POST.
     rows[0].preferredSku = "TRAP-WAIT";
     rows[0].hidden = true;
-    resolveDelayed({ committed: true, reloadError: "Read timeout" });
+    resolveDelayed({ saved: true, refreshFailed: true, refreshError: "Read timeout" });
     await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
     await vi.waitFor(() => expect(getCount).toBe(2));
     expect(calls).toHaveLength(1);

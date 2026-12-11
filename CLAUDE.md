@@ -79,7 +79,7 @@ CI (`.github/workflows/ci.yml`) runs Lint (both configs), Typecheck and Test on 
 
 - Commit only as the repo-local git identity (Shaisab Mistry, already set in `.git/config`). No co-authors.
 - No `Co-Authored-By` trailers, no "Generated with ..." lines, and no mention of the tools or assistants used to make a change. This applies to commit messages, PR titles and bodies, branch names, code comments and committed files.
-- Every change goes through a branch and a PR into `main`. Never commit to or push `main` directly. The `main` ruleset rejects direct and force pushes and requires a PR whose review threads are all resolved. It requires no status checks, so confirm that CI passes before merging.
+- Every change goes through a branch and a PR into `main`. Never commit to or push `main` directly. The `main` ruleset rejects direct and force pushes and requires a PR whose review threads are all resolved, with a successful Coolify preview deployment (GitHub environment `scale-ppc (preview)`). Coolify builds that preview from the PR branch's `Dockerfile` and comments on the PR with the result, so a branch made before the `Dockerfile` landed needs `main` merged in first. PRs from forks get no preview, and the ruleset has no bypass list, so merging one means turning that rule off first. No status checks are required, so confirm that CI passes before merging.
 - Keep `.claude/` out of commits. It is excluded locally through `.git/info/exclude`.
 
 ## Tests

@@ -365,4 +365,76 @@ describe("/Products (Product details) page", () => {
     const headers = [...document.querySelectorAll('[data-grid="pd"] thead th')].slice(0, 3).map(th => th.textContent.trim());
     expect(headers[1]).toContain("ASIN");
   });
+
+  it("preserves multiline notes in textarea, sends only modified fields from Edit modal, and ignores out-of-order older responses", async () => {
+    const state = sampleLiveProducts();
+    const posts = [];
+    let resolveFirstEdit = null;
+    stubFetch({
+      "GET /api/products": () => ({ ...state, products: state.products.map(p => ({ ...p })) }),
+      "POST /api/products": async init => {
+        const payload = JSON.parse(init.body);
+        posts.push(payload);
+        const item = state.products.find(p => p.asin === payload.asin);
+        if (payload.action === "update" && payload.shortName === "First Async") {
+          const olderSnap = state.products.map(p => (p.asin === payload.asin ? { ...p, shortName: "First Async" } : { ...p }));
+          item.shortName = "First Async";
+          return await new Promise(resolve => {
+            resolveFirstEdit = () => resolve({ updatedAt: "2026-12-07T01:00:00Z", products: olderSnap });
+          });
+        }
+        Object.assign(item, payload);
+        return { updatedAt: "2026-12-07T02:00:00Z", products: state.products.map(p => ({ ...p })) };
+      },
+    });
+
+    await openApp("/Products", { env: "production" });
+    await waitForSelector('[data-grid="pd"]');
+
+    // 1. Multiline note inline editor uses <textarea>, keeps newlines, and blur without changes does not POST
+    document.querySelector('[data-pd-edit="note"][data-asin="B0GWFSPMYQ"]').click();
+    const area = document.querySelector(".pd-inline-in");
+    expect(area.tagName).toBe("TEXTAREA");
+    area.value = "First line\nSecond line";
+    area.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await flush();
+    expect(posts[0]).toMatchObject({ action: "update", asin: "B0GWFSPMYQ", note: "First line\nSecond line" });
+
+    // Re-open multiline note and blur without changes -> preserves \n and avoids spurious POST
+    document.querySelector('[data-pd-edit="note"][data-asin="B0GWFSPMYQ"]').click();
+    const areaReopen = document.querySelector(".pd-inline-in");
+    expect(areaReopen.value).toBe("First line\nSecond line");
+    const postsBeforeBlur = posts.length;
+    areaReopen.dispatchEvent(new Event("blur"));
+    await flush();
+    expect(posts).toHaveLength(postsBeforeBlur);
+
+    // 2. Edit modal sends ONLY modified fields so completed background edits are never overwritten
+    document.querySelector('[data-pd-modal="B0GWFSPMYQ"]').click();
+    const modal = document.querySelector(".pd-edit-modal");
+    modal.querySelector('[name="note"]').value = "Modal note only";
+    modal.querySelector('[data-ok]').click();
+    await flush();
+    const modalPost = posts[posts.length - 1];
+    expect(modalPost).toEqual({ action: "update", asin: "B0GWFSPMYQ", note: "Modal note only" });
+    expect("productionCost" in modalPost).toBe(false);
+
+    // 3. Out-of-order older mutation response must not overwrite newer committed UI snapshot
+    document.querySelector('[data-pd-edit="shortName"][data-asin="B0GWFSPMYQ"]').click();
+    const shortIn1 = document.querySelector('.pd-inline-in:not([data-committing="1"])');
+    shortIn1.value = "First Async";
+    shortIn1.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await vi.waitFor(() => expect(typeof resolveFirstEdit).toBe("function"));
+
+    document.querySelector('[data-pd-edit="freightCost"][data-asin="B0GWFSPMYQ"]').click();
+    const costIn2 = document.querySelector('.pd-inline-in:not([data-committing="1"])');
+    costIn2.value = "3.45";
+    costIn2.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await flush();
+    expect(document.querySelector('[data-pd-edit="freightCost"][data-asin="B0GWFSPMYQ"]').textContent).toContain("$3.45");
+
+    resolveFirstEdit();
+    await flush();
+    expect(document.querySelector('[data-pd-edit="freightCost"][data-asin="B0GWFSPMYQ"]').textContent).toContain("$3.45");
+  });
 });

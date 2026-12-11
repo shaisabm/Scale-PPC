@@ -149,6 +149,7 @@ table.grid.is-resized th, table.grid.is-resized td { overflow: hidden; text-over
 .pd-cell-edit:hover { opacity: .85; }
 .pd-inline-in { width: 100%; min-width: 96px; max-width: 240px; height: 32px; border: 1px solid var(--link); border-radius: 6px; padding: 0 8px; font: inherit; background: #fff; color: var(--body); outline: 2px solid #c7dbff; }
 .pd-inline-in.num { width: 96px; min-width: 76px; text-align: right; }
+.pd-inline-in.area { height: auto; min-height: 44px; padding: 5px 8px; resize: vertical; }
 .pd-custom-cost { font-size: .8125rem; color: var(--muted); font-weight: 400; margin-top: 2px; }
 .pd-parent { display: block; color: var(--muted); font-size: .8125rem; font-weight: 400; margin-top: 2px; }
 .pd-action-btn { border: 0; background: none; padding: 4px; border-radius: 6px; color: #2e9e5b; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }

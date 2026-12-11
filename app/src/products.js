@@ -211,6 +211,32 @@
       const sampleList = data?.products || [];
       let refreshCursor = null;
       let deferredProducts = null;
+      let requestSeq = 0;
+      let appliedSeq = 0;
+      let appliedUpdatedAt = data?.updatedAt ? String(data.updatedAt) : "";
+      const cmpIso = (a, b) => {
+        const ta = Date.parse(String(a || "")), tb = Date.parse(String(b || ""));
+        if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+        return String(a || "").localeCompare(String(b || ""));
+      };
+      const isFreshSnapshot = (seq, updatedAt) => {
+        const nextTs = String(updatedAt || "");
+        if (nextTs && appliedUpdatedAt) {
+          const diff = cmpIso(nextTs, appliedUpdatedAt);
+          if (diff < 0) return false;
+          if (diff > 0) return true;
+        }
+        return seq >= appliedSeq;
+      };
+      const acceptSnapshot = (seq, res) => {
+        if (!res || !Array.isArray(res.products) || !isFreshSnapshot(seq, res.updatedAt)) return false;
+        appliedSeq = Math.max(appliedSeq, seq);
+        if (res.updatedAt && (!appliedUpdatedAt || cmpIso(res.updatedAt, appliedUpdatedAt) > 0)) {
+          appliedUpdatedAt = String(res.updatedAt);
+        }
+        syncRows(res.products);
+        return true;
+      };
       const hasOtherInlineEditor = () => Boolean(document.querySelector('[data-grid="pd"] .pd-inline-in:not([data-committing="1"])'));
       const applyRows = products => {
         grid.rows = (products || []).map(toGridRow);
@@ -231,19 +257,20 @@
         deferredProducts = null;
         applyRows(products);
       };
-      const applyMutationResult = async (res, msg) => {
+      const applyMutationResult = async (res, msg, seq = 0) => {
         if (res?.refreshFailed) {
           SP.toast(`${msg} Reloading list…`);
           try {
+            const reloadSeq = ++requestSeq;
             const fresh = await SP.api.get("/api/products");
-            if (root.isConnected) syncRows(fresh.products);
+            if (root.isConnected) acceptSnapshot(reloadSeq, fresh);
             return { reloaded: true };
           } catch {
             SP.toast(`${msg} Reload the page to see updates.`);
             return { reloaded: false };
           }
         }
-        syncRows(res.products);
+        acceptSnapshot(seq, res);
         SP.toast(msg);
         return { reloaded: true };
       };
@@ -335,13 +362,23 @@
         if (!cell) return;
         const originalHtml = btn.outerHTML;
         btn.dataset.editing = "1";
-        const input = document.createElement("input");
-        input.type = numeric ? "number" : "text";
-        if (numeric) {
-          input.step = field.endsWith("Cost") || field.endsWith("cost") ? "0.01" : "1";
-          input.min = "0";
+        const multiline = field === "note";
+        /** @type {HTMLInputElement | HTMLTextAreaElement} */
+        let input;
+        if (multiline) {
+          const area = document.createElement("textarea");
+          area.rows = 2;
+          input = area;
+        } else {
+          const textIn = document.createElement("input");
+          textIn.type = numeric ? "number" : "text";
+          if (numeric) {
+            textIn.step = field.endsWith("Cost") || field.endsWith("cost") ? "0.01" : "1";
+            textIn.min = "0";
+          }
+          input = textIn;
         }
-        input.className = `pd-inline-in${numeric ? " num" : ""}`;
+        input.className = `pd-inline-in${numeric ? " num" : ""}${multiline ? " area" : ""}`;
         input.value = initialVal == null ? "" : String(initialVal);
         input.setAttribute("aria-label", btn.title || field);
         btn.replaceWith(input);
@@ -389,8 +426,8 @@
             restore();
           }
         };
-        input.addEventListener("keydown", e => {
-          if (e.key === "Enter") {
+        input.addEventListener("keydown", /** @param {KeyboardEvent} e */ e => {
+          if (e.key === "Enter" && (!multiline || !e.shiftKey)) {
             e.preventDefault();
             finish(true);
           } else if (e.key === "Escape") {
@@ -404,6 +441,17 @@
       };
 
       const openEditModal = row => {
+        const initial = {
+          obsolete: Boolean(row.obsolete),
+          preferredSku: String(row.preferredSku || ""),
+          shortName: String(row.shortName || ""),
+          parentShortName: String(row.parentShortName || ""),
+          productionCost: row.productionCost ?? null,
+          freightCost: row.freightCost ?? null,
+          productionLeadTime: row.productionLeadTime ?? null,
+          freightLeadTime: row.freightLeadTime ?? null,
+          note: String(row.note || ""),
+        };
         const skuListId = `pd-skus-${row.asin}`;
         const body = `<div class="pd-edit-head">
             ${renderProductThumb(row.p, row)}
@@ -414,19 +462,19 @@
           </div>
           <div class="pd-edit-grid">
             <label class="field"><span>Preferred SKU</span>
-              <input name="preferredSku" list="${SP.esc(skuListId)}" value="${SP.esc(row.preferredSku || "")}" maxlength="100">
+              <input name="preferredSku" list="${SP.esc(skuListId)}" value="${SP.esc(initial.preferredSku)}" maxlength="100">
               <datalist id="${SP.esc(skuListId)}">${(row.skus || []).map(s => `<option value="${SP.esc(s)}"></option>`).join("")}</datalist>
             </label>
             <label class="field"><span>Obsolete</span>
-              <select name="obsolete"><option value="false"${!row.obsolete ? " selected" : ""}>False</option><option value="true"${row.obsolete ? " selected" : ""}>True</option></select>
+              <select name="obsolete"><option value="false"${!initial.obsolete ? " selected" : ""}>False</option><option value="true"${initial.obsolete ? " selected" : ""}>True</option></select>
             </label>
-            <label class="field"><span>Short name</span><input name="shortName" value="${SP.esc(row.shortName || "")}" maxlength="200"></label>
-            <label class="field"><span>Parent short name</span><input name="parentShortName" value="${SP.esc(row.parentShortName || "")}" maxlength="200"${row.parentAsin ? "" : ' disabled placeholder="No parent ASIN"' }></label>
-            <label class="field"><span>Default production cost ($)</span><input type="number" step="0.01" min="0" name="productionCost" value="${row.productionCost ?? ""}"></label>
-            <label class="field"><span>Default freight cost ($)</span><input type="number" step="0.01" min="0" name="freightCost" value="${row.freightCost ?? ""}"></label>
-            <label class="field"><span>Production lead time (days)</span><input type="number" step="1" min="0" name="productionLeadTime" value="${row.productionLeadTime ?? ""}"></label>
-            <label class="field"><span>Freight lead time (days)</span><input type="number" step="1" min="0" name="freightLeadTime" value="${row.freightLeadTime ?? ""}"></label>
-            <label class="field full"><span>Note</span><textarea name="note" maxlength="1000">${SP.esc(row.note || "")}</textarea></label>
+            <label class="field"><span>Short name</span><input name="shortName" value="${SP.esc(initial.shortName)}" maxlength="200"></label>
+            <label class="field"><span>Parent short name</span><input name="parentShortName" value="${SP.esc(initial.parentShortName)}" maxlength="200"${row.parentAsin ? "" : ' disabled placeholder="No parent ASIN"' }></label>
+            <label class="field"><span>Default production cost ($)</span><input type="number" step="0.01" min="0" name="productionCost" value="${initial.productionCost ?? ""}"></label>
+            <label class="field"><span>Default freight cost ($)</span><input type="number" step="0.01" min="0" name="freightCost" value="${initial.freightCost ?? ""}"></label>
+            <label class="field"><span>Production lead time (days)</span><input type="number" step="1" min="0" name="productionLeadTime" value="${initial.productionLeadTime ?? ""}"></label>
+            <label class="field"><span>Freight lead time (days)</span><input type="number" step="1" min="0" name="freightLeadTime" value="${initial.freightLeadTime ?? ""}"></label>
+            <label class="field full"><span>Note</span><textarea name="note" maxlength="1000">${SP.esc(initial.note)}</textarea></label>
           </div>
           <p class="pd-edit-error" data-pd-modal-err role="alert" hidden></p>`;
 
@@ -448,23 +496,34 @@
           const frLead = parseInlineInput("freightLeadTime", $("[name=freightLeadTime]", m).value);
           if (!frLead.ok) { showErr(frLead.error); return false; }
 
-          const payload = {
-            action: "update",
-            asin: row.asin,
+          const next = {
             obsolete: $("[name=obsolete]", m).value === "true",
             preferredSku: $("[name=preferredSku]", m).value.trim(),
             shortName: $("[name=shortName]", m).value.trim(),
-            ...(row.parentAsin ? { parentShortName: $("[name=parentShortName]", m).value.trim(), expectedParentAsin: row.parentAsin } : {}),
+            ...(row.parentAsin ? { parentShortName: $("[name=parentShortName]", m).value.trim() } : {}),
             productionCost: prodCost.value,
             freightCost: frCost.value,
             productionLeadTime: prodLead.value,
             freightLeadTime: frLead.value,
             note: $("[name=note]", m).value.trim(),
           };
+          const changes = {};
+          for (const [k, v] of Object.entries(next)) {
+            if (v !== initial[k]) changes[k] = v;
+          }
+          if ("parentShortName" in changes) changes.expectedParentAsin = row.parentAsin;
+          if (!Object.keys(changes).length) {
+            m.remove();
+            SP.toast(`Saved product ${row.asin}.`);
+            return false;
+          }
+
+          const payload = { action: "update", asin: row.asin, ...changes };
+          const seq = ++requestSeq;
           okBtn.disabled = true;
           postOrSample(payload).then(res => {
             m.remove();
-            return applyMutationResult(res, `Saved product ${row.asin}.`);
+            return applyMutationResult(res, `Saved product ${row.asin}.`, seq);
           }, err => {
             okBtn.disabled = false;
             showErr(err.message);
@@ -503,6 +562,7 @@
           if (!frCost.ok) { showErr(frCost.error); return false; }
           if (prodCost.value == null && frCost.value == null) { showErr("Enter a production cost, freight cost, or both."); return false; }
 
+          const seq = ++requestSeq;
           okBtn.disabled = true;
           postOrSample({
             action: "save-cost",
@@ -514,7 +574,7 @@
             freightCost: frCost.value,
           }).then(res => {
             m.remove();
-            return applyMutationResult(res, existing ? "Landing cost updated." : "Landing cost added.");
+            return applyMutationResult(res, existing ? "Landing cost updated." : "Landing cost added.", seq);
           }, err => {
             okBtn.disabled = false;
             showErr(err.message);
@@ -547,13 +607,14 @@
             ...(refreshCursor && !resetCycle ? { cursor: refreshCursor } : {}),
             ...(resetCycle ? { reset: true } : {}),
           };
+          const seq = ++requestSeq;
           SP.api.post("/api/products", payload).then(res => {
             if (!root.isConnected) return;
             refreshCursor = res.summary?.nextCursor || null;
             refreshBtn.title = refreshCursor
               ? `Partially refreshed. Click to resume from ${refreshCursor} (Shift+click to restart).`
               : "Refresh products";
-            syncRows(res.products);
+            acceptSnapshot(seq, res);
             SP.toast(res.warnings?.length ? `Products refreshed with warnings: ${res.warnings[0]}` : "Products refreshed.");
           }, err => {
             if (root.isConnected) SP.toast(err.message);
@@ -584,13 +645,14 @@
             initialVal: row[field],
             numeric,
             onCommit: async nextVal => {
+              const seq = ++requestSeq;
               const res = await postOrSample({
                 action: "update",
                 asin: row.asin,
                 [field]: nextVal,
                 ...(field === "parentShortName" ? { expectedParentAsin: row.parentAsin } : {}),
               });
-              return applyMutationResult(res, `Updated ${row.asin}.`);
+              return applyMutationResult(res, `Updated ${row.asin}.`, seq);
             },
           });
           return;
@@ -629,6 +691,7 @@
             initialVal: lc[field],
             numeric: true,
             onCommit: async nextVal => {
+              const seq = ++requestSeq;
               const res = await postOrSample({
                 action: "save-cost",
                 asin: row.asin,
@@ -637,7 +700,7 @@
                 endDate: lc.endDate || "",
                 [field]: nextVal,
               });
-              return applyMutationResult(res, "Landing cost updated.");
+              return applyMutationResult(res, "Landing cost updated.", seq);
             },
           });
           return;
@@ -650,9 +713,10 @@
             const okBtn = $("[data-ok]", m), errEl = $("[data-pd-modal-err]", m);
             okBtn.disabled = true;
             errEl.hidden = true;
+            const seq = ++requestSeq;
             postOrSample({ action: "delete-cost", asin, startDate }).then(res => {
               m.remove();
-              return applyMutationResult(res, "Landing cost deleted.");
+              return applyMutationResult(res, "Landing cost deleted.", seq);
             }, err => {
               okBtn.disabled = false;
               errEl.textContent = err.message;

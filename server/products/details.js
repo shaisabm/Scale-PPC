@@ -10,6 +10,7 @@ import { catalogAsins, refreshCatalog, refreshInventory } from "../spapi/sync.js
 
 const ASIN_RE = /^[A-Z0-9]{10}$/;
 const MAX_ADS_IMAGE_HYDRATION_ATTEMPTS = 3;
+const ADS_HYDRATION_LEASE_MS = 15_000;
 const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 const hasAdsCreds = (env = process.env) => ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(k => env[k]);
 
@@ -35,8 +36,9 @@ const cents = value => {
 
 const parseCost = (raw, label) => {
   if (raw === undefined) return undefined;
-  if (raw === null || String(raw).trim() === "") return null;
+  if (raw === null) return null;
   if (typeof raw !== "number" && typeof raw !== "string") throw new ProductInputError(`${label} must be a number.`);
+  if (typeof raw === "string" && raw.trim() === "") return null;
   const n = Number(raw);
   if (!Number.isFinite(n) || n < 0) throw new ProductInputError(`${label} must be 0 or greater.`);
   if (n > 1_000_000_000) throw new ProductInputError(`${label} is too large.`);
@@ -47,8 +49,9 @@ const parseCost = (raw, label) => {
 
 const parseLeadTime = (raw, label) => {
   if (raw === undefined) return undefined;
-  if (raw === null || String(raw).trim() === "") return null;
+  if (raw === null) return null;
   if (typeof raw !== "number" && typeof raw !== "string") throw new ProductInputError(`${label} must be a whole number of days.`);
+  if (typeof raw === "string" && raw.trim() === "") return null;
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 0 || n > 3650) throw new ProductInputError(`${label} must be a whole number between 0 and 3650 days.`);
   return n;
@@ -244,6 +247,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     const status = String(rawStatus || "");
     if (!status) return;
     const obsAt = String(rawObsAt || "");
+    bumpUpdated(entry, obsAt);
     if (!entry.explicitStatus || (obsAt && (!entry.explicitStatusAt || cmpTsDesc(obsAt, entry.explicitStatusAt) < 0))) {
       entry.explicitStatus = status;
       entry.explicitStatusAt = obsAt;
@@ -562,20 +566,59 @@ export async function deleteLandingCost(db, profileId, input, { today = todayIn(
   return refreshAfterMutation(db, profileId, asin, today);
 }
 
-async function recordAdsImageAttempts(db, profileId, today, asins, status, at) {
+async function markAdsImageDone(db, profileId, today, asins, at) {
   if (!asins.length) return;
   await db.batch([
     { sql: "DELETE FROM ads_product_image_attempts WHERE profile_id = ? AND date < ?", args: [profileId, addDays(today, -7)] },
     ...asins.map(asin => ({
       sql: `INSERT INTO ads_product_image_attempts (profile_id, date, asin, status, attempts, updated_at)
-            VALUES (?, ?, ?, ?, 1, ?)
+            VALUES (?, ?, ?, 'done', 0, ?)
             ON CONFLICT (profile_id, date, asin) DO UPDATE SET
-              status = excluded.status,
-              attempts = ads_product_image_attempts.attempts + 1,
+              status = 'done',
               updated_at = excluded.updated_at`,
-      args: [profileId, today, asin, status, at],
+      args: [profileId, today, asin, at],
     })),
   ], "write");
+}
+
+async function reserveAdsImageAttempts(db, profileId, today, candidates, at) {
+  if (!candidates.length) return [];
+  const leaseSecs = ADS_HYDRATION_LEASE_MS / 1000;
+  const results = await db.batch([
+    { sql: "DELETE FROM ads_product_image_attempts WHERE profile_id = ? AND date < ?", args: [profileId, addDays(today, -7)] },
+    ...candidates.map(asin => ({
+      sql: `INSERT INTO ads_product_image_attempts (profile_id, date, asin, status, attempts, updated_at)
+            VALUES (?, ?, ?, 'pending', 1, ?)
+            ON CONFLICT (profile_id, date, asin) DO UPDATE SET
+              status = 'pending',
+              attempts = ads_product_image_attempts.attempts + 1,
+              updated_at = excluded.updated_at
+            WHERE ads_product_image_attempts.status <> 'done'
+              AND ads_product_image_attempts.attempts < ?
+              AND (
+                ads_product_image_attempts.status <> 'pending'
+                OR julianday(?) IS NULL
+                OR julianday(ads_product_image_attempts.updated_at) IS NULL
+                OR (julianday(?) - julianday(ads_product_image_attempts.updated_at)) * 86400.0 >= ?
+              )
+            RETURNING asin`,
+      args: [profileId, today, asin, at, MAX_ADS_IMAGE_HYDRATION_ATTEMPTS, at, at, leaseSecs],
+    })),
+  ], "write");
+  return results.slice(1).flatMap(r => r.rows.map(row => String(row.asin)));
+}
+
+async function finalizeAdsImageAttempts(db, profileId, today, asins, status, at) {
+  if (!asins.length) return;
+  await db.batch(
+    asins.map(asin => ({
+      sql: `UPDATE ads_product_image_attempts
+            SET status = ?, updated_at = ?
+            WHERE profile_id = ? AND date = ? AND asin = ? AND status = 'pending'`,
+      args: [status, at, profileId, today, asin],
+    })),
+    "write",
+  );
 }
 
 /**
@@ -605,8 +648,7 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
     });
     const missingToday = new Set(notFoundRows.map(r => String(r.asin)));
     const due = allAsins.filter(a => !missingToday.has(a));
-    const resumed = startFrom ? due.filter(a => a >= startFrom) : due;
-    const asins = resumed.length || !startFrom ? resumed : due;
+    const asins = startFrom ? due.filter(a => a >= startFrom) : due;
     if (asins.length) {
       if (now() + 3000 >= deadline) {
         summary.nextCursor = asins[0];
@@ -629,12 +671,17 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
   }
 
   if (ads) {
-    try {
-      const asins = await catalogAsins(db, profileId, profileId);
-      summary.metadataUpdated = await refreshProducts(db, ads, profileId, at, { timeoutMs: Math.max(2000, Math.min(8000, deadline - now())), extraAsins: asins });
-      await recordAdsImageAttempts(db, profileId, today, asins, "done", at);
-    } catch (err) {
-      warnings.push(`Ads metadata refresh: ${err.message}`);
+    const remainingMs = deadline - now();
+    if (remainingMs < 2000) {
+      warnings.push("Ads metadata refresh skipped at the time limit.");
+    } else {
+      try {
+        const asins = await catalogAsins(db, profileId, profileId);
+        summary.metadataUpdated = await refreshProducts(db, ads, profileId, at, { timeoutMs: Math.min(8000, remainingMs), extraAsins: asins });
+        await markAdsImageDone(db, profileId, today, asins, at);
+      } catch (err) {
+        warnings.push(`Ads metadata refresh: ${err.message}`);
+      }
     }
   }
 
@@ -643,7 +690,8 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
 }
 
 async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZone = "America/Los_Angeles", now = Date.now } = {}) {
-  const today = todayIn(timeZone, now());
+  const nowMs = now();
+  const today = todayIn(timeZone, nowMs);
   const state = await listProducts(db, profileId, { today });
   const [unhydratedRes, snapRes, missing404Res, adsAttemptRes] = await db.batch([
     {
@@ -659,16 +707,24 @@ async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZ
       args: [profileId, today],
     },
     {
-      sql: "SELECT asin, status, attempts FROM ads_product_image_attempts WHERE profile_id = ? AND date = ?",
+      sql: "SELECT asin, status, attempts, updated_at FROM ads_product_image_attempts WHERE profile_id = ? AND date = ?",
       args: [profileId, today],
     },
   ], "read");
   const missingStatus = new Set(unhydratedRes.rows.map(r => String(r.asin)));
   const spCheckedToday = new Set(snapRes.rows.map(r => String(r.asin)));
   const missing404 = new Set(missing404Res.rows.map(r => String(r.asin)));
-  const adsExhaustedToday = new Set(
+  const staleBefore = nowMs - ADS_HYDRATION_LEASE_MS;
+  const adsBlockedToday = new Set(
     adsAttemptRes.rows
-      .filter(r => r.status === "done" || Number(r.attempts) >= MAX_ADS_IMAGE_HYDRATION_ATTEMPTS)
+      .filter(r => {
+        if (r.status === "done" || Number(r.attempts) >= MAX_ADS_IMAGE_HYDRATION_ATTEMPTS) return true;
+        if (r.status === "pending") {
+          const startedMs = Date.parse(String(r.updated_at || ""));
+          return Number.isFinite(startedMs) && startedMs > staleBefore;
+        }
+        return false;
+      })
       .map(r => String(r.asin)),
   );
 
@@ -677,14 +733,14 @@ async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZ
     .map(p => p.asin);
   const spCandidates = [...new Set([...missingStatus, ...activeNoImageForSp])].filter(a => !missing404.has(a));
   const initialAdsCandidates = state.products
-    .filter(p => p.status === "Active" && !p.image && !missing404.has(p.asin) && !adsExhaustedToday.has(p.asin))
+    .filter(p => p.status === "Active" && !p.image && !missing404.has(p.asin) && !adsBlockedToday.has(p.asin))
     .map(p => p.asin);
   if (!spCandidates.length && !initialAdsCandidates.length) return state;
 
-  const deadline = now() + 8_000;
+  const deadline = nowMs + 8_000;
   const sp = spCandidates.length ? (createSp ? createSp({ deadline }) : (hasSpCredentials() ? createSpClient(spConfig(), { deadline }) : null)) : null;
 
-  const at = new Date(now()).toISOString();
+  const at = new Date(nowMs).toISOString();
   if (sp && spCandidates.length) {
     try {
       await refreshCatalog(db, sp, profileId, today, spCandidates, at, { timeUp: () => now() + 1500 >= deadline });
@@ -694,19 +750,24 @@ async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZ
   }
   const afterSp = sp && spCandidates.length ? await listProducts(db, profileId, { today }) : state;
   const adsCandidates = afterSp.products
-    .filter(p => p.status === "Active" && !p.image && !adsExhaustedToday.has(p.asin))
+    .filter(p => p.status === "Active" && !p.image && !adsBlockedToday.has(p.asin))
     .map(p => p.asin);
-  const ads = adsCandidates.length ? (createAds ? createAds() : (hasAdsCreds() ? createAdsClient(adsConfig()) : null)) : null;
+  const remainingMs = deadline - now();
+  const ads = adsCandidates.length && remainingMs >= 1500
+    ? (createAds ? createAds() : (hasAdsCreds() ? createAdsClient(adsConfig()) : null))
+    : null;
   if (ads && adsCandidates.length) {
     const atAds = new Date(now()).toISOString();
+    const reserved = await reserveAdsImageAttempts(db, profileId, today, adsCandidates, atAds);
+    if (!reserved.length) return afterSp;
     try {
       await refreshProducts(db, ads, profileId, atAds, {
-        timeoutMs: Math.max(1500, Math.min(5000, deadline - now())),
-        extraAsins: adsCandidates,
+        timeoutMs: Math.min(5000, Math.max(0, deadline - now())),
+        extraAsins: reserved,
       });
-      await recordAdsImageAttempts(db, profileId, today, adsCandidates, "done", atAds);
+      await finalizeAdsImageAttempts(db, profileId, today, reserved, "done", new Date(now()).toISOString());
     } catch {
-      await recordAdsImageAttempts(db, profileId, today, adsCandidates, "failed", atAds).catch(() => {});
+      await finalizeAdsImageAttempts(db, profileId, today, reserved, "failed", new Date(now()).toISOString()).catch(() => {});
     }
     return listProducts(db, profileId, { today });
   }

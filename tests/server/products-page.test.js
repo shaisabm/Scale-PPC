@@ -304,6 +304,21 @@ describe("Product details server store and API", () => {
       productionCost: "1e307",
     })).rejects.toThrow(/too large/);
 
+    // Rejects non-scalar values instead of treating [] as blank and clearing saved fields
+    await expect(updateProduct(db, "111", {
+      asin: "B0CHILD111",
+      productionCost: [],
+    })).rejects.toMatchObject({ status: 400 });
+    await expect(updateProduct(db, "111", {
+      asin: "B0CHILD111",
+      productionLeadTime: [],
+    })).rejects.toMatchObject({ status: 400 });
+    await expect(saveLandingCost(db, "111", {
+      asin: "B0CHILD111",
+      startDate: "2026-12-01",
+      productionCost: {},
+    })).rejects.toMatchObject({ status: 400 });
+
     // Rejects stale expectedParentAsin with 409 conflict inside transaction
     await expect(updateProduct(db, "111", {
       asin: "B0CHILD111",
@@ -939,5 +954,129 @@ describe("Product details server store and API", () => {
       });
     }
     expect(capCalls).toBe(3);
+
+    // Concurrent GET requests with 2 prior failures atomically reserve the 3rd attempt and do not exceed limit
+    await db.batch([
+      { sql: "DELETE FROM ads_product_image_attempts WHERE profile_id = '111' AND asin = 'B0CONC0001'" },
+      { sql: "INSERT OR REPLACE INTO sp_products (profile_id, asin, sku, title, price, image_url, status, updated_at) VALUES ('111', 'B0CONC0001', 'SKU-CONC', 'Concurrent Item', 15.0, '', 'Active', '2026-12-07T12:00:00Z')" },
+      { sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES ('111', '2026-12-07', 'B0CONC0001', 'done', NULL, '2026-12-07T12:00:00Z')" },
+      { sql: "INSERT INTO ads_product_image_attempts (profile_id, date, asin, status, attempts, updated_at) VALUES ('111', '2026-12-07', 'B0CONC0001', 'failed', 2, '2026-12-07T12:00:00Z')" },
+    ]);
+    await db.execute("DELETE FROM ads_product_image_attempts WHERE profile_id = '111' AND asin IN ('B0ADRETRY1', 'B0CAPRETRY')");
+    await db.execute("UPDATE sp_products SET status = 'Inactive' WHERE profile_id = '111' AND asin = 'B0CAPRETRY'");
+    let concurrentAdsCalls = 0;
+    let releaseConcurrentAds;
+    const concAds = () => ({
+      async request() {
+        concurrentAdsCalls += 1;
+        await new Promise(resolve => { releaseConcurrentAds = resolve; });
+        return { status: 500, data: {} };
+      },
+    });
+    const reqA = handleProductsRoute(makeReq("https://app.test/api/products", { cookie: signedCookie() }), {
+      db: async () => db,
+      createSp: spOkNoImg,
+      createAds: concAds,
+    });
+    const reqB = handleProductsRoute(makeReq("https://app.test/api/products", { cookie: signedCookie() }), {
+      db: async () => db,
+      createSp: spOkNoImg,
+      createAds: concAds,
+    });
+    await vi.waitFor(() => expect(typeof releaseConcurrentAds).toBe("function"));
+    releaseConcurrentAds();
+    await Promise.all([reqA, reqB]);
+    expect(concurrentAdsCalls).toBe(1);
+    const concRow = (await db.execute("SELECT status, attempts FROM ads_product_image_attempts WHERE profile_id = '111' AND date = '2026-12-07' AND asin = 'B0CONC0001'")).rows[0];
+    expect([concRow.status, concRow.attempts]).toEqual(["failed", 3]);
+  });
+
+  it("advances updatedAt on status-only changes, avoids restarting empty resumed cursors, and skips Ads when budget is spent", async () => {
+    process.env.SESSION_SECRET = "test-secret";
+    process.env.AMAZON_ADS_PROFILE_ID = "111";
+    process.env.AMAZON_ADS_TIME_ZONE = "America/Los_Angeles";
+
+    const db = await memDb();
+    await db.batch([
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, status_updated_at, updated_at) VALUES ('111', 'B0AAA11111', 'SKU-A', 'First', 10.0, 'Active', '2026-12-07T09:00:00Z', '2026-12-07T09:00:00Z')" },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, status_updated_at, updated_at) VALUES ('111', 'B0ZZZ99999', 'SKU-Z', 'Last', 10.0, '', '', '2026-12-07T08:00:00Z')" },
+      { sql: "INSERT INTO sp_product_statuses (profile_id, asin, status, updated_at) VALUES ('111', 'B0AAA11111', 'Inactive', '2026-12-07T10:30:00Z')" },
+    ]);
+
+    // Newer status-only update advances updatedAt; newer metadata timestamp stays ahead of older status
+    expect((await listProducts(db, "111", { today: "2026-12-07" })).updatedAt).toBe("2026-12-07T10:30:00Z");
+
+    // Empty resumed suffix after cursor target is marked 404 must NOT restart from prefix B0AAA11111
+    await db.execute("INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES ('111', '2026-12-07', 'B0ZZZ99999', 'failed', 'catalog HTTP 404', '2026-12-07T11:00:00Z')");
+    const seenCatalog = [];
+    let adsCalls = 0;
+    const spStub = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(method, path) {
+        if (path.startsWith("/fba/inventory/")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path.startsWith("/catalog/")) {
+          seenCatalog.push(path);
+          return { status: 200, data: { summaries: [{ itemName: "First" }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+        }
+        if (path.startsWith("/products/pricing")) return { status: 200, data: { payload: [{ ASIN: "B0AAA11111", status: "Success", Product: { Offers: [] } }] } };
+        return { status: 200, data: { payload: { FeesEstimateResult: { FeesEstimate: { FeeDetailList: [] } } } } };
+      },
+    };
+    const adsStub = {
+      async request() {
+        adsCalls += 1;
+        return { status: 200, data: { ProductMetadataList: [] } };
+      },
+    };
+
+    const tResume = Date.UTC(2026, 11, 7, 19);
+    const resumedRes = await refreshProductCatalog(db, { profileId: "111", sp: spStub, ads: adsStub, now: () => tResume, deadline: tResume + 25_000, cursor: "B0ZZZ99999" });
+    expect(seenCatalog).toEqual([]);
+    expect(resumedRes.summary.nextCursor).toBeNull();
+
+    // Shared budget check skips Ads work when SP consumed budget past remaining threshold
+    await db.execute("INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES ('111', '2026-12-07', 'B0AAA11111', 'failed', 'timeout', '2026-12-07T11:00:00Z')");
+    let tBudget = Date.UTC(2026, 11, 7, 19);
+    adsCalls = 0;
+    const slowSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(method, path) {
+        if (path.startsWith("/fba/inventory/")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        tBudget += 23_500;
+        return { status: 200, data: { summaries: [{ itemName: "Slow" }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+      },
+    };
+    const spentRes = await refreshProductCatalog(db, { profileId: "111", sp: slowSp, ads: adsStub, now: () => tBudget, deadline: tBudget + 25_000 });
+    expect(adsCalls).toBe(0);
+    expect(spentRes.warnings.some(w => w.includes("Ads metadata refresh skipped"))).toBe(true);
+
+    // GET hydration skips Ads without wasting attempt slots when SP leaves < 1500ms budget
+    await db.execute("INSERT OR REPLACE INTO sp_products (profile_id, asin, sku, title, price, image_url, status, updated_at) VALUES ('111', 'B0BUDGET01', 'SKU-BG', 'Budget Item', 12.0, '', 'Active', '2026-12-07T12:00:00Z')");
+    await db.execute("DELETE FROM sp_catalog_snapshots WHERE profile_id = '111' AND date = '2026-12-07' AND asin = 'B0BUDGET01'");
+    await db.execute("DELETE FROM ads_product_image_attempts WHERE profile_id = '111' AND date = '2026-12-07' AND asin = 'B0BUDGET01'");
+    let tHydrate = Date.UTC(2026, 11, 7, 19);
+    let hydrateAdsCalls = 0;
+    await handleProductsRoute(makeReq("https://app.test/api/products", { cookie: signedCookie() }), {
+      db: async () => db,
+      now: () => tHydrate,
+      createSp: () => ({
+        marketplaceId: "ATVPDKIKX0DER",
+        async request(method, path) {
+          if (path.startsWith("/catalog/")) {
+            tHydrate += 7_000;
+            return { status: 200, data: { summaries: [{ itemName: "Budget Item" }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+          }
+          return { status: 200, data: { payload: [{ ASIN: "B0BUDGET01", status: "Success", Product: { Offers: [{ BuyingPrice: { ListingPrice: { Amount: 12.0 } }, FulfillmentChannel: "AMAZON", SellerSKU: "SKU-BG" }] } }] } };
+        },
+      }),
+      createAds: () => ({
+        async request() {
+          hydrateAdsCalls += 1;
+          return { status: 200, data: { ProductMetadataList: [] } };
+        },
+      }),
+    });
+    expect(hydrateAdsCalls).toBe(0);
+    expect((await db.execute("SELECT * FROM ads_product_image_attempts WHERE profile_id = '111' AND date = '2026-12-07' AND asin = 'B0BUDGET01'")).rows).toEqual([]);
   });
 });

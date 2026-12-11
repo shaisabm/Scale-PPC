@@ -290,6 +290,39 @@ describe("Selling Partner sync limits and recovery", () => {
     const rowAfterRace = (await db.execute("SELECT status, status_updated_at FROM sp_products WHERE profile_id = '111' AND asin = 'B0ACTIVE01' AND sku = 'SKU-ACT'")).rows[0];
     expect([rowAfterRace.status, rowAfterRace.status_updated_at]).toEqual(["Active", "2026-12-09T10:00:00Z"]);
     expect(await catalogRemaining(db, "111", "2026-12-09", ["B0ACTIVE01"])).toEqual([]);
+
+    // Older catalog 404 is rejected when a newer successful catalog observation exists even with empty status_updated_at
+    await db.execute("INSERT INTO sp_products (profile_id, asin, sku, title, updated_at, status, status_updated_at) VALUES ('111', 'B0PRICING4', 'SKU-P4', 'New Title', '2026-12-10T11:00:00Z', '', '')");
+    await refreshCatalog(db, notFoundSp, "111", "2026-12-10", ["B0PRICING4"], "2026-12-10T10:00:00Z");
+    const p4 = (await db.execute("SELECT status, status_updated_at FROM sp_products WHERE profile_id = '111' AND asin = 'B0PRICING4'")).rows[0];
+    expect([p4.status, p4.status_updated_at]).toEqual(["", ""]);
+    expect((await db.execute("SELECT status FROM sp_product_statuses WHERE profile_id = '111' AND asin = 'B0PRICING4'")).rows).toHaveLength(0);
+
+    // Older catalog refresh cannot overwrite newer sp_bsr ranks, while newer empty salesRanks clears them
+    const rankSp = rank => ({
+      ...sp,
+      async request(method, path, opts) {
+        if (path.startsWith("/catalog/")) {
+          return {
+            status: 200,
+            data: {
+              summaries: [{ itemName: "Ranked Rope" }],
+              images: [],
+              salesRanks: rank == null ? [] : [{ classificationRanks: [{ classificationId: "1", title: "Sports", rank }] }],
+              relationships: [],
+              attributes: {},
+            },
+          };
+        }
+        return sp.request(method, path, opts);
+      },
+    });
+    await refreshCatalog(db, rankSp(10), "111", "2026-12-10", ["B0RANK0001"], "2026-12-10T11:00:00Z");
+    await refreshCatalog(db, rankSp(50), "111", "2026-12-10", ["B0RANK0001"], "2026-12-10T10:00:00Z");
+    const keptRank = (await db.execute("SELECT rank FROM sp_bsr WHERE profile_id = '111' AND date = '2026-12-10' AND asin = 'B0RANK0001'")).rows;
+    expect(keptRank.map(r => r.rank)).toEqual([10]);
+    await refreshCatalog(db, rankSp(null), "111", "2026-12-10", ["B0RANK0001"], "2026-12-10T12:00:00Z");
+    expect((await db.execute("SELECT rank FROM sp_bsr WHERE profile_id = '111' AND date = '2026-12-10' AND asin = 'B0RANK0001'")).rows).toEqual([]);
   });
 
   it("stores each catalog product as it goes, so a run stopped by its time limit or a throttle carries on next time", async () => {

@@ -342,7 +342,24 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       onIncomplete?.(asin);
       return { errors, complete: false };
     }
-    const stmts = [{ sql: "DELETE FROM sp_bsr WHERE profile_id = ? AND date = ? AND asin = ?", args: [profileId, date, asin] }];
+    const notOlderCatalogSql = `NOT EXISTS (
+      SELECT 1 FROM sp_catalog_snapshots c
+      WHERE c.profile_id = ? AND c.date = ? AND c.asin = ?
+        AND c.status = 'done' AND c.synced_at <> ''
+        AND julianday(?) IS NOT NULL AND julianday(c.synced_at) IS NOT NULL
+        AND julianday(?) < julianday(c.synced_at)
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM sp_products p
+      WHERE p.profile_id = ? AND p.asin = ? AND p.updated_at <> ''
+        AND julianday(?) IS NOT NULL AND julianday(p.updated_at) IS NOT NULL
+        AND julianday(?) < julianday(p.updated_at)
+    )`;
+    const notOlderCatalogArgs = [profileId, date, asin, at, at, profileId, asin, at, at];
+    const stmts = [{
+      sql: `DELETE FROM sp_bsr WHERE profile_id = ? AND date = ? AND asin = ? AND ${notOlderCatalogSql}`,
+      args: [profileId, date, asin, ...notOlderCatalogArgs],
+    }];
     try {
       const item = await sp.request("GET", `/catalog/2022-04-01/items/${asin}`, { query: { marketplaceIds: sp.marketplaceId, includedData: "summaries,images,salesRanks,relationships,attributes" } });
       if (item.status !== 200) throw new Error(`catalog HTTP ${item.status}`);
@@ -350,8 +367,18 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       const parent = (item.data.relationships || []).flatMap(r => r.relationships || []).find(r => r.parentAsins?.length)?.parentAsins?.[0] || "";
       const imageUrl = mainImageOf(item.data);
       for (const ranks of item.data.salesRanks || []) {
-        for (const r of ranks.classificationRanks || []) stmts.push({ sql: "INSERT OR REPLACE INTO sp_bsr VALUES (?, ?, ?, 'classification', ?, ?, ?)", args: [profileId, date, asin, String(r.classificationId), String(r.title || ""), num(r.rank)] });
-        for (const r of ranks.displayGroupRanks || []) stmts.push({ sql: "INSERT OR REPLACE INTO sp_bsr VALUES (?, ?, ?, 'display_group', ?, ?, ?)", args: [profileId, date, asin, String(r.websiteDisplayGroup), String(r.title || ""), num(r.rank)] });
+        for (const r of ranks.classificationRanks || []) {
+          stmts.push({
+            sql: `INSERT OR REPLACE INTO sp_bsr SELECT ?, ?, ?, 'classification', ?, ?, ? WHERE ${notOlderCatalogSql}`,
+            args: [profileId, date, asin, String(r.classificationId), String(r.title || ""), num(r.rank), ...notOlderCatalogArgs],
+          });
+        }
+        for (const r of ranks.displayGroupRanks || []) {
+          stmts.push({
+            sql: `INSERT OR REPLACE INTO sp_bsr SELECT ?, ?, ?, 'display_group', ?, ?, ? WHERE ${notOlderCatalogSql}`,
+            args: [profileId, date, asin, String(r.websiteDisplayGroup), String(r.title || ""), num(r.rank), ...notOlderCatalogArgs],
+          });
+        }
       }
       const pricing = await sp.request("GET", "/products/pricing/v0/price", { query: { MarketplaceId: sp.marketplaceId, ItemType: "Asin", Asins: asin } });
       // Throttled or failing on Amazon's side: try this ASIN again later instead of storing it half-read.
@@ -449,23 +476,31 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
         return { errors, complete: false };
       }
       const errStmts = [];
+      const newerCatalogRowExists = `EXISTS (
+        SELECT 1 FROM sp_products p
+        WHERE p.profile_id = ? AND p.asin = ? AND p.updated_at <> ''
+          AND julianday(?) IS NOT NULL AND julianday(p.updated_at) IS NOT NULL
+          AND julianday(?) < julianday(p.updated_at)
+      )`;
       if (/HTTP 404\b/.test(err.message)) {
         errStmts.push({
           sql: `UPDATE sp_products SET status = 'Inactive', status_updated_at = ?
                 WHERE profile_id = ? AND asin = ?
-                AND (status_updated_at = '' OR julianday(?) IS NULL OR julianday(status_updated_at) IS NULL OR julianday(?) >= julianday(status_updated_at))`,
-          args: [at, profileId, asin, at, at],
+                AND (status_updated_at = '' OR julianday(?) IS NULL OR julianday(status_updated_at) IS NULL OR julianday(?) >= julianday(status_updated_at))
+                AND NOT ${newerCatalogRowExists}`,
+          args: [at, profileId, asin, at, at, profileId, asin, at, at],
         });
         errStmts.push({
           sql: `INSERT INTO sp_product_statuses (profile_id, asin, status, updated_at)
-                VALUES (?, ?, 'Inactive', ?)
+                SELECT ?, ?, 'Inactive', ?
+                WHERE NOT ${newerCatalogRowExists}
                 ON CONFLICT (profile_id, asin) DO UPDATE SET
                   status = excluded.status, updated_at = excluded.updated_at
                 WHERE sp_product_statuses.updated_at = ''
                    OR julianday(excluded.updated_at) IS NULL
                    OR julianday(sp_product_statuses.updated_at) IS NULL
                    OR julianday(excluded.updated_at) >= julianday(sp_product_statuses.updated_at)`,
-          args: [profileId, asin, at],
+          args: [profileId, asin, at, profileId, asin, at, at],
         });
       }
       errStmts.push({

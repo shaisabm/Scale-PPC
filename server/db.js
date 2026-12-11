@@ -450,6 +450,12 @@ const SCHEMA = [
     profile_id TEXT NOT NULL, date TEXT NOT NULL, asin TEXT NOT NULL, status TEXT NOT NULL, error TEXT, synced_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, date, asin)
   )`,
+  // Cursor for resuming an interrupted on-demand catalog refresh before starting a new full cycle.
+  `CREATE TABLE IF NOT EXISTS sp_catalog_refresh_state (
+    profile_id TEXT PRIMARY KEY,
+    next_asin TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+  )`,
   // FBA (and AWD) stock per SKU as listed on a day.
   `CREATE TABLE IF NOT EXISTS sp_inventory (
     profile_id TEXT NOT NULL, date TEXT NOT NULL, sku TEXT NOT NULL, asin TEXT NOT NULL, fn_sku TEXT NOT NULL DEFAULT '',

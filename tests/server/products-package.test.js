@@ -309,6 +309,71 @@ describe("listProductPackages & saveProductCarton", () => {
       }),
     ]);
   });
+
+  it("resumes an interrupted catalog refresh cycle from the remaining ASINs before starting a new full cycle", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, updated_at)
+              VALUES (?, 'B0ASIN0001', 'SKU-1', '', 'One', '2026-12-01T00:00:00Z'),
+                     (?, 'B0ASIN0002', 'SKU-2', '', 'Two', '2026-12-01T00:00:00Z'),
+                     (?, 'B0ASIN0003', 'SKU-3', '', 'Three', '2026-12-01T00:00:00Z')`,
+        args: [profileId, profileId, profileId],
+      },
+      // Existing same-day snapshot rows from cron sync must still allow a full manual refresh cycle.
+      {
+        sql: `INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, synced_at)
+              VALUES (?, '2026-12-05', 'B0ASIN0001', 'done', 't'),
+                     (?, '2026-12-05', 'B0ASIN0002', 'done', 't'),
+                     (?, '2026-12-05', 'B0ASIN0003', 'done', 't')`,
+        args: [profileId, profileId, profileId],
+      },
+    ], "write");
+
+    let t = Date.UTC(2026, 11, 5, 18);
+    const requested = [];
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(method, path) {
+        if (path.startsWith("/catalog/")) {
+          const asin = path.split("/").pop();
+          requested.push(asin);
+          t += 5_000;
+          return {
+            status: 200,
+            data: {
+              summaries: [{ itemName: `Updated ${asin}` }],
+              relationships: [],
+              attributes: {},
+              images: [],
+            },
+          };
+        }
+        return { status: 200, data: { payload: [] } };
+      },
+    };
+
+    // First pass has budget for only B0ASIN0001 before hitting the 3s reserve before deadline.
+    const first = await refreshProductPackages(db, { profileId, sp, now: () => t, deadline: t + 8_000 });
+    expect(first.complete).toBe(false);
+    expect(first.nextAsin).toBe("B0ASIN0002");
+    expect(first.warning).toContain("resume");
+    expect(requested).toEqual(["B0ASIN0001"]);
+
+    // Second pass resumes with B0ASIN0002..B0ASIN0003 instead of restarting from B0ASIN0001.
+    requested.length = 0;
+    const second = await refreshProductPackages(db, { profileId, sp, now: () => t, deadline: t + 30_000 });
+    expect(second.complete).toBe(true);
+    expect(second.nextAsin).toBeUndefined();
+    expect(second.warning).toBeUndefined();
+    expect(requested).toEqual(["B0ASIN0002", "B0ASIN0003"]);
+
+    // Once the cycle finishes, the next refresh runs a full cycle from B0ASIN0001 again.
+    requested.length = 0;
+    const third = await refreshProductPackages(db, { profileId, sp, now: () => t, deadline: t + 30_000 });
+    expect(third.complete).toBe(true);
+    expect(requested).toEqual(["B0ASIN0001", "B0ASIN0002", "B0ASIN0003"]);
+  });
 });
 
 describe("/api/products?view=package & /api/ads/product-image", () => {

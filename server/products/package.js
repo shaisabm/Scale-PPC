@@ -7,6 +7,7 @@ import { knownAsins, refreshCatalog } from "../spapi/sync.js";
 const ASIN_RE = /^[A-Z0-9]{10}$/;
 const REFRESH_DEADLINE_MS = 45_000;
 const REFRESH_RESERVE_MS = 3_000;
+const REFRESH_CYCLE_TTL_MS = 24 * 3600_000;
 
 const LENGTH_TO_INCHES = {
   in: 1,
@@ -322,28 +323,55 @@ export async function saveProductCarton(db, { profileId, asin, carton, now = () 
  */
 export async function refreshProductPackages(db, { profileId, sp, ads = null, timeZone = "America/Los_Angeles", deadline = Date.now() + REFRESH_DEADLINE_MS, now = Date.now }) {
   await migrate(db);
-  const [known, stored] = await Promise.all([
+  const [known, stored, stateRows] = await Promise.all([
     knownAsins(db, profileId),
     db.batch([
       { sql: "SELECT DISTINCT asin FROM sp_products WHERE profile_id = ? AND asin <> ''", args: [profileId] },
       { sql: "SELECT DISTINCT asin FROM product_cartons WHERE profile_id = ? AND asin <> ''", args: [profileId] },
     ], "read"),
+    db.execute({ sql: "SELECT next_asin, updated_at FROM sp_catalog_refresh_state WHERE profile_id = ?", args: [profileId] }),
   ]);
   const allAsins = [...new Set([
     ...known,
     ...stored.flatMap(r => r.rows.map(x => cleanAsin(x.asin))),
   ])].filter(a => ASIN_RE.test(a)).sort();
 
-  const at = new Date(now()).toISOString();
-  const today = todayIn(timeZone, now());
+  const nowMs = now();
+  const at = new Date(nowMs).toISOString();
+  const today = todayIn(timeZone, nowMs);
   const timeUp = () => now() + REFRESH_RESERVE_MS >= deadline;
+  const resumeRow = stateRows.rows[0];
+  const resumeTs = resumeRow ? Date.parse(String(resumeRow.updated_at || "")) : NaN;
+  const resumeAsin = resumeRow && cleanAsin(resumeRow.next_asin);
+  const activeResume = resumeAsin && ASIN_RE.test(resumeAsin) && Number.isFinite(resumeTs) && (nowMs - resumeTs) <= REFRESH_CYCLE_TTL_MS
+    ? resumeAsin
+    : "";
+  const resumedQueue = activeResume ? allAsins.filter(asin => asin >= activeResume) : [];
+  const catalogQueue = resumedQueue.length ? resumedQueue : allAsins;
+
   let errors = [];
   let complete = true;
+  let nextAsin = null;
 
-  if (allAsins.length) {
-    const result = await refreshCatalog(db, sp, profileId, today, allAsins, at, { timeUp });
+  if (catalogQueue.length) {
+    const result = await refreshCatalog(db, sp, profileId, today, catalogQueue, at, { timeUp });
     errors = result.errors;
     complete = result.complete;
+    if (!complete) {
+      nextAsin = result.nextAsin || catalogQueue[0];
+      await db.execute({
+        sql: `INSERT INTO sp_catalog_refresh_state (profile_id, next_asin, updated_at)
+              VALUES (?, ?, ?)
+              ON CONFLICT (profile_id) DO UPDATE SET
+                next_asin = excluded.next_asin,
+                updated_at = excluded.updated_at`,
+        args: [profileId, nextAsin, at],
+      });
+    } else {
+      await db.execute({ sql: "DELETE FROM sp_catalog_refresh_state WHERE profile_id = ?", args: [profileId] });
+    }
+  } else if (resumeRow) {
+    await db.execute({ sql: "DELETE FROM sp_catalog_refresh_state WHERE profile_id = ?", args: [profileId] });
   }
 
   if (ads && !timeUp()) {
@@ -355,14 +383,17 @@ export async function refreshProductPackages(db, { profileId, sp, ads = null, ti
     }
   }
 
-  const warning = !complete || errors.length
-    ? "Some product details could not be refreshed from Amazon. Showing stored data."
-    : undefined;
+  const warning = !complete
+    ? "Catalog refresh paused before finishing all products. Click Refresh products again to resume."
+    : errors.length
+      ? "Some product details could not be refreshed from Amazon. Showing stored data."
+      : undefined;
 
   return {
     ...await listProductPackages(db, { profileId }),
     refreshed: true,
     complete,
+    ...(nextAsin ? { nextAsin } : {}),
     errors,
     ...(warning ? { warning } : {}),
   };

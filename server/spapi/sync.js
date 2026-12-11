@@ -318,7 +318,7 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
   const errors = [];
   await db.execute({ sql: "DELETE FROM sp_catalog_snapshots WHERE profile_id = ? AND date < ?", args: [profileId, addDays(date, -7)] });
   for (const asin of asins) {
-    if (timeUp()) return { errors, complete: false };
+    if (timeUp()) return { errors, complete: false, nextAsin: asin };
     const stmts = [{ sql: "DELETE FROM sp_bsr WHERE profile_id = ? AND date = ? AND asin = ?", args: [profileId, date, asin] }];
     try {
       const item = await sp.request("GET", `/catalog/2022-04-01/items/${asin}`, { query: { marketplaceIds: sp.marketplaceId, includedData: "summaries,salesRanks,relationships,attributes,images" } });
@@ -379,7 +379,9 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       errors.push(`${asin}: ${err.message}`);
       // Throttled, failing on Amazon's side, or cut off at the time limit: leave this ASIN and the
       // rest unmarked, for the next run.
-      if (/HTTP (429|5\d\d)/.test(err.message) || err.name === "AbortError" || err.name === "TimeoutError" || timeUp()) return { errors, complete: false };
+      if (/HTTP (429|5\d\d)/.test(err.message) || err.name === "AbortError" || err.name === "TimeoutError" || timeUp()) {
+        return { errors, complete: false, nextAsin: asin };
+      }
       await db.execute({ sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'failed', ?, ?)", args: [profileId, date, asin, err.message, at] });
     }
   }

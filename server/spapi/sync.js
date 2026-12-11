@@ -209,6 +209,9 @@ export async function syncedPeriods(db, profileId, now) {
  * and a failed write leaves it open for the next pass. False when the request was no longer open
  * (another run closed it), and nothing is written.
  */
+// The error a request gets when this app gives up waiting on it (Amazon itself never failed it).
+const LOCAL_EXPIRY = "Not ready after 24 hours";
+
 async function writeReport(db, stmts, { reportId = null, at, status = "DONE", error = null }) {
   if (!reportId) {
     await db.batch(stmts, "write");
@@ -216,9 +219,11 @@ async function writeReport(db, stmts, { reportId = null, at, status = "DONE", er
   }
   const tx = await db.transaction("write");
   try {
+    // A report that finished (or was cancelled empty) replaces this app's own expiry of its request.
     const claimed = await tx.execute({
-      sql: "UPDATE sp_report_requests SET status = ?, error = ?, updated_at = ? WHERE report_id = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS')",
-      args: [status, error, at, reportId],
+      sql: `UPDATE sp_report_requests SET status = ?, error = ?, updated_at = ? WHERE report_id = ?
+            AND (status IN ('IN_QUEUE', 'IN_PROGRESS') OR (? IN ('DONE', 'CANCELLED') AND status = 'FATAL' AND error = ?))`,
+      args: [status, error, at, reportId, status, LOCAL_EXPIRY],
     });
     if (!claimed.rowsAffected) {
       await tx.rollback();
@@ -644,7 +649,7 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
           const empty = markSynced(profileId, req.report_type === SALES_TRAFFIC ? SALES_TRAFFIC : `${SQP}|${(options.asins || []).join(",")}`, req.period, req.start_date, req.end_date, "empty", iso());
           if (await writeReport(db, [empty], { reportId: req.report_id, at: iso(), status: "CANCELLED" })) summary.empty++;
         } else if (state === "FATAL" || expired) {
-          let reason = state === "FATAL" ? "Amazon could not produce the report" : "Not ready after 24 hours";
+          let reason = state === "FATAL" ? "Amazon could not produce the report" : LOCAL_EXPIRY;
           if (report.reportDocumentId) reason = await sp.getDocument(report.reportDocumentId).then(t => JSON.parse(t).errorDetails || reason).catch(() => reason);
           // Closed with its failure record, so a request another run already stored isn't counted as failed.
           const failed = markSynced(profileId, req.report_type === SALES_TRAFFIC ? SALES_TRAFFIC : `${SQP}|${(options.asins || []).join(",")}`, req.period, req.start_date, req.end_date, "failed", iso(), reason);
@@ -686,15 +691,16 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
   const isOpen = (type, period, start) => open.some(r => r.report_type === type && r.period === period && r.start_date === start);
   const syncedRows = await syncedPeriods(db, profileId, now());
   const syncedFor = type => new Map(syncedRows.filter(r => r.report_type === type).map(r => [`${r.period}|${r.start_date}`, r]));
+  const isFreshSalesTraffic = p => (p.period === "DAY" ? p.start >= addDays(today, -FRESH_DAYS) : p.end >= addDays(today, -9));
   const wanted = planSalesTraffic({ today, synced: syncedFor(SALES_TRAFFIC), now: now(), days, weeks, months })
     .filter(p => !isOpen(SALES_TRAFFIC, p.period, p.start))
     // Per child ASIN: a per-SKU report counts sessions per offer, which undercounts an ASIN sold under several SKUs.
-    .map(p => ({ ...p, type: SALES_TRAFFIC, options: { dateGranularity: p.period, asinGranularity: "CHILD" } }));
+    .map(p => ({ ...p, type: SALES_TRAFFIC, syncedType: SALES_TRAFFIC, fresh: isFreshSalesTraffic(p), options: { dateGranularity: p.period, asinGranularity: "CHILD" } }));
   for (const asins of sqpChunks(await knownAsins(db, profileId, adsProfileId))) {
     const type = `${SQP}|${asins.join(",")}`;
     for (const p of planSqp({ today, synced: syncedFor(type), weeks: sqpWeeks, months: sqpMonths })) {
       if (open.some(r => r.report_type === SQP && r.period === p.period && r.start_date === p.start && JSON.parse(r.options || "{}").asins?.join(",") === asins.join(","))) continue;
-      wanted.push({ ...p, type: SQP, options: { reportPeriod: p.period, asin: asins.join(" ") }, asins });
+      wanted.push({ ...p, type: SQP, syncedType: type, fresh: false, options: { reportPeriod: p.period, asin: asins.join(" ") }, asins });
     }
   }
   // Interleave so a long daily backfill doesn't hold back the weekly and SQP reports.
@@ -709,14 +715,41 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
     if (timeUp()) { stop(); break; }
     // The request is reserved before it goes to Amazon, so an overlapping run doesn't send the same
     // one; the reservation becomes the request when Amazon gives its id, and is dropped if it fails.
-    // One left by a run cut off mid-request expires after RESERVE_MS.
+    // Also recheck sp_synced_periods inside the same INSERT so a concurrent run storing a period
+    // after planning doesn't get requested again. One left by a run cut off mid-request expires after RESERVE_MS.
     const options = JSON.stringify({ ...w.options, ...(w.asins ? { asins: w.asins } : {}) });
     const placeholder = `reserved:${randomUUID()}`;
+    const nowMs = now();
+    const retryCutoff = new Date(nowMs - RETRY_AFTER_MS).toISOString();
+    const staleCutoff = new Date(nowMs - STALE_MS).toISOString();
     const reserved = await db.execute({
       sql: `INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at)
-            SELECT ?, ?, ?, ?, ?, ?, ?, 'REQUESTING', ?, ? WHERE NOT EXISTS (SELECT 1 FROM sp_report_requests WHERE profile_id = ? AND report_type = ? AND period = ? AND start_date = ? AND options = ?
-              AND (status IN ('IN_QUEUE', 'IN_PROGRESS') OR (status = 'REQUESTING' AND requested_at > ?)))`,
-      args: [placeholder, profileId, w.type, w.period, w.start, w.end, options, iso(), iso(), profileId, w.type, w.period, w.start, options, new Date(now() - RESERVE_MS).toISOString()],
+            SELECT ?, ?, ?, ?, ?, ?, ?, 'REQUESTING', ?, ?
+            WHERE NOT EXISTS (
+              SELECT 1 FROM sp_report_requests WHERE profile_id = ? AND report_type = ? AND period = ? AND start_date = ? AND options = ?
+                AND (status IN ('IN_QUEUE', 'IN_PROGRESS') OR (status = 'REQUESTING' AND requested_at > ?))
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM sp_synced_periods s
+              WHERE s.profile_id = ? AND s.report_type = ? AND s.period = ? AND s.start_date = ?
+                AND (
+                  (s.status = 'failed' AND (s.attempts >= ? OR s.synced_at > ?))
+                  OR (s.status IN ('done', 'empty') AND (
+                    ? <> ?
+                    OR (s.attempts > 0 AND s.failed_at IS NOT NULL AND (s.attempts >= ? OR s.failed_at >= ?))
+                    OR ((s.attempts = 0 OR s.failed_at IS NULL) AND (? = 0 OR s.synced_at >= ?))
+                  ))
+                )
+            )`,
+      args: [
+        placeholder, profileId, w.type, w.period, w.start, w.end, options, iso(), iso(),
+        profileId, w.type, w.period, w.start, options, new Date(nowMs - RESERVE_MS).toISOString(),
+        profileId, w.syncedType, w.period, w.start,
+        MAX_ATTEMPTS, retryCutoff,
+        w.type, SALES_TRAFFIC,
+        MAX_ATTEMPTS, retryCutoff,
+        w.fresh ? 1 : 0, staleCutoff,
+      ],
     });
     if (!reserved.rowsAffected) continue;
     sent++;

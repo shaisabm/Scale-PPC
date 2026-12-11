@@ -330,21 +330,35 @@ export async function saveProductCarton(db, { profileId, asin, carton, now = () 
   const unitsPerCarton = parseUnitsPerCarton(input.unitsPerCarton);
   const at = typeof now === "function" ? now() : String(now);
 
-  if (length == null && width == null && height == null && weight == null && unitsPerCarton == null) {
-    await db.execute({ sql: "DELETE FROM product_cartons WHERE profile_id = ? AND asin = ?", args: [profileId, targetAsin] });
-  } else {
-    await db.execute({
-      sql: `INSERT INTO product_cartons (profile_id, asin, length_in, width_in, height_in, weight_lb, units_per_carton, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (profile_id, asin) DO UPDATE SET
-              length_in = excluded.length_in,
-              width_in = excluded.width_in,
-              height_in = excluded.height_in,
-              weight_lb = excluded.weight_lb,
-              units_per_carton = excluded.units_per_carton,
-              updated_at = excluded.updated_at`,
-      args: [profileId, targetAsin, length, width, height, weight, unitsPerCarton, at],
+  const tx = await db.transaction("write");
+  try {
+    if (length == null && width == null && height == null && weight == null && unitsPerCarton == null) {
+      await tx.execute({ sql: "DELETE FROM product_cartons WHERE profile_id = ? AND asin = ?", args: [profileId, targetAsin] });
+    } else {
+      await tx.execute({
+        sql: `INSERT INTO product_cartons (profile_id, asin, length_in, width_in, height_in, weight_lb, units_per_carton, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT (profile_id, asin) DO UPDATE SET
+                length_in = excluded.length_in,
+                width_in = excluded.width_in,
+                height_in = excluded.height_in,
+                weight_lb = excluded.weight_lb,
+                units_per_carton = excluded.units_per_carton,
+                updated_at = excluded.updated_at`,
+        args: [profileId, targetAsin, length, width, height, weight, unitsPerCarton, at],
+      });
+    }
+    await tx.execute({
+      sql: `INSERT INTO product_settings (profile_id, asin, settings_version, updated_at) VALUES (?, ?, 1, ?)
+            ON CONFLICT (profile_id, asin) DO UPDATE SET settings_version = product_settings.settings_version + 1, updated_at = excluded.updated_at`,
+      args: [profileId, targetAsin, at],
     });
+    await tx.commit();
+  } catch (err) {
+    await tx.rollback().catch(() => {});
+    throw err;
+  } finally {
+    tx.close();
   }
 
   return {

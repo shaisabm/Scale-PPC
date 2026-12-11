@@ -303,8 +303,10 @@
   SP.modal = (title, body, onOk, okLabel = "Save") => {
     const m = document.createElement("div");
     m.className = "modal-wrap";
-    m.innerHTML = `<div class="modal" role="dialog" aria-label="${SP.esc(title)}"><div class="modal-head"><h3>${title}</h3><button class="note-x" data-close aria-label="Close">✕</button></div><div class="modal-body">${body}</div><div class="modal-foot"><button class="btn-outline" data-close>Cancel</button>${onOk ? `<button class="btn-dark" data-ok>${okLabel}</button>` : ""}</div></div>`;
-    const entry = { inerted: [] };
+    m.innerHTML = `<div class="modal" role="dialog" tabindex="-1" aria-label="${SP.esc(title)}"><div class="modal-head"><h3>${title}</h3><button class="note-x" data-close aria-label="Close">✕</button></div><div class="modal-body">${body}</div><div class="modal-foot"><button class="btn-outline" data-close>Cancel</button>${onOk ? `<button class="btn-dark" data-ok>${okLabel}</button>` : ""}</div></div>`;
+    // The control that opened the dialog, which making the page inert takes focus from.
+    const opener = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
+    const entry = { modal: m, inerted: [] };
     for (const el of [...document.body.children]) {
       if (el instanceof HTMLElement && el.id !== "toast" && !el.hasAttribute("inert")) {
         el.setAttribute("inert", "");
@@ -314,20 +316,32 @@
     }
     openModals.push(entry);
     let obs = null;
+    const uninert = el => {
+      if ("inert" in el) el.inert = false;
+      el.removeAttribute("inert");
+    };
     const restoreInert = () => {
       obs?.disconnect();
       const at = openModals.indexOf(entry);
       if (at < 0) return;
       openModals.splice(at, 1);
-      const newer = openModals[at];
-      if (newer) {
-        newer.inerted.push(...entry.inerted);
+      const remaining = openModals[openModals.length - 1];
+      if (remaining) {
+        for (const el of entry.inerted) {
+          if (el === remaining.modal) uninert(el);
+          else if (!remaining.inerted.includes(el)) remaining.inerted.push(el);
+        }
+        if (!remaining.modal.contains(document.activeElement)) {
+          if (opener?.isConnected && !opener.closest("[inert]")) opener.focus();
+          else if (remaining.modal.isConnected) {
+            const dlg = remaining.modal.querySelector('[role="dialog"]');
+            if (dlg instanceof HTMLElement) dlg.focus();
+          }
+        }
         return;
       }
-      for (const el of entry.inerted) {
-        if ("inert" in el) el.inert = false;
-        el.removeAttribute("inert");
-      }
+      for (const el of entry.inerted) uninert(el);
+      if (opener?.isConnected && !opener.closest("[inert]")) opener.focus();
     };
     if (typeof MutationObserver === "function") {
       obs = new MutationObserver(records => {
@@ -356,6 +370,10 @@
       restoreInert();
     };
     document.body.appendChild(m);
+    const focusable = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    const initialFocus = m.querySelector(".modal-body")?.querySelector(focusable)
+      || m.querySelector('.modal-foot [data-close], .modal-foot [data-ok], [data-close], [role="dialog"]');
+    if (initialFocus instanceof HTMLElement) initialFocus.focus();
     m.addEventListener("click", e => {
       if (m.dataset.saving === "1") return;
       if (e.target === m || e.target.closest("[data-close]")) m.remove();

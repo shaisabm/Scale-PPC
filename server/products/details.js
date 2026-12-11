@@ -14,6 +14,11 @@ const MAX_ADS_IMAGE_HYDRATION_ATTEMPTS = 3;
 const ADS_HYDRATION_LEASE_MS = 15_000;
 const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 const hasAdsCreds = (env = process.env) => ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(k => env[k]);
+const formatSettingsVersion = (rev, ts) => {
+  const n = Number(rev || 0);
+  const stamp = String(ts || "");
+  return n === 0 && !stamp ? "" : `${n}:${stamp}`;
+};
 
 export class ProductInputError extends Error {
   constructor(message, status = 400) {
@@ -252,7 +257,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
       args: [profileId],
     },
     {
-      sql: "SELECT asin, length_in, width_in, height_in, weight_lb, units_per_carton FROM product_cartons WHERE profile_id = ? AND asin <> ''",
+      sql: "SELECT asin, length_in, width_in, height_in, weight_lb, units_per_carton, updated_at FROM product_cartons WHERE profile_id = ? AND asin <> ''",
       args: [profileId],
     },
   ], "read");
@@ -417,6 +422,12 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
       freightLeadTime: s?.freight_lead_time != null ? Number(s.freight_lead_time) : null,
       note: String(s?.note || ""),
       hidden: Boolean(s?.hidden),
+      // When this product's settings, default cost or carton last changed; an editor sends it back as
+      // expectedVersion so a save made from an older view is refused.
+      settingsVersion: formatSettingsVersion(
+        s?.settings_version,
+        [s?.updated_at, defCost?.updated_at, cartonMap.get(e.asin)?.updated_at].map(v => String(v || "")).reduce((a, b) => (b > a ? b : a), ""),
+      ),
       stocks: Object.fromEntries(STOCK_FIELDS.map(([key, col]) => [key, Number(s?.[col] ?? 0)])),
       carton: {
         length: numOrNull(cartonMap.get(e.asin)?.length_in),
@@ -478,12 +489,26 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
       throw new ProductInputError(err.message);
     }
   }
+  const expectedVersion = has(input, "expectedVersion") ? String(input.expectedVersion ?? "") : undefined;
   const hasExpectedParent = has(input, "expectedParentAsin");
   const expectedParentAsin = hasExpectedParent ? String(input.expectedParentAsin || "").trim().toUpperCase() : "";
 
   let parentAsin = "";
   const tx = await db.transaction("write");
   try {
+    if (expectedVersion !== undefined) {
+      const { rows: [current] } = await tx.execute({
+        sql: `SELECT COALESCE((SELECT settings_version FROM product_settings WHERE profile_id = ? AND asin = ?), 0) AS rev,
+                     COALESCE(MAX(v), '') AS ts FROM (
+                SELECT updated_at AS v FROM product_settings WHERE profile_id = ? AND asin = ?
+                UNION ALL SELECT updated_at FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ''
+                UNION ALL SELECT updated_at FROM product_cartons WHERE profile_id = ? AND asin = ?)`,
+        args: [profileId, asin, profileId, asin, profileId, asin, profileId, asin],
+      });
+      if (formatSettingsVersion(current?.rev, current?.ts) !== expectedVersion) {
+        throw new ProductInputError("This product changed since the page loaded. Reload and try again.", 409);
+      }
+    }
     if (parentShortName !== undefined) {
       parentAsin = await parentAsinFor(tx, profileId, asin);
       if (hasExpectedParent && expectedParentAsin !== parentAsin) {
@@ -526,8 +551,8 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
       logIfChanged("stocks", prevStocks, next.stocks);
       await tx.execute({
         sql: `INSERT INTO product_settings (profile_id, asin, obsolete, hidden, preferred_sku, short_name, production_lead_time, freight_lead_time, note,
-                stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba, settings_version, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
               ON CONFLICT (profile_id, asin) DO UPDATE SET
                 obsolete = excluded.obsolete,
                 hidden = excluded.hidden,
@@ -542,6 +567,7 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
                 production_lead_time = excluded.production_lead_time,
                 freight_lead_time = excluded.freight_lead_time,
                 note = excluded.note,
+                settings_version = product_settings.settings_version + 1,
                 updated_at = excluded.updated_at`,
         args: [profileId, asin, next.obsolete, next.hidden, next.preferredSku, next.shortName, next.productionLeadTime, next.freightLeadTime, next.note,
           ...STOCK_FIELDS.map(([key]) => next.stocks[key]), at],
@@ -564,6 +590,7 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
       });
     }
 
+    const touchesCostOrCarton = productionCost !== undefined || freightCost !== undefined || Boolean(carton && Object.keys(carton).length);
     if (productionCost !== undefined || freightCost !== undefined) {
       const def = (await tx.execute({
         sql: "SELECT production_cost, freight_cost FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ''",
@@ -617,6 +644,14 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
         });
       }
     }
+    // Advance monotonic settings_version even when cost/carton edits leave timestamps equal or delete rows.
+    if (!touchesSettings && touchesCostOrCarton) {
+      await tx.execute({
+        sql: `INSERT INTO product_settings (profile_id, asin, settings_version, updated_at) VALUES (?, ?, 1, ?)
+              ON CONFLICT (profile_id, asin) DO UPDATE SET settings_version = product_settings.settings_version + 1, updated_at = excluded.updated_at`,
+        args: [profileId, asin, at],
+      });
+    }
     if (logs.length) await tx.batch(logs);
     await tx.commit();
   } finally {
@@ -648,8 +683,8 @@ export async function bulkSetProductHidden(db, profileId, input, { today = today
     const stmts = [];
     for (const asin of normalized) {
       stmts.push({
-        sql: `INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, ?, ?, ?)
-              ON CONFLICT (profile_id, asin) DO UPDATE SET hidden = excluded.hidden, updated_at = excluded.updated_at`,
+        sql: `INSERT INTO product_settings (profile_id, asin, hidden, settings_version, updated_at) VALUES (?, ?, ?, 1, ?)
+              ON CONFLICT (profile_id, asin) DO UPDATE SET hidden = excluded.hidden, settings_version = product_settings.settings_version + 1, updated_at = excluded.updated_at`,
         args: [profileId, asin, hidden ? 1 : 0, at],
       });
       const prev = prevByAsin.get(asin) ?? false;

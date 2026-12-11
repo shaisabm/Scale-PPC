@@ -5,7 +5,7 @@ import { migrate } from "../../server/db.js";
 import { ProductInputError, bulkSetProductHidden, handleProductsRoute, listProducts, updateProduct } from "../../server/products/details.js";
 import { saveProductCarton } from "../../server/products/package.js";
 import { createSpClient } from "../../server/spapi/client.js";
-import { SALES_TRAFFIC, syncSellingPartner } from "../../server/spapi/sync.js";
+import { SALES_TRAFFIC, storeSalesTraffic, syncSellingPartner } from "../../server/spapi/sync.js";
 
 const PROFILE = "111";
 const ASIN = "B0GWFSPMYQ";
@@ -227,7 +227,7 @@ describe("SP-API collector and request fixes", () => {
       async getDocument(docId) {
         if (docId === "doc:st-raced") {
           // An overlapping run fails this request while the download is in flight.
-          await db.execute("UPDATE sp_report_requests SET status = 'FATAL', error = 'Not ready after 24 hours' WHERE report_id = 'st-raced'");
+          await db.execute("UPDATE sp_report_requests SET status = 'FATAL', error = 'Amazon could not produce the report' WHERE report_id = 'st-raced'");
           return salesDoc;
         }
         return "not json";
@@ -327,27 +327,9 @@ describe("Products settings and collector follow-ups", () => {
   const requestStatus = async (db, id) => (await db.execute({ sql: "SELECT status FROM sp_report_requests WHERE report_id = ?", args: [id] })).rows[0]?.status;
 
   it("leaves a failed report's request open when its failure can't be recorded", async () => {
-    const raw = await memDb();
-    await raw.batch([openRequest("st-fatal", "2026-12-08", new Date(t0 - 3600_000).toISOString())], "write");
-    // Every write of a period record fails, whether made alone or inside a transaction.
-    const refuse = stmts => {
-      if (stmts.some(st => String(st?.sql ?? st).includes("INSERT INTO sp_synced_periods"))) throw new Error("write failed");
-    };
-    const wrapTx = tx => new Proxy(tx, {
-      get(target, key) {
-        if (key === "batch") return async (stmts, ...rest) => { refuse(stmts); return target.batch(stmts, ...rest); };
-        const value = target[key];
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-    const db = new Proxy(raw, {
-      get(target, key) {
-        if (key === "batch") return async (stmts, ...rest) => { refuse(stmts); return target.batch(stmts, ...rest); };
-        if (key === "transaction") return async (...args) => wrapTx(await target.transaction(...args));
-        const value = target[key];
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
+    const db = await memDb();
+    await db.batch([openRequest("st-fatal", "2026-12-08", new Date(t0 - 3600_000).toISOString())], "write");
+    await db.execute("CREATE TRIGGER fail_synced_insert BEFORE INSERT ON sp_synced_periods BEGIN SELECT RAISE(ABORT, 'write failed'); END;");
     const sp = {
       marketplaceId: "ATVPDKIKX0DER",
       async request() { return { status: 404, data: {} }; },
@@ -356,7 +338,7 @@ describe("Products settings and collector follow-ups", () => {
     const summary = await syncSellingPartner({ db, sp, ...collectOnly });
     expect(summary.failed).toBe(0);
     expect(summary.errors.some(e => e.includes("write failed"))).toBe(true);
-    expect(await requestStatus(raw, "st-fatal")).toBe("IN_QUEUE");
+    expect(await requestStatus(db, "st-fatal")).toBe("IN_QUEUE");
   });
 
   it("doesn't record a cancelled report as empty when another run already failed its request", async () => {
@@ -425,5 +407,146 @@ describe("Products settings and collector follow-ups", () => {
     }
     expect((await save(db, { carton: { unitsPerCarton: " +6 " } })).product.carton.unitsPerCarton).toBe(6);
     expect((await saveProductCarton(db, { profileId: PROFILE, asin: ASIN, carton: { unitsPerCarton: "12" } })).carton.unitsPerCarton).toBe(12);
+  });
+
+  it("rechecks synced periods when reserving after an earlier blocked slot so concurrent stores aren't re-requested", async () => {
+    const db = await memDb();
+    const recent = new Date(t0 - 60_000).toISOString();
+    // 2026-12-09 is already reserved by another run.
+    await db.execute({
+      sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('reserved:other', ?, ?, 'DAY', '2026-12-09', '2026-12-09', ?, 'REQUESTING', ?, ?)",
+      args: [PROFILE, SALES_TRAFFIC, JSON.stringify({ dateGranularity: "DAY", asinGranularity: "CHILD" }), recent, recent],
+    });
+    const calls = [];
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async createReport(arg) {
+        calls.push(arg.start);
+        if (arg.start === "2026-12-08") {
+          // Concurrent collector finishes 2026-12-07 while this run was requesting 2026-12-08.
+          await db.execute({
+            sql: "INSERT INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at, attempts) VALUES (?, ?, 'DAY', '2026-12-07', '2026-12-07', 'done', ?, 0)",
+            args: [PROFILE, SALES_TRAFFIC, new Date(t0).toISOString()],
+          });
+        }
+        return `rep-${calls.length}`;
+      },
+    };
+    const summary = await syncSellingPartner({ db, sp, profileId: PROFILE, now: () => t0, budgetMs: 0, maxRequests: 2, days: 5, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0 });
+    expect(calls).toEqual(["2026-12-08", "2026-12-06"]);
+    expect(summary.requested).toBe(2);
+  });
+
+  it("stores a finished report whose request only expired locally, without double-storing on repeat collection", async () => {
+    const db = await memDb();
+    await db.batch([openRequest("st-exp", "2026-12-08", new Date(t0 - 25 * 3600_000).toISOString())], "write");
+    const salesDoc = JSON.stringify({ salesAndTrafficByAsin: [{ parentAsin: "B0P", childAsin: "B0C", sku: "S", salesByAsin: { orderedProductSales: { amount: 10 }, unitsOrdered: 1 }, trafficByAsin: { sessions: 5 } }] });
+    const expireSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() { return { processingStatus: "IN_PROGRESS" }; },
+    };
+    const racingSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() { return { processingStatus: "DONE", reportDocumentId: "doc-exp" }; },
+      async getDocument() {
+        // Overlapping run expires the open request locally while this collector is downloading it.
+        const expired = await syncSellingPartner({ db, sp: expireSp, ...collectOnly });
+        expect(expired.failed).toBe(1);
+        expect(await requestStatus(db, "st-exp")).toBe("FATAL");
+        return salesDoc;
+      },
+    };
+    const res = await syncSellingPartner({ db, sp: racingSp, ...collectOnly });
+    expect(res.stored).toBe(1);
+    expect(await requestStatus(db, "st-exp")).toBe("DONE");
+    const synced = await db.execute({ sql: "SELECT status, attempts, error FROM sp_synced_periods WHERE profile_id = ?", args: [PROFILE] });
+    expect(synced.rows).toEqual([{ status: "done", attempts: 0, error: null }]);
+    // Second late collector attempting the same reportId sees DONE and does not double-store.
+    expect(await storeSalesTraffic(db, {
+      profileId: PROFILE,
+      period: "DAY",
+      start: "2026-12-08",
+      end: "2026-12-08",
+      text: salesDoc,
+      at: new Date(t0).toISOString(),
+      reportId: "st-exp",
+    })).toBeNull();
+  });
+
+  it("fences late stale updates with 409 Conflict even across deleted default costs or cartons", async () => {
+    vi.stubEnv("SESSION_SECRET", "test-secret");
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", PROFILE);
+    const db = await memDb();
+    try {
+      const s1 = await save(db, { productionCost: 8.5, carton: { length: 20 } }, "2026-12-10T10:00:00Z");
+      const v1 = s1.product.settingsVersion;
+      const s2 = await save(db, { productionCost: "", freightCost: "", carton: { length: "" }, expectedVersion: v1 }, "2026-12-10T10:05:00Z");
+      expect(s2.product.settingsVersion).toBe("2:2026-12-10T10:05:00Z");
+      expect(s2.product.productionCost).toBeNull();
+      expect(s2.product.carton.length).toBeNull();
+
+      // Even empty expectedVersion (from before any edit) or stale v1 is rejected with 409 after deletion.
+      await expect(save(db, { productionCost: 99, expectedVersion: "" }, "2026-12-10T10:06:00Z")).rejects.toMatchObject({ status: 409 });
+      const staleReq = new Request("https://app.test/api/products", {
+        method: "POST",
+        headers: { cookie: `${SESSION_COOKIE}=${createSessionToken("test-secret")}`, origin: "https://app.test", "content-type": "application/json" },
+        body: JSON.stringify({ action: "update", asin: ASIN, expectedVersion: v1, productionCost: 99 }),
+      });
+      const res = await handleProductsRoute(staleReq, { db: async () => db });
+      expect(res.status).toBe(409);
+      expect((await productOf(db)).productionCost).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("advances settingsVersion monotonically across equal-timestamp bulkHide and carton deletion", async () => {
+    const db = await memDb();
+    await db.execute({ sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES (?, ?, 'SKU-1', 't')", args: [PROFILE, ASIN] });
+    const s1 = await save(db, { productionCost: 8.5, expectedVersion: "" }, "2026-12-10T10:00:00Z");
+    const v1 = s1.product.settingsVersion;
+    expect(v1).toBe("1:2026-12-10T10:00:00Z");
+
+    // Same timestamp bulkHide bumps the monotonic revision so v1 becomes stale.
+    await bulkSetProductHidden(db, PROFILE, { asins: [ASIN], hidden: true }, { today: "2026-12-10", at: "2026-12-10T10:00:00Z" });
+    const v2 = (await productOf(db)).settingsVersion;
+    expect(v2).toBe("2:2026-12-10T10:00:00Z");
+    await expect(save(db, { productionCost: 12, expectedVersion: v1 }, "2026-12-10T10:00:00Z")).rejects.toMatchObject({ status: 409 });
+
+    // Saving then clearing the only carton field via saveProductCarton advances the revision even when the carton row is deleted.
+    await save(db, { carton: { length: 20 }, expectedVersion: v2 }, "2026-12-10T10:05:00Z");
+    const v3 = (await productOf(db)).settingsVersion;
+    await saveProductCarton(db, { profileId: PROFILE, asin: ASIN, carton: { length: "" }, at: "2026-12-10T10:05:00Z" });
+    const v4 = (await productOf(db)).settingsVersion;
+    expect(v4).not.toBe(v3);
+    await expect(save(db, { productionCost: 15, expectedVersion: v3 }, "2026-12-10T10:06:00Z")).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("records a cancelled report as empty even if another run only expired its request locally", async () => {
+    const db = await memDb();
+    await db.batch([openRequest("st-exp-cancel", "2026-12-08", new Date(t0 - 25 * 3600_000).toISOString())], "write");
+    const expireSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() { return { processingStatus: "IN_PROGRESS" }; },
+    };
+    const racingSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() {
+        const expired = await syncSellingPartner({ db, sp: expireSp, ...collectOnly });
+        expect(expired.failed).toBe(1);
+        expect(await requestStatus(db, "st-exp-cancel")).toBe("FATAL");
+        return { processingStatus: "CANCELLED" };
+      },
+    };
+    const res = await syncSellingPartner({ db, sp: racingSp, ...collectOnly });
+    expect(res.empty).toBe(1);
+    expect(await requestStatus(db, "st-exp-cancel")).toBe("CANCELLED");
+    const synced = await db.execute({ sql: "SELECT status, attempts, error FROM sp_synced_periods WHERE profile_id = ?", args: [PROFILE] });
+    expect(synced.rows).toEqual([{ status: "empty", attempts: 0, error: null }]);
   });
 });

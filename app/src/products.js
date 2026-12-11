@@ -16,6 +16,7 @@
   const makeSampleProducts = () => P.map(p => ({
     asin: p.asin,
     sku: p.sku,
+    defaultSku: p.sku,
     title: p.title,
     price: p.price,
     status: "Active",
@@ -1174,8 +1175,11 @@
     }
     const raw = el.value.trim();
     if (!raw) return defaultZero ? 0 : null;
+    if (integer && !/^\+?\d+$/.test(raw)) {
+      throw new Error(`${label} must be a whole number of 0 or more.`);
+    }
     const n = Number(raw);
-    if (!Number.isFinite(n) || n < 0 || (integer && !Number.isInteger(n))) {
+    if (!Number.isFinite(n) || n < 0 || (integer && !Number.isSafeInteger(n))) {
       throw new Error(`${label} must be ${integer ? "a whole number of 0 or more" : "0 or more"}.`);
     }
     return n;
@@ -1236,12 +1240,45 @@
         statusEl.hidden = !msg;
         statusEl.className = isError ? "zero-status" : "muted";
       };
-      const mergeProductUpdate = (item, patch) => ({
-        ...item,
-        ...patch,
-        ...(patch.stocks ? { stocks: { ...item.stocks, ...patch.stocks } } : {}),
-        ...(patch.carton ? { carton: { ...item.carton, ...patch.carton } } : {}),
-      });
+      const mergeProductUpdate = (item, patch) => {
+        let nextSku = item.sku;
+        if ("preferredSku" in patch) {
+          if (patch.preferredSku) nextSku = patch.preferredSku;
+          // Sample data has no server reload to resolve the catalog fallback after clearing.
+          else if (!real && "defaultSku" in item) nextSku = item.defaultSku;
+        }
+        return {
+          ...item,
+          ...patch,
+          sku: nextSku,
+          ...(patch.stocks ? { stocks: { ...item.stocks, ...patch.stocks } } : {}),
+          ...(patch.carton ? { carton: { ...item.carton, ...patch.carton } } : {}),
+        };
+      };
+      const postWithTimeout = async (body, timeoutMessage) => {
+        const ac = typeof AbortController === "function" ? new AbortController() : null;
+        const waitMs = Number(SP.PRODUCTS_SAVE_TIMEOUT_MS) > 0 ? Number(SP.PRODUCTS_SAVE_TIMEOUT_MS) : 30_000;
+        let timeoutErr = null;
+        let timeoutId;
+        const timeoutPromise = new Promise((_, reject) => {
+          timeoutId = setTimeout(() => {
+            reloadRequired = true;
+            timeoutErr = Object.assign(new Error(timeoutMessage), { name: "SaveTimeoutError" });
+            reject(timeoutErr);
+            ac?.abort();
+          }, waitMs);
+        });
+        try {
+          return await Promise.race([
+            SP.api.post("/api/products", body, ac ? { signal: ac.signal } : undefined),
+            timeoutPromise,
+          ]);
+        } catch (err) {
+          throw timeoutErr || err;
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      };
       const load = async ({ focusAsin = null, statusPrefix = "" } = {}) => {
         if (!real) {
           syncProducts(sampleProducts, { focusAsin });
@@ -1253,8 +1290,9 @@
         showStatus("Loading products…");
         try {
           const data = await SP.api.get("/api/products");
+          if (!Array.isArray(data?.products)) throw new Error("Couldn't read the product list.");
           applyResponse(seq, () => {
-            syncProducts((data.products || []).map(fromProductsApi), { focusAsin });
+            syncProducts(data.products.map(fromProductsApi), { focusAsin });
             showStatus("");
           });
         } catch (err) {
@@ -1422,53 +1460,42 @@
           };
           const seq = ++opGen;
           setSaving(true);
-          const ac = typeof AbortController === "function" ? new AbortController() : null;
-          const waitMs = Number(SP.PRODUCTS_SAVE_TIMEOUT_MS) > 0 ? Number(SP.PRODUCTS_SAVE_TIMEOUT_MS) : 30_000;
-          let timeoutErr = null;
-          let timeoutId;
-          const timeoutPromise = new Promise((_, reject) => {
-            timeoutId = setTimeout(() => {
-              reloadRequired = true;
-              timeoutErr = Object.assign(
-                new Error("Save timed out; the server outcome is unknown. Reload the page before retrying."),
-                { name: "SaveTimeoutError" },
-              );
-              reject(timeoutErr);
-              ac?.abort();
-            }, waitMs);
-          });
-          Promise.race([
-            SP.api.post("/api/products", { action: "update", asin: p.asin, ...toProductsApi(payload) }, ac ? { signal: ac.signal } : undefined),
-            timeoutPromise,
-          ]).then(
+          postWithTimeout(
+            // expectedVersion: the server refuses this save if the product changed since this view was
+            // read, so a timed-out save that lands late can't overwrite a newer one.
+            { action: "update", asin: p.asin, expectedVersion: p.settingsVersion ?? "", ...toProductsApi(payload) },
+            "Save timed out; the server outcome is unknown. Reload the page before retrying.",
+          ).then(
             res => {
-              clearTimeout(timeoutId);
-              if (timeoutErr) return;
               setSaving(false);
               dismissedBySave = true;
               modal.remove();
-              const optimisticList = products.map(item => (item.asin === p.asin ? mergeProductUpdate(item, payload) : item));
-              const nextList = res.products ? res.products.map(fromProductsApi) : optimisticList;
-              if (res?.saved !== true || !applyResponse(seq, () => syncProducts(nextList, { focusAsin: p.asin }))) {
-                focusAfterSave(p.asin);
-              }
               if (res?.saved !== true) {
+                focusAfterSave(p.asin);
                 // Answered without a readable confirmation: show what the server has, without saving again.
-                SP.toast(`Couldn't confirm the save for ${p.asin}; reloading list…`);
+                if (root.isConnected) SP.toast(`Couldn't confirm the save for ${p.asin}; reloading list…`);
                 void load({ focusAsin: p.asin, statusPrefix: `Couldn't confirm the save for ${p.asin}, and couldn't reload the list: ` });
                 return;
               }
-              SP.toast(reloadErrorOf(res) ? `Saved ${p.asin}; reloading list…` : `Saved ${p.asin}.`);
-              if (!res.products && reloadErrorOf(res)) void load({ focusAsin: p.asin, statusPrefix: `Saved ${p.asin}, but couldn't refresh list: ` });
+              const hasProducts = Array.isArray(res.products);
+              const hasProduct = Boolean(res.product && typeof res.product === "object" && !Array.isArray(res.product));
+              const optimisticList = products.map(item => (item.asin === p.asin ? mergeProductUpdate(item, payload) : item));
+              const nextList = hasProducts
+                ? res.products.map(fromProductsApi)
+                : (hasProduct ? products.map(item => (item.asin === p.asin ? fromProductsApi(res.product) : item)) : optimisticList);
+              if (!applyResponse(seq, () => syncProducts(nextList, { focusAsin: p.asin }))) {
+                focusAfterSave(p.asin);
+              }
+              const needsReload = !hasProducts && (Boolean(reloadErrorOf(res)) || (!hasProduct && ("products" in res || "product" in res)));
+              if (root.isConnected) SP.toast(needsReload ? `Saved ${p.asin}; reloading list…` : `Saved ${p.asin}.`);
+              if (needsReload) void load({ focusAsin: p.asin, statusPrefix: `Saved ${p.asin}, but couldn't refresh list: ` });
             },
             err => {
-              clearTimeout(timeoutId);
-              if (timeoutErr && err !== timeoutErr) return;
               setSaving(false);
               if (!modal.isConnected) return;
               errEl.textContent = err.message;
               errEl.hidden = false;
-              if (err === timeoutErr) {
+              if (err.name === "SaveTimeoutError") {
                 (cancelBtns[cancelBtns.length - 1] || cancelBtns[0])?.focus();
               }
             },
@@ -1506,7 +1533,7 @@
           else focusAfterSave(p.asin);
         };
         const handleKeydown = e => {
-          if (!m.isConnected) return false;
+          if (!m.isConnected || m.hasAttribute("inert")) return false;
           if (e.key === "Escape") {
             e.preventDefault();
             e.stopPropagation();
@@ -1585,12 +1612,14 @@
               ...(refreshCursor && !restart ? { cursor: refreshCursor } : {}),
               ...(restart ? { reset: true } : {}),
             });
+            // Unreadable: keep the list and any pending resume cursor shown rather than clear them.
+            if (!Array.isArray(res?.products)) throw new Error("Refreshed, but couldn't read the product list. Reload the page to see it.");
             refreshCursor = res.summary?.nextCursor || null;
             if (refreshBtn) {
               refreshBtn.title = refreshCursor ? `Partially refreshed. Click to resume from ${refreshCursor} (Shift+click to restart).` : "Refresh products";
             }
             applyResponse(seq, () => {
-              syncProducts((res.products || []).map(fromProductsApi));
+              syncProducts(res.products.map(fromProductsApi));
               showStatus(res.warnings?.length ? `Refreshed with notes: ${res.warnings.join("; ")}` : "", Boolean(res.warnings?.length));
             });
             if (root.isConnected) SP.toast("Products refreshed.");
@@ -1621,19 +1650,24 @@
           setBusy(true);
           let reloadNeeded = false;
           try {
-            const res = await SP.api.post("/api/products", { action: "bulkHide", asins: sel, hidden });
+            const res = await postWithTimeout(
+              { action: "bulkHide", asins: sel, hidden },
+              "Update timed out; the server outcome is unknown. Reload the page before retrying.",
+            );
             if (res?.saved !== true) {
               // Answered without a readable confirmation: reload rather than assume it saved.
               if (root.isConnected) SP.toast("Couldn't confirm the update; reloading list…");
               reloadNeeded = true;
             } else {
+              const hasProducts = Array.isArray(res.products);
               const selected = new Set(sel);
-              const nextList = res.products ? res.products.map(fromProductsApi) : products.map(p => (selected.has(p.asin) ? { ...p, hidden } : p));
+              const nextList = hasProducts ? res.products.map(fromProductsApi) : products.map(p => (selected.has(p.asin) ? { ...p, hidden } : p));
               applyResponse(seq, () => syncProducts(nextList, { clearChecked: true }));
-              if (root.isConnected) SP.toast(`${sel.length} product${sel.length > 1 ? "s" : ""} updated.`);
-              reloadNeeded = !res.products && Boolean(reloadErrorOf(res));
+              reloadNeeded = !hasProducts && (Boolean(reloadErrorOf(res)) || "products" in res);
+              if (root.isConnected) SP.toast(reloadNeeded ? "Updated; reloading list…" : `${sel.length} product${sel.length > 1 ? "s" : ""} updated.`);
             }
           } catch (err) {
+            if (err.name === "SaveTimeoutError") applyResponse(seq, () => showStatus(err.message, true));
             if (root.isConnected) SP.toast(err.message);
           } finally {
             setBusy(false);

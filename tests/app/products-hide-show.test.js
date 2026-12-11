@@ -247,7 +247,7 @@ describe("/Products/HideShow (live mode)", () => {
     modal.querySelector('[name="hidden"]').checked = true;
     modal.querySelector("[data-ok]").click();
     await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
-    expect(postBodies.at(-1)).toEqual({ action: "update", asin: "B0GWFSPMYQ", hidden: true });
+    expect(postBodies.at(-1)).toEqual({ action: "update", asin: "B0GWFSPMYQ", expectedVersion: "", hidden: true });
     rowsState[0].hidden = false;
 
     document.querySelector('[data-edit-product="B0GWFSPMYQ"]').click();
@@ -255,7 +255,7 @@ describe("/Products/HideShow (live mode)", () => {
     modal.querySelector('[name="productionCost"]').value = "9.25";
     modal.querySelector("[data-ok]").click();
     await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
-    expect(postBodies.at(-1)).toEqual({ action: "update", asin: "B0GWFSPMYQ", productionCost: 9.25 });
+    expect(postBodies.at(-1)).toEqual({ action: "update", asin: "B0GWFSPMYQ", expectedVersion: "", productionCost: 9.25 });
     expect(document.activeElement).toBe(document.querySelector('[data-edit-product="B0GWFSPMYQ"]'));
 
     // Lead times go out, and come back, under the Products API's names; the SKU shown is the first known one.
@@ -265,7 +265,7 @@ describe("/Products/HideShow (live mode)", () => {
     modal.querySelector('[name="productionTime"]').value = "21";
     modal.querySelector("[data-ok]").click();
     await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
-    expect(postBodies.at(-1)).toEqual({ action: "update", asin: "B0GWFSPMYQ", productionLeadTime: 21 });
+    expect(postBodies.at(-1)).toEqual({ action: "update", asin: "B0GWFSPMYQ", expectedVersion: "", productionLeadTime: 21 });
     document.querySelector('[data-edit-product="B0GWFSPMYQ"]').click();
     expect(document.querySelector('.prod-edit-modal [name="productionTime"]').value).toBe("21");
     document.querySelector(".prod-edit-modal [data-close]").click();
@@ -456,11 +456,14 @@ describe("/Products/HideShow (live mode)", () => {
     expect(document.activeElement).toBe(okBtn);
 
     // Forward Tab from outside element returns focus inside dialog rather than background.
-    dialog.blur();
+    document.body.tabIndex = -1;
+    document.body.focus();
+    expect(modal.contains(document.activeElement)).toBe(false);
     const tabOutside = new KeyboardEvent("keydown", { key: "Tab", cancelable: true, bubbles: true });
     document.body.dispatchEvent(tabOutside);
     expect(tabOutside.defaultPrevented).toBe(true);
     expect(modal.contains(document.activeElement)).toBe(true);
+    document.body.removeAttribute("tabindex");
 
     modal.querySelector(".modal-head [data-close]").click();
     expect(document.querySelector(".prod-edit-modal")).toBeNull();
@@ -556,7 +559,7 @@ describe("/Products/HideShow follow-ups", () => {
 
   it("resumes a refresh the time limit cut short, and restarts on Shift+click", async () => {
     const bodies = [];
-    const answers = [{ nextCursor: "B0RESUME01" }, { nextCursor: null }, { nextCursor: null }];
+    const answers = [{ nextCursor: "B0RESUME01" }, { nextCursor: "B0RESUME02" }, { nextCursor: null }, { nextCursor: null }];
     stubFetch({
       "GET /api/products": () => ({ products: [product("B0AAAAAA01")] }),
       "POST /api/products": async init => {
@@ -578,10 +581,19 @@ describe("/Products/HideShow follow-ups", () => {
     expect(refresh.title).toContain("resume from B0RESUME01");
     await click();
     await vi.waitFor(() => expect(bodies).toHaveLength(2));
+    expect(refresh.title).toContain("resume from B0RESUME02");
+    // Shift+click restarts while a resume cursor (B0RESUME02) is still pending.
     await click({ shiftKey: true });
     await vi.waitFor(() => expect(bodies).toHaveLength(3));
-    expect(bodies).toEqual([{ action: "refresh" }, { action: "refresh", cursor: "B0RESUME01" }, { action: "refresh", reset: true }]);
     expect(refresh.title).toBe("Refresh products");
+    await click();
+    await vi.waitFor(() => expect(bodies).toHaveLength(4));
+    expect(bodies).toEqual([
+      { action: "refresh" },
+      { action: "refresh", cursor: "B0RESUME01" },
+      { action: "refresh", reset: true },
+      { action: "refresh" },
+    ]);
   });
 
   it("edits the stored preferred SKU, sends stock and carton changes as partial patches, and reloads when a save isn't confirmed", async () => {
@@ -609,7 +621,7 @@ describe("/Products/HideShow follow-ups", () => {
     modal.querySelector('[name="cartonWidth"]').value = "10.5";
     modal.querySelector("[data-ok]").click();
     await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
-    expect(bodies.at(-1)).toEqual({ action: "update", asin: "B0AAAAAA01", preferredSku: "SKU-01", stocks: { tpl: 40 }, carton: { width: 10.5 } });
+    expect(bodies.at(-1)).toEqual({ action: "update", asin: "B0AAAAAA01", expectedVersion: "", preferredSku: "SKU-01", stocks: { tpl: 40 }, carton: { width: 10.5 } });
 
     // A 200 answer without a readable confirmation isn't shown as saved: the list is read again.
     answer = () => ({});
@@ -701,5 +713,237 @@ describe("/Products/HideShow follow-ups", () => {
     expect(pop.hasAttribute("inert")).toBe(false);
     dialog.remove();
     expect(banner.hasAttribute("inert")).toBe(false);
+  });
+
+  it("moves initial focus inside generic SP.modal dialogs and restores focus to the opening button on close", () => {
+    stubFetch({});
+    const SP = openApp("/Products/HideShow", { env: "preview", realData: false });
+    const shell = document.querySelector(".shell");
+    const btn = document.createElement("button");
+    btn.textContent = "Open modal";
+    shell.appendChild(btn);
+    btn.focus();
+    expect(document.activeElement).toBe(btn);
+    const modal = SP.modal("Confirm", "<p>Check</p>");
+    expect(shell.hasAttribute("inert")).toBe(true);
+    expect(modal.contains(document.activeElement)).toBe(true);
+    modal.querySelector("[data-close]").click();
+    expect(shell.hasAttribute("inert")).toBe(false);
+    expect(document.activeElement).toBe(btn);
+
+    const formModal = SP.modal("Edit", '<input name="customField">');
+    expect(document.activeElement).toBe(formModal.querySelector('[name="customField"]'));
+    formModal.remove();
+    expect(document.activeElement).toBe(btn);
+  });
+
+  it("updates grid SKU and CSV export on preferredSku save even when reload fails, and keeps list/cursor on unreadable HTTP 200", async () => {
+    let failGet = false;
+    stubFetch({
+      "GET /api/products": () => (failGet ? { status: 500, json: { error: "Reload down" } } : { products: [product("B0AAAAAA01")] }),
+      "POST /api/products": async init => {
+        const body = JSON.parse(init.body);
+        if (body.action === "update") {
+          return { saved: true, refreshFailed: true, refreshError: "Reload down" };
+        }
+        if (body.action === "refresh") {
+          if (body.cursor === "B0RESUME01") return {};
+          return { products: [product("B0AAAAAA01")], summary: { nextCursor: "B0RESUME01" }, warnings: [] };
+        }
+        return {};
+      },
+    });
+    stubNavigation();
+    openApp("/Products/HideShow", { env: "production" });
+    await ready();
+
+    // Save preferredSku with reload failure: optimistic merge updates both grid SKU cell and CSV export.
+    failGet = true;
+    const modal = openEdit("B0AAAAAA01");
+    modal.querySelector('[name="preferredSku"]').value = "SKU-OVR";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+    await vi.waitFor(() => expect(document.querySelector('tr[data-k="B0AAAAAA01"] td:nth-child(8)').textContent).toBe("SKU-OVR"));
+
+    const saveUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:ovr-csv");
+    const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      document.querySelector("[data-act=hscsv]").click();
+      const reader = new FileReader();
+      reader.readAsText(saveUrl.mock.calls[0][0]);
+      await vi.waitFor(() => expect(reader.result).toContain("SKU-OVR"));
+    } finally {
+      saveUrl.mockRestore();
+      anchorClick.mockRestore();
+    }
+
+    // Set pending resume cursor on refresh, then return unreadable HTTP 200 {}: grid and cursor stay intact.
+    const refresh = document.querySelector("[data-act=refresh]");
+    await vi.waitFor(() => expect(refresh.disabled).toBe(false));
+    refresh.click();
+    await vi.waitFor(() => expect(refresh.disabled).toBe(false));
+    expect(refresh.title).toContain("resume from B0RESUME01");
+
+    refresh.click();
+    await vi.waitFor(() => expect(document.querySelector("[data-hs-status]").textContent).toContain("couldn't read the product list"));
+    expect(document.querySelectorAll('[data-grid="hs"] tbody tr[data-k]')).toHaveLength(1);
+    expect(refresh.title).toContain("resume from B0RESUME01");
+
+    // Initial GET returning HTTP 200 {} shows error rather than empty list.
+    stubFetch({ "GET /api/products": () => ({}) });
+    openApp("/Products/HideShow", { env: "production" });
+    await vi.waitFor(() => expect(document.querySelector("[data-hs-status]").textContent).toBe("Couldn't read the product list."));
+  });
+
+  it("sends expectedVersion on edit saves and surfaces 409 conflicts without closing the modal", async () => {
+    const sentVersions = [];
+    stubFetch({
+      "GET /api/products": () => ({ products: [product("B0AAAAAA01", { settingsVersion: "2026-12-10T10:00:00Z" })] }),
+      "POST /api/products": async init => {
+        const body = JSON.parse(init.body);
+        sentVersions.push(body.expectedVersion);
+        return { status: 409, json: { error: "This product changed since the page loaded. Reload and try again." } };
+      },
+    });
+    stubNavigation();
+    openApp("/Products/HideShow", { env: "production" });
+    await ready();
+
+    const modal = openEdit("B0AAAAAA01");
+    modal.querySelector('[name="productionCost"]').value = "11.00";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(modal.querySelector("[data-prod-edit-err]").textContent).toContain("Reload and try again."));
+    expect(sentVersions).toEqual(["2026-12-10T10:00:00Z"]);
+    expect(document.querySelector(".prod-edit-modal")).toBe(modal);
+    expect(modal.querySelector('[name="productionCost"]').value).toBe("11.00");
+  });
+
+  it("keeps dynamically added background elements inert until the last stacked dialog closes", async () => {
+    stubFetch({});
+    const SP = openApp("/Products/HideShow", { env: "preview", realData: false });
+    const first = SP.modal("First", "<p>one</p>");
+    const second = SP.modal("Second", "<p>two</p>");
+    const banner = document.createElement("div");
+    banner.textContent = "Notice";
+    document.body.appendChild(banner);
+    await vi.waitFor(() => expect(banner.hasAttribute("inert")).toBe(true));
+
+    second.remove();
+    expect(first.hasAttribute("inert")).toBe(false);
+    expect(banner.hasAttribute("inert")).toBe(true);
+
+    first.remove();
+    expect(banner.hasAttribute("inert")).toBe(false);
+  });
+
+  it("restores original sample SKU in grid and CSV export when preferredSku is cleared", async () => {
+    stubFetch({});
+    openApp("/Products/HideShow", { env: "preview", realData: false });
+    const asin = document.querySelector("[data-edit-product]").dataset.editProduct;
+    const skuCell = () => document.querySelector(`tr[data-k="${asin}"] td:nth-child(8)`);
+    const origSku = skuCell().textContent;
+
+    let modal = openEdit(asin);
+    modal.querySelector('[name="preferredSku"]').value = "OVR-01";
+    modal.querySelector("[data-ok]").click();
+    expect(skuCell().textContent).toBe("OVR-01");
+
+    modal = openEdit(asin);
+    modal.querySelector('[name="preferredSku"]').value = "";
+    modal.querySelector("[data-ok]").click();
+    expect(skuCell().textContent).toBe(origSku);
+
+    const saveUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:clr-csv");
+    const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      document.querySelector("[data-act=hscsv]").click();
+      const reader = new FileReader();
+      reader.readAsText(saveUrl.mock.calls[0][0]);
+      await vi.waitFor(() => expect(reader.result).toContain(origSku));
+      expect(reader.result).not.toContain("OVR-01");
+    } finally {
+      saveUrl.mockRestore();
+      anchorClick.mockRestore();
+    }
+  });
+
+  it("rejects fractional rounding and unsafe whole numbers in readOptNumber", () => {
+    stubFetch({});
+    openApp("/Products/HideShow", { env: "preview", realData: false });
+    const asin = document.querySelector("[data-edit-product]").dataset.editProduct;
+    for (const bad of ["1.00000000000000001", "9007199254740993"]) {
+      const modal = openEdit(asin);
+      const timeIn = modal.querySelector('[name="productionTime"]');
+      timeIn.type = "text";
+      timeIn.value = bad;
+      modal.querySelector("[data-ok]").click();
+      expect(modal.querySelector("[data-prod-edit-err]").textContent).toBe("Production time must be a whole number of 0 or more.");
+      expect(document.querySelector(".prod-edit-modal")).toBe(modal);
+      modal.querySelector("[data-close]").click();
+    }
+  });
+
+  it("times out hung bulkHide updates, re-enables Refresh, and blocks retries until reload", async () => {
+    const fetch = stubFetch({
+      "GET /api/products": () => ({ products: [product("B0AAAAAA01")] }),
+      "POST /api/products": () => new Promise(() => {}),
+    });
+    stubNavigation();
+    const sp = openApp("/Products/HideShow", { env: "production" });
+    await ready();
+    sp.PRODUCTS_SAVE_TIMEOUT_MS = 20;
+
+    document.querySelector('[data-gchk="B0AAAAAA01"]').click();
+    document.querySelector("[data-select]").click();
+    [...document.querySelectorAll(".popover button")].find(b => b.textContent === "Yes").click();
+    document.querySelector("[data-update]").click();
+
+    await vi.waitFor(() => expect(document.querySelector("[data-hs-status]").textContent).toMatch(/outcome is unknown.*Reload/i));
+    expect(document.querySelector("[data-act=refresh]").disabled).toBe(false);
+    expect(document.querySelector("[data-update]").disabled).toBe(false);
+    document.querySelector("[data-update]").click();
+    expect(document.querySelector("#toast").textContent).toContain("Reload the page before retrying.");
+    const modal = openEdit("B0AAAAAA01");
+    modal.querySelector('[name="productionCost"]').value = "15";
+    modal.querySelector("[data-ok]").click();
+    expect(modal.querySelector("[data-prod-edit-err]").textContent).toContain("Reload the page before retrying.");
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
+
+  it("reloads safely on HTTP 200 null or malformed products and ignores Escape when editor modal is inert", async () => {
+    let gets = 0;
+    let postReply = () => null;
+    stubFetch({
+      "GET /api/products": () => { gets++; return { products: [product("B0AAAAAA01")] }; },
+      "POST /api/products": () => postReply(),
+    });
+    stubNavigation();
+    const sp = openApp("/Products/HideShow", { env: "production" });
+    await ready();
+
+    const beforeNull = gets;
+    let modal = openEdit("B0AAAAAA01");
+    modal.querySelector('[name="productionCost"]').value = "10";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(gets).toBe(beforeNull + 1));
+    expect(document.querySelector("#toast").textContent).toContain("Couldn't confirm the save");
+
+    postReply = () => ({ saved: true, products: "bad" });
+    const beforeMalformed = gets;
+    modal = openEdit("B0AAAAAA01");
+    modal.querySelector('[name="productionCost"]').value = "12";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(gets).toBe(beforeMalformed + 1));
+    expect(document.querySelector('tr[data-k="B0AAAAAA01"]')).not.toBeNull();
+
+    modal = openEdit("B0AAAAAA01");
+    const top = sp.modal("Notice", "<p>Top</p>");
+    expect(modal.hasAttribute("inert")).toBe(true);
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true, bubbles: true }));
+    expect(document.querySelector(".prod-edit-modal")).toBe(modal);
+    top.remove();
+    expect(modal.hasAttribute("inert")).toBe(false);
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true, bubbles: true }));
+    expect(document.querySelector(".prod-edit-modal")).toBeNull();
   });
 });

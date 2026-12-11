@@ -24,7 +24,7 @@ const normalizeAdState = value => {
  * Titles and image URLs for every ASIN the stored ads data mentions, from the read-only product
  * metadata lookup. Products Amazon doesn't return keep whatever was stored before.
  */
-export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, extraAsins = [] } = {}) {
+export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, missingImageOnly = false, extraAsins = [] } = {}) {
   await migrate(db);
   const deadline = signal ?? AbortSignal.timeout(timeoutMs);
   // History rows list an ad group's ASINs comma-separated; a group advertising several needs them all.
@@ -38,10 +38,11 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
             UNION SELECT asins AS asin FROM ads_sb_ad_product_history WHERE profile_id = ? AND ad_format = 'video' AND asins <> '' AND instr(asins, ',') = 0`,
       args: [profileId, profileId, profileId, profileId, profileId, profileId],
     },
-    { sql: "SELECT asin, updated_at FROM ads_products WHERE profile_id = ?", args: [profileId] },
+    { sql: "SELECT asin, image_url, updated_at FROM ads_products WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT asin, attempted_at FROM ads_product_metadata_attempts WHERE profile_id = ?", args: [profileId] },
   ], "read");
   const updatedByAsin = new Map(existingRows.rows.map(r => [String(r.asin), String(r.updated_at || "")]));
+  const hasImageByAsin = new Set(existingRows.rows.filter(r => String(r.image_url || "").trim() !== "").map(r => String(r.asin)));
   const attemptedByAsin = new Map(attemptRows.rows.map(r => [String(r.asin), String(r.attempted_at || "")]));
   const allAsins = [...new Set([...known.rows.flatMap(r => String(r.asin).split(",")), ...extraAsins.map(a => String(a || "").trim().toUpperCase())])].filter(Boolean);
   const isIso = ts => /^\d{4}-/.test(ts);
@@ -50,19 +51,20 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
     if (isIso(ta) !== isIso(tb)) return isIso(ta) ? 1 : -1;
     return ta.localeCompare(tb) || a.localeCompare(b);
   };
-  const unattemptedMissing = allAsins.filter(a => !updatedByAsin.has(a) && !attemptedByAsin.has(a)).sort();
-  const attemptedMissing = allAsins.filter(a => !updatedByAsin.has(a) && attemptedByAsin.has(a)).sort(byOldestStamp(attemptedByAsin));
+  const needsLookup = missingImageOnly ? a => !hasImageByAsin.has(a) : a => !updatedByAsin.has(a);
+  const unattemptedMissing = allAsins.filter(a => needsLookup(a) && !attemptedByAsin.has(a)).sort();
+  const attemptedMissing = allAsins.filter(a => needsLookup(a) && attemptedByAsin.has(a)).sort(byOldestStamp(attemptedByAsin));
   const atMs = Date.parse(at);
   const retryCutoff = Number.isFinite(atMs) ? new Date(atMs - 15 * 60_000).toISOString() : "";
-  const eligibleAttemptedMissing = missingOnly && retryCutoff
+  const eligibleAttemptedMissing = (missingOnly || missingImageOnly) && retryCutoff
     ? attemptedMissing.filter(a => {
       const ts = attemptedByAsin.get(a) || "";
       return !isIso(ts) || ts <= retryCutoff;
     })
     : attemptedMissing;
-  const existing = allAsins.filter(a => updatedByAsin.has(a)).sort(byOldestStamp(updatedByAsin));
+  const existing = allAsins.filter(a => !needsLookup(a)).sort(byOldestStamp(updatedByAsin));
   // Prioritize unattempted ASINs, then oldest omitted attempts, then oldest refreshed ASINs so retries always advance.
-  const asins = missingOnly ? [...unattemptedMissing, ...eligibleAttemptedMissing] : [...unattemptedMissing, ...attemptedMissing, ...existing];
+  const asins = (missingOnly || missingImageOnly) ? [...unattemptedMissing, ...eligibleAttemptedMissing] : [...unattemptedMissing, ...attemptedMissing, ...existing];
   let updated = 0;
   for (let i = 0; i < asins.length; i += PAGE) {
     deadline.throwIfAborted();
@@ -79,18 +81,30 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
     const pageStmts = [];
     for (const p of data?.ProductMetadataList || []) {
       const asin = String(p.asin);
+      const imageUrl = String(p.imageUrl || "");
       returned.add(asin);
       pageStmts.push({
         sql: `INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, ?, ?, ?, ?)
               ON CONFLICT (profile_id, asin) DO UPDATE SET
-                title = excluded.title, image_url = excluded.image_url, updated_at = excluded.updated_at
+                title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE ads_products.title END,
+                image_url = CASE WHEN excluded.image_url <> '' THEN excluded.image_url ELSE ads_products.image_url END,
+                updated_at = excluded.updated_at
               WHERE ${isOlderSnapshot("ads_products.updated_at", "excluded.updated_at")}`,
-        args: [profileId, asin, String(p.title || ""), String(p.imageUrl || ""), at],
+        args: [profileId, asin, String(p.title || ""), imageUrl, at],
       });
-      pageStmts.push({
-        sql: "DELETE FROM ads_product_metadata_attempts WHERE profile_id = ? AND asin = ?",
-        args: [profileId, asin],
-      });
+      if (!missingImageOnly || imageUrl !== "") {
+        pageStmts.push({
+          sql: "DELETE FROM ads_product_metadata_attempts WHERE profile_id = ? AND asin = ?",
+          args: [profileId, asin],
+        });
+      } else {
+        pageStmts.push({
+          sql: `INSERT INTO ads_product_metadata_attempts (profile_id, asin, attempted_at) VALUES (?, ?, ?)
+                ON CONFLICT (profile_id, asin) DO UPDATE SET attempted_at = excluded.attempted_at
+                WHERE ${isOlderSnapshot("ads_product_metadata_attempts.attempted_at", "excluded.attempted_at")}`,
+          args: [profileId, asin, at],
+        });
+      }
     }
     const returnedCount = returned.size;
     for (const asin of pageAsins) {

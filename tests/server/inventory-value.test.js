@@ -181,7 +181,52 @@ describe("Inventory Value server service", () => {
     expect(res.rows[0].image).toBe("/api/ads/product-image?asin=B0HMPR79CZ");
   });
 
-  it("validates, persists, and cleans up zeroed manual pipeline stock locations", async () => {
+  it("includes title-only ads_products rows in missing-image lookup and respects empty-image cooldown", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0TITLE001', 'SKU-T1', 'Title Only 1', 15, 't')",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0TITLE002', 'SKU-T2', 'Title Only 2', 15, 't')",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, 'B0TITLE001', 'Title Only 1', '', '2026-12-07T00:00:00Z')",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, 'B0TITLE002', 'Title Only 2', '', '2026-12-07T00:00:00Z')",
+        args: [profileId],
+      },
+    ], "write");
+
+    const ads = {
+      request: vi.fn(async () => ({
+        status: 200,
+        data: {
+          ProductMetadataList: [
+            { asin: "B0TITLE001", title: "Title Only 1", imageUrl: "https://m.media-amazon.com/images/I/t1.jpg" },
+            { asin: "B0TITLE002", title: "Title Only 2", imageUrl: "" },
+          ],
+        },
+      })),
+    };
+    const res = await getInventoryValue(db, { profileId, today: "2026-12-07", ads, hasSpCreds: true });
+    expect(ads.request).toHaveBeenCalledTimes(1);
+    expect(ads.request).toHaveBeenCalledWith("POST", "/product/metadata", expect.objectContaining({
+      body: expect.objectContaining({ asins: ["B0TITLE001", "B0TITLE002"] }),
+    }));
+    expect(res.rows.find(r => r.asin === "B0TITLE001")?.image).toBe("/api/ads/product-image?asin=B0TITLE001");
+    expect(res.rows.find(r => r.asin === "B0TITLE002")?.image).toBeNull();
+
+    // Immediately reloading must not re-query B0TITLE002 because an empty-image attempt was recorded.
+    await getInventoryValue(db, { profileId, today: "2026-12-07", ads, hasSpCreds: true });
+    expect(ads.request).toHaveBeenCalledTimes(1);
+  });
+
+  it("merges partial stock location updates atomically and cleans up zeroed rows", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     await expect(saveProductStockLocations(db, { profileId, asin: "bad", locations: { prod: 1 } })).rejects.toThrow(/ASIN/);
     await expect(saveProductStockLocations(db, { profileId, asin: "B0GWFSPMYQ", locations: { prod: -1 } })).rejects.toThrow(/whole number/);
@@ -202,6 +247,15 @@ describe("Inventory Value server service", () => {
       asin: "B0GWFSPMYQ",
       locations: { prod: 0, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0 },
     });
+    expect((await db.execute({ sql: "SELECT * FROM product_stock_locations WHERE profile_id = ?", args: [profileId] })).rows).toHaveLength(0);
+
+    // Partial update merges cleanly without overwriting omitted fields and clears zeroed rows only when all 6 reach zero.
+    await saveProductStockLocations(db, { profileId, asin: "B0GWFSPMYQ", locations: { prod: 11, freight: 20 } });
+    const afterPartial = await saveProductStockLocations(db, { profileId, asin: "B0GWFSPMYQ", locations: { freight: 21 } });
+    expect(afterPartial).toMatchObject({ asin: "B0GWFSPMYQ", prod: 11, freight: 21 });
+    const afterClearOne = await saveProductStockLocations(db, { profileId, asin: "B0GWFSPMYQ", locations: { freight: 0 } });
+    expect(afterClearOne).toMatchObject({ asin: "B0GWFSPMYQ", prod: 11, freight: 0 });
+    await saveProductStockLocations(db, { profileId, asin: "B0GWFSPMYQ", locations: { prod: 0 } });
     expect((await db.execute({ sql: "SELECT * FROM product_stock_locations WHERE profile_id = ?", args: [profileId] })).rows).toHaveLength(0);
   });
 
@@ -311,6 +365,10 @@ describe("Inventory Value server service", () => {
     const partial = await refreshInventoryValue(db, { sp: failingSp, profileId, today: "2026-12-07" });
     expect(partial.warning).toContain("Some product data could not be refreshed");
     expect(partial.rows).toHaveLength(1);
+
+    // Skipping catalog due to deadline emits a warning instead of claiming a full refresh.
+    const timedOut = await refreshInventoryValue(db, { sp: failingSp, profileId, today: "2026-12-07", deadline: Date.now() + 500 });
+    expect(timedOut.warning).toContain("Catalog refresh reached the time limit");
   });
 });
 
@@ -380,11 +438,25 @@ describe("/api/products route and product-image fallback", () => {
     }));
     expect(noSpPost.status).toBe(500);
 
-    // Fallback image proxy reads sp_products.image_url when ads_products has no row.
-    const fetch = vi.fn(async () => new Response(new Uint8Array([7, 8]), { headers: { "Content-Type": "image/jpeg" } }));
+    // Fallback image proxy reads sp_products.image_url when ads_products has no row, or when the Ads image fails.
+    const fetch = vi.fn(async url => {
+      if (String(url).includes("broken")) return new Response("missing", { status: 404 });
+      return new Response(new Uint8Array([7, 8]), { headers: { "Content-Type": "image/jpeg" } });
+    });
     vi.stubGlobal("fetch", fetch);
     const imgRes = await productImage(new Request("https://app.test/api/ads/product-image?asin=B0GWFSPMYQ", { headers: signedInHeaders() }));
     expect(imgRes.status).toBe(200);
     expect(fetch.mock.calls[0][0]).toBe("https://m.media-amazon.com/images/I/blk._SL160_.jpg");
+
+    await db.execute({
+      sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, 'B0GWFSPMYQ', 'Black Rope', 'https://m.media-amazon.com/images/I/broken.jpg', 't')",
+      args: [profileId],
+    });
+    const fallbackRes = await productImage(new Request("https://app.test/api/ads/product-image?asin=B0GWFSPMYQ", { headers: signedInHeaders() }));
+    expect(fallbackRes.status).toBe(200);
+    expect(fetch.mock.calls.slice(1).map(c => c[0])).toEqual([
+      "https://m.media-amazon.com/images/I/broken._SL160_.jpg",
+      "https://m.media-amazon.com/images/I/blk._SL160_.jpg",
+    ]);
   });
 });

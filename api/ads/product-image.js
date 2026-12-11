@@ -13,18 +13,24 @@ export async function GET(request) {
   const db = await migrate(getDb());
   const profileId = process.env.AMAZON_ADS_PROFILE_ID;
   const { rows } = await db.execute({
-    sql: `SELECT image_url FROM ads_products WHERE profile_id = ? AND asin = ? AND image_url <> ''
+    sql: `SELECT 1 AS pri, updated_at, image_url FROM ads_products WHERE profile_id = ? AND asin = ? AND image_url <> ''
           UNION ALL
-          SELECT image_url FROM sp_products WHERE profile_id = ? AND asin = ? AND image_url <> ''
-          LIMIT 1`,
+          SELECT 2 AS pri, updated_at, image_url FROM sp_products WHERE profile_id = ? AND asin = ? AND image_url <> ''
+          ORDER BY pri ASC, updated_at DESC`,
     args: [profileId, asin, profileId, asin],
   });
-  const source = imageSource(rows[0]?.image_url);
-  if (!source) return json({ error: "No image for this product." }, 404);
+  const candidates = [...new Set(rows.map(r => imageSource(r.image_url)).filter(Boolean))];
+  if (!candidates.length) return json({ error: "No image for this product." }, 404);
+  const deadline = AbortSignal.timeout(10_000);
   // A redirect could lead away from the host imageSource checked, so it counts as a failure.
-  const res = await fetch(source, { redirect: "manual", signal: AbortSignal.timeout(10_000) }).catch(() => null);
-  const type = res?.headers.get("content-type") || "";
-  if (!res?.ok || !type.startsWith("image/")) return json({ error: "The product image is unavailable." }, 502);
-  // no-cache makes the browser ask again each time, so a signed-out viewer gets requireUser's 401.
-  return new Response(await res.arrayBuffer(), { headers: { "Content-Type": type, "Cache-Control": "private, no-cache" } });
+  for (const source of candidates) {
+    if (deadline.aborted) break;
+    const res = await fetch(source, { redirect: "manual", signal: deadline }).catch(() => null);
+    const type = res?.headers.get("content-type") || "";
+    if (res?.ok && type.startsWith("image/")) {
+      // no-cache makes the browser ask again each time, so a signed-out viewer gets requireUser's 401.
+      return new Response(await res.arrayBuffer(), { headers: { "Content-Type": type, "Cache-Control": "private, no-cache" } });
+    }
+  }
+  return json({ error: "The product image is unavailable." }, 502);
 }

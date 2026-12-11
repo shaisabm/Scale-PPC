@@ -12,6 +12,15 @@ const ASIN_RE = /^[A-Z0-9]{10}$/;
 const MAX_STOCK = 9_999_999;
 const REFRESH_DEADLINE_MS = 25_000;
 
+const PIPELINE_LABELS = {
+  prod: "Production",
+  freight: "Freight",
+  to3pl: "To 3PL",
+  toawd: "To AWD",
+  tpl: "3PL",
+  tplfba: "3PL to FBA",
+};
+
 export const PIPELINE_FIELDS = [
   ["prod", "production"],
   ["freight", "freight"],
@@ -256,7 +265,7 @@ export async function getInventoryValue(db, { profileId, today = todayIn("Americ
   const missingImages = state.allAsins.filter(asin => !state.adsProd.get(asin)?.imageUrl && !state.catalog.get(asin)?.image_url);
   if (ads && missingImages.length) {
     try {
-      await refreshProducts(db, ads, profileId, new Date().toISOString(), { timeoutMs: 4000, missingOnly: true, extraAsins: missingImages });
+      await refreshProducts(db, ads, profileId, new Date().toISOString(), { timeoutMs: 4000, missingImageOnly: true, extraAsins: missingImages });
       state = await readInventoryState(db, { profileId, today });
     } catch {
       // Missing thumbnails are non-fatal; placeholders stay rendered cleanly.
@@ -286,18 +295,22 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
     }
   }
   const asins = await knownAsins(db, profileId, adsProfileId);
-  if (asins.length && !timeUp()) {
-    try {
-      const { errors: catErrors, complete } = await refreshCatalog(db, sp, profileId, today, asins, at, { timeUp });
-      errors.push(...catErrors);
-      if (!complete && timeUp()) errors.push("Catalog refresh reached the time limit; remaining products can be refreshed again.");
-    } catch (err) {
-      errors.push(`Catalog: ${err.message}`);
+  if (asins.length) {
+    if (timeUp()) {
+      errors.push("Catalog refresh reached the time limit; remaining products can be refreshed again.");
+    } else {
+      try {
+        const { errors: catErrors, complete } = await refreshCatalog(db, sp, profileId, today, asins, at, { timeUp });
+        errors.push(...catErrors);
+        if (!complete && timeUp()) errors.push("Catalog refresh reached the time limit; remaining products can be refreshed again.");
+      } catch (err) {
+        errors.push(`Catalog: ${err.message}`);
+      }
     }
   }
   if (ads && asins.length && !timeUp()) {
     try {
-      await refreshProducts(db, ads, profileId, at, { timeoutMs: 5000, missingOnly: true, extraAsins: asins });
+      await refreshProducts(db, ads, profileId, at, { timeoutMs: 5000, missingImageOnly: true, extraAsins: asins });
     } catch {
       // Non-fatal; catalog images or placeholders are still used.
     }
@@ -310,35 +323,58 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
   };
 }
 
-/** Validates and stores manual pipeline stock counts per ASIN in Turso. */
+/** Validates and stores supplied manual pipeline stock counts per ASIN in Turso atomically. */
 export async function saveProductStockLocations(db, { profileId, asin, locations, at = new Date().toISOString() }) {
   const cleanAsin = String(asin || "").trim().toUpperCase();
   if (!ASIN_RE.test(cleanAsin)) throw new Error("Choose a valid 10-character ASIN.");
-  const cleaned = {
-    prod: cleanCount(locations?.prod, "Production"),
-    freight: cleanCount(locations?.freight, "Freight"),
-    to3pl: cleanCount(locations?.to3pl, "To 3PL"),
-    toawd: cleanCount(locations?.toawd, "To AWD"),
-    tpl: cleanCount(locations?.tpl, "3PL"),
-    tplfba: cleanCount(locations?.tplfba, "3PL to FBA"),
-  };
-  await migrate(db);
-  const allZero = Object.values(cleaned).every(v => v === 0);
-  if (allZero) {
-    await db.execute({ sql: "DELETE FROM product_stock_locations WHERE profile_id = ? AND asin = ?", args: [profileId, cleanAsin] });
-  } else {
-    await db.execute({
-      sql: `INSERT INTO product_stock_locations (profile_id, asin, production, freight, to_3pl, to_awd, tpl, tpl_to_fba, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (profile_id, asin) DO UPDATE SET
-              production = excluded.production, freight = excluded.freight,
-              to_3pl = excluded.to_3pl, to_awd = excluded.to_awd,
-              tpl = excluded.tpl, tpl_to_fba = excluded.tpl_to_fba,
-              updated_at = excluded.updated_at`,
-      args: [profileId, cleanAsin, cleaned.prod, cleaned.freight, cleaned.to3pl, cleaned.toawd, cleaned.tpl, cleaned.tplfba, at],
-    });
+  const supplied = [];
+  const values = {};
+  for (const [key, col] of PIPELINE_FIELDS) {
+    const has = locations && Object.prototype.hasOwnProperty.call(locations, key) && locations[key] !== undefined;
+    if (has) {
+      values[key] = cleanCount(locations[key], PIPELINE_LABELS[key]);
+      supplied.push([key, col]);
+    } else {
+      values[key] = 0;
+    }
   }
-  return { asin: cleanAsin, ...cleaned };
+  await migrate(db);
+  const selectStmt = {
+    sql: "SELECT production, freight, to_3pl, to_awd, tpl, tpl_to_fba FROM product_stock_locations WHERE profile_id = ? AND asin = ?",
+    args: [profileId, cleanAsin],
+  };
+  let selectRes;
+  if (!supplied.length) {
+    selectRes = await db.execute(selectStmt);
+  } else {
+    const updates = supplied.map(([, col]) => `${col} = excluded.${col}`).join(", ");
+    const results = await db.batch([
+      {
+        sql: `INSERT INTO product_stock_locations (profile_id, asin, production, freight, to_3pl, to_awd, tpl, tpl_to_fba, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT (profile_id, asin) DO UPDATE SET ${updates}, updated_at = excluded.updated_at`,
+        args: [profileId, cleanAsin, values.prod, values.freight, values.to3pl, values.toawd, values.tpl, values.tplfba, at],
+      },
+      {
+        sql: `DELETE FROM product_stock_locations
+              WHERE profile_id = ? AND asin = ?
+                AND production = 0 AND freight = 0 AND to_3pl = 0 AND to_awd = 0 AND tpl = 0 AND tpl_to_fba = 0`,
+        args: [profileId, cleanAsin],
+      },
+      selectStmt,
+    ], "write");
+    selectRes = results[2];
+  }
+  const stored = selectRes.rows[0];
+  return {
+    asin: cleanAsin,
+    prod: Number(stored?.production || 0),
+    freight: Number(stored?.freight || 0),
+    to3pl: Number(stored?.to_3pl || 0),
+    toawd: Number(stored?.to_awd || 0),
+    tpl: Number(stored?.tpl || 0),
+    tplfba: Number(stored?.tpl_to_fba || 0),
+  };
 }
 
 function sameOriginError(request, reqUrl) {

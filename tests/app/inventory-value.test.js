@@ -316,13 +316,13 @@ describe("/Products/InventoryValue", () => {
     await Promise.resolve();
     expect(putQueue).toHaveLength(1);
 
-    // Edit 1 fails: only prod rolls back, freight stays 20, and queued Edit 2 sends prod=0, freight=20.
+    // Edit 1 fails: only prod rolls back, freight stays 20, and queued Edit 2 sends only changed field (freight=20).
     putQueue[0].resolve(new Response(JSON.stringify({ error: "Save A failed." }), {
       status: 500,
       headers: { "Content-Type": "application/json" },
     }));
     await vi.waitFor(() => expect(putQueue).toHaveLength(2));
-    expect(putQueue[1].body).toMatchObject({ asin: "B0GWFSPMYQ", prod: 0, freight: 20 });
+    expect(putQueue[1].body).toEqual({ asin: "B0GWFSPMYQ", freight: 20 });
     expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("..");
     expect(document.querySelector('[data-inv-loc="freight"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("20");
     expect(gridRows()[0].children[15].textContent).toBe("30");
@@ -356,7 +356,7 @@ describe("/Products/InventoryValue", () => {
     input.value = "15";
     input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     await vi.waitFor(() => expect(putQueue).toHaveLength(4));
-    expect(putQueue[3].body).toMatchObject({ asin: "B0GWFSPMYQ", prod: 15, freight: 20 });
+    expect(putQueue[3].body).toEqual({ asin: "B0GWFSPMYQ", prod: 15 });
     putQueue[3].resolve(new Response(JSON.stringify({ asin: "B0GWFSPMYQ", prod: 15, freight: 20 }), {
       status: 200,
       headers: { "Content-Type": "application/json" },
@@ -370,6 +370,11 @@ describe("/Products/InventoryValue", () => {
     input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     await vi.waitFor(() => expect(putQueue).toHaveLength(5));
 
+    // Start an uncommitted inline draft while POST is in flight; refresh redraw must preserve it without auto-saving.
+    document.querySelector('[data-inv-loc="to3pl"][data-asin="B0GWFSPMYQ"]').click();
+    const draftInput = document.querySelector("[data-inv-input]");
+    draftInput.value = "18";
+
     postQueue[0].resolve(new Response(JSON.stringify({
       rows: [{ ...baseRow, avail: 12, prod: 5, freight: 20 }],
     }), { status: 200, headers: { "Content-Type": "application/json" } }));
@@ -378,8 +383,47 @@ describe("/Products/InventoryValue", () => {
     expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("15");
     expect(document.querySelector('[data-inv-loc="freight"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("25");
     expect(gridRows()[0].children[15].textContent).toBe("52");
+    expect(putQueue).toHaveLength(5);
+    const preservedDraft = document.querySelector('[data-inv-input][data-field="to3pl"]');
+    expect(preservedDraft).not.toBeNull();
+    expect(preservedDraft.value).toBe("18");
+    preservedDraft.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(putQueue).toHaveLength(5);
 
     putQueue[4].resolve(new Response(JSON.stringify({ asin: "B0GWFSPMYQ", prod: 15, freight: 25 }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }));
+    await Promise.resolve();
+
+    // Invalid number input (badInput with empty value) rejects without clearing existing stock.
+    document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').click();
+    const badEl = document.querySelector("[data-inv-input]");
+    badEl.value = "";
+    Object.defineProperty(badEl, "validity", { value: { badInput: true }, configurable: true });
+    badEl.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(putQueue).toHaveLength(5);
+    expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("15");
+    expect(document.querySelector("#toast").textContent).toContain("Enter a whole number of 0 or more.");
+
+    // Edit modal opened before a refresh finishes still writes against the live row after g.rows is replaced.
+    document.querySelector('[data-inv-edit="B0GWFSPMYQ"]').click();
+    document.querySelector('[data-act="refresh"]').click();
+    await vi.waitFor(() => expect(postQueue).toHaveLength(2));
+    postQueue[1].resolve(new Response(JSON.stringify({
+      rows: [{ ...baseRow, avail: 14, prod: 15, freight: 25 }],
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    await vi.waitFor(() => expect(gridRows()[0].children[11].textContent).toBe("14"));
+
+    const openModal = document.querySelector(".modal");
+    expect(openModal).not.toBeNull();
+    openModal.querySelector('[name="prod"]').value = "19";
+    openModal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(putQueue).toHaveLength(6));
+    expect(putQueue[5].body).toEqual({ asin: "B0GWFSPMYQ", prod: 19 });
+    expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("19");
+    expect(gridRows()[0].children[15].textContent).toBe("58");
+    putQueue[5].resolve(new Response(JSON.stringify({ asin: "B0GWFSPMYQ", prod: 19, freight: 25 }), {
       status: 200,
       headers: { "Content-Type": "application/json" },
     }));

@@ -311,6 +311,7 @@
       };
 
       let nextOpId = 0;
+      let suspendingBlur = false;
       const committed = new Map(g.rows.map(r => [r.asin, snapshotLocations(r)]));
       const confirmedOp = new Map();
       const owners = new Map();
@@ -362,28 +363,33 @@
         const prevChain = saveChains.get(asin) || Promise.resolve();
         const run = prevChain.then(async () => {
           const base = committed.get(asin) || snapshotLocations(row);
-          const nextCommitted = { ...base, ...changes };
+          const payload = { asin };
+          for (const key of changedKeys) payload[key] = changes[key] || 0;
           try {
-            await SP.api.put("/api/products?view=inventory-value", {
-              asin,
-              prod: nextCommitted.prod || 0,
-              freight: nextCommitted.freight || 0,
-              to3pl: nextCommitted.to3pl || 0,
-              toawd: nextCommitted.toawd || 0,
-              tpl: nextCommitted.tpl || 0,
-              tplfba: nextCommitted.tplfba || 0,
-            });
-            committed.set(asin, nextCommitted);
+            const res = await SP.api.put("/api/products?view=inventory-value", payload);
+            const merged = { ...base, ...changes };
+            for (const key of INV_LOC_KEYS) {
+              if (res && Object.prototype.hasOwnProperty.call(res, key)) {
+                merged[key] = zeroNull(res[key]);
+              }
+            }
+            committed.set(asin, merged);
             const conf = confirmedOp.get(asin) || {};
             const liveRow = g.rows.find(x => x.asin === asin);
-            for (const key of changedKeys) {
-              conf[key] = opId;
-              if (own[key] === opId) {
-                delete own[key];
-                if (liveRow) liveRow[key] = nextCommitted[key] ?? null;
+            let reconciled = false;
+            for (const key of INV_LOC_KEYS) {
+              if (changedKeys.includes(key)) conf[key] = opId;
+              if (own[key] === opId) delete own[key];
+              if (!own[key] && liveRow && liveRow[key] !== merged[key]) {
+                liveRow[key] = merged[key] ?? null;
+                reconciled = true;
               }
             }
             confirmedOp.set(asin, conf);
+            if (reconciled && liveRow) {
+              recalcInventoryRow(liveRow);
+              if (root.isConnected) SP.refreshGrid("inv");
+            }
           } catch (err) {
             const liveRow = g.rows.find(x => x.asin === asin);
             const latestCommitted = committed.get(asin) || base;
@@ -418,8 +424,14 @@
         editing = null;
         if (!row || !field) { if (!skipRefresh) SP.refreshGrid("inv"); return; }
 
+        const badInput = Boolean(input.validity?.badInput);
         const raw = input.value.trim();
         if (field === "price") {
+          if (badInput) {
+            SP.toast("Enter a valid non-negative price.");
+            if (!skipRefresh) SP.refreshGrid("inv");
+            return;
+          }
           if (raw === "") {
             row.price = null;
           } else {
@@ -436,6 +448,11 @@
           return;
         }
 
+        if (badInput) {
+          SP.toast("Enter a whole number of 0 or more.");
+          if (!skipRefresh) SP.refreshGrid("inv");
+          return;
+        }
         const nextVal = raw === "" ? null : Number(raw);
         if (nextVal !== null && (!Number.isInteger(nextVal) || nextVal < 0 || nextVal > 9_999_999)) {
           SP.toast("Enter a whole number of 0 or more.");
@@ -493,7 +510,7 @@
 
       root.addEventListener("focusout", e => {
         const input = e.target.closest("[data-inv-input]");
-        if (!input || !editing) return;
+        if (!input || !editing || suspendingBlur) return;
         if (editing.asin !== input.dataset.asin || editing.key !== input.dataset.field) return;
         commitInput(input);
       });
@@ -519,10 +536,16 @@
             <div class="inv-edit-grid">${INV_LOCATIONS.map(([key, label]) =>
               `<label class="field"><span>${label}</span><input type="number" step="1" min="0" name="${key}" value="${row[key] ?? ""}"></label>`
             ).join("")}</div>`;
-          SP.modal(`Edit stock locations — ${SP.esc(row.asin)}`, body, m => {
+          const targetAsin = row.asin;
+          SP.modal(`Edit stock locations — ${SP.esc(targetAsin)}`, body, m => {
             const next = {};
             for (const [key, label] of INV_LOCATIONS) {
-              const raw = $(`[name=${key}]`, m).value.trim();
+              const el = $(`[name=${key}]`, m);
+              const raw = el.value.trim();
+              if (el.validity?.badInput) {
+                SP.toast(`${label} must be a whole number of 0 or more.`);
+                return false;
+              }
               if (raw === "") { next[key] = null; continue; }
               const n = Number(raw);
               if (!Number.isInteger(n) || n < 0 || n > 9_999_999) {
@@ -531,7 +554,8 @@
               }
               next[key] = n > 0 ? n : null;
             }
-            applyLocationChanges(row, next);
+            const liveRow = g.rows.find(x => x.asin === targetAsin);
+            if (liveRow) applyLocationChanges(liveRow, next);
           });
           return;
         }
@@ -561,9 +585,26 @@
             const prevRows = new Map(g.rows.map(r => [r.asin, r]));
             const res = await SP.api.post("/api/products?view=inventory-value", { action: "refresh" });
             if (!root.isConnected) return;
+            const draftInput = editing ? $("[data-inv-input]", root) : null;
+            const draft = draftInput ? draftInput.value : null;
+            const draftEdit = editing ? { ...editing } : null;
+            const wasFocused = Boolean(draftInput && document.activeElement === draftInput);
             g.rows = (res.rows || []).map(raw => mergeRefreshedRow(raw, prevRows.get(raw.asin), refreshStartOp));
-            editing = null;
-            SP.refreshGrid("inv");
+            const keepDraft = Boolean(draftEdit && g.rows.some(r => r.asin === draftEdit.asin));
+            editing = keepDraft ? draftEdit : null;
+            suspendingBlur = true;
+            try {
+              SP.refreshGrid("inv");
+            } finally {
+              suspendingBlur = false;
+            }
+            if (keepDraft && draft != null) {
+              const newInput = $("[data-inv-input]", root);
+              if (newInput) {
+                newInput.value = draft;
+                if (wasFocused) newInput.focus();
+              }
+            }
             paintStatus(res);
             SP.toast(res.warning ? res.warning : "Products refreshed.");
           })().catch(err => {

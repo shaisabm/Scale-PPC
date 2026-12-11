@@ -490,7 +490,9 @@
         dialog.setAttribute("aria-modal", "true");
         dialog.setAttribute("tabindex", "-1");
         const restoreFocus = () => {
+          // A refresh while the dialog was open re-renders the grid and drops the original button.
           if (trigger?.isConnected) trigger.focus();
+          else focusAfterSave(p.asin);
         };
         const handleKeydown = e => {
           if (!m.isConnected) return false;

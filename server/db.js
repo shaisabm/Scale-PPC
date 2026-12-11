@@ -479,11 +479,12 @@ const SCHEMA = [
     PRIMARY KEY (profile_id, date, asin, kind, category_id)
   )`,
   // Catalog details, current price and Amazon's fee estimate at that price, per ASIN and SKU.
+  // status_at is when the stored status was last observed (a report's processing time, or a pricing read).
   `CREATE TABLE IF NOT EXISTS sp_products (
     profile_id TEXT NOT NULL, asin TEXT NOT NULL, sku TEXT NOT NULL DEFAULT '', parent_asin TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL DEFAULT '', brand TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
     price REAL, currency TEXT NOT NULL DEFAULT 'USD', referral_fee REAL, fba_fee REAL, other_fees REAL, fees_price REAL,
-    package TEXT, status TEXT NOT NULL DEFAULT '', status_source TEXT NOT NULL DEFAULT '',
+    package TEXT, status TEXT NOT NULL DEFAULT '', status_source TEXT NOT NULL DEFAULT '', status_at TEXT NOT NULL DEFAULT '',
     fulfillment_channel TEXT NOT NULL DEFAULT '', channel_updated_at TEXT NOT NULL DEFAULT '', fees_channel TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, asin, sku)
   )`,
@@ -678,6 +679,7 @@ export async function migrate(db) {
       const missingSpProd = [
         "status TEXT NOT NULL DEFAULT ''",
         "status_source TEXT NOT NULL DEFAULT ''",
+        "status_at TEXT NOT NULL DEFAULT ''",
         "fulfillment_channel TEXT NOT NULL DEFAULT ''",
         "channel_updated_at TEXT NOT NULL DEFAULT ''",
         "fees_channel TEXT NOT NULL DEFAULT ''",

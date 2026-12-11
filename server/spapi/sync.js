@@ -222,6 +222,17 @@ export const reportObservedAt = (report, fallbackAt) => {
   return Number.isFinite(parsed) ? new Date(parsed).toISOString() : fallbackAt;
 };
 
+/**
+ * `sp_products.status_at` in an upsert: a repeat of the stored status moves it forward, a new status
+ * takes its own time, and a status the upsert doesn't apply (`kept`, SQL) leaves it alone.
+ */
+const statusAtOnConflict = kept => `CASE WHEN excluded.status_at = '' THEN sp_products.status_at
+  WHEN LOWER(sp_products.status) = LOWER(excluded.status) THEN MAX(sp_products.status_at, excluded.status_at)
+  WHEN ${kept} THEN sp_products.status_at
+  ELSE excluded.status_at END`;
+/** A pricing read never replaces a status a listings report gave. */
+const REPORT_STATUS_KEPT = "sp_products.status <> '' AND sp_products.status_source NOT IN ('pricing', 'report_inferred')";
+
 export async function storeMerchantListings(db, { profileId, text, at, channelAt = at, reportId = null }) {
   if (!String(text || "").trim()) throw invalidListingsError("Merchant listings report is empty.");
   const { rows, partial } = parseMerchantListingsReport(text);
@@ -295,29 +306,34 @@ export async function storeMerchantListings(db, { profileId, text, at, channelAt
         const asin = String(r.asin || "").trim().toUpperCase();
         const sku = String(r.sku || "").trim();
         if (!seen.has(`${asin}\t${sku}`)) {
+          // Absent from a complete report: inactive, unless its status was seen after this report was made.
           stmts.push({
-            sql: "UPDATE sp_products SET status = 'Inactive', status_source = 'report_inferred', updated_at = ? WHERE profile_id = ? AND asin = ? AND sku = ?",
-            args: [at, profileId, asin, r.sku],
+            sql: `UPDATE sp_products SET status = 'Inactive', status_source = 'report_inferred', status_at = ?, updated_at = ?
+                  WHERE profile_id = ? AND asin = ? AND sku = ? AND (status_at = '' OR status_at <= ?)`,
+            args: [channelAt, at, profileId, asin, r.sku, channelAt],
           });
         }
       }
     }
     for (const r of rows) {
       stmts.push({
-        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, status, status_source, fulfillment_channel, channel_updated_at, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, status, status_source, status_at, fulfillment_channel, channel_updated_at, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT (profile_id, asin, sku) DO UPDATE SET
                 title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE sp_products.title END,
                 price = COALESCE(excluded.price, sp_products.price),
                 status = CASE WHEN excluded.status <> '' THEN excluded.status ELSE sp_products.status END,
                 status_source = CASE WHEN excluded.status <> '' THEN excluded.status_source ELSE sp_products.status_source END,
+                status_at = ${statusAtOnConflict("0")},
                 fulfillment_channel = CASE WHEN excluded.fulfillment_channel <> '' AND (sp_products.channel_updated_at = '' OR excluded.channel_updated_at >= sp_products.channel_updated_at) THEN excluded.fulfillment_channel ELSE sp_products.fulfillment_channel END,
                 channel_updated_at = CASE WHEN excluded.fulfillment_channel <> '' AND (sp_products.channel_updated_at = '' OR excluded.channel_updated_at >= sp_products.channel_updated_at) THEN excluded.channel_updated_at ELSE sp_products.channel_updated_at END,
                 updated_at = excluded.updated_at`,
-        args: [profileId, r.asin, r.sku, r.title, r.price, r.status, r.status ? "report" : "", r.fulfillmentChannel || "", r.fulfillmentChannel ? channelAt : "", at],
+        args: [profileId, r.asin, r.sku, r.title, r.price, r.status, r.status ? "report" : "", r.status ? channelAt : "", r.fulfillmentChannel || "", r.fulfillmentChannel ? channelAt : "", at],
       });
     }
-    if (reportId && !partial && Number.isFinite(Date.parse(reqOrderAt))) {
+    // A partial report's rows are applied too, so it also moves the order mark: an older report
+    // that finishes later must not put back what it replaced.
+    if (reportId && Number.isFinite(Date.parse(reqOrderAt))) {
       stmts.push({
         sql: "INSERT OR REPLACE INTO sp_listings_order (profile_id, report_id, requested_at, request_seq, applied_at) VALUES (?, ?, ?, ?, ?)",
         args: [profileId, reportId, reqOrderAt, reqOrderSeq, at],
@@ -438,10 +454,17 @@ export async function recordListingsCancelled(db, { profileId, reportId, at, now
   }
 }
 
+/** An error's HTTP status: the client's `httpStatus`, else the "HTTP nnn" in its message, else null. */
+const httpStatusOf = err => {
+  if (typeof err?.httpStatus === "number") return err.httpStatus;
+  const m = /\bHTTP (\d{3})\b/.exec(String(err?.message || ""));
+  return m ? Number(m[1]) : null;
+};
+const isThrottled = err => httpStatusOf(err) === 429;
+
 const isDefiniteReportRejection = err => {
-  const status = err?.httpStatus;
-  if (typeof status === "number") return status >= 400 && status < 502;
-  return /\bHTTP (?:4\d\d|500|501)\b/.test(String(err?.message || ""));
+  const status = httpStatusOf(err);
+  return status != null && status >= 400 && status < 502;
 };
 
 /** Atomically reserves a report request slot when no matching open request or cooldown blocks it. */
@@ -487,7 +510,7 @@ export async function createAndRecordReport(db, { sp, placeholder, profileId, re
   } catch (err) {
     if (isDefiniteReportRejection(err)) {
       const stmts = [{ sql: "DELETE FROM sp_report_requests WHERE report_id = ?", args: [placeholder] }];
-      if (reportType === MERCHANT_LISTINGS && !/HTTP 429/.test(err.message)) {
+      if (reportType === MERCHANT_LISTINGS && !isThrottled(err)) {
         stmts.push(markSynced(profileId, MERCHANT_LISTINGS, "SNAPSHOT", "", "", "failed", at, err.message));
       }
       await db.batch(stmts, "write").catch(() => {});
@@ -569,6 +592,9 @@ export async function reconcileRequestingReports(db, sp, { profileId, reportType
     groups.get(k).push({ ...p, reqMs: Date.parse(p.requested_at) });
   }
   let recovered = 0;
+  // A reservation that matches several reports, or an SQP report Amazon listed without its options
+  // (so its ASIN chunk can't be told), stays unresolved; it keeps blocking for up to GIVE_UP_MS.
+  let unresolved = false;
   for (const group of groups.values()) {
     group.sort((a, b) => (Number.isFinite(a.reqMs) ? a.reqMs : 0) - (Number.isFinite(b.reqMs) ? b.reqMs : 0));
     let prevUpper = -Infinity;
@@ -583,6 +609,7 @@ export async function reconcileRequestingReports(db, sp, { profileId, reportType
       if (lower > upper) continue;
       const reqMeta = JSON.parse(req.options || "{}");
       const reqAsins = Array.isArray(reqMeta.asins) ? reqMeta.asins.join(" ") : "";
+      let unverified = 0;
       const candidates = amazonReports.filter(r => {
         const id = String(r?.reportId || "");
         if (!id || knownIds.has(id) || r.reportType !== req.report_type) return false;
@@ -595,11 +622,16 @@ export async function reconcileRequestingReports(db, sp, { profileId, reportType
         }
         if (req.report_type === SQP) {
           const candAsin = typeof r.reportOptions?.asin === "string" ? r.reportOptions.asin.trim() : "";
-          if (!candAsin || !reqAsins || candAsin !== reqAsins) return false;
+          if (!candAsin) {
+            unverified++;
+            return false;
+          }
+          if (!reqAsins || candAsin !== reqAsins) return false;
         }
         return true;
       });
-      if (candidates.length === 1) {
+      const ageMs = Number.isFinite(nowMs) ? nowMs - req.reqMs : 0;
+      if (candidates.length === 1 && !unverified) {
         const match = candidates[0];
         const nextId = String(match.reportId);
         const nextStatus = match.processingStatus === "IN_PROGRESS" ? "IN_PROGRESS" : "IN_QUEUE";
@@ -611,15 +643,24 @@ export async function reconcileRequestingReports(db, sp, { profileId, reportType
           knownIds.add(nextId);
           recovered++;
         }
-      } else if (candidates.length === 0 && Number.isFinite(nowMs) && nowMs - req.reqMs > RESERVE_MS) {
+      } else if (!candidates.length && !unverified) {
+        if (ageMs > RESERVE_MS) {
+          await db.execute({
+            sql: "DELETE FROM sp_report_requests WHERE report_id = ? AND status = 'REQUESTING'",
+            args: [req.report_id],
+          });
+        }
+      } else if (ageMs > GIVE_UP_MS) {
         await db.execute({
           sql: "DELETE FROM sp_report_requests WHERE report_id = ? AND status = 'REQUESTING'",
           args: [req.report_id],
         });
+      } else {
+        unresolved = true;
       }
     }
   }
-  return { recovered, complete: true };
+  return { recovered, complete: !unresolved };
 }
 
 /** Shared retry and staleness eligibility for `MERCHANT_LISTINGS` snapshots. */
@@ -818,11 +859,17 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       const offerChannel = offer?.FulfillmentChannel ? String(offer.FulfillmentChannel).toUpperCase() : "";
       const listPrice = optional(item.data.attributes?.list_price?.[0]?.value);
       const price = optional(offer?.BuyingPrice?.ListingPrice) ?? listPrice;
-      let fees = { referral: null, fba: null, other: null };
-      if (price) {
+      // Amazon's fee estimate at an offer's price and channel. Every offer gets one, since any of them
+      // can become the listing a product page or economics() picks; offers that share both share it.
+      const feeEstimates = new Map();
+      const estimateFees = async (atPrice, channel) => {
+        const unknown = { referral: null, fba: null, other: null };
+        if (!atPrice) return unknown;
+        const key = `${atPrice}|${channel}`;
+        if (feeEstimates.has(key)) return feeEstimates.get(key);
         const est = await sp.request("POST", `/products/fees/v0/items/${asin}/feesEstimate`, { body: { FeesEstimateRequest: {
-          MarketplaceId: sp.marketplaceId, IsAmazonFulfilled: (offerChannel || "AMAZON") === "AMAZON",
-          PriceToEstimateFees: { ListingPrice: { CurrencyCode: "USD", Amount: price } }, Identifier: `scale-ppc-${asin}`,
+          MarketplaceId: sp.marketplaceId, IsAmazonFulfilled: (channel || "AMAZON") === "AMAZON",
+          PriceToEstimateFees: { ListingPrice: { CurrencyCode: "USD", Amount: atPrice } }, Identifier: `scale-ppc-${asin}`,
         } } });
         if (est.status === 429 || est.status >= 500) throw new Error(`fees HTTP ${est.status}`);
         const list = est.data?.payload?.FeesEstimateResult?.FeesEstimate?.FeeDetailList || [];
@@ -833,30 +880,34 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
         };
         const total = optional(est.data?.payload?.FeesEstimateResult?.FeesEstimate?.TotalFeesEstimate);
         // A merchant-fulfilled offer has no FBA fee: zero, known.
-        const merchant = offerChannel === "MERCHANT";
+        const merchant = channel === "MERCHANT";
         const referral = fee("ReferralFee"), fba = fee("FBAFees") ?? (merchant ? 0 : null);
-        if (list.length) fees = { referral, fba, other: total == null ? null : Math.max(0, total - (referral || 0) - (fba || 0)) };
-      }
+        const out = list.length ? { referral, fba, other: total == null ? null : Math.max(0, total - (referral || 0) - (fba || 0)) } : unknown;
+        feeEstimates.set(key, out);
+        return out;
+      };
+      const fees = await estimateFees(price, offerChannel);
       const pkg = item.data.attributes?.item_package_dimensions?.[0] || null;
       const weight = item.data.attributes?.item_package_weight?.[0] || null;
       const offerStatus = pricingOk ? (offer ? "Active" : "Inactive") : "";
       const offerSku = String(offer?.SellerSKU || "");
       const feesChannel = (fees.referral != null || fees.fba != null) ? (offerChannel || "AMAZON") : "";
       stmts.push({
-        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, status, status_source, fulfillment_channel, channel_updated_at, fees_channel, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, status, status_source, status_at, fulfillment_channel, channel_updated_at, fees_channel, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT (profile_id, asin, sku) DO UPDATE SET parent_asin = excluded.parent_asin, title = excluded.title, brand = excluded.brand,
               category = excluded.category, price = excluded.price, referral_fee = excluded.referral_fee, fba_fee = excluded.fba_fee,
               other_fees = excluded.other_fees, fees_price = excluded.fees_price, package = excluded.package,
               status = CASE WHEN sp_products.status <> '' AND sp_products.status_source NOT IN ('pricing', 'report_inferred') THEN sp_products.status ELSE CASE WHEN excluded.status <> '' THEN excluded.status ELSE sp_products.status END END,
               status_source = CASE WHEN sp_products.status <> '' AND sp_products.status_source NOT IN ('pricing', 'report_inferred') THEN sp_products.status_source WHEN excluded.status <> '' THEN excluded.status_source ELSE sp_products.status_source END,
+              status_at = ${statusAtOnConflict(REPORT_STATUS_KEPT)},
               fulfillment_channel = CASE WHEN excluded.fulfillment_channel <> '' AND (sp_products.channel_updated_at = '' OR excluded.channel_updated_at >= sp_products.channel_updated_at) THEN excluded.fulfillment_channel ELSE sp_products.fulfillment_channel END,
               channel_updated_at = CASE WHEN excluded.fulfillment_channel <> '' AND (sp_products.channel_updated_at = '' OR excluded.channel_updated_at >= sp_products.channel_updated_at) THEN excluded.channel_updated_at ELSE sp_products.channel_updated_at END,
               fees_channel = CASE WHEN excluded.fees_channel <> '' THEN excluded.fees_channel ELSE sp_products.fees_channel END,
               updated_at = excluded.updated_at`,
         args: [profileId, asin, offerSku, parent, String(summary.itemName || ""), String(summary.brand || ""),
           String(summary.browseClassification?.displayName || ""), price, fees.referral, fees.fba, fees.other, price,
-          pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, offerStatus, offerStatus ? "pricing" : "", offerChannel, offerChannel ? at : "", feesChannel, at],
+          pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, offerStatus, offerStatus ? "pricing" : "", offerStatus ? at : "", offerChannel, offerChannel ? at : "", feesChannel, at],
       });
       const extraOffers = new Map();
       for (const o of offers.slice(1)) {
@@ -867,31 +918,40 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       for (const [sku, o] of extraOffers) {
         const oPrice = optional(o?.BuyingPrice?.ListingPrice);
         const oChannel = o?.FulfillmentChannel ? String(o.FulfillmentChannel).toUpperCase() : "";
+        const oFees = await estimateFees(oPrice, oChannel);
+        const oFeesChannel = (oFees.referral != null || oFees.fba != null) ? (oChannel || "AMAZON") : "";
         stmts.push({
-          sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, package, status, status_source, fulfillment_channel, channel_updated_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, 'Active', 'pricing', ?, ?, ?)
+          sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, status, status_source, status_at, fulfillment_channel, channel_updated_at, fees_channel, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, 'Active', 'pricing', ?, ?, ?, ?, ?)
                 ON CONFLICT (profile_id, asin, sku) DO UPDATE SET
                   parent_asin = COALESCE(NULLIF(excluded.parent_asin, ''), sp_products.parent_asin),
                   title = COALESCE(NULLIF(excluded.title, ''), sp_products.title),
                   brand = COALESCE(NULLIF(excluded.brand, ''), sp_products.brand),
                   category = COALESCE(NULLIF(excluded.category, ''), sp_products.category),
                   price = COALESCE(excluded.price, sp_products.price),
+                  referral_fee = CASE WHEN excluded.fees_price IS NOT NULL THEN excluded.referral_fee ELSE sp_products.referral_fee END,
+                  fba_fee = CASE WHEN excluded.fees_price IS NOT NULL THEN excluded.fba_fee ELSE sp_products.fba_fee END,
+                  other_fees = CASE WHEN excluded.fees_price IS NOT NULL THEN excluded.other_fees ELSE sp_products.other_fees END,
+                  fees_price = COALESCE(excluded.fees_price, sp_products.fees_price),
+                  fees_channel = CASE WHEN excluded.fees_channel <> '' THEN excluded.fees_channel ELSE sp_products.fees_channel END,
                   package = COALESCE(excluded.package, sp_products.package),
                   status = CASE WHEN sp_products.status <> '' AND sp_products.status_source NOT IN ('pricing', 'report_inferred') THEN sp_products.status ELSE 'Active' END,
                   status_source = CASE WHEN sp_products.status <> '' AND sp_products.status_source NOT IN ('pricing', 'report_inferred') THEN sp_products.status_source ELSE 'pricing' END,
+                  status_at = ${statusAtOnConflict(REPORT_STATUS_KEPT)},
                   fulfillment_channel = CASE WHEN excluded.fulfillment_channel <> '' AND (sp_products.channel_updated_at = '' OR excluded.channel_updated_at >= sp_products.channel_updated_at) THEN excluded.fulfillment_channel ELSE sp_products.fulfillment_channel END,
                   channel_updated_at = CASE WHEN excluded.fulfillment_channel <> '' AND (sp_products.channel_updated_at = '' OR excluded.channel_updated_at >= sp_products.channel_updated_at) THEN excluded.channel_updated_at ELSE sp_products.channel_updated_at END,
                   updated_at = excluded.updated_at`,
-          args: [profileId, asin, sku, parent, String(summary.itemName || ""), String(summary.brand || ""), String(summary.browseClassification?.displayName || ""), oPrice, pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, oChannel, oChannel ? at : "", at],
+          args: [profileId, asin, sku, parent, String(summary.itemName || ""), String(summary.brand || ""), String(summary.browseClassification?.displayName || ""), oPrice,
+            oFees.referral, oFees.fba, oFees.other, oPrice || null, pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, at, oChannel, oChannel ? at : "", oFeesChannel, at],
         });
       }
       if (pricingOk) {
         const activeSkus = [offerSku, ...extraOffers.keys()];
         stmts.push({
-          sql: `UPDATE sp_products SET status = 'Inactive', updated_at = ?
+          sql: `UPDATE sp_products SET status = 'Inactive', status_at = ?, updated_at = ?
                 WHERE profile_id = ? AND asin = ? AND status_source = 'pricing' AND LOWER(status) = 'active'
                   AND sku NOT IN (${activeSkus.map(() => "?").join(", ")})`,
-          args: [at, profileId, asin, ...activeSkus],
+          args: [at, at, profileId, asin, ...activeSkus],
         });
       }
       stmts.push({ sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'done', NULL, ?)", args: [profileId, date, asin, at] });
@@ -985,10 +1045,18 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
               throw err;
             }
           } else {
-            const stored = req.report_type === SALES_TRAFFIC
-              ? await storeSalesTraffic(db, { profileId, period: req.period, start: req.start_date, end: req.end_date, text, at: iso() })
-              : await storeSqp(db, { profileId, period: req.period, start: req.start_date, end: req.end_date, asins: options.asins || [], reportType: `${SQP}|${(options.asins || []).join(",")}`, text, at: iso() });
-            await setStatus(req.report_id, "DONE");
+            // Claim the request first, so an overlapping run that already failed it (or stored it)
+            // isn't overwritten; a store that fails reopens it for the next pass.
+            if (!(await setStatus(req.report_id, "DONE")).rowsAffected) continue;
+            let stored;
+            try {
+              stored = req.report_type === SALES_TRAFFIC
+                ? await storeSalesTraffic(db, { profileId, period: req.period, start: req.start_date, end: req.end_date, text, at: iso() })
+                : await storeSqp(db, { profileId, period: req.period, start: req.start_date, end: req.end_date, asins: options.asins || [], reportType: `${SQP}|${(options.asins || []).join(",")}`, text, at: iso() });
+            } catch (err) {
+              await db.execute({ sql: "UPDATE sp_report_requests SET status = ?, updated_at = ? WHERE report_id = ? AND status = 'DONE'", args: [req.status, iso(), req.report_id] }).catch(() => {});
+              throw err;
+            }
             if (stored) summary.stored++; else summary.empty++;
           }
         } else if (state === "CANCELLED") {
@@ -1028,7 +1096,7 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
         }
         const message = `${req.report_type} ${req.period} ${req.start_date}: ${err.message}`;
         if (!summary.errors.includes(message)) summary.errors.push(message);
-        if (/HTTP 429/.test(err.message)) return; // Throttled: the rest waits for the next pass.
+        if (isThrottled(err)) return; // Throttled: the rest waits for the next pass.
       }
     }
   }
@@ -1075,7 +1143,12 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
   wanted.sort((a, b) => (a.period === "DAY" ? 1 : 0) - (b.period === "DAY" ? 1 : 0) || (b.start < a.start ? -1 : 1));
   let listingsPriority = true;
   if (listings && !isOpen(MERCHANT_LISTINGS, "SNAPSHOT", "")) {
-    const ls = syncedFor(MERCHANT_LISTINGS).get("SNAPSHOT|");
+    // Read directly, not through syncedPeriods(): a failed first snapshot past its wait drops out of
+    // that list, and would then look like a first request instead of a retry.
+    const { rows: [ls] } = await db.execute({
+      sql: "SELECT status, synced_at, attempts, failed_at FROM sp_synced_periods WHERE profile_id = ? AND report_type = ? AND period = 'SNAPSHOT' AND start_date = ''",
+      args: [profileId, MERCHANT_LISTINGS],
+    });
     if (isListingsDue(ls, now())) {
       const cancels = await recentListingsCancelState(db, { profileId, since: ls?.synced_at || "", nowMs: now() });
       if (Number(ls?.attempts) > 0 || ls?.failed_at || cancels.count > 0) {
@@ -1102,9 +1175,11 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
   const deferredSnapshot = wanted.filter(w => w.type === MERCHANT_LISTINGS && !listingsPriority);
   const rest = wanted.filter(w => w.type !== MERCHANT_LISTINGS);
   const recent = rest.filter(w => w.period === "DAY").slice(0, Math.ceil(Math.max(0, maxRequests - snapshot.length) / 2));
-  const queue = [...snapshot, ...recent, ...rest.filter(w => !recent.includes(w)), ...deferredSnapshot].slice(0, maxRequests);
+  // In priority order; maxRequests caps what is sent, so one a reservation blocks hands its turn on.
+  const queue = [...snapshot, ...recent, ...rest.filter(w => !recent.includes(w)), ...deferredSnapshot];
+  const toSend = Math.min(queue.length, Math.max(0, maxRequests));
 
-  const reportReserveMs = queue.length ? Math.min(STEP_MS, queue.length * 1_500) : 0;
+  const reportReserveMs = toSend ? Math.min(STEP_MS, toSend * 1_500) : 0;
   const catalogTimeUp = () => timeUp(STEP_MS + reportReserveMs);
   const coreDue = await catalogRemaining(db, profileId, today, coreAsins);
   let catalogBlocked = false;
@@ -1119,7 +1194,9 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
     }
   }
 
+  let sent = 0;
   for (const w of queue) {
+    if (sent >= toSend) break;
     if (timeUp()) { stop(); break; }
     // The request is reserved before it goes to Amazon, so an overlapping run doesn't send the same
     // one; the reservation becomes the request when Amazon gives its id, and is dropped if it fails.
@@ -1139,6 +1216,7 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
       blockUnreconciled: !reconcileComplete,
     });
     if (!reserved) continue;
+    sent++;
     try {
       await createAndRecordReport(db, {
         sp,
@@ -1155,7 +1233,7 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
       summary.requested++;
     } catch (err) {
       summary.errors.push(`${w.type.split("|")[0]} ${w.period} ${w.start}: ${err.message}`);
-      if (/HTTP 429/.test(err.message)) break;
+      if (isThrottled(err)) break;
     }
   }
 

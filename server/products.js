@@ -115,6 +115,8 @@ const optionalNonNegNumber = (raw, label, { asCents = false } = {}) => {
 const optionalNonNegInt = (raw, label, { defaultZero = false } = {}) => {
   if (raw === undefined || raw === null || raw === "") return defaultZero ? 0 : null;
   const msg = `${label} must be a whole number of 0 or more.`;
+  // Text must be digits: Number() would round "1.00000000000000001" to a whole 1.
+  if (typeof raw === "string" && !/^\+?\d+$/.test(raw.trim())) throw new ValidationError(msg);
   const n = parseNumericInput(raw, msg);
   if (!Number.isSafeInteger(n) || n < 0) throw new ValidationError(msg);
   if (typeof raw === "string") {
@@ -223,6 +225,7 @@ export async function listProducts(db, profileId, { includeHidden = true } = {})
         asin,
         spSku: "",
         spLeadSku: null,
+        spOtherSku: false,
         invSku: "",
         adSku: "",
         salesSku: "",
@@ -253,11 +256,13 @@ export async function listProducts(db, profileId, { includeHidden = true } = {})
     const sku = normSku(r.sku);
     if (entry.spLeadSku === null) {
       entry.spLeadSku = sku;
+      entry.spSku = sku;
       if (r.price != null && Number.isFinite(Number(r.price))) entry.price = Number(r.price);
-    } else if (sku === entry.spLeadSku && entry.price == null && r.price != null && Number.isFinite(Number(r.price))) {
-      entry.price = Number(r.price);
+    } else if (sku === entry.spLeadSku) {
+      if (entry.price == null && r.price != null && Number.isFinite(Number(r.price))) entry.price = Number(r.price);
+    } else if (sku) {
+      entry.spOtherSku = true;
     }
-    if (!entry.spSku && sku) entry.spSku = sku;
     if (!entry.title && normTitle(r.title)) entry.title = normTitle(r.title);
     if (!entry.spStatus && r.status) entry.spStatus = String(r.status).trim();
     if (!entry.packageRaw && r.package) entry.packageRaw = r.package;
@@ -316,7 +321,9 @@ export async function listProducts(db, profileId, { includeHidden = true } = {})
     const hidden = Boolean(s?.hidden);
     if (!includeHidden && hidden) continue;
     const preferredSku = normSku(s?.preferred_sku);
-    const sku = entry.spSku || entry.invSku || entry.adSku || entry.salesSku || preferredSku;
+    // The SKU is the leading listing's own. When that listing has none but other listings do, which
+    // SKU goes with its price and status is unknown, so none is shown rather than another's.
+    const sku = entry.spSku || (entry.spOtherSku ? "" : entry.invSku || entry.adSku || entry.salesSku || preferredSku);
     const title = entry.title || entry.adsTitle || entry.invTitle || "";
     const status = entry.spStatus
       || (entry.invTotal === 0 && entry.price == null && !entry.hasActiveAd ? "Inactive" : "Active");
@@ -548,6 +555,24 @@ export async function saveProductDetails(db, profileId, rawAsin, input = {}, at 
     if (oldCost.production_cost !== newCost.production_cost || oldCost.freight_cost !== newCost.freight_cost) {
       logs.push({ field: "unit_costs", old: oldCost, new: newCost });
     }
+    // The other settings are logged too, one entry per group that changed.
+    const prevNum = col => (prevSettings?.[col] != null ? Number(prevSettings[col]) : null);
+    const prevPreferredSku = normSku(prevSettings?.preferred_sku);
+    const settingGroups = [
+      ["preferred_sku", prevPreferredSku || null, preferredSku || null],
+      ["lead_times",
+        { production_time: prevNum("production_time"), freight_time: prevNum("freight_time") },
+        { production_time: productionTime, freight_time: freightTime }],
+      ["stocks",
+        Object.fromEntries(STOCK_FIELDS.map(([key, col]) => [key, Number(prevSettings?.[col] ?? 0)])),
+        stocks],
+      ["carton",
+        { length: prevNum("carton_length"), width: prevNum("carton_width"), height: prevNum("carton_height"), weight: prevNum("carton_weight"), units_per_carton: prevNum("units_per_carton") },
+        { length: cartonLength, width: cartonWidth, height: cartonHeight, weight: cartonWeight, units_per_carton: unitsPerCarton }],
+    ];
+    for (const [field, old, next] of settingGroups) {
+      if (JSON.stringify(old) !== JSON.stringify(next)) logs.push({ field, old, new: next });
+    }
     if (logs.length) stmts.push(...logProductChangeStmts(profileId, asin, logs, at));
     await tx.batch(stmts);
     await tx.commit();
@@ -570,9 +595,16 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
   const iso = () => new Date(now()).toISOString();
   const today = todayIn(timeZone, now());
   const timeUp = (reserve = 1_500) => now() + reserve >= deadline;
+  // Steps the time limit cut, so the page doesn't call a partial refresh complete.
+  const skipped = [];
+  const hasTime = step => {
+    if (!timeUp()) return true;
+    skipped.push(step);
+    return false;
+  };
 
   if (sp) {
-    if (!timeUp()) {
+    if (hasTime("inventory")) {
       try {
         await refreshInventory(db, sp, profileId, today, iso(), { timeUp });
       } catch (err) {
@@ -581,7 +613,7 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
     }
 
     // Collect any pending merchant listings report, or request one when none is open/fresh.
-    if (!timeUp()) {
+    if (hasTime("listings report")) {
       try {
         let reconcileComplete = true;
         try {
@@ -705,7 +737,7 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
       }
     }
 
-    if (!timeUp()) {
+    if (hasTime("catalog")) {
       try {
         const extraKnown = await db.execute({
           sql: `SELECT asin FROM sp_products WHERE profile_id = ? AND asin <> ''
@@ -729,7 +761,7 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
     }
   }
 
-  if (ads && !timeUp()) {
+  if (ads && hasTime("product images")) {
     try {
       const spKnown = await db.execute({
         sql: `SELECT asin FROM sp_products WHERE profile_id = ? AND asin <> ''
@@ -747,6 +779,7 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
       warnings.push(`Product images: ${err.message}`);
     }
   }
+  if (skipped.length) warnings.push(`Ran out of time before refreshing ${skipped.join(", ")}; refresh again to finish.`);
 
   return { ...(await listProducts(db, profileId)), warnings };
 }

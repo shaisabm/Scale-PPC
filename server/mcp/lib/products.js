@@ -122,7 +122,8 @@ export async function economics(db, profileId, { start, end, asOf = end } = {}) 
   for (const [asin, group] of byAsin) {
     const sorted = [...group].sort(compareCatalogListings);
     const c = sorted[0];
-    const sku = c.sku || sorted.find(r => r.sku)?.sku || "";
+    // The SKU is the selected listing's own: another listing's SKU would not match this price and fees.
+    const sku = c.sku || "";
     const title = c.title || sorted.find(r => r.title)?.title || "";
     const catalogPrice = c.price != null ? c.price : null;
     // A unit is priced at the listing's current price, as Seller Central and Scale Insights do;

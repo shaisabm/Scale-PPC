@@ -490,3 +490,39 @@ describe("/Products/HideShow (live mode)", () => {
     expect(document.querySelector(".prod-edit-modal")).toBeNull();
   });
 });
+
+describe("/Products/HideShow edit dialog focus after a refresh", () => {
+  it("returns focus to the re-rendered Edit button, or a page control when the row is gone", async () => {
+    let resolveRefresh;
+    stubFetch({
+      "GET /api/products": () => ({ products: structuredClone(LIVE_PRODUCTS) }),
+      "POST /api/products": async init => {
+        const body = JSON.parse(init.body);
+        if (body.action === "refresh") return new Promise(resolve => { resolveRefresh = resolve; });
+        return { status: 400, json: { error: "Unexpected" } };
+      },
+    });
+    stubNavigation();
+    openApp("/Products/HideShow", { env: "production" });
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="hs"] tbody tr[data-k]')).toHaveLength(3));
+    const escape = () => document.querySelector(".prod-edit-modal").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true, bubbles: true }));
+    const refreshWhileEditing = async products => {
+      document.querySelector("[data-act=refresh]").click();
+      const trigger = document.querySelector('[data-edit-product="B0GWFSPMYQ"]');
+      trigger.click();
+      resolveRefresh({ products, warnings: [] });
+      await vi.waitFor(() => expect(trigger.isConnected).toBe(false));
+      escape();
+      expect(document.querySelector(".prod-edit-modal")).toBeNull();
+    };
+
+    // The row is still there after the refresh: its new Edit button gets focus.
+    await refreshWhileEditing(structuredClone(LIVE_PRODUCTS));
+    expect(document.activeElement).toBe(document.querySelector('[data-edit-product="B0GWFSPMYQ"]'));
+
+    // The refresh dropped the row: focus goes to the grid's search field.
+    await vi.waitFor(() => expect(document.querySelector("[data-act=refresh]").disabled).toBe(false));
+    await refreshWhileEditing(structuredClone(LIVE_PRODUCTS).filter(p => p.asin !== "B0GWFSPMYQ"));
+    expect(document.activeElement).toBe(document.querySelector('[data-gsearch="hs"]'));
+  });
+});

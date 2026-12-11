@@ -43,6 +43,8 @@
     ["tpl", "3PL", "Click to edit stocks in 3PL"],
     ["tplfba", "3PL to FBA", "Click to edit inbound from 3PL to FBA stock"],
   ];
+  const INV_LOC_KEYS = INV_LOCATIONS.map(([key]) => key);
+  const snapshotLocations = row => Object.fromEntries(INV_LOC_KEYS.map(key => [key, row[key] ?? null]));
   const invRound = v => Math.round((v + Number.EPSILON * Math.sign(v)) * 100) / 100;
   const invHue = asin => [...String(asin || "")].reduce((n, c) => n + c.charCodeAt(0), 0) % 360;
   const zeroNull = v => (v != null && Number(v) > 0 ? Number(v) : null);
@@ -304,24 +306,104 @@
         input.select?.();
       };
 
-      const saveLocations = async (row, prev) => {
-        if (!SP.usesRealData()) return;
-        try {
-          await SP.api.put("/api/products?view=inventory-value", {
-            asin: row.asin,
-            prod: row.prod || 0,
-            freight: row.freight || 0,
-            to3pl: row.to3pl || 0,
-            toawd: row.toawd || 0,
-            tpl: row.tpl || 0,
-            tplfba: row.tplfba || 0,
-          });
-        } catch (err) {
-          Object.assign(row, prev);
-          recalcInventoryRow(row);
-          if (root.isConnected) SP.refreshGrid("inv");
-          SP.toast(err.message);
+      let nextOpId = 0;
+      const committed = new Map(g.rows.map(r => [r.asin, snapshotLocations(r)]));
+      const confirmedOp = new Map();
+      const owners = new Map();
+      const saveChains = new Map();
+
+      const mergeRefreshedRow = (raw, prevRow, refreshStartOp) => {
+        const row = inventoryRowFrom(raw);
+        const base = committed.get(row.asin) || snapshotLocations(row);
+        const conf = confirmedOp.get(row.asin) || {};
+        const own = owners.get(row.asin) || {};
+        let dirty = false;
+        for (const key of INV_LOC_KEYS) {
+          if ((conf[key] || 0) <= refreshStartOp) base[key] = row[key];
+          if ((own[key] || 0) > refreshStartOp && prevRow) {
+            row[key] = prevRow[key] ?? null;
+            dirty = true;
+          } else if ((conf[key] || 0) > refreshStartOp) {
+            row[key] = base[key] ?? null;
+            dirty = true;
+          }
         }
+        committed.set(row.asin, base);
+        return dirty ? recalcInventoryRow(row) : row;
+      };
+
+      const applyLocationChanges = (row, patch, { skipRefresh = false } = {}) => {
+        const changes = {};
+        for (const key of INV_LOC_KEYS) {
+          if (Object.prototype.hasOwnProperty.call(patch, key) && patch[key] !== row[key]) {
+            changes[key] = patch[key];
+          }
+        }
+        const changedKeys = Object.keys(changes);
+        if (!changedKeys.length) {
+          if (!skipRefresh) SP.refreshGrid("inv");
+          return;
+        }
+        Object.assign(row, changes);
+        recalcInventoryRow(row);
+        if (!skipRefresh) SP.refreshGrid("inv");
+        if (!SP.usesRealData()) return;
+
+        const asin = row.asin;
+        const opId = ++nextOpId;
+        const own = owners.get(asin) || {};
+        for (const key of changedKeys) own[key] = opId;
+        owners.set(asin, own);
+
+        const prevChain = saveChains.get(asin) || Promise.resolve();
+        const run = prevChain.then(async () => {
+          const base = committed.get(asin) || snapshotLocations(row);
+          const nextCommitted = { ...base, ...changes };
+          try {
+            await SP.api.put("/api/products?view=inventory-value", {
+              asin,
+              prod: nextCommitted.prod || 0,
+              freight: nextCommitted.freight || 0,
+              to3pl: nextCommitted.to3pl || 0,
+              toawd: nextCommitted.toawd || 0,
+              tpl: nextCommitted.tpl || 0,
+              tplfba: nextCommitted.tplfba || 0,
+            });
+            committed.set(asin, nextCommitted);
+            const conf = confirmedOp.get(asin) || {};
+            const liveRow = g.rows.find(x => x.asin === asin);
+            for (const key of changedKeys) {
+              conf[key] = opId;
+              if (own[key] === opId) {
+                delete own[key];
+                if (liveRow) liveRow[key] = nextCommitted[key] ?? null;
+              }
+            }
+            confirmedOp.set(asin, conf);
+          } catch (err) {
+            const liveRow = g.rows.find(x => x.asin === asin);
+            const latestCommitted = committed.get(asin) || base;
+            let rolledBack = false;
+            for (const key of changedKeys) {
+              if (own[key] === opId) {
+                delete own[key];
+                if (liveRow) {
+                  liveRow[key] = latestCommitted[key] ?? null;
+                  rolledBack = true;
+                }
+              }
+            }
+            if (rolledBack && liveRow) {
+              recalcInventoryRow(liveRow);
+              if (root.isConnected) SP.refreshGrid("inv");
+            }
+            SP.toast(err.message);
+          }
+        });
+        const tracked = run.finally(() => {
+          if (saveChains.get(asin) === tracked) saveChains.delete(asin);
+        });
+        saveChains.set(asin, tracked);
       };
 
       const commitInput = (input, { skipRefresh = false } = {}) => {
@@ -350,7 +432,6 @@
           return;
         }
 
-        const prevVal = row[field];
         const nextVal = raw === "" ? null : Number(raw);
         if (nextVal !== null && (!Number.isInteger(nextVal) || nextVal < 0 || nextVal > 9_999_999)) {
           SP.toast("Enter a whole number of 0 or more.");
@@ -358,15 +439,7 @@
           return;
         }
         const normalized = nextVal && nextVal > 0 ? nextVal : null;
-        if (normalized === prevVal) {
-          if (!skipRefresh) SP.refreshGrid("inv");
-          return;
-        }
-        const prev = { prod: row.prod, freight: row.freight, to3pl: row.to3pl, toawd: row.toawd, tpl: row.tpl, tplfba: row.tplfba };
-        row[field] = normalized;
-        recalcInventoryRow(row);
-        if (!skipRefresh) SP.refreshGrid("inv");
-        void saveLocations(row, prev);
+        applyLocationChanges(row, { [field]: normalized }, { skipRefresh });
       };
 
       const openCellEditor = (asin, field) => {
@@ -454,17 +527,15 @@
               }
               next[key] = n > 0 ? n : null;
             }
-            const prev = { prod: row.prod, freight: row.freight, to3pl: row.to3pl, toawd: row.toawd, tpl: row.tpl, tplfba: row.tplfba };
-            Object.assign(row, next);
-            recalcInventoryRow(row);
-            SP.refreshGrid("inv");
-            void saveLocations(row, prev);
+            applyLocationChanges(row, next);
           });
           return;
         }
         const refreshBtn = e.target.closest("[data-act=refresh]");
         if (refreshBtn) {
           if (refreshing) return;
+          const currentInput = $("[data-inv-input]", root);
+          if (currentInput) commitInput(currentInput, { skipRefresh: true });
           if (!SP.usesRealData()) {
             const fresh = sampleInventoryData();
             g.rows = fresh.rows.map(inventoryRowFrom);
@@ -478,14 +549,20 @@
           const prevHtml = refreshBtn.innerHTML;
           refreshBtn.disabled = true;
           refreshBtn.innerHTML = `${svg(I.refresh)}Refreshing…`;
-          SP.api.post("/api/products?view=inventory-value", { action: "refresh" }).then(res => {
+          (async () => {
+            while (saveChains.size) {
+              await Promise.allSettled([...saveChains.values()]);
+            }
+            const refreshStartOp = nextOpId;
+            const prevRows = new Map(g.rows.map(r => [r.asin, r]));
+            const res = await SP.api.post("/api/products?view=inventory-value", { action: "refresh" });
             if (!root.isConnected) return;
-            g.rows = (res.rows || []).map(inventoryRowFrom);
+            g.rows = (res.rows || []).map(raw => mergeRefreshedRow(raw, prevRows.get(raw.asin), refreshStartOp));
             editing = null;
             SP.refreshGrid("inv");
             paintStatus(res);
             SP.toast(res.warning ? res.warning : "Products refreshed.");
-          }, err => {
+          })().catch(err => {
             if (root.isConnected) SP.toast(err.message);
           }).finally(() => {
             refreshing = false;

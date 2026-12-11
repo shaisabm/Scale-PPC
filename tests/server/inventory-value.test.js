@@ -171,6 +171,11 @@ describe("Inventory Value server service", () => {
     expect(ads.request).toHaveBeenCalledWith("POST", "/product/metadata", expect.objectContaining({
       body: expect.objectContaining({ asins: ["B0HMPR79CZ"] }),
     }));
+    const adsStored = await db.execute({
+      sql: "SELECT image_url FROM ads_products WHERE profile_id = ? AND asin = 'B0HMPR79CZ'",
+      args: [profileId],
+    });
+    expect(adsStored.rows[0]?.image_url).toBe("https://m.media-amazon.com/images/I/cnt.jpg");
     expect(res.rows[0].image).toBe("/api/ads/product-image?asin=B0HMPR79CZ");
   });
 
@@ -203,8 +208,8 @@ describe("Inventory Value server service", () => {
     const spCalls = [];
     const sp = {
       marketplaceId: "ATVPDKIKX0DER",
-      async request(method, path) {
-        spCalls.push([method, path]);
+      async request(method, path, opts) {
+        spCalls.push([method, path, opts]);
         if (path === "/fba/inventory/v1/summaries") {
           return {
             status: 200,
@@ -226,11 +231,14 @@ describe("Inventory Value server service", () => {
         }
         if (path.startsWith("/awd/")) return { status: 404, data: {} };
         if (path.startsWith("/catalog/")) {
+          const included = String(opts?.query?.includedData || "").split(",").map(s => s.trim()).filter(Boolean);
           return {
             status: 200,
             data: {
               summaries: [{ itemName: "Black Rope" }],
-              images: [{ images: [{ variant: "MAIN", link: "https://m.media-amazon.com/images/I/blk.jpg" }] }],
+              ...(included.includes("images")
+                ? { images: [{ images: [{ variant: "MAIN", link: "https://m.media-amazon.com/images/I/blk.jpg" }] }] }
+                : {}),
               relationships: [],
               attributes: {},
               salesRanks: [],
@@ -271,7 +279,13 @@ describe("Inventory Value server service", () => {
     const out = await refreshInventoryValue(db, { sp, ads, profileId, today: "2026-12-07" });
     expect(out.warning).toBeUndefined();
     expect(spCalls.some(([, p]) => p === "/fba/inventory/v1/summaries")).toBe(true);
-    expect(spCalls.some(([, p]) => p.startsWith("/catalog/"))).toBe(true);
+    const catalogCall = spCalls.find(([, p]) => p.startsWith("/catalog/"));
+    expect(catalogCall?.[2]?.query?.includedData.split(",")).toContain("images");
+    const storedProd = await db.execute({
+      sql: "SELECT image_url FROM sp_products WHERE profile_id = ? AND asin = 'B0GWFSPMYQ'",
+      args: [profileId],
+    });
+    expect(storedProd.rows[0]?.image_url).toBe("https://m.media-amazon.com/images/I/blk.jpg");
     expect(out.rows[0]).toMatchObject({
       asin: "B0GWFSPMYQ",
       price: 26.99,

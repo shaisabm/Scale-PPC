@@ -13,7 +13,7 @@ import {
   refreshProductCatalog,
   saveProductDetails,
 } from "../../server/products.js";
-import { MERCHANT_LISTINGS, parseMerchantListings, refreshCatalog, storeMerchantListings, syncSellingPartner } from "../../server/spapi/sync.js";
+import { MERCHANT_LISTINGS, SALES_TRAFFIC, catalogRemaining, parseMerchantListings, refreshCatalog, refreshInventory, storeMerchantListings, syncSellingPartner } from "../../server/spapi/sync.js";
 
 const SECRET = "test-session-secret";
 const PROFILE = "111";
@@ -622,5 +622,262 @@ describe("review-fix edge cases", () => {
     ], "write");
     const listed = await listProducts(db, PROFILE);
     expect(listed.products.find(p => p.asin === "B0SALES001")?.sku).toBe("SALES-NEW");
+  });
+
+  it("handles transient DB errors on import/createReport, multi-offer pricing & item failures, inferred reactivation, empty inventory, and channel freshness", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const t0 = Date.parse("2026-12-08T12:00:00Z");
+    const iso0 = new Date(t0).toISOString();
+
+    // 1. Inferred absence (status_source='report_inferred') can reactivate when pricing later finds an offer, while reported 'Suppressed' stays put.
+    await db.batch([
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, status_source, updated_at) VALUES (?, 'B0REACT001', 'SKU-REACT', 'React', 25, 'Active', 'pricing', ?)", args: [PROFILE, iso0] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, status_source, updated_at) VALUES (?, 'B0SUPPR001', 'SKU-SUP', 'Suppressed', 25, 'Suppressed', 'report', ?)", args: [PROFILE, iso0] },
+    ], "write");
+    await storeMerchantListings(db, {
+      profileId: PROFILE,
+      text: "item-name\tseller-sku\tprice\tasin1\tstatus\nSuppressed\tSKU-SUP\t25\tB0SUPPR001\tSuppressed",
+      at: new Date(t0 + 1_000).toISOString(),
+    });
+    const afterOmit = await db.execute({ sql: "SELECT status, status_source FROM sp_products WHERE profile_id = ? AND sku = 'SKU-REACT'", args: [PROFILE] });
+    expect(afterOmit.rows[0]).toMatchObject({ status: "Inactive", status_source: "report_inferred" });
+
+    // Multi-offer pricing keeps every returned SellerSKU active, checks per-item status, and reactivates inferred inactivity without touching Suppressed.
+    let pricingReply = asin => {
+      if (asin === "B0MULTI001") {
+        return {
+          status: 200,
+          data: { payload: [{ status: "Success", Product: { Offers: [
+            { SellerSKU: "SKU-M1", BuyingPrice: { ListingPrice: { Amount: 30 } }, FulfillmentChannel: "AMAZON" },
+            { SellerSKU: "SKU-M2", BuyingPrice: { ListingPrice: { Amount: 31 } }, FulfillmentChannel: "MERCHANT" },
+          ] } }] },
+        };
+      }
+      return {
+        status: 200,
+        data: { payload: [{ status: "Success", Product: { Offers: [{ SellerSKU: asin === "B0REACT001" ? "SKU-REACT" : "SKU-SUP", BuyingPrice: { ListingPrice: { Amount: 25 } }, FulfillmentChannel: "AMAZON" }] } }] },
+      };
+    };
+    await db.execute({
+      sql: "INSERT INTO sp_products (profile_id, asin, sku, price, status, status_source, updated_at) VALUES (?, 'B0MULTI001', 'SKU-M3', 29, 'Active', 'pricing', ?)",
+      args: [PROFILE, iso0],
+    });
+    const spMulti = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(method, path, { query } = {}) {
+        if (path.startsWith("/catalog/")) return { status: 200, data: { summaries: [{ itemName: "Item" }], salesRanks: [], relationships: [], attributes: {} } };
+        if (path === "/products/pricing/v0/price") return pricingReply(query.Asins);
+        return { status: 404, data: {} };
+      },
+    };
+    await refreshCatalog(db, spMulti, PROFILE, "2026-12-08", ["B0REACT001", "B0SUPPR001", "B0MULTI001"], new Date(t0 + 2_000).toISOString());
+    const reactRow = await db.execute({ sql: "SELECT status, status_source FROM sp_products WHERE profile_id = ? AND sku = 'SKU-REACT'", args: [PROFILE] });
+    expect(reactRow.rows[0]).toMatchObject({ status: "Active", status_source: "pricing" });
+    const supRow = await db.execute({ sql: "SELECT status, status_source FROM sp_products WHERE profile_id = ? AND sku = 'SKU-SUP'", args: [PROFILE] });
+    expect(supRow.rows[0]).toMatchObject({ status: "Suppressed", status_source: "report" });
+    const multiRows = await db.execute({ sql: "SELECT sku, status, fulfillment_channel FROM sp_products WHERE profile_id = ? AND asin = 'B0MULTI001' ORDER BY sku", args: [PROFILE] });
+    expect(multiRows.rows.map(r => [r.sku, r.status, r.fulfillment_channel])).toEqual([
+      ["SKU-M1", "Active", "AMAZON"],
+      ["SKU-M2", "Active", "MERCHANT"],
+      ["SKU-M3", "Inactive", ""],
+    ]);
+
+    // 2. Per-item Pricing ClientError preserves existing active statuses and keeps ASIN eligible in catalogRemaining.
+    pricingReply = () => ({ status: 200, data: { payload: [{ status: "ClientError" }] } });
+    const failRes = await refreshCatalog(db, spMulti, PROFILE, "2026-12-09", ["B0MULTI001"], new Date(t0 + 3_000).toISOString());
+    expect(failRes.errors).toHaveLength(1);
+    expect(await catalogRemaining(db, PROFILE, "2026-12-09", ["B0MULTI001"])).toEqual(["B0MULTI001"]);
+    const keptM1 = await db.execute({ sql: "SELECT status FROM sp_products WHERE profile_id = ? AND sku = 'SKU-M1'", args: [PROFILE] });
+    expect(keptM1.rows[0].status).toBe("Active");
+
+    // 3. Pricing without offer on Success empty Product reconciles Active pricing rows to Inactive.
+    pricingReply = () => ({ status: 200, data: { payload: [{ status: "Success" }] } });
+    await refreshCatalog(db, spMulti, PROFILE, "2026-12-09", ["B0MULTI001"], new Date(t0 + 4_000).toISOString());
+    const clearedM = await db.execute({ sql: "SELECT sku, status FROM sp_products WHERE profile_id = ? AND asin = 'B0MULTI001' AND LOWER(status) = 'active'", args: [PROFILE] });
+    expect(clearedM.rows).toHaveLength(0);
+
+    // 4. Price fallback never borrows across SKUs in economics() or listProducts().
+    await db.batch([
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, status_source, fulfillment_channel, fees_channel, referral_fee, fba_fee, other_fees, fees_price, updated_at) VALUES (?, 'B0PRICE001', 'SKU-ACT', 'Active No Price', NULL, 'Active', 'report', 'AMAZON', 'AMAZON', 3, 5, 0, 20, ?)", args: [PROFILE, iso0] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, status_source, updated_at) VALUES (?, 'B0PRICE001', 'SKU-INA', 'Inactive High Price', 90, 'Inactive', 'report', ?)", args: [PROFILE, iso0] },
+      { sql: "INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, ordered_sales, units) VALUES (?, 'DAY', '2026-12-07', '2026-12-07', 'SKU-ACT', 'B0PRICE001', 40, 2)", args: [PROFILE] },
+    ], "write");
+    const econPrice = await economics(db, PROFILE, { end: "2026-12-08" });
+    expect(econPrice.get("B0PRICE001")).toMatchObject({ sku: "SKU-ACT", price: 20 });
+    const listedPrice = await listProducts(db, PROFILE);
+    expect(listedPrice.products.find(p => p.asin === "B0PRICE001")).toMatchObject({ sku: "SKU-ACT", price: null });
+
+    // 5. Resolved channel in ownFeesValid + channel freshness + empty sp_inventory_snapshots.
+    await db.execute({
+      sql: "INSERT INTO sp_products (profile_id, asin, sku, price, referral_fee, fba_fee, other_fees, fees_price, status, status_source, fulfillment_channel, channel_updated_at, fees_channel, updated_at) VALUES (?, 'B0CHAN0001', 'SKU-CH', 30, 4.5, 5.2, 0, 30, 'Active', 'report', 'MERCHANT', '2026-12-07T08:00:00Z', 'AMAZON', '2026-12-07T08:00:00Z')",
+      args: [PROFILE],
+    });
+    await db.execute({ sql: "INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, total, synced_at) VALUES (?, '2026-12-07', 'SKU-CH', 'B0CHAN0001', 4, 4, '2026-12-07T10:00:00Z')", args: [PROFILE] });
+    // Resolved channel is AMAZON (inventory), so own AMAZON fees remain valid even before fulfillment_channel updates.
+    expect((await economics(db, PROFILE, { end: "2026-12-08" })).get("B0CHAN0001")).toMatchObject({ fbaFee: 5.2, amazonFees: 9.7 });
+    // Newer MERCHANT channel observation beats stale FBA row from previous day.
+    await db.execute({
+      sql: "UPDATE sp_products SET fulfillment_channel = 'MERCHANT', channel_updated_at = '2026-12-08T09:00:00Z', fees_channel = 'MERCHANT', fba_fee = 0 WHERE profile_id = ? AND sku = 'SKU-CH'",
+      args: [PROFILE],
+    });
+    expect((await economics(db, PROFILE, { end: "2026-12-08" })).get("B0CHAN0001")).toMatchObject({ fbaFee: 0, amazonFees: 4.5 });
+    // Empty inventory sync on 2026-12-08 records sp_inventory_snapshots so stale 2026-12-07 FBA rows no longer override older MERCHANT offers either.
+    await db.execute({ sql: "UPDATE sp_products SET channel_updated_at = '2026-12-06T08:00:00Z' WHERE profile_id = ? AND sku = 'SKU-CH'", args: [PROFILE] });
+    await refreshInventory(db, { async request(m, p) { return p.startsWith("/fba") ? { status: 200, data: { payload: { inventorySummaries: [] } } } : { status: 404, data: {} }; } }, PROFILE, "2026-12-08", "2026-12-08T11:00:00Z");
+    expect((await economics(db, PROFILE, { end: "2026-12-08" })).get("B0CHAN0001")).toMatchObject({ fbaFee: 0, amazonFees: 4.5 });
+
+    // 6. Delayed IN_PROGRESS poll cannot revert DONE back to IN_PROGRESS.
+    await db.execute({
+      sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('rep-race', ?, ?, 'SNAPSHOT', '', '', '{}', 'IN_QUEUE', ?, ?)",
+      args: [PROFILE, MERCHANT_LISTINGS, iso0, iso0],
+    });
+    const raceSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() {
+        await db.execute({ sql: "UPDATE sp_report_requests SET status = 'DONE', updated_at = ? WHERE report_id = 'rep-race'", args: [iso0] });
+        return { processingStatus: "IN_PROGRESS" };
+      },
+    };
+    await refreshProductCatalog(db, { profileId: PROFILE, sp: raceSp, now: () => t0, deadline: t0 + 25_000 });
+    expect((await db.execute({ sql: "SELECT status FROM sp_report_requests WHERE report_id = 'rep-race'" })).rows[0].status).toBe("DONE");
+
+    // 7. Transient DB error during storeMerchantListings leaves report pending for retry instead of marking FATAL.
+    await db.execute({
+      sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('rep-db-err', ?, ?, 'SNAPSHOT', '', '', '{}', 'IN_QUEUE', ?, ?)",
+      args: [PROFILE, MERCHANT_LISTINGS, iso0, iso0],
+    });
+    const origTx = db.transaction.bind(db);
+    let failNextTxBatch = false;
+    const flakyDb = new Proxy(db, {
+      get(target, prop) {
+        if (prop === "transaction") {
+          return async mode => {
+            const tx = await origTx(mode);
+            return new Proxy(tx, {
+              get(t, p) {
+                if (p === "batch" && failNextTxBatch) {
+                  failNextTxBatch = false;
+                  return async () => { throw new Error("transient sqlite busy"); };
+                }
+                return typeof t[p] === "function" ? t[p].bind(t) : t[p];
+              },
+            });
+          };
+        }
+        return typeof target[prop] === "function" ? target[prop].bind(target) : target[prop];
+      },
+    });
+    await migrate(flakyDb);
+    failNextTxBatch = true;
+    const retryDocSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() { return { processingStatus: "DONE", reportDocumentId: "doc-good" }; },
+      async getDocument() { return "item-name\tseller-sku\tprice\tasin1\tstatus\nRetried\tSKU-RETRY\t19.99\tB0RETRY001\tActive"; },
+    };
+    await refreshProductCatalog(flakyDb, { profileId: PROFILE, sp: retryDocSp, now: () => t0, deadline: t0 + 25_000 });
+    expect((await db.execute({ sql: "SELECT status FROM sp_report_requests WHERE report_id = 'rep-db-err'" })).rows[0].status).toBe("IN_QUEUE");
+    await syncSellingPartner({ db, sp: retryDocSp, profileId: PROFILE, now: () => t0 + 5_000, budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, listings: true });
+    expect((await db.execute({ sql: "SELECT status FROM sp_report_requests WHERE report_id = 'rep-db-err'" })).rows[0].status).toBe("DONE");
+    expect((await db.execute({ sql: "SELECT asin FROM sp_products WHERE profile_id = ? AND sku = 'SKU-RETRY'", args: [PROFILE] })).rows).toHaveLength(1);
+
+    // 8. Saving reportId failure after sp.createReport retries immediately, and persistent failure preserves reservation for reconciliation.
+    await db.execute({ sql: "DELETE FROM sp_synced_periods WHERE profile_id = ? AND report_type = ?", args: [PROFILE, MERCHANT_LISTINGS] });
+    const origExec = db.execute.bind(db);
+    let failPromoteOnce = true;
+    const promoteFlakyDb = new Proxy(db, {
+      get(target, prop) {
+        if (prop === "execute") {
+          return async arg => {
+            if (failPromoteOnce && typeof arg?.sql === "string" && arg.sql.includes("UPDATE sp_report_requests SET report_id = ?")) {
+              failPromoteOnce = false;
+              throw new Error("transient promote fail");
+            }
+            return origExec(arg);
+          };
+        }
+        return typeof target[prop] === "function" ? target[prop].bind(target) : target[prop];
+      },
+    });
+    let createCount = 0;
+    const createSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async createReport() { createCount++; return `rep-created-${createCount}`; },
+      async getReport() { return { processingStatus: "IN_QUEUE" }; },
+    };
+    await refreshProductCatalog(promoteFlakyDb, { profileId: PROFILE, sp: createSp, now: () => t0 + 10_000, deadline: t0 + 35_000 });
+    expect(createCount).toBe(1);
+    expect((await db.execute({ sql: "SELECT status FROM sp_report_requests WHERE report_id = 'rep-created-1'" })).rows[0].status).toBe("IN_QUEUE");
+    // Persistent promote failure retains REQUESTING row and reconciles from GET /reports without calling createReport again.
+    await db.execute({ sql: "DELETE FROM sp_report_requests WHERE report_id = 'rep-created-1'" });
+    const promotePermFailDb = new Proxy(db, {
+      get(target, prop) {
+        if (prop === "execute") {
+          return async arg => {
+            if (typeof arg?.sql === "string" && arg.sql.includes("UPDATE sp_report_requests SET report_id = ?")) {
+              throw new Error("permanent promote fail");
+            }
+            return origExec(arg);
+          };
+        }
+        return typeof target[prop] === "function" ? target[prop].bind(target) : target[prop];
+      },
+    });
+    await refreshProductCatalog(promotePermFailDb, { profileId: PROFILE, sp: createSp, now: () => t0 + 20_000, deadline: t0 + 45_000 });
+    expect(createCount).toBe(2);
+    expect((await db.execute({ sql: "SELECT status FROM sp_report_requests WHERE profile_id = ? AND status = 'REQUESTING'", args: [PROFILE] })).rows).toHaveLength(1);
+    const reconcileSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(m, p) {
+        if (p === "/reports/2021-06-30/reports") {
+          return { status: 200, data: { reports: [{ reportId: "rep-created-2", reportType: MERCHANT_LISTINGS, processingStatus: "IN_QUEUE", createdTime: new Date(t0 + 20_000).toISOString() }] } };
+        }
+        return { status: 404, data: {} };
+      },
+      async createReport() { createCount++; return `rep-created-${createCount}`; },
+      async getReport() { return { processingStatus: "IN_QUEUE" }; },
+    };
+    await refreshProductCatalog(db, { profileId: PROFILE, sp: reconcileSp, now: () => t0 + 25_000, deadline: t0 + 50_000 });
+    expect(createCount).toBe(2);
+    expect((await db.execute({ sql: "SELECT status FROM sp_report_requests WHERE report_id = 'rep-created-2'" })).rows[0].status).toBe("IN_QUEUE");
+
+    // 9. Repeat CANCELLED and createReport failures defer listings so maxRequests:1 gives due Sales reports a slot without losing cached snapshot.
+    await db.execute({ sql: "DELETE FROM sp_report_requests WHERE profile_id = ?", args: [PROFILE] });
+    await db.execute({ sql: "INSERT OR REPLACE INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at, attempts, failed_at) VALUES (?, ?, 'SNAPSHOT', '', '', 'done', ?, 0, NULL)", args: [PROFILE, MERCHANT_LISTINGS, new Date(t0 - 30 * 3600_000).toISOString()] });
+    await db.execute({ sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('rep-can-1', ?, ?, 'SNAPSHOT', '', '', '{}', 'IN_QUEUE', ?, ?)", args: [PROFILE, MERCHANT_LISTINGS, iso0, iso0] });
+    const reqTypes = [];
+    const deferSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() { return { processingStatus: "CANCELLED" }; },
+      async createReport(arg) { reqTypes.push(arg.reportType); return `rep-seq-${reqTypes.length}`; },
+    };
+    // 1st cancel -> next maxRequests:1 run defers listings behind due SALES_TRAFFIC while preserving cached 'done' snapshot.
+    await syncSellingPartner({ db, sp: deferSp, profileId: PROFILE, now: () => t0 + 30_000, budgetMs: 0, maxRequests: 1, days: 1, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, listings: true });
+    expect(reqTypes).toEqual([SALES_TRAFFIC]);
+    const snapStatus = await db.execute({ sql: "SELECT status FROM sp_synced_periods WHERE profile_id = ? AND report_type = ?", args: [PROFILE, MERCHANT_LISTINGS] });
+    expect(snapStatus.rows[0].status).toBe("done");
+    // 2nd repeat cancel triggers cooldown while keeping cached 'done' snapshot intact.
+    await db.execute({ sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('rep-can-2', ?, ?, 'SNAPSHOT', '', '', '{}', 'IN_QUEUE', ?, ?)", args: [PROFILE, MERCHANT_LISTINGS, iso0, iso0] });
+    await syncSellingPartner({ db, sp: deferSp, profileId: PROFILE, now: () => t0 + 35_000, budgetMs: 0, maxRequests: 1, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, listings: true });
+    expect(reqTypes).toEqual([SALES_TRAFFIC]);
+    const snapAfterRepeatCancel = await db.execute({ sql: "SELECT status, attempts FROM sp_synced_periods WHERE profile_id = ? AND report_type = ?", args: [PROFILE, MERCHANT_LISTINGS] });
+    expect(snapAfterRepeatCancel.rows[0]).toMatchObject({ status: "done", attempts: 1 });
+    // A non-429 createReport rejection on listings also records cooldown without replacing the cached 'done' snapshot.
+    await db.execute({ sql: "DELETE FROM sp_report_requests WHERE profile_id = ? AND report_type = ?", args: [PROFILE, MERCHANT_LISTINGS] });
+    await db.execute({ sql: "INSERT OR REPLACE INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at, attempts, failed_at) VALUES (?, ?, 'SNAPSHOT', '', '', 'done', ?, 0, NULL)", args: [PROFILE, MERCHANT_LISTINGS, new Date(t0 - 30 * 3600_000).toISOString()] });
+    const createFailSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async createReport(arg) {
+        if (arg.reportType === MERCHANT_LISTINGS) throw new Error("Report request failed: HTTP 400 Invalid");
+        return "rep-sales-ok";
+      },
+    };
+    await syncSellingPartner({ db, sp: createFailSp, profileId: PROFILE, now: () => t0 + 40_000, budgetMs: 0, maxRequests: 1, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, listings: true });
+    const snapAfterCreateFail = await db.execute({ sql: "SELECT status, attempts FROM sp_synced_periods WHERE profile_id = ? AND report_type = ?", args: [PROFILE, MERCHANT_LISTINGS] });
+    expect(snapAfterCreateFail.rows[0]).toMatchObject({ status: "done", attempts: 1 });
   });
 });

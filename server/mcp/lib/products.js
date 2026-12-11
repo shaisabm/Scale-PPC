@@ -54,20 +54,46 @@ export function costOn(records, date) {
 export async function economics(db, profileId, { start, end, asOf = end } = {}) {
   const [sales, catalog, costs, inv] = await db.batch([
     { sql: "SELECT asin, SUM(ordered_sales) s, SUM(units) u FROM sp_sales_traffic WHERE profile_id = ? AND period = 'DAY' AND start_date BETWEEN ? AND ? GROUP BY asin", args: [profileId, start || addDays(end, -29), end] },
-    { sql: "SELECT asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, status, fulfillment_channel, fees_channel, updated_at FROM sp_products WHERE profile_id = ?", args: [profileId] },
+    { sql: "SELECT asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, status, fulfillment_channel, channel_updated_at, fees_channel, updated_at FROM sp_products WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT * FROM product_costs WHERE profile_id = ?", args: [profileId] },
-    { sql: "SELECT DISTINCT sku FROM sp_inventory WHERE profile_id = ? AND sku <> '' AND date = (SELECT MAX(date) FROM sp_inventory WHERE profile_id = ?)", args: [profileId, profileId] },
+    {
+      sql: `SELECT sku, synced_at FROM sp_inventory
+            WHERE profile_id = ? AND sku <> ''
+              AND date = (
+                SELECT MAX(d) FROM (
+                  SELECT MAX(date) AS d FROM sp_inventory WHERE profile_id = ?
+                  UNION ALL
+                  SELECT MAX(date) AS d FROM sp_inventory_snapshots WHERE profile_id = ?
+                )
+              )`,
+      args: [profileId, profileId, profileId],
+    },
   ], "read");
   const out = new Map();
   const asp = new Map(sales.rows.filter(r => Number(r.u) > 0).map(r => [r.asin, Number(r.s) / Number(r.u)]));
-  const fbaSkus = new Set(inv.rows.map(r => String(r.sku || "").trim()).filter(Boolean));
+  const fbaSyncedAt = new Map();
+  for (const r of inv.rows) {
+    const sku = String(r.sku || "").trim();
+    if (!sku) continue;
+    const prev = fbaSyncedAt.get(sku) || "";
+    const cur = String(r.synced_at || "");
+    if (!fbaSyncedAt.has(sku) || cur > prev) fbaSyncedAt.set(sku, cur);
+  }
   const recordsOf = asin => costs.rows.filter(r => r.asin === asin);
   const hasCompleteFees = r => Boolean(r.fees_price && r.referral_fee != null && r.fba_fee != null && r.other_fees != null);
   const channelOf = r => {
     const sku = String(r?.sku || "").trim();
-    if (sku && fbaSkus.has(sku)) return "AMAZON";
     const ch = String(r?.fulfillment_channel || "").toUpperCase();
-    return ch === "AMAZON" || ch === "MERCHANT" ? ch : "";
+    const normCh = ch === "AMAZON" || ch === "MERCHANT" ? ch : "";
+    if (sku && fbaSyncedAt.has(sku)) {
+      if (normCh === "MERCHANT") {
+        const chAt = Date.parse(r?.channel_updated_at || r?.updated_at || "");
+        const invAt = Date.parse(fbaSyncedAt.get(sku) || "");
+        if (Number.isFinite(chAt) && Number.isFinite(invAt) && chAt > invAt) return "MERCHANT";
+      }
+      return "AMAZON";
+    }
+    return normCh;
   };
   const estimateChannelOf = r => {
     const fc = String(r?.fees_channel || "").toUpperCase();
@@ -79,7 +105,7 @@ export async function economics(db, profileId, { start, end, asOf = end } = {}) 
     const est = String(r?.fees_channel || "").toUpperCase();
     if (cur && est && cur !== est) return false;
     if (cur === "AMAZON" && r.fba_fee != null && Number(r.fba_fee) === 0) return false;
-    if (String(r?.fulfillment_channel || "").toUpperCase() === "MERCHANT" && r.fba_fee != null && Number(r.fba_fee) > 0) return false;
+    if (cur === "MERCHANT" && r.fba_fee != null && Number(r.fba_fee) > 0) return false;
     return true;
   };
   const statusRank = s => (s === "Active" ? 0 : s === "Inactive" ? 2 : s ? 1 : 2);
@@ -115,7 +141,7 @@ export async function economics(db, profileId, { start, end, asOf = end } = {}) 
     const feeRow = fallback || (ownValid ? c : null);
     const sku = c.sku || sorted.find(r => r.sku)?.sku || "";
     const title = c.title || sorted.find(r => r.title)?.title || "";
-    const catalogPrice = c.price != null ? c.price : sorted.find(r => r.price != null)?.price ?? null;
+    const catalogPrice = c.price != null ? c.price : null;
     // A unit is priced at the listing's current price, as Seller Central and Scale Insights do;
     // the average selling price stands in while the catalog has no price.
     const price = round(catalogPrice != null ? Number(catalogPrice) : asp.get(asin) ?? null);

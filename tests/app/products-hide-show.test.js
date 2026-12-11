@@ -224,6 +224,7 @@ describe("/Products/HideShow (live mode)", () => {
       },
     });
     stubNavigation();
+    rowsState[0].productionCost = 8.514;
     openApp("/Products/HideShow", { env: "production" });
 
     await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="hs"] tbody tr[data-k]')).toHaveLength(3));
@@ -239,10 +240,10 @@ describe("/Products/HideShow (live mode)", () => {
     document.querySelector("[data-update]").click();
     await vi.waitFor(() => expect(document.querySelector('tr[data-k="B0HMPR79CZ"] td:nth-child(2)').textContent).toBe("No"));
 
-    // Cost-only edit omits untouched hidden field and multi-decimal untouched costs from POST payload.
-    rowsState[0].productionCost = 8.514;
+    // Hidden-only edit omits untouched multi-decimal cost (loaded as 8.514, rendered as 8.51).
     document.querySelector('[data-edit-product="B0GWFSPMYQ"]').click();
     let modal = document.querySelector(".prod-edit-modal");
+    expect(modal.querySelector('[name="productionCost"]').value).toBe("8.51");
     modal.querySelector('[name="hidden"]').checked = true;
     modal.querySelector("[data-ok]").click();
     await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());

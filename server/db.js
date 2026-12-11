@@ -450,6 +450,11 @@ const SCHEMA = [
     profile_id TEXT NOT NULL, date TEXT NOT NULL, asin TEXT NOT NULL, status TEXT NOT NULL, error TEXT, synced_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, date, asin)
   )`,
+  // Whether today's FBA inventory check completed (including empty snapshots with zero rows).
+  `CREATE TABLE IF NOT EXISTS sp_inventory_snapshots (
+    profile_id TEXT NOT NULL, date TEXT NOT NULL, status TEXT NOT NULL, synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, date)
+  )`,
   // FBA (and AWD) stock per SKU as listed on a day.
   `CREATE TABLE IF NOT EXISTS sp_inventory (
     profile_id TEXT NOT NULL, date TEXT NOT NULL, sku TEXT NOT NULL, asin TEXT NOT NULL, fn_sku TEXT NOT NULL DEFAULT '',
@@ -472,7 +477,7 @@ const SCHEMA = [
     title TEXT NOT NULL DEFAULT '', brand TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
     price REAL, currency TEXT NOT NULL DEFAULT 'USD', referral_fee REAL, fba_fee REAL, other_fees REAL, fees_price REAL,
     package TEXT, status TEXT NOT NULL DEFAULT '', status_source TEXT NOT NULL DEFAULT '',
-    fulfillment_channel TEXT NOT NULL DEFAULT '', fees_channel TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+    fulfillment_channel TEXT NOT NULL DEFAULT '', channel_updated_at TEXT NOT NULL DEFAULT '', fees_channel TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, asin, sku)
   )`,
   // Per-product settings people configure on the Products pages (visibility, lead times,
@@ -667,6 +672,7 @@ export async function migrate(db) {
         "status TEXT NOT NULL DEFAULT ''",
         "status_source TEXT NOT NULL DEFAULT ''",
         "fulfillment_channel TEXT NOT NULL DEFAULT ''",
+        "channel_updated_at TEXT NOT NULL DEFAULT ''",
         "fees_channel TEXT NOT NULL DEFAULT ''",
       ].filter(c => !spProdCols.includes(c.split(" ")[0]));
       if (missingSpProd.length) await tx.batch(missingSpProd.map(c => `ALTER TABLE sp_products ADD COLUMN ${c}`));

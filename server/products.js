@@ -4,7 +4,8 @@ import { migrate } from "./db.js";
 import { todayIn } from "./http.js";
 import {
   LISTINGS_GIVE_UP_MS, MERCHANT_LISTINGS, MERCHANT_LISTINGS_OPTIONS, RESERVE_MS,
-  catalogRemaining, failMerchantListingsReport, isListingsDue, knownAsins, refreshCatalog, refreshInventory, storeMerchantListings,
+  catalogRemaining, createAndRecordReport, failMerchantListingsReport, importMerchantListings, isListingsDue, knownAsins,
+  reconcileRequestingReports, recordListingsCancelled, refreshCatalog, refreshInventory,
 } from "./spapi/sync.js";
 
 // Scale PPC product catalog, visibility (hide/show), and product-level settings (COGS, lead
@@ -152,6 +153,7 @@ export async function listProducts(db, profileId, { includeHidden = true } = {})
             WHERE profile_id = ? AND asin <> ''
             ORDER BY CASE WHEN status = 'Active' THEN 0 WHEN status <> '' THEN 1 ELSE 2 END,
                      CASE WHEN sku = '' THEN 1 ELSE 0 END,
+                     CASE WHEN price IS NOT NULL THEN 0 ELSE 1 END,
                      updated_at DESC`,
       args: [profileId],
     },
@@ -211,6 +213,7 @@ export async function listProducts(db, profileId, { includeHidden = true } = {})
       entry = {
         asin,
         spSku: "",
+        spLeadSku: null,
         invSku: "",
         adSku: "",
         salesSku: "",
@@ -239,9 +242,14 @@ export async function listProducts(db, profileId, { includeHidden = true } = {})
     const entry = ensure(r.asin);
     if (!entry) continue;
     const sku = normSku(r.sku);
+    if (entry.spLeadSku === null) {
+      entry.spLeadSku = sku;
+      if (r.price != null && Number.isFinite(Number(r.price))) entry.price = Number(r.price);
+    } else if (sku === entry.spLeadSku && entry.price == null && r.price != null && Number.isFinite(Number(r.price))) {
+      entry.price = Number(r.price);
+    }
     if (!entry.spSku && sku) entry.spSku = sku;
     if (!entry.title && normTitle(r.title)) entry.title = normTitle(r.title);
-    if (entry.price == null && r.price != null && Number.isFinite(Number(r.price))) entry.price = Number(r.price);
     if (!entry.spStatus && r.status) entry.spStatus = String(r.status).trim();
     if (!entry.packageRaw && r.package) entry.packageRaw = r.package;
     bumpTime(entry, r.updated_at);
@@ -557,6 +565,7 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
     // Collect any pending merchant listings report, or request one when none is open/fresh.
     if (!timeUp()) {
       try {
+        await reconcileRequestingReports(db, sp, { profileId, reportType: MERCHANT_LISTINGS, at: iso() });
         const { rows: openReqs } = await db.execute({
           sql: "SELECT report_id, requested_at FROM sp_report_requests WHERE profile_id = ? AND report_type = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS') ORDER BY requested_at DESC LIMIT 1",
           args: [profileId, MERCHANT_LISTINGS],
@@ -587,17 +596,19 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
               args: [placeholder, profileId, MERCHANT_LISTINGS, optionsJson, reqAt, reqAt, profileId, MERCHANT_LISTINGS, reserveCutoff],
             });
             if (reserved.rowsAffected) {
-              try {
-                reportId = await sp.createReport({ reportType: MERCHANT_LISTINGS, options: MERCHANT_LISTINGS_OPTIONS });
-                reportRequestedAt = reqAt;
-                await db.execute({
-                  sql: "UPDATE sp_report_requests SET report_id = ?, status = 'IN_QUEUE', updated_at = ? WHERE report_id = ?",
-                  args: [reportId, iso(), placeholder],
-                });
-              } catch (err) {
-                await db.execute({ sql: "DELETE FROM sp_report_requests WHERE report_id = ?", args: [placeholder] }).catch(() => {});
-                throw err;
-              }
+              reportId = await createAndRecordReport(db, {
+                sp,
+                placeholder,
+                profileId,
+                reportType: MERCHANT_LISTINGS,
+                period: "SNAPSHOT",
+                start: "",
+                end: "",
+                optionsJson,
+                createArgs: { reportType: MERCHANT_LISTINGS, options: MERCHANT_LISTINGS_OPTIONS },
+                at: iso(),
+              });
+              reportRequestedAt = reqAt;
             } else {
               alreadyPending = true;
             }
@@ -633,17 +644,12 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
                 }
                 throw err;
               }
-              try {
-                await storeMerchantListings(db, { profileId, text, at: iso(), reportId });
-              } catch (err) {
-                await failMerchantListingsReport(db, { profileId, reportId, at: iso(), error: err.message });
-                throw err;
-              }
+              await importMerchantListings(db, { profileId, text, at: iso(), reportId, expired });
               listingsHandled = true;
               break;
             }
             if (state === "CANCELLED") {
-              await db.execute({ sql: "UPDATE sp_report_requests SET status = 'CANCELLED', updated_at = ? WHERE report_id = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS')", args: [iso(), reportId] });
+              await recordListingsCancelled(db, { profileId, reportId, at: iso(), nowMs: now() });
               listingsHandled = true;
               break;
             }
@@ -655,7 +661,7 @@ export async function refreshProductCatalog(db, { profileId, timeZone = "America
               break;
             }
             if (state && state !== "IN_QUEUE") {
-              await db.execute({ sql: "UPDATE sp_report_requests SET status = ?, updated_at = ? WHERE report_id = ?", args: [state, iso(), reportId] });
+              await db.execute({ sql: "UPDATE sp_report_requests SET status = ?, updated_at = ? WHERE report_id = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS')", args: [state, iso(), reportId] });
             }
             if (now() + 2_000 >= waitUntil) break;
             await sleep(2_000);

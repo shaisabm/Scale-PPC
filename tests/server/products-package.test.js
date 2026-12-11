@@ -215,6 +215,18 @@ describe("listProductPackages & saveProductCarton", () => {
               VALUES (?, 'DAY', '2026-12-05', '2026-12-05', 'SLX-MOVED', 'B0MOVED001', 'B0AAAA1111')`,
         args: [profileId],
       },
+      // Sales-only ASINs with empty parent_asin must remain visible and treat newer '' as parentless.
+      {
+        sql: `INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, parent_asin)
+              VALUES (?, 'MONTH', '2026-11-01', '2026-11-30', 'SLX-SOLO', 'B0SOLESALE', '')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, parent_asin)
+              VALUES (?, 'DAY', '2026-10-20', '2026-10-20', 'SLX-DET2', 'B0DETACH02', 'B0ZZZZ8888'),
+                     (?, 'DAY', '2026-12-05', '2026-12-05', 'SLX-DET2', 'B0DETACH02', '')`,
+        args: [profileId, profileId],
+      },
     ], "write");
 
     const listed = await listProductPackages(db, { profileId });
@@ -222,6 +234,9 @@ describe("listProductPackages & saveProductCarton", () => {
     expect(byAsin.get("B0GWFSPMYQ")).toBeNull();
     expect(byAsin.get("B0DETACH01")).toBeNull();
     expect(byAsin.get("B0MOVED001")).toBe("B0AAAA1111");
+    expect(byAsin.has("B0SOLESALE")).toBe(true);
+    expect(byAsin.get("B0SOLESALE")).toBeNull();
+    expect(byAsin.get("B0DETACH02")).toBeNull();
   });
 
   it("validates ASINs, positive dimensions, integer units per carton, and rejects non-object or unknown carton keys without deleting", async () => {
@@ -373,6 +388,51 @@ describe("listProductPackages & saveProductCarton", () => {
     const third = await refreshProductPackages(db, { profileId, sp, now: () => t, deadline: t + 30_000 });
     expect(third.complete).toBe(true);
     expect(requested).toEqual(["B0ASIN0001", "B0ASIN0002", "B0ASIN0003"]);
+  });
+
+  it("includes WEEK/MONTH and older Sales & Traffic ASINs in the manual refresh queue", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, parent_asin)
+              VALUES (?, 'MONTH', '2026-11-01', '2026-11-30', 'SKU-M', 'B0MONTH001', ''),
+                     (?, 'DAY', '2024-01-01', '2024-01-01', 'SKU-OLD', 'B0OLDDAY01', '')`,
+        args: [profileId, profileId],
+      },
+    ], "write");
+
+    const requested = [];
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(method, path) {
+        if (path.startsWith("/catalog/")) {
+          const asin = path.split("/").pop();
+          requested.push(asin);
+          return {
+            status: 200,
+            data: {
+              summaries: [{ itemName: `Title ${asin}` }],
+              relationships: [],
+              attributes: {
+                item_package_dimensions: [{ length: { unit: "inches", value: 5 }, width: { unit: "inches", value: 4 }, height: { unit: "inches", value: 3 } }],
+                item_package_weight: [{ unit: "pounds", value: 2 }],
+              },
+              images: [],
+            },
+          };
+        }
+        return { status: 200, data: { payload: [] } };
+      },
+    };
+
+    const now = () => Date.UTC(2026, 11, 10, 18);
+    const refreshed = await refreshProductPackages(db, { profileId, sp, now, deadline: now() + 30_000 });
+    expect(refreshed.complete).toBe(true);
+    expect(requested).toEqual(["B0MONTH001", "B0OLDDAY01"]);
+    expect(refreshed.products.find(p => p.asin === "B0MONTH001")).toMatchObject({
+      title: "Title B0MONTH001",
+      package: { length: 5, width: 4, height: 3, weight: 2 },
+    });
   });
 });
 

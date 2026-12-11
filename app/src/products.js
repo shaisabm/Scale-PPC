@@ -207,6 +207,15 @@
       unitsPerCarton,
     };
   }
+  let cartonSaveSeq = 0;
+  let savedCartons = new Map();
+  function applyCartonToRow(row, carton) {
+    row.cl = carton?.length ?? null;
+    row.cw = carton?.width ?? null;
+    row.ch = carton?.height ?? null;
+    row.cwt = carton?.weight ?? null;
+    row.units = carton?.unitsPerCarton ?? null;
+  }
   function openCartonModal(row) {
     const pkgDims = [row.l, row.w, row.h].every(v => v != null) ? `${row.l} × ${row.w} × ${row.h} in` : "Unavailable";
     const pkgWeight = row.wt != null ? `${row.wt} lb` : "Unavailable";
@@ -234,11 +243,7 @@
         return false;
       }
       if (!SP.usesRealData()) {
-        row.cl = carton.length;
-        row.cw = carton.width;
-        row.ch = carton.height;
-        row.cwt = carton.weight;
-        row.units = carton.unitsPerCarton;
+        applyCartonToRow(row, carton);
         SP.refreshGrid("pkg");
         SP.toast("Carton details saved.");
         return;
@@ -246,12 +251,19 @@
       saveBtn.disabled = true;
       SP.api.put("/api/products?view=package", { asin: row.asin, carton }).then(res => {
         const saved = res.carton || carton;
+        cartonSaveSeq += 1;
+        savedCartons.set(row.asin, {
+          seq: cartonSaveSeq,
+          carton: {
+            length: saved.length ?? null,
+            width: saved.width ?? null,
+            height: saved.height ?? null,
+            weight: saved.weight ?? null,
+            unitsPerCarton: saved.unitsPerCarton ?? null,
+          },
+        });
         const target = SP._grids.pkg?.rows.find(r => r.asin === row.asin) || row;
-        target.cl = saved.length ?? null;
-        target.cw = saved.width ?? null;
-        target.ch = saved.height ?? null;
-        target.cwt = saved.weight ?? null;
-        target.units = saved.unitsPerCarton ?? null;
+        applyCartonToRow(target, saved);
         if (document.contains(modal)) modal.remove();
         if (SP._grids.pkg) SP.refreshGrid("pkg");
         SP.toast("Carton details saved.");
@@ -269,6 +281,8 @@
     title: "Package & carton",
     load: () => (SP.usesRealData() ? SP.api.get("/api/products?view=package") : Promise.resolve(samplePackageProducts())),
     render(data) {
+      cartonSaveSeq = 0;
+      savedCartons = new Map();
       const rows = toPackageRows(data?.products);
       return `${SP.actions([{ icon: "refresh", label: "Refresh products", act: "refresh" }, { icon: "download", label: "Download as CSV", act: "pkgcsv" }])}
         ${SP.grid({ id: "pkg", cls: "fit pkg-grid", columnFilters: new Map(), colWidths: new Map(), cols: packageCols(), rows })}`;
@@ -313,11 +327,17 @@
           if (refreshing) return;
           refreshing = true;
           refreshBtn.disabled = true;
+          const startedSeq = cartonSaveSeq;
           SP.toast("Refreshing products…");
           try {
             const res = await SP.api.post("/api/products?view=package", { action: "refresh" });
             if (!root.isConnected) return;
-            SP._grids.pkg.rows = toPackageRows(res.products);
+            const refreshedRows = toPackageRows(res.products);
+            for (const item of refreshedRows) {
+              const newer = savedCartons.get(item.asin);
+              if (newer && newer.seq > startedSeq) applyCartonToRow(item, newer.carton);
+            }
+            SP._grids.pkg.rows = refreshedRows;
             SP.refreshGrid("pkg");
             SP.toast(res.warning || "Products refreshed.");
           } catch (err) {

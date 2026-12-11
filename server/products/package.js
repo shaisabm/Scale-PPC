@@ -125,7 +125,7 @@ export async function listProductPackages(db, { profileId }) {
     {
       sql: `SELECT asin, parent_asin
             FROM sp_sales_traffic
-            WHERE profile_id = ? AND asin <> '' AND parent_asin <> ''
+            WHERE profile_id = ? AND asin <> ''
             ORDER BY end_date DESC,
                      CASE period WHEN 'DAY' THEN 0 WHEN 'WEEK' THEN 1 ELSE 2 END,
                      start_date DESC,
@@ -327,6 +327,7 @@ export async function refreshProductPackages(db, { profileId, sp, ads = null, ti
     knownAsins(db, profileId),
     db.batch([
       { sql: "SELECT DISTINCT asin FROM sp_products WHERE profile_id = ? AND asin <> ''", args: [profileId] },
+      { sql: "SELECT DISTINCT asin FROM sp_sales_traffic WHERE profile_id = ? AND asin <> ''", args: [profileId] },
       { sql: "SELECT DISTINCT asin FROM product_cartons WHERE profile_id = ? AND asin <> ''", args: [profileId] },
     ], "read"),
     db.execute({ sql: "SELECT next_asin, updated_at FROM sp_catalog_refresh_state WHERE profile_id = ?", args: [profileId] }),

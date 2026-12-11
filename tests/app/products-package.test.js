@@ -191,6 +191,66 @@ describe("/Products/Package", () => {
     expect(fetch).toHaveBeenCalledWith("/api/products?view=package", expect.objectContaining({ method: "POST" }));
   });
 
+  it("preserves carton edits saved while a refresh request is in flight", async () => {
+    stubNavigation();
+    const initial = {
+      products: [
+        {
+          asin: "B0GWFSPMYQ",
+          parent: null,
+          title: "Black/Pink Rope",
+          sku: "SLX-BLK",
+          image: "/api/ads/product-image?asin=B0GWFSPMYQ",
+          package: { length: 2.874, width: 8.11, height: 17.874, weight: 4.3439 },
+          carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null },
+        },
+      ],
+    };
+    let resolveRefresh;
+    stubFetch({
+      "GET /api/products": initial,
+      "PUT /api/products": init => {
+        const body = JSON.parse(init.body);
+        return { asin: body.asin, carton: body.carton, updatedAt: "2026-12-06T00:00:00Z" };
+      },
+      "POST /api/products": () => new Promise(resolve => { resolveRefresh = resolve; }),
+    });
+
+    openApp("/Products/Package", { env: "production" });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+
+    // Start refresh first (stale snapshot before the carton edit), then save carton while refresh is pending.
+    document.querySelector('[data-act="refresh"]').click();
+    await vi.waitFor(() => expect(typeof resolveRefresh).toBe("function"));
+
+    document.querySelector('[data-pkg-edit="B0GWFSPMYQ"]').click();
+    const modal = document.querySelector(".modal");
+    modal.querySelector('[name="cl"]').value = "22";
+    modal.querySelector('[name="cw"]').value = "14";
+    modal.querySelector('[name="ch"]').value = "11";
+    modal.querySelector('[name="cwt"]').value = "29";
+    modal.querySelector('[name="units"]').value = "14";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".modal")).toBeNull());
+    expect(rows()[0].textContent).toContain("29");
+    expect(rows()[0].textContent).toContain("14");
+
+    // Resolve the delayed refresh with stale null carton values; newer carton save must remain in the grid.
+    resolveRefresh({
+      products: [
+        {
+          ...initial.products[0],
+          package: { length: 3.25, width: 8.2, height: 18, weight: 4.5 },
+        },
+      ],
+      refreshed: true,
+    });
+    await vi.waitFor(() => expect(rows()[0].textContent).toContain("3.25"));
+    expect(rows()[0].textContent).toContain("22");
+    expect(rows()[0].textContent).toContain("29");
+    expect(rows()[0].textContent).toContain("14");
+  });
+
   it("redirects signed-out users to login when real data is enabled", async () => {
     stubFetch({ "GET /api/products": { status: 401, json: { error: "Sign in required." } } });
     const assign = stubNavigation();

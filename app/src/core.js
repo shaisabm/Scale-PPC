@@ -111,6 +111,7 @@
     percent: '<path d="M5 19L19 5"/><circle cx="7" cy="7" r="2"/><circle cx="17" cy="17" r="2"/>',
     tag: '<path d="M3 12V4h8l10 10-8 8z"/><circle cx="7.5" cy="8.5" r="1.4"/>',
     edit: '<path d="M4 20h4l11-11-4-4L4 16z"/><path d="M13 7l4 4"/><path d="M14 20h6"/>',
+    editSquare: '<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>',
     inventory: '<rect x="3" y="12" width="18" height="8" rx="1"/><path d="M3 12V5M21 12V5M7 16h2M11 16h2"/>',
     roi: '<circle cx="8" cy="15" r="3"/><circle cx="16" cy="15" r="3"/><path d="M4 9l4-4 3 3 5-5"/><path d="M13 3h3v3"/>',
     package: '<rect x="4" y="6" width="16" height="14" rx="2"/><path d="M4 10h16M10 6v6h4V6"/>',
@@ -279,8 +280,12 @@
     t.textContent = msg; t.classList.add("show");
     clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 2600);
   };
+  SP.csvCell = value => {
+    const text = String(value ?? "");
+    return /^[\s\u00a0]*[=+\-@]|^[\t\r]/.test(text) ? `'${text}` : text;
+  };
   SP.downloadCSV = (name, rows) => {
-    const csv = rows.map(r => r.map(c => (/[",\n]/.test(String(c)) ? `"${String(c).replace(/"/g, '""')}"` : c)).join(",")).join("\n");
+    const csv = rows.map(r => r.map(c => (/[",\r\n]/.test(String(c)) ? `"${String(c).replace(/"/g, '""')}"` : c)).join(",")).join("\n");
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
     a.download = name; a.click();
@@ -605,20 +610,61 @@
     const { allChecked } = gridSelectionState(g);
     return `<thead>${top}<tr>${g.check ? `<th class="c"><input type="checkbox" data-gall ${allChecked ? "checked" : ""} aria-label="Select all"></th>` : ""}${g.details ? `<th class="l muted">Details</th>` : ""}${cols.map(th).join("")}</tr></thead>`;
   }
+  const validOrder = order => (Array.isArray(order) && order.every(k => typeof k === "string") ? order : []);
+  SP.orderCols = (cols, order = []) => {
+    if (!order?.length) return cols;
+    const rank = c => (order.includes(c.key) ? order.indexOf(c.key) : order.length);
+    return cols.map((c, i) => ({ c, i })).sort((a, b) => rank(a.c) - rank(b.c) || a.i - b.i).map(x => x.c);
+  };
+  SP.mergeColumnOrder = (cols, hidden, visibleKeys) => {
+    let index = 0;
+    return cols.map(c => (hidden?.has(c.key) ? c.key : visibleKeys[index++])).filter(Boolean);
+  };
+  SP.columnOrderStore = storageKey => {
+    const memory = {};
+    const readStored = () => {
+      try {
+        const saved = JSON.parse(localStorage.getItem(storageKey) || "{}");
+        return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+      } catch {
+        return {};
+      }
+    };
+    const readAll = () => ({ ...readStored(), ...memory });
+    return {
+      get: key => validOrder(readAll()[key]),
+      save(key, order) {
+        const next = validOrder(order);
+        memory[key] = next;
+        try {
+          localStorage.setItem(storageKey, JSON.stringify({ ...readStored(), [key]: next }));
+          delete memory[key];
+        } catch {
+          SP.toast("Could not save the column order in this browser, so it won't be remembered after you leave or reload this page.");
+        }
+        return next;
+      },
+    };
+  };
   function gridRows(g) {
     let rows = g.rows.slice();
     if (g.q) {
       const q = g.q.trim().toLowerCase();
-      if (q) rows = rows.filter(r =>
-        Object.values(r).some(v => typeof v !== "object" && String(v).toLowerCase().includes(q))
-        || (r.p && `${r.p.title} ${r.p.asin} ${r.p.sku}`.toLowerCase().includes(q))
-        || (Array.isArray(r.products) && r.products.some(p => `${p.title || ""} ${p.asin || ""} ${p.sku || ""}`.toLowerCase().includes(q)))
-        || g.cols.some(c => {
-          if (!c.filterText || r[c.key] == null) return false;
-          const text = String(c.filterText(r[c.key], r));
-          return text !== "Unavailable" && text.toLowerCase().includes(q);
-        })
-      );
+      if (q) {
+        const fields = Array.isArray(g.searchFields) && g.searchFields.length ? g.searchFields : null;
+        rows = rows.filter(r =>
+          (fields
+            ? fields.some(k => r[k] != null && typeof r[k] !== "object" && String(r[k]).toLowerCase().includes(q))
+            : Object.values(r).some(v => typeof v !== "object" && String(v).toLowerCase().includes(q)))
+          || (r.p && `${r.p.title || ""} ${r.p.asin || ""} ${r.p.sku || ""}`.toLowerCase().includes(q))
+          || (Array.isArray(r.products) && r.products.some(p => `${p.title || ""} ${p.asin || ""} ${p.sku || ""}`.toLowerCase().includes(q)))
+          || g.cols.some(c => {
+            if (!c.filterText || r[c.key] == null) return false;
+            const text = String(c.filterText(r[c.key], r));
+            return text !== "Unavailable" && text.toLowerCase().includes(q);
+          })
+        );
+      }
     }
     if (g.columnFilters?.size) {
       const columns = g.cols.filter(column => g.columnFilters.has(column.key));
@@ -656,7 +702,7 @@
       const checkCell = g.check
         ? `<td class="c">${rowCheck ? `<input type="checkbox" data-gchk="${key}" ${g.checked.has(key) ? "checked" : ""} aria-label="Select row">` : '<input type="checkbox" disabled aria-label="Row cannot be edited">'}</td>`
         : "";
-      return `<tr data-k="${key}">${checkCell}${g.details ? `<td class="l"><button class="details-btn" data-gdet="${key}" aria-expanded="${open}">${open ? "Hide details" : "Details"} ${SP.svg(I.chevron, open ? "up" : "")}</button></td>` : ""}${cols.map(c => cell(c, r)).join("")}</tr>${open && g.details ? `<tr class="detrow"><td colspan="${span}">${g.details(r)}</td></tr>` : ""}`;
+      return `<tr data-k="${key}"${open ? ' class="open"' : ""}>${checkCell}${g.details ? `<td class="l"><button class="details-btn" data-gdet="${key}" aria-expanded="${open}">${open ? "Hide details" : "Details"} ${SP.svg(I.chevron, open ? "up" : "")}</button></td>` : ""}${cols.map(c => cell(c, r)).join("")}</tr>${open && g.details ? `<tr class="detrow"><td colspan="${span}">${g.details(r)}</td></tr>` : ""}`;
     }).join("");
     if (!g.sumTop) h += sumRow;
     // `below`: HTML for a full-width last row, such as a card's own pager under the totals.

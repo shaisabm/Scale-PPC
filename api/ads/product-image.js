@@ -1,18 +1,26 @@
-import { imageSource } from "../../server/ads/products.js";
+import { pickProductImage } from "../../server/ads/products.js";
 import { requireUser } from "../../server/auth.js";
 import { getDb, migrate } from "../../server/db.js";
 import { json } from "../../server/http.js";
 
 // GET /api/ads/product-image?asin=B0... Fetches the product's image here and passes it on, so
 // the viewer's browser never contacts Amazon.
-export async function GET(request) {
+export async function GET(request, { db: getDatabase = () => migrate(getDb()) } = {}) {
   const denied = requireUser(request);
   if (denied) return denied;
   const asin = new URL(request.url).searchParams.get("asin") || "";
   if (!/^[A-Z0-9]{10}$/.test(asin) || !process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Unknown product." }, 404);
-  const db = await migrate(getDb());
-  const { rows } = await db.execute({ sql: "SELECT image_url FROM ads_products WHERE profile_id = ? AND asin = ?", args: [process.env.AMAZON_ADS_PROFILE_ID, asin] });
-  const source = imageSource(rows[0]?.image_url);
+  const db = await getDatabase();
+  const profileId = process.env.AMAZON_ADS_PROFILE_ID;
+  const [adsRes, spRes] = await db.batch([
+    { sql: "SELECT image_url FROM ads_products WHERE profile_id = ? AND asin = ? AND image_url <> ''", args: [profileId, asin] },
+    {
+      sql: `SELECT image_url FROM sp_products WHERE profile_id = ? AND asin = ? AND image_url <> ''
+            ORDER BY updated_at DESC, CASE WHEN sku = '' THEN 1 ELSE 0 END, sku ASC`,
+      args: [profileId, asin],
+    },
+  ], "read");
+  const source = pickProductImage(adsRes.rows.map(r => r.image_url), spRes.rows.map(r => r.image_url));
   if (!source) return json({ error: "No image for this product." }, 404);
   // A redirect could lead away from the host imageSource checked, so it counts as a failure.
   const res = await fetch(source, { redirect: "manual", signal: AbortSignal.timeout(10_000) }).catch(() => null);

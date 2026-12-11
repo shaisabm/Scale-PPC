@@ -24,7 +24,7 @@ const normalizeAdState = value => {
  * Titles and image URLs for every ASIN the stored ads data mentions, from the read-only product
  * metadata lookup. Products Amazon doesn't return keep whatever was stored before.
  */
-export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false } = {}) {
+export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, extraAsins = [] } = {}) {
   await migrate(db);
   const deadline = signal ?? AbortSignal.timeout(timeoutMs);
   // History rows list an ad group's ASINs comma-separated; a group advertising several needs them all.
@@ -43,7 +43,8 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
   ], "read");
   const updatedByAsin = new Map(existingRows.rows.map(r => [String(r.asin), String(r.updated_at || "")]));
   const attemptedByAsin = new Map(attemptRows.rows.map(r => [String(r.asin), String(r.attempted_at || "")]));
-  const allAsins = [...new Set(known.rows.flatMap(r => String(r.asin).split(",")))].filter(Boolean);
+  const extra = (extraAsins || []).map(a => String(a || "").trim().toUpperCase()).filter(Boolean);
+  const allAsins = [...new Set([...known.rows.flatMap(r => String(r.asin).split(",")), ...extra])].filter(Boolean);
   const isIso = ts => /^\d{4}-/.test(ts);
   const byOldestStamp = stampMap => (a, b) => {
     const ta = stampMap.get(a) || "", tb = stampMap.get(b) || "";
@@ -667,4 +668,16 @@ export function imageSource(url) {
   // "._SL160_" in their place caps the longer side at 160px instead.
   u.pathname = u.pathname.replace(/^(\/images\/I\/[^./]+)(?:\.[^/]*)?(\.[a-z]+)$/i, "$1._SL160_$2");
   return u.href;
+}
+
+/**
+ * Selects the first valid Amazon thumbnail URL across prioritized Ads candidates then SP candidates,
+ * ensuring an invalid URL earlier in the list never discards a valid fallback.
+ */
+export function pickProductImage(adsUrls = [], spUrls = []) {
+  for (const raw of [...adsUrls, ...spUrls]) {
+    const valid = imageSource(raw);
+    if (valid) return valid;
+  }
+  return null;
 }

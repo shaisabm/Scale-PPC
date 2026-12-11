@@ -244,6 +244,7 @@ export async function listRoiProducts(db, { profileId, timeZone = DEFAULT_TIME_Z
         title: "",
         price: null,
         fee: null,
+        checkedFee: false,
         referral: null,
         feesPrice: null,
         hasFeePair: false,
@@ -265,7 +266,10 @@ export async function listRoiProducts(db, { profileId, timeZone = DEFAULT_TIME_Z
     if (!entry.parent && r.parent_asin) entry.parent = String(r.parent_asin).trim();
     if (!entry.title && r.title) entry.title = String(r.title);
     if (entry.price == null && r.price != null) entry.price = Number(r.price);
-    if (entry.fee == null && r.fba_fee != null) entry.fee = Number(r.fba_fee);
+    if (!entry.checkedFee) {
+      entry.checkedFee = true;
+      if (r.fba_fee != null) entry.fee = Number(r.fba_fee);
+    }
     // Keep referral_fee and its fees_price from the same catalog row so rates are never mixed across SKUs.
     if (!entry.hasFeePair && r.referral_fee != null && r.fees_price != null && Number(r.fees_price) > 0) {
       entry.referral = Number(r.referral_fee);
@@ -449,13 +453,25 @@ async function allKnownProductAsins(db, profileId) {
     db.execute({
       sql: `SELECT asin FROM sp_products WHERE profile_id = ?
             UNION SELECT asin FROM ads_products WHERE profile_id = ?
-            UNION SELECT asin FROM product_costs WHERE profile_id = ?`,
-      args: [profileId, profileId, profileId],
+            UNION SELECT asin FROM ads_product_ads WHERE profile_id = ? AND asin <> ''
+            UNION SELECT asin FROM product_costs WHERE profile_id = ?
+            UNION SELECT asin FROM product_roi_settings WHERE profile_id = ? AND expected_fulfillment_fee IS NOT NULL`,
+      args: [profileId, profileId, profileId, profileId, profileId],
     }),
   ]);
   return [...new Set([...fromSync, ...extra.rows.map(r => String(r.asin || "").trim().toUpperCase())])]
     .filter(a => ASIN_RE.test(a))
     .sort();
+}
+
+function parseTargetState(raw) {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return { all: parsed, todo: parsed };
+    if (parsed && Array.isArray(parsed.all) && Array.isArray(parsed.todo)) return parsed;
+  } catch { /* Treat corrupt checkpoint metadata as forcing a fresh generation. */ }
+  return null;
 }
 
 /**
@@ -500,18 +516,18 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
 
     const resuming = existing?.status === "partial";
     const lastAsin = resuming ? String(existing.last_asin || "") : "";
-    let prevTargets = [];
-    if (resuming && existing?.target_asins) {
-      try {
-        const parsed = JSON.parse(existing.target_asins);
-        if (Array.isArray(parsed)) prevTargets = parsed;
-      } catch { /* Treat corrupt checkpoint metadata as forcing a fresh generation. */ }
-    }
-    const prevSet = new Set(prevTargets);
-    const missedEarlier = resuming && Boolean(lastAsin) && asins.some(a => a <= lastAsin && !prevSet.has(a));
-    let targetAsins = resuming && lastAsin && !missedEarlier ? asins.filter(a => a > lastAsin) : asins;
-    const startFresh = !resuming || !targetAsins.length || missedEarlier;
-    if (startFresh) targetAsins = asins;
+    const prevState = resuming ? parseTargetState(existing?.target_asins) : null;
+    const prevAll = new Set(prevState?.all || []);
+    const prevTodo = prevState?.todo || [];
+    const remainingPrev = lastAsin ? prevTodo.filter(a => a > lastAsin) : prevTodo;
+    const hasNewTargets = resuming && asins.some(a => !prevAll.has(a));
+    const pendingSet = new Set(remainingPrev);
+    const targetAsins = !resuming
+      ? asins
+      : hasNewTargets
+        ? asins.filter(a => !prevAll.has(a) || pendingSet.has(a))
+        : (remainingPrev.length ? remainingPrev : asins);
+    const startFresh = !resuming || hasNewTargets || !remainingPrev.length;
 
     if (timeUp()) {
       return { mode: "deadline", generation: Number(existing?.generation || 0), startedRev: totalRev, targetAsins: [] };
@@ -529,18 +545,11 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
                 started_rev = excluded.started_rev,
                 target_asins = excluded.target_asins,
                 updated_at = excluded.updated_at`,
-        args: [profileId, kind, generation, totalRev, JSON.stringify(asins), at],
+        args: [profileId, kind, generation, totalRev, JSON.stringify({ all: asins, todo: targetAsins }), at],
       });
       return { mode: "catalog", generation, startedRev: totalRev, targetAsins };
     }
 
-    const mergedTargets = JSON.stringify([...new Set([...prevSet, ...asins])].sort());
-    if (mergedTargets !== existing.target_asins) {
-      await tx.execute({
-        sql: "UPDATE product_roi_refresh SET target_asins = ?, updated_at = ? WHERE profile_id = ? AND kind = ?",
-        args: [mergedTargets, at, profileId, kind],
-      });
-    }
     return { mode: "catalog", generation: Number(existing.generation || 1), startedRev: Number(existing.started_rev || 0), targetAsins };
   });
 
@@ -617,9 +626,7 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
         if (res.status !== "committed") return { status: res.status, feeSaved: false };
         let feeSaved = false;
         if (persistExpectedFee && fetched.kind === "done") {
-          const resolvedFee = res.dayWritten
-            ? fetched.meta.fbaFee
-            : await resolveStoredFbaFee(tx, fetched.meta.asin);
+          const resolvedFee = await resolveStoredFbaFee(tx, fetched.meta.asin);
           if (resolvedFee != null && Number.isFinite(Number(resolvedFee))) {
             feeSaved = await saveExpectedFeeIfAllowed(tx, fetched.meta.asin, resolvedFee);
           }
@@ -655,16 +662,10 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
       })).rows[0];
       if (!row) return false;
       if (row.status !== "partial") return true;
-      let persisted = [];
-      if (row.target_asins) {
-        try {
-          const parsed = JSON.parse(row.target_asins);
-          if (Array.isArray(parsed)) persisted = parsed;
-        } catch { /* Treat corrupt metadata as uncovered so next retry restarts fresh. */ }
-      }
+      const persisted = parseTargetState(row.target_asins)?.todo;
       const coveredSet = new Set(claim.targetAsins);
       const lastDone = String(row.last_asin || "");
-      if (persisted.some(t => !coveredSet.has(t) && t > lastDone)) {
+      if (!persisted || persisted.some(t => !coveredSet.has(t) && t > lastDone)) {
         return false;
       }
       await tx.execute({

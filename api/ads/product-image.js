@@ -32,6 +32,7 @@ export async function GET(request) {
         // no-cache makes the browser ask again each time, so a signed-out viewer gets requireUser's 401.
         return new Response(body, { headers: { "Content-Type": type, "Cache-Control": "private, no-cache" } });
       }
+      await res?.body?.cancel?.().catch(() => {});
     } catch {
       // Fall through to the next candidate source unless the overall timeout fired.
     }

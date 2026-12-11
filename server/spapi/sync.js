@@ -433,8 +433,8 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       }
       if (stepTimeUp?.()) return { errors, complete: false };
       const pricing = await sp.request("GET", "/products/pricing/v0/price", { query: { MarketplaceId: sp.marketplaceId, ItemType: "Asin", Asins: asin } });
-      // Throttled or failing on Amazon's side: try this ASIN again later instead of storing it half-read.
-      if (pricing.status === 429 || pricing.status >= 500) throw new Error(`pricing HTTP ${pricing.status}`);
+      // Throttled or failing on Amazon's side (allow 404 for offers absent): try again later rather than storing partial null data.
+      if (pricing.status !== 200 && pricing.status !== 404) throw new Error(`pricing HTTP ${pricing.status}`);
       const offers = pricing.status === 200 ? (pricing.data?.payload || [])[0]?.Product?.Offers || [] : [];
       const offer = offers[0];
       const listPrice = optional(item.data.attributes?.list_price?.[0]?.value);
@@ -446,8 +446,12 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
           MarketplaceId: sp.marketplaceId, IsAmazonFulfilled: (offer?.FulfillmentChannel || "AMAZON") === "AMAZON",
           PriceToEstimateFees: { ListingPrice: { CurrencyCode: "USD", Amount: price } }, Identifier: `scale-ppc-${asin}`,
         } } });
-        if (est.status === 429 || est.status >= 500) throw new Error(`fees HTTP ${est.status}`);
-        const list = est.data?.payload?.FeesEstimateResult?.FeesEstimate?.FeeDetailList || [];
+        if (est.status !== 200) throw new Error(`fees HTTP ${est.status}`);
+        const estResult = est.data?.payload?.FeesEstimateResult;
+        if (estResult?.Status && estResult.Status !== "Success") {
+          throw new Error(`fees ${estResult.Status}`);
+        }
+        const list = estResult?.FeesEstimate?.FeeDetailList || [];
         // A fee Amazon didn't list, or listed without a usable amount, is unknown (null), not zero.
         const fee = type => {
           const parts = list.filter(f => f.FeeType === type).map(f => optional(f.FinalFee));

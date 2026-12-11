@@ -1,5 +1,6 @@
 import { createClient } from "@libsql/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as routeApi from "../../api/[route].js";
 import { GET as routeGet, POST as routePost } from "../../api/[route].js";
 import { GET as productImage } from "../../api/ads/product-image.js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
@@ -432,6 +433,23 @@ describe("SP-API image sync and /api/ads/product-image fallback", () => {
       "https://m.media-amazon.com/images/I/71main._SL160_.jpg",
     ]);
 
+    // Rejected non-image response cancels res.body before trying the fallback source.
+    let cancelled = 0;
+    const rejectCancelFetch = vi.fn(async url => {
+      if (url.includes("dead")) {
+        return {
+          ok: true,
+          headers: new Headers({ "content-type": "text/html" }),
+          body: { cancel: () => { cancelled++; return Promise.resolve(); } },
+        };
+      }
+      return new Response(new Uint8Array([13, 14]), { headers: { "Content-Type": "image/jpeg" } });
+    });
+    vi.stubGlobal("fetch", rejectCancelFetch);
+    const cancelFbRes = await productImage(signedIn("https://app.test/api/ads/product-image?asin=B0HMPR79CZ"));
+    expect(cancelFbRes.status).toBe(200);
+    expect(cancelled).toBe(1);
+
     // Body read failure on the primary candidate falls back to the catalog image (or 502 if all fail).
     const bodyFailFetch = vi.fn(async url => {
       if (url.includes("dead")) {
@@ -617,7 +635,8 @@ describe("/api/products route and bulk SP-API actions", () => {
     expect((await routePost(signedIn("https://app.test/api/products", { method: "POST", body: JSON.stringify({ action: "save", asin: "B0GWFSPMYQ", productionCost: {} }) }))).status).toBe(400);
     expect((await routePost(signedIn("https://app.test/api/products", { method: "POST", body: JSON.stringify({ action: "save", asin: "B0GWFSPMYQ", productionCost: "   " }) }))).status).toBe(400);
     expect((await routePost(signedIn("https://app.test/api/products", { method: "POST", body: JSON.stringify({ action: "nope" }) }))).status).toBe(400);
-    expect(typeof handler).toBe("undefined"); // Confirm named exports match api/[route].js
+    expect(routeApi.default).toBeUndefined();
+    expect("handler" in routeApi).toBe(false);
   });
 
   it("saves ROI edits through POST /api/products and updates expected fulfillment fees", async () => {
@@ -826,10 +845,10 @@ describe("/api/products route and bulk SP-API actions", () => {
     const first = refreshRoiProducts(db, { profileId, sp: spTimed, now: () => clock });
     await vi.waitFor(() => expect(typeof releaseSecondSp).toBe("function"));
     const second = refreshRoiProducts(db, { profileId, sp: spTimed, now: () => clock });
-    await vi.waitFor(() => expect(catCalls).toHaveLength(3));
+    const r2 = await second;
     const resumeGate = releaseSecondSp;
     resumeGate();
-    const [r1, r2] = await Promise.all([first, second]);
+    const r1 = await first;
     // Second finished generation and rejected first's stale displaced write on B0BBB00002.
     expect(r1.complete).toBe(false);
     expect(r2.complete).toBe(true);
@@ -1130,7 +1149,10 @@ describe("/api/products route and bulk SP-API actions", () => {
       marketplaceId: "ATVPDKIKX0DER",
       async request(_m, path) {
         if (path.startsWith("/products/fees") && holdCross === "hold") await new Promise(resolve => { holdCross = resolve; });
-        return spNullRace.request(_m, path.replace("SKU-NEW", "SKU-A"));
+        if (path.startsWith("/products/pricing")) {
+          return { status: 200, data: { payload: [{ Product: { Offers: [{ BuyingPrice: { ListingPrice: { Amount: 20 } }, FulfillmentChannel: "AMAZON", SellerSKU: "SKU-A" }] } }] } };
+        }
+        return spNullRace.request(_m, path);
       },
     };
     await dbNull.execute({ sql: "UPDATE product_roi_settings SET expected_fulfillment_fee = 2 WHERE profile_id = ? AND asin = 'B0NULL0001'", args: [profNull] });
@@ -1147,26 +1169,29 @@ describe("/api/products route and bulk SP-API actions", () => {
     expect(crossRes.updatedCount).toBe(1);
     expect(crossRes.products.find(p => p.asin === "B0NULL0001")?.expFee).toBe(9);
 
-    // 3) Same-generation worker finishing an older subset does NOT finalize when a second worker expanded target_asins with C.
+    // 3) Mid-generation new target [B] added while gen 1 has [A, C] bumps generation so stalling B cannot close gen 2 early,
+    // plus dayWritten=true after midnight resolves authoritative post-midnight SKU, newest null-fee uses expFee, HTTP 403 fees fails loudly,
+    // and ads_product_ads ASINs are included in refresh.
     const profGen = nextProfile();
     const dbGen = await migrate(createClient({ url: ":memory:" }));
     await dbGen.batch([
-      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0SHR00001', 'S1', 'P1', 20, '2026-12-10T09:00:00Z')", args: [profGen] },
-      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0SHR00002', 'S2', 'P2', 20, '2026-12-10T09:00:00Z')", args: [profGen] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, fba_fee, updated_at) VALUES (?, 'B0SHR0000A', 'S1', 'PA', 20, 6, '2026-12-10T09:00:00Z')", args: [profGen] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, fba_fee, updated_at) VALUES (?, 'B0SHR0000C', 'S3', 'PC', 20, 8, '2026-12-10T09:00:00Z')", args: [profGen] },
+      { sql: "INSERT INTO ads_product_ads (profile_id, ad_product, campaign_id, ad_group_id, ad_id, asin, sku, state, synced_at) VALUES (?, 'SP', 'c1', 'ag1', 'ad1', 'B0ADSPA001', 'SPA', 'enabled', '2026-12-10T09:00:00Z')", args: [profGen] },
     ], "write");
     let holdW1;
     let holdW2;
     const spW1 = {
       marketplaceId: "ATVPDKIKX0DER",
       async request(_m, path) {
-        if (path.includes("B0SHR00002") && path.startsWith("/catalog/") && holdW1 === "hold") await new Promise(resolve => { holdW1 = resolve; });
+        if (path.includes("B0SHR0000C") && path.startsWith("/catalog/") && holdW1 === "hold") await new Promise(resolve => { holdW1 = resolve; });
         return spNullRace.request(_m, path);
       },
     };
     const spW2 = {
       marketplaceId: "ATVPDKIKX0DER",
       async request(_m, path) {
-        if (path.includes("B0SHR00003") && path.startsWith("/catalog/") && holdW2 === "hold") await new Promise(resolve => { holdW2 = resolve; });
+        if (path.includes("B0SHR0000B") && path.startsWith("/catalog/") && holdW2 === "hold") await new Promise(resolve => { holdW2 = resolve; });
         return spNullRace.request(_m, path);
       },
     };
@@ -1175,7 +1200,7 @@ describe("/api/products route and bulk SP-API actions", () => {
     const w1Promise = refreshRoiProducts(dbGen, { profileId: profGen, sp: spW1, now: () => Date.UTC(2026, 11, 10, 14) });
     await vi.waitFor(() => expect(typeof holdW1).toBe("function"));
     await dbGen.execute({
-      sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0SHR00003', 'S3', 'P3', 20, '2026-12-10T09:00:00Z')",
+      sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0SHR0000B', 'S2', 'PB', 20, '2026-12-10T09:00:00Z')",
       args: [profGen],
     });
     const w2Promise = refreshRoiProducts(dbGen, { profileId: profGen, sp: spW2, now: () => Date.UTC(2026, 11, 10, 14, 0, 1) });
@@ -1188,5 +1213,49 @@ describe("/api/products route and bulk SP-API actions", () => {
     holdW2();
     const w2Res = await w2Promise;
     expect(w2Res.complete).toBe(true);
+    expect(w2Res.products.find(p => p.asin === "B0ADSPA001")?.price).toBe(20);
+
+    // 4) Newest offer with null fba_fee uses user's expFee instead of falling back to an older SKU's fee.
+    await dbGen.batch([
+      { sql: "INSERT OR REPLACE INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, fees_price, updated_at) VALUES (?, 'B0ADSPA001', 'SPA-OLD', 'Old', 20, 3, 9, 20, '2026-12-10T09:00:00Z')", args: [profGen] },
+      { sql: "INSERT OR REPLACE INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, fees_price, updated_at) VALUES (?, 'B0ADSPA001', 'SPA-NEW', 'New', 20, 3, NULL, 20, '2026-12-10T15:00:00Z')", args: [profGen] },
+      { sql: "INSERT OR REPLACE INTO product_roi_settings (profile_id, asin, expected_fulfillment_fee, manual_rev, updated_at) VALUES (?, 'B0ADSPA001', 5, 1, '2026-12-10T15:00:00Z')", args: [profGen] },
+    ], "write");
+    const listedWithNull = await listRoiProducts(dbGen, { profileId: profGen, now: Date.UTC(2026, 11, 10, 15, 5) });
+    expect(listedWithNull.products.find(p => p.asin === "B0ADSPA001")).toMatchObject({ fee: null, expFee: 5, payout: 12 });
+
+    // 5) Fee-service HTTP 403 error does NOT commit null fees over existing $6 FBA estimate or mark snapshot done.
+    const sp403Fees = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(_m, path) {
+        if (path.startsWith("/products/fees")) return { status: 403, data: {} };
+        return spNullRace.request(_m, path);
+      },
+    };
+    const err403Res = await refreshCatalog(dbGen, sp403Fees, profGen, "2026-12-11", ["B0SHR0000A"], "2026-12-11T10:00:00Z");
+    expect(err403Res.complete).toBe(true);
+    expect(err403Res.errors).toEqual(["B0SHR0000A: fees HTTP 403"]);
+    const feeAfter403 = (await dbGen.execute({ sql: "SELECT fba_fee FROM sp_products WHERE profile_id = ? AND asin = 'B0SHR0000A' AND sku = 'S1'", args: [profGen] })).rows[0];
+    expect(feeAfter403?.fba_fee).toBe(6);
+
+    // 6) Delayed fee run crossing midnight still reads post-midnight authoritative SKU fee even when dayWritten=true for older date.
+    let holdMidnight;
+    const spMidnight = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(_m, path) {
+        if (path.includes("B0SHR0000A") && path.startsWith("/products/fees") && holdMidnight === "hold") await new Promise(resolve => { holdMidnight = resolve; });
+        return spCross.request(_m, path);
+      },
+    };
+    holdMidnight = "hold";
+    const midPromise = updateExpectedFulfillmentFees(dbGen, { profileId: profGen, sp: spMidnight, now: () => Date.UTC(2026, 11, 11, 7, 55) });
+    await vi.waitFor(() => expect(typeof holdMidnight).toBe("function"));
+    await dbGen.batch([
+      { sql: "INSERT OR REPLACE INTO sp_products (profile_id, asin, sku, title, price, fba_fee, updated_at) VALUES (?, 'B0SHR0000A', 'SKU-MID', 'M', 20, 9.5, '2026-12-11T08:01:00Z')", args: [profGen] },
+      { sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, '2026-12-11', 'B0SHR0000A', 'done', NULL, '2026-12-11T08:01:00Z')", args: [profGen] },
+    ], "write");
+    holdMidnight();
+    const midRes = await midPromise;
+    expect(midRes.products.find(p => p.asin === "B0SHR0000A")?.expFee).toBe(9.5);
   });
 });

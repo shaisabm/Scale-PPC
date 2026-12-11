@@ -454,4 +454,72 @@ describe("/Products/ROI", () => {
     expect(rowByAsin("B0ROUND001").children[11].textContent).toBe("$0.57");
     expect(rowByAsin("B0ROUND001").children[13].textContent).toBe("7.13%");
   });
+
+  it("submits only changed Edit Product fields and keeps a clicked second row's price editor open across filtered blur", async () => {
+    let posts = [];
+    let state = [
+      {
+        asin: "B0EDT00001", sku: "SLX-1", parent: "", title: "Row One",
+        image: null, price: 28, cost: 4, freight: 2,
+        expFee: 5, fee: null, referral: 4.2, feesPrice: 28, referralRate: 0.15, otherFees: 0,
+        payout: 18.8, profit: 12.8, roi: 213.33, margin: 45.71, breakEvenPrice: 12.94, daysToDouble: null,
+      },
+      {
+        asin: "B0EDT00002", sku: "SLX-2", parent: "", title: "Row Two",
+        image: null, price: 25, cost: 3, freight: 1,
+        expFee: 4, fee: null, referral: 3.75, feesPrice: 25, referralRate: 0.15, otherFees: 0,
+        payout: 17.25, profit: 13.25, roi: 331.25, margin: 53, breakEvenPrice: 9.41, daysToDouble: null,
+      },
+    ];
+    stubNavigation();
+    stubFetch({
+      "GET /api/products": () => ({ rev: 1, hasSpCredentials: true, products: state }),
+      "POST /api/products": init => {
+        const body = JSON.parse(init.body);
+        posts.push(body);
+        state = state.map(r => (r.asin === body.asin ? {
+          ...r,
+          ...("productionCost" in body ? { cost: body.productionCost } : {}),
+          ...("freightCost" in body ? { freight: body.freightCost } : {}),
+          ...("expectedFee" in body ? { expFee: body.expectedFee } : {}),
+        } : r));
+        return { ok: true, rev: 1 + posts.length, products: state };
+      },
+    });
+
+    openApp("/Products/ROI", { env: "production", realData: true });
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+
+    // Edit Product changing ONLY production cost and clearing expFee must omit unchanged freightCost.
+    rowByAsin("B0EDT00001").querySelector('[data-edit-product="B0EDT00001"]').click();
+    document.querySelector('.modal [name="cost"]').value = "5.50";
+    document.querySelector('.modal [name="expFee"]').value = "";
+    document.querySelector(".modal [data-ok]").click();
+    await vi.waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toEqual({ action: "save", asin: "B0EDT00001", productionCost: 5.5, expectedFee: null });
+    expect("freightCost" in posts[0]).toBe(false);
+
+    // Filter price >= 24, lower Row One below 24 while clicking Row Two's Selling price: Row One leaves, Row Two input stays open & focused.
+    grid().querySelector('[data-gfilter="price"]').click();
+    const minBox = document.querySelector('.grid-num-filter-pop [data-gfilter-val="0"]');
+    minBox.value = "24";
+    minBox.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector(".grid-num-filter-pop [data-gfilter-apply]").click();
+    expect(rows()).toHaveLength(2);
+
+    rowByAsin("B0EDT00001").querySelector('[data-sim-price="B0EDT00001"]').click();
+    const simOne = document.querySelector('[data-sim-input="B0EDT00001"]');
+    simOne.value = "20";
+    const rowTwoPriceBtn = rowByAsin("B0EDT00002").querySelector('[data-sim-price="B0EDT00002"]');
+    rowTwoPriceBtn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    simOne.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: rowTwoPriceBtn }));
+    rowTwoPriceBtn.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    rowTwoPriceBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].dataset.k).toBe("B0EDT00002");
+    const rowTwoInput = document.querySelector('[data-sim-input="B0EDT00002"]');
+    expect(rowTwoInput).not.toBeNull();
+    expect(document.activeElement).toBe(rowTwoInput);
+  });
 });

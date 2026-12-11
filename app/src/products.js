@@ -305,8 +305,17 @@
         });
       };
 
+      const openSimInput = (td, row, val = row.price ?? "") => {
+        if (!td || !row) return;
+        td.innerHTML = `<input class="cellin" type="number" step="0.01" min="0" data-sim-input="${SP.esc(row._k)}" value="${SP.esc(val)}" aria-label="Simulate selling price for ${SP.esc(row.sku || row.asin)}">`;
+        const nextInput = $("[data-sim-input]", td);
+        nextInput?.focus();
+        nextInput?.select();
+      };
+
       const focusRestoreTarget = el => {
         if (!(el instanceof HTMLElement) || !root.contains(el)) return null;
+        if (el instanceof HTMLInputElement && el.dataset.simInput) return { kind: "sim", asin: el.dataset.simInput, value: el.value };
         if (el.dataset.simPrice) return `[data-sim-price="${el.dataset.simPrice}"]`;
         if (el.dataset.editCost && el.dataset.asin) return `[data-edit-cost="${el.dataset.editCost}"][data-asin="${el.dataset.asin}"]`;
         if (el.dataset.editExpfee) return `[data-edit-expfee="${el.dataset.editExpfee}"]`;
@@ -322,11 +331,16 @@
       const reconcileGridAfterBlur = relatedTarget => {
         pendingBlurRefresh = false;
         if (!root.isConnected) { ac.abort(); return; }
-        const selector = focusRestoreTarget(relatedTarget);
+        const target = focusRestoreTarget(relatedTarget);
         SP.refreshGrid("roi");
-        if (selector) {
-          const next = $(selector, root);
+        if (!target) return;
+        if (typeof target === "string") {
+          const next = $(target, root);
           if (next instanceof HTMLElement) next.focus();
+        } else if (target.kind === "sim") {
+          const btn = $(`[data-sim-price="${target.asin}"]`, root);
+          const r = g.rows.find(x => x._k === target.asin);
+          openSimInput(btn?.closest("td"), r, target.value);
         }
       };
 
@@ -336,7 +350,7 @@
       };
       const onPointerEnd = () => {
         pointerDown = false;
-        if (pendingBlurRefresh) setTimeout(() => { if (pendingBlurRefresh) reconcileGridAfterBlur(null); }, 0);
+        if (pendingBlurRefresh) setTimeout(() => { if (pendingBlurRefresh) reconcileGridAfterBlur(document.activeElement); }, 0);
       };
       document.addEventListener("pointerdown", onPointerStart, { ...sig, capture: true });
       document.addEventListener("mousedown", onPointerStart, { ...sig, capture: true });
@@ -345,7 +359,7 @@
       window.addEventListener("pointercancel", onPointerEnd, sig);
       document.addEventListener("click", () => {
         pointerDown = false;
-        if (pendingBlurRefresh) reconcileGridAfterBlur(null);
+        if (pendingBlurRefresh) reconcileGridAfterBlur(document.activeElement);
       }, sig);
 
       const commitSimPrice = (input, { refresh = true } = {}) => {
@@ -472,6 +486,9 @@
       };
 
       const openEditProductModal = r => {
+        const initialCost = r.cost ?? null;
+        const initialFreight = r.freight ?? null;
+        const initialExpFee = r.expFee ?? null;
         const m = SP.modal(`Edit Product — ${r.sku || r.asin}`, `
           <p class="roi-modal-meta"><strong>${SP.esc(r.title || r.asin)}</strong><br><small class="muted">ASIN: ${SP.esc(r.asin)}${r.sku ? ` · SKU: ${SP.esc(r.sku)}` : ""}</small></p>
           <div class="detgrid">
@@ -486,15 +503,16 @@
           const bad = [prod, freight, expFee].find(x => !x.ok);
           const errEl = $("[data-modal-err]", modal);
           if (bad) { errEl.hidden = false; errEl.textContent = bad.error; return false; }
-          saveChanges(modal, r, {
-            productionCost: prod.value,
-            freightCost: freight.value,
-            expectedFee: expFee.value,
-          }, () => {
-            r.cost = prod.value;
-            r.freight = freight.value;
-            r.expFee = expFee.value;
-          });
+          const payload = {};
+          const applyLocal = [];
+          if (prod.value !== initialCost) { payload.productionCost = prod.value; applyLocal.push(() => { r.cost = prod.value; }); }
+          if (freight.value !== initialFreight) { payload.freightCost = freight.value; applyLocal.push(() => { r.freight = freight.value; }); }
+          if (expFee.value !== initialExpFee) { payload.expectedFee = expFee.value; applyLocal.push(() => { r.expFee = expFee.value; }); }
+          if (!Object.keys(payload).length) {
+            modal.remove();
+            return false;
+          }
+          saveChanges(modal, r, payload, () => applyLocal.forEach(fn => fn()));
           return false;
         });
         $("[name=cost]", m)?.focus();
@@ -505,12 +523,7 @@
         if (priceBtn) {
           const asin = priceBtn.dataset.simPrice;
           const r = g.rows.find(x => x._k === asin);
-          if (!r) return;
-          const td = priceBtn.closest("td");
-          td.innerHTML = `<input class="cellin" type="number" step="0.01" min="0" data-sim-input="${SP.esc(r._k)}" value="${r.price ?? ""}" aria-label="Simulate selling price for ${SP.esc(r.sku || r.asin)}">`;
-          const input = $("[data-sim-input]", td);
-          input?.focus();
-          input?.select();
+          if (r) openSimInput(priceBtn.closest("td"), r);
           return;
         }
 

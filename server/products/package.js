@@ -372,10 +372,11 @@ export async function refreshProductPackages(db, { profileId, sp, ads = null, ti
   let nextAsin = null;
 
   if (catalogQueue.length) {
-    const result = await refreshCatalog(db, sp, profileId, today, catalogQueue, at, { timeUp });
+    let stoppedAt = null;
+    const result = await refreshCatalog(db, sp, profileId, today, catalogQueue, at, { timeUp, onIncomplete: asin => { stoppedAt = asin; } });
     errors = result.errors;
     complete = result.complete;
-    if (!complete) nextAsin = result.nextAsin || catalogQueue[0];
+    if (!complete) nextAsin = stoppedAt || catalogQueue[0];
     // Where the next refresh starts: the ASIN this one stopped at, or '' (a full cycle) once a cycle
     // finishes. A finished cycle is recorded rather than deleted, so a refresh that started before
     // the stored state (another tab, say) and ends after it can't leave a stale resume point.

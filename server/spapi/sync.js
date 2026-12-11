@@ -293,6 +293,17 @@ export async function refreshInventory(db, sp, profileId, date, at, { timeUp = (
         num(d.unfulfillableQuantity?.totalUnfulfillableQuantity), a.onHand, a.inbound, num(r.totalQuantity), at],
     });
   }
+  stmts.push({
+    sql: `INSERT INTO sp_inventory_snapshots (profile_id, date, row_count, synced_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT (profile_id, date) DO UPDATE SET
+            row_count = excluded.row_count, synced_at = excluded.synced_at
+          WHERE sp_inventory_snapshots.synced_at = ''
+             OR julianday(excluded.synced_at) IS NULL
+             OR julianday(sp_inventory_snapshots.synced_at) IS NULL
+             OR julianday(excluded.synced_at) >= julianday(sp_inventory_snapshots.synced_at)`,
+    args: [profileId, date, rows.length, at],
+  });
   await db.batch(stmts, "write");
   return rows.length;
 }
@@ -308,36 +319,80 @@ export async function catalogRemaining(db, profileId, date, asins) {
   return asins.filter(a => !done.has(a));
 }
 
+const mainImageOf = data => {
+  const groups = Array.isArray(data?.images) ? data.images : [];
+  const all = groups.flatMap(g => (Array.isArray(g?.images) ? g.images : []));
+  const main = all.filter(img => img?.link && img.variant === "MAIN");
+  const sized = main.slice().sort((a, b) => (Number(a.height) || 0) - (Number(b.height) || 0));
+  const pick = sized.find(img => Number(img.height) >= 75) || sized[0] || all.find(img => img?.link);
+  return String(pick?.link || "");
+};
+
 /**
  * Catalog details, Best Seller Rank, the offer price and Amazon's fee estimate at it, per ASIN.
  * Each ASIN is stored as soon as it's read, with a mark in sp_catalog_snapshots, so a run that
  * reaches `timeUp` (or is throttled) keeps what it did and the next run carries on from there.
  * Returns the errors and whether every ASIN was covered.
  */
-export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeUp = () => false } = {}) {
+export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeUp = () => false, onIncomplete } = {}) {
   const errors = [];
   await db.execute({ sql: "DELETE FROM sp_catalog_snapshots WHERE profile_id = ? AND date < ?", args: [profileId, addDays(date, -7)] });
   for (const asin of asins) {
-    if (timeUp()) return { errors, complete: false, nextAsin: asin };
-    const stmts = [{ sql: "DELETE FROM sp_bsr WHERE profile_id = ? AND date = ? AND asin = ?", args: [profileId, date, asin] }];
+    if (timeUp()) {
+      onIncomplete?.(asin);
+      return { errors, complete: false };
+    }
+    const notOlderCatalogSql = `NOT EXISTS (
+      SELECT 1 FROM sp_catalog_snapshots c
+      WHERE c.profile_id = ? AND c.date = ? AND c.asin = ?
+        AND c.status = 'done' AND c.synced_at <> ''
+        AND julianday(?) IS NOT NULL AND julianday(c.synced_at) IS NOT NULL
+        AND julianday(?) < julianday(c.synced_at)
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM sp_products p
+      WHERE p.profile_id = ? AND p.asin = ? AND p.updated_at <> ''
+        AND julianday(?) IS NOT NULL AND julianday(p.updated_at) IS NOT NULL
+        AND julianday(?) < julianday(p.updated_at)
+    )`;
+    const notOlderCatalogArgs = [profileId, date, asin, at, at, profileId, asin, at, at];
+    const stmts = [{
+      sql: `DELETE FROM sp_bsr WHERE profile_id = ? AND date = ? AND asin = ? AND ${notOlderCatalogSql}`,
+      args: [profileId, date, asin, ...notOlderCatalogArgs],
+    }];
     try {
-      const item = await sp.request("GET", `/catalog/2022-04-01/items/${asin}`, { query: { marketplaceIds: sp.marketplaceId, includedData: "summaries,salesRanks,relationships,attributes,images" } });
+      const item = await sp.request("GET", `/catalog/2022-04-01/items/${asin}`, { query: { marketplaceIds: sp.marketplaceId, includedData: "summaries,images,salesRanks,relationships,attributes" } });
       if (item.status !== 200) throw new Error(`catalog HTTP ${item.status}`);
       const summary = (item.data.summaries || [])[0] || {};
       const parent = (item.data.relationships || []).flatMap(r => r.relationships || []).find(r => r.parentAsins?.length)?.parentAsins?.[0] || "";
-      const imageGroups = Array.isArray(item.data.images) ? item.data.images : [];
-      const marketImages = (imageGroups.find(g => g.marketplaceId === sp.marketplaceId) || imageGroups[0])?.images || [];
-      const mainImage = marketImages.find(img => img?.variant === "MAIN") || marketImages[0] || null;
-      const imageUrl = String(mainImage?.link || "");
+      const imageUrl = mainImageOf(item.data);
       for (const ranks of item.data.salesRanks || []) {
-        for (const r of ranks.classificationRanks || []) stmts.push({ sql: "INSERT OR REPLACE INTO sp_bsr VALUES (?, ?, ?, 'classification', ?, ?, ?)", args: [profileId, date, asin, String(r.classificationId), String(r.title || ""), num(r.rank)] });
-        for (const r of ranks.displayGroupRanks || []) stmts.push({ sql: "INSERT OR REPLACE INTO sp_bsr VALUES (?, ?, ?, 'display_group', ?, ?, ?)", args: [profileId, date, asin, String(r.websiteDisplayGroup), String(r.title || ""), num(r.rank)] });
+        for (const r of ranks.classificationRanks || []) {
+          stmts.push({
+            sql: `INSERT OR REPLACE INTO sp_bsr SELECT ?, ?, ?, 'classification', ?, ?, ? WHERE ${notOlderCatalogSql}`,
+            args: [profileId, date, asin, String(r.classificationId), String(r.title || ""), num(r.rank), ...notOlderCatalogArgs],
+          });
+        }
+        for (const r of ranks.displayGroupRanks || []) {
+          stmts.push({
+            sql: `INSERT OR REPLACE INTO sp_bsr SELECT ?, ?, ?, 'display_group', ?, ?, ? WHERE ${notOlderCatalogSql}`,
+            args: [profileId, date, asin, String(r.websiteDisplayGroup), String(r.title || ""), num(r.rank), ...notOlderCatalogArgs],
+          });
+        }
       }
       const pricing = await sp.request("GET", "/products/pricing/v0/price", { query: { MarketplaceId: sp.marketplaceId, ItemType: "Asin", Asins: asin } });
       // Throttled or failing on Amazon's side: try this ASIN again later instead of storing it half-read.
       if (pricing.status === 429 || pricing.status >= 500) throw new Error(`pricing HTTP ${pricing.status}`);
-      const offers = pricing.status === 200 ? (pricing.data?.payload || [])[0]?.Product?.Offers || [] : [];
+      const pricingPayload = pricing.status === 200 && Array.isArray(pricing.data?.payload) ? pricing.data.payload : [];
+      const priceResult = pricingPayload.find(p => String(p?.ASIN || p?.asin || "").trim().toUpperCase() === asin)
+        || (pricingPayload.length === 1 && !pricingPayload[0]?.ASIN && !pricingPayload[0]?.asin ? pricingPayload[0] : null);
+      const pricingOk = pricing.status === 200
+        && Boolean(priceResult)
+        && Boolean(priceResult.Product)
+        && (priceResult.status ? String(priceResult.status).toLowerCase() === "success" : Array.isArray(priceResult.Product.Offers));
+      const offers = pricingOk ? (priceResult.Product.Offers || []) : [];
       const offer = offers[0];
+      const status = offer ? "Active" : pricingOk ? "Inactive" : "";
       const listPrice = optional(item.data.attributes?.list_price?.[0]?.value);
       const price = optional(offer?.BuyingPrice?.ListingPrice) ?? listPrice;
       let fees = { referral: null, fba: null, other: null };
@@ -361,43 +416,142 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       }
       const pkg = item.data.attributes?.item_package_dimensions?.[0] || null;
       const weight = item.data.attributes?.item_package_weight?.[0] || null;
-      // `at` stamps the run's snapshot. When runs overlap (the cron and a Refresh, or two tabs), one
-      // that started earlier and writes later is stale: the row a newer run stored is kept.
+      const statusAt = status ? at : "";
+      if (status) {
+        stmts.push({
+          sql: `UPDATE sp_products SET status = ?, status_updated_at = ?
+                WHERE profile_id = ? AND asin = ?
+                AND (status_updated_at = '' OR julianday(?) IS NULL OR julianday(status_updated_at) IS NULL OR julianday(?) >= julianday(status_updated_at))`,
+          args: [status, statusAt, profileId, asin, statusAt, statusAt],
+        });
+        stmts.push({
+          sql: `INSERT INTO sp_product_statuses (profile_id, asin, status, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (profile_id, asin) DO UPDATE SET
+                  status = excluded.status, updated_at = excluded.updated_at
+                WHERE sp_product_statuses.updated_at = ''
+                   OR julianday(excluded.updated_at) IS NULL
+                   OR julianday(sp_product_statuses.updated_at) IS NULL
+                   OR julianday(excluded.updated_at) >= julianday(sp_product_statuses.updated_at)`,
+          args: [profileId, asin, status, statusAt],
+        });
+      }
       stmts.push({
-        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, image_url, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?, ?)
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, image_url, status, status_updated_at, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT (profile_id, asin, sku) DO UPDATE SET parent_asin = excluded.parent_asin, title = excluded.title, brand = excluded.brand,
               category = excluded.category, price = excluded.price, referral_fee = excluded.referral_fee, fba_fee = excluded.fba_fee,
               other_fees = excluded.other_fees, fees_price = excluded.fees_price, package = excluded.package,
               image_url = CASE WHEN excluded.image_url <> '' THEN excluded.image_url ELSE sp_products.image_url END,
+              status = CASE
+                WHEN excluded.status <> '' AND (sp_products.status_updated_at = '' OR julianday(excluded.status_updated_at) IS NULL OR julianday(sp_products.status_updated_at) IS NULL OR julianday(excluded.status_updated_at) >= julianday(sp_products.status_updated_at))
+                THEN excluded.status ELSE sp_products.status END,
+              status_updated_at = CASE
+                WHEN excluded.status <> '' AND (sp_products.status_updated_at = '' OR julianday(excluded.status_updated_at) IS NULL OR julianday(sp_products.status_updated_at) IS NULL OR julianday(excluded.status_updated_at) >= julianday(sp_products.status_updated_at))
+                THEN excluded.status_updated_at ELSE sp_products.status_updated_at END,
               updated_at = excluded.updated_at
-              WHERE excluded.updated_at >= sp_products.updated_at`,
+              WHERE julianday(excluded.updated_at) IS NULL OR julianday(sp_products.updated_at) IS NULL OR julianday(excluded.updated_at) >= julianday(sp_products.updated_at)`,
         args: [profileId, asin, String(offer?.SellerSKU || ""), parent, String(summary.itemName || ""), String(summary.brand || ""),
           String(summary.browseClassification?.displayName || ""), price, fees.referral, fees.fba, fees.other, price,
-          pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, imageUrl, at],
+          pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, imageUrl, status, statusAt, at],
       });
-      stmts.push({ sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'done', NULL, ?)", args: [profileId, date, asin, at] });
+      stmts.push({
+        sql: `INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at)
+              VALUES (?, ?, ?, 'done', NULL, ?)
+              ON CONFLICT (profile_id, date, asin) DO UPDATE SET
+                status = excluded.status, error = excluded.error, synced_at = excluded.synced_at
+              WHERE sp_catalog_snapshots.synced_at = ''
+                 OR julianday(excluded.synced_at) IS NULL
+                 OR julianday(sp_catalog_snapshots.synced_at) IS NULL
+                 OR julianday(excluded.synced_at) >= julianday(sp_catalog_snapshots.synced_at)`,
+        args: [profileId, date, asin, at],
+      });
       await db.batch(stmts, "write");
     } catch (err) {
       errors.push(`${asin}: ${err.message}`);
       // Throttled, failing on Amazon's side, or cut off at the time limit: leave this ASIN and the
       // rest unmarked, for the next run.
       if (/HTTP (429|5\d\d)/.test(err.message) || err.name === "AbortError" || err.name === "TimeoutError" || timeUp()) {
-        return { errors, complete: false, nextAsin: asin };
+        onIncomplete?.(asin);
+        return { errors, complete: false };
       }
-      await db.execute({ sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'failed', ?, ?)", args: [profileId, date, asin, err.message, at] });
+      const errStmts = [];
+      const newerCatalogRowExists = `EXISTS (
+        SELECT 1 FROM sp_products p
+        WHERE p.profile_id = ? AND p.asin = ? AND p.updated_at <> ''
+          AND julianday(?) IS NOT NULL AND julianday(p.updated_at) IS NOT NULL
+          AND julianday(?) < julianday(p.updated_at)
+      )`;
+      if (/HTTP 404\b/.test(err.message)) {
+        errStmts.push({
+          sql: `UPDATE sp_products SET status = 'Inactive', status_updated_at = ?
+                WHERE profile_id = ? AND asin = ?
+                AND (status_updated_at = '' OR julianday(?) IS NULL OR julianday(status_updated_at) IS NULL OR julianday(?) >= julianday(status_updated_at))
+                AND NOT ${newerCatalogRowExists}`,
+          args: [at, profileId, asin, at, at, profileId, asin, at, at],
+        });
+        errStmts.push({
+          sql: `INSERT INTO sp_product_statuses (profile_id, asin, status, updated_at)
+                SELECT ?, ?, 'Inactive', ?
+                WHERE NOT ${newerCatalogRowExists}
+                ON CONFLICT (profile_id, asin) DO UPDATE SET
+                  status = excluded.status, updated_at = excluded.updated_at
+                WHERE sp_product_statuses.updated_at = ''
+                   OR julianday(excluded.updated_at) IS NULL
+                   OR julianday(sp_product_statuses.updated_at) IS NULL
+                   OR julianday(excluded.updated_at) >= julianday(sp_product_statuses.updated_at)`,
+          args: [profileId, asin, at, profileId, asin, at, at],
+        });
+      }
+      errStmts.push({
+        sql: `INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at)
+              SELECT ?, ?, ?, 'failed', ?, ?
+              WHERE NOT EXISTS (
+                SELECT 1 FROM sp_product_statuses s
+                WHERE s.profile_id = ? AND s.asin = ? AND s.updated_at <> ''
+                  AND julianday(?) IS NOT NULL AND julianday(s.updated_at) IS NOT NULL
+                  AND julianday(?) < julianday(s.updated_at)
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM sp_products p
+                WHERE p.profile_id = ? AND p.asin = ? AND p.status_updated_at <> ''
+                  AND julianday(?) IS NOT NULL AND julianday(p.status_updated_at) IS NOT NULL
+                  AND julianday(?) < julianday(p.status_updated_at)
+              )
+              ON CONFLICT (profile_id, date, asin) DO UPDATE SET
+                status = excluded.status, error = excluded.error, synced_at = excluded.synced_at
+              WHERE sp_catalog_snapshots.synced_at = ''
+                 OR julianday(excluded.synced_at) IS NULL
+                 OR julianday(sp_catalog_snapshots.synced_at) IS NULL
+                 OR julianday(excluded.synced_at) >= julianday(sp_catalog_snapshots.synced_at)`,
+        args: [profileId, date, asin, err.message, at, profileId, asin, at, at, profileId, asin, at, at],
+      });
+      await db.batch(errStmts, "write");
     }
   }
   return { errors, complete: true };
 }
 
-/** The ASINs the account sells or advertises, for SQP requests and catalog snapshots. */
+/** The ASINs the account sells or advertises, for scheduled SQP requests. */
 export async function knownAsins(db, profileId, adsProfileId = profileId) {
   const { rows } = await db.execute({
     sql: `SELECT asin FROM sp_sales_traffic WHERE profile_id = ? AND asin <> '' AND period = 'DAY' AND start_date >= date('now', '-90 days')
           UNION SELECT asin FROM sp_inventory WHERE profile_id = ? AND asin <> ''
           UNION SELECT asin FROM ads_daily WHERE profile_id = ? AND asin <> ''`,
     args: [profileId, profileId, adsProfileId],
+  });
+  return rows.map(r => String(r.asin)).filter(a => /^[A-Z0-9]{10}$/.test(a)).sort();
+}
+
+/** Wider product ASIN set including ads_product_ads and sp_products for catalog refreshes. */
+export async function catalogAsins(db, profileId, adsProfileId = profileId) {
+  const { rows } = await db.execute({
+    sql: `SELECT asin FROM sp_sales_traffic WHERE profile_id = ? AND asin <> '' AND period = 'DAY' AND start_date >= date('now', '-90 days')
+          UNION SELECT asin FROM sp_inventory WHERE profile_id = ? AND asin <> ''
+          UNION SELECT asin FROM ads_daily WHERE profile_id = ? AND asin <> ''
+          UNION SELECT asin FROM ads_product_ads WHERE profile_id = ? AND asin <> ''
+          UNION SELECT asin FROM sp_products WHERE profile_id = ? AND asin <> ''`,
+    args: [profileId, profileId, adsProfileId, adsProfileId, profileId],
   });
   return rows.map(r => String(r.asin)).filter(a => /^[A-Z0-9]{10}$/.test(a)).sort();
 }
@@ -464,12 +618,16 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
   await collect();
 
   // Today's snapshots, once a day. The catalog carries on from where a stopped run left it.
-  const inventoryDone = (await db.execute({ sql: "SELECT 1 FROM sp_inventory WHERE profile_id = ? AND date = ? LIMIT 1", args: [profileId, today] })).rows.length > 0;
+  const inventoryDone = (await db.execute({
+    sql: `SELECT 1 FROM sp_inventory_snapshots WHERE profile_id = ? AND date = ?
+          UNION ALL SELECT 1 FROM sp_inventory WHERE profile_id = ? AND date = ? LIMIT 1`,
+    args: [profileId, today, profileId, today],
+  })).rows.length > 0;
   if (!inventoryDone && !timeUp()) {
     try { await refreshInventory(db, sp, profileId, today, iso(), { timeUp }); }
     catch (err) { if (err instanceof DeadlineReached) stop(); else summary.errors.push(`Inventory: ${err.message}`); }
   }
-  const catalogDue = await catalogRemaining(db, profileId, today, await knownAsins(db, profileId, adsProfileId));
+  const catalogDue = await catalogRemaining(db, profileId, today, await catalogAsins(db, profileId, adsProfileId));
   if (catalogDue.length && !timeUp()) {
     try {
       const { errors, complete } = await refreshCatalog(db, sp, profileId, today, catalogDue, iso(), { timeUp });

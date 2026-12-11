@@ -8,14 +8,16 @@ import { handleMcpRequest } from "../server/mcp/http.js";
 import { authorizationServerMetadata, authorize, codeStore, originOf, protectedResourceMetadata, refreshStore, register, token } from "../server/mcp/oauth.js";
 import { approvalPage, connectorsPage } from "../server/mcp/pages.js";
 import { buildServer } from "../server/mcp/server.js";
+import { handleProductsRoute } from "../server/products/details.js";
 import { listProductPackages, refreshProductPackages, saveProductCarton } from "../server/products/package.js";
 import { createSpClient, hasSpCredentials, spConfig } from "../server/spapi/client.js";
 
 // One function for the single-segment routes, so the app stays within the Hobby plan's 12
 // functions: sign-in (/api/login, /api/logout, /api/session), the remote MCP server (/api/mcp)
 // and its OAuth endpoints (/api/authorize, /api/token, /api/register, and the
-// /.well-known documents, rewritten here as /api/well-known), and the pages a signed-in person uses
-// beside it: change-set approval (/api/approve) and connected apps (/api/connectors).
+// /.well-known documents, rewritten here as /api/well-known), the pages a signed-in person uses
+// beside it: change-set approval (/api/approve) and connected apps (/api/connectors), and
+// product views (/api/products).
 
 const routeOf = request => {
   const url = new URL(request.url);
@@ -71,8 +73,7 @@ function sameOriginDenied(request) {
 async function handleProducts(request) {
   const denied = requireUser(request);
   if (denied) return denied;
-  const view = new URL(request.url).searchParams.get("view") || "package";
-  if (view !== "package") return json({ error: "Invalid products view." }, 400);
+  if (new URL(request.url).searchParams.get("view") !== "package") return json({ error: "Invalid products view." }, 400);
   const profileId = process.env.AMAZON_ADS_PROFILE_ID;
   if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
   if (request.method === "GET") return json(await listProductPackages(getDb(), { profileId }));
@@ -104,6 +105,11 @@ async function handleProducts(request) {
   return json({ error: "Unsupported products action." }, 400);
 }
 
+// /api/products serves the Products page; with ?view=package, the Package & carton page.
+const products = request => (new URL(request.url).searchParams.has("view")
+  ? handleProducts(request)
+  : handleProductsRoute(request, { db: database }));
+
 const ROUTES = {
   login: { POST: login },
   logout: { POST: () => json({ signedIn: false }, 200, { "Set-Cookie": clearedSessionCookie }) },
@@ -117,7 +123,7 @@ const ROUTES = {
     GET: request => connectorsPage(request, { grants: async () => refreshStore(await database()) }),
     POST: request => connectorsPage(request, { grants: async () => refreshStore(await database()) }),
   },
-  products: { GET: handleProducts, POST: handleProducts, PUT: handleProducts },
+  products: { GET: products, POST: products, PUT: products },
   "well-known": { GET: wellKnown },
 };
 

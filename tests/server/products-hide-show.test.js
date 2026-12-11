@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
 import { migrate } from "../../server/db.js";
 import { ProductInputError, bulkSetProductHidden, handleProductsRoute, listProducts, updateProduct } from "../../server/products/details.js";
+import { saveProductCarton } from "../../server/products/package.js";
 import { createSpClient } from "../../server/spapi/client.js";
 import { SALES_TRAFFIC, syncSellingPartner } from "../../server/spapi/sync.js";
 
@@ -313,5 +314,116 @@ describe("SP-API client report requests", () => {
     expect(bodies[1]).toMatchObject({ dataStartTime: "2026-12-08", dataEndTime: "2026-12-08" });
     expect(err.httpStatus).toBe(400);
     expect(err.message).toMatch(/HTTP 400/);
+  });
+});
+
+describe("Products settings and collector follow-ups", () => {
+  const t0 = Date.parse("2026-12-10T12:00:00Z");
+  const openRequest = (id, start, requestedAt) => ({
+    sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES (?, ?, ?, 'DAY', ?, ?, '{}', 'IN_QUEUE', ?, ?)",
+    args: [id, PROFILE, SALES_TRAFFIC, start, start, requestedAt, requestedAt],
+  });
+  const collectOnly = { profileId: PROFILE, now: () => t0, budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0 };
+  const requestStatus = async (db, id) => (await db.execute({ sql: "SELECT status FROM sp_report_requests WHERE report_id = ?", args: [id] })).rows[0]?.status;
+
+  it("leaves a failed report's request open when its failure can't be recorded", async () => {
+    const raw = await memDb();
+    await raw.batch([openRequest("st-fatal", "2026-12-08", new Date(t0 - 3600_000).toISOString())], "write");
+    // Every write of a period record fails, whether made alone or inside a transaction.
+    const refuse = stmts => {
+      if (stmts.some(st => String(st?.sql ?? st).includes("INSERT INTO sp_synced_periods"))) throw new Error("write failed");
+    };
+    const wrapTx = tx => new Proxy(tx, {
+      get(target, key) {
+        if (key === "batch") return async (stmts, ...rest) => { refuse(stmts); return target.batch(stmts, ...rest); };
+        const value = target[key];
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const db = new Proxy(raw, {
+      get(target, key) {
+        if (key === "batch") return async (stmts, ...rest) => { refuse(stmts); return target.batch(stmts, ...rest); };
+        if (key === "transaction") return async (...args) => wrapTx(await target.transaction(...args));
+        const value = target[key];
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() { return { processingStatus: "FATAL" }; },
+    };
+    const summary = await syncSellingPartner({ db, sp, ...collectOnly });
+    expect(summary.failed).toBe(0);
+    expect(summary.errors.some(e => e.includes("write failed"))).toBe(true);
+    expect(await requestStatus(raw, "st-fatal")).toBe("IN_QUEUE");
+  });
+
+  it("doesn't record a cancelled report as empty when another run already failed its request", async () => {
+    const db = await memDb();
+    await db.batch([openRequest("st-cancel", "2026-12-08", new Date(t0 - 3600_000).toISOString())], "write");
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() {
+        await db.execute("UPDATE sp_report_requests SET status = 'FATAL' WHERE report_id = 'st-cancel'");
+        return { processingStatus: "CANCELLED" };
+      },
+    };
+    const summary = await syncSellingPartner({ db, sp, ...collectOnly });
+    expect(summary.empty).toBe(0);
+    expect(await requestStatus(db, "st-cancel")).toBe("FATAL");
+    expect((await db.execute({ sql: "SELECT COUNT(*) AS n FROM sp_synced_periods WHERE profile_id = ?", args: [PROFILE] })).rows[0].n).toBe(0);
+  });
+
+  it("rejects carton values that aren't numbers or text, in both carton editors", async () => {
+    const db = await memDb();
+    await db.execute({ sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES (?, ?, 'SKU-1', 't')", args: [PROFILE, ASIN] });
+    for (const carton of [{ length: [12] }, { unitsPerCarton: true }, { weight: { value: 3 } }]) {
+      await expect(save(db, { carton })).rejects.toThrow(ProductInputError);
+      await expect(saveProductCarton(db, { profileId: PROFILE, asin: ASIN, carton })).rejects.toThrow(/greater than 0|whole number of 1 or more/);
+    }
+    // Numeric text and blanks still work.
+    expect((await save(db, { carton: { length: "12.5", unitsPerCarton: "6" } })).product.carton).toMatchObject({ length: 12.5, unitsPerCarton: 6 });
+    expect((await saveProductCarton(db, { profileId: PROFILE, asin: ASIN, carton: { length: "", unitsPerCarton: "" } })).carton).toMatchObject({ length: null, unitsPerCarton: null });
+  });
+
+  it("logs parent short-name changes against the parent ASIN", async () => {
+    const db = await memDb();
+    await db.execute({ sql: "INSERT INTO sp_products (profile_id, asin, sku, parent_asin, updated_at) VALUES (?, ?, 'SKU-1', 'B0PARENT01', '2026-12-09T00:00:00Z')", args: [PROFILE, ASIN] });
+    await save(db, { parentShortName: "Ropes" });
+    await save(db, { parentShortName: "Ropes" }, "2026-12-10T10:05:00Z");
+    await save(db, { parentShortName: "" }, "2026-12-10T10:10:00Z");
+    expect(await changeLog(db)).toEqual([
+      ["B0PARENT01", "short_name", null, "Ropes"],
+      ["B0PARENT01", "short_name", "Ropes", null],
+    ]);
+  });
+
+  it("lists the stored preferred SKU apart from the fallback the list shows", async () => {
+    const db = await memDb();
+    await db.execute({ sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES (?, ?, 'SKU-A', 't')", args: [PROFILE, ASIN] });
+    expect(await productOf(db)).toMatchObject({ preferredSku: "SKU-A", preferredSkuSetting: "" });
+    const res = await save(db, { preferredSku: "SKU-A" });
+    expect(res.product).toMatchObject({ preferredSku: "SKU-A", preferredSkuSetting: "SKU-A" });
+  });
+
+  it("bulk hides a selection of more than 1,000 products", async () => {
+    const db = await memDb();
+    const asins = Array.from({ length: 1001 }, (_, i) => `B0${String(i).padStart(8, "0")}`);
+    const res = await bulkSetProductHidden(db, PROFILE, { asins, hidden: true }, { today: "2026-12-10", at: "2026-12-10T10:00:00Z" });
+    expect(res.updated).toBe(1001);
+    expect((await db.execute({ sql: "SELECT COUNT(*) AS n FROM product_settings WHERE profile_id = ? AND hidden = 1", args: [PROFILE] })).rows[0].n).toBe(1001);
+  });
+
+  it("rejects units per carton given as text that isn't a whole number, in both carton editors", async () => {
+    const db = await memDb();
+    await db.execute({ sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES (?, ?, 'SKU-1', 't')", args: [PROFILE, ASIN] });
+    for (const unitsPerCarton of ["1.00000000000000001", "6.0", "1e1", "0x10"]) {
+      await expect(save(db, { carton: { unitsPerCarton } })).rejects.toThrow("Units per carton must be a whole number of 1 or more.");
+      await expect(saveProductCarton(db, { profileId: PROFILE, asin: ASIN, carton: { unitsPerCarton } })).rejects.toThrow("Units per carton must be a whole number of 1 or more.");
+    }
+    expect((await save(db, { carton: { unitsPerCarton: " +6 " } })).product.carton.unitsPerCarton).toBe(6);
+    expect((await saveProductCarton(db, { profileId: PROFILE, asin: ASIN, carton: { unitsPerCarton: "12" } })).carton.unitsPerCarton).toBe(12);
   });
 });

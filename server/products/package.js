@@ -261,6 +261,8 @@ export async function listProductPackages(db, { profileId }) {
 
 function parsePositiveMeasure(raw, label) {
   if (raw == null || raw === "") return null;
+  // Number() would read [12] as 12 and true as 1.
+  if (typeof raw !== "number" && typeof raw !== "string") throw new Error(`${label} must be greater than 0.`);
   const num = Number(raw);
   if (!Number.isFinite(num) || num <= 0) throw new Error(`${label} must be greater than 0.`);
   const rounded = round(num, 4);
@@ -272,6 +274,9 @@ function parsePositiveMeasure(raw, label) {
 
 function parseUnitsPerCarton(raw) {
   if (raw == null || raw === "") return null;
+  if (typeof raw !== "number" && typeof raw !== "string") throw new Error("Units per carton must be a whole number of 1 or more.");
+  // Text must be digits: Number() would round "1.00000000000000001" to a whole 1.
+  if (typeof raw === "string" && !/^\+?\d+$/.test(raw.trim())) throw new Error("Units per carton must be a whole number of 1 or more.");
   const num = Number(raw);
   if (!Number.isSafeInteger(num) || num < 1) throw new Error("Units per carton must be a whole number of 1 or more.");
   return num;

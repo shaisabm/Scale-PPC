@@ -59,7 +59,11 @@
       body: body === undefined ? undefined : JSON.stringify(body),
       ...(opts.signal ? { signal: opts.signal } : {}),
     });
-    const data = await res.json().catch(() => ({}));
+    // An empty or non-JSON body reads as {}; a cancelled request still fails as cancelled.
+    const data = await res.json().catch(err => {
+      if (opts.signal?.aborted) throw err;
+      return {};
+    });
     if (res.status === 401 && path !== "/api/login") location.assign(`${SP.signInPath}?next=${encodeURIComponent(location.pathname)}`);
     if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (HTTP ${res.status})`), { status: res.status });
     return data;
@@ -292,29 +296,58 @@
     a.download = name; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
+  // Open dialogs, oldest first. Each makes everything behind it inert (older dialogs too) and keeps the
+  // list; one that closes while a newer dialog is open hands its list on, so the page only comes back
+  // once the last dialog closes.
+  const openModals = [];
   SP.modal = (title, body, onOk, okLabel = "Save") => {
     const m = document.createElement("div");
     m.className = "modal-wrap";
     m.innerHTML = `<div class="modal" role="dialog" aria-label="${SP.esc(title)}"><div class="modal-head"><h3>${title}</h3><button class="note-x" data-close aria-label="Close">✕</button></div><div class="modal-body">${body}</div><div class="modal-foot"><button class="btn-outline" data-close>Cancel</button>${onOk ? `<button class="btn-dark" data-ok>${okLabel}</button>` : ""}</div></div>`;
-    const inerted = [];
+    const entry = { inerted: [] };
     for (const el of [...document.body.children]) {
-      if (el instanceof HTMLElement && !el.classList.contains("modal-wrap") && el.id !== "toast" && !el.hasAttribute("inert")) {
+      if (el instanceof HTMLElement && el.id !== "toast" && !el.hasAttribute("inert")) {
         el.setAttribute("inert", "");
         if ("inert" in el) el.inert = true;
-        inerted.push(el);
+        entry.inerted.push(el);
       }
     }
+    openModals.push(entry);
     let obs = null;
     const restoreInert = () => {
-      for (const el of inerted) {
+      obs?.disconnect();
+      const at = openModals.indexOf(entry);
+      if (at < 0) return;
+      openModals.splice(at, 1);
+      const newer = openModals[at];
+      if (newer) {
+        newer.inerted.push(...entry.inerted);
+        return;
+      }
+      for (const el of entry.inerted) {
         if ("inert" in el) el.inert = false;
         el.removeAttribute("inert");
       }
-      inerted.length = 0;
-      obs?.disconnect();
     };
     if (typeof MutationObserver === "function") {
-      obs = new MutationObserver(() => { if (!m.isConnected) restoreInert(); });
+      obs = new MutationObserver(records => {
+        if (!m.isConnected) {
+          restoreInert();
+          return;
+        }
+        // What the page adds behind the newest dialog becomes inert with the rest; pop-ups, other
+        // dialogs and the toast, which open from or above it, don't.
+        if (openModals[openModals.length - 1] !== entry) return;
+        for (const record of records) {
+          for (const el of record.addedNodes) {
+            if (!(el instanceof HTMLElement) || el.parentNode !== document.body || el.id === "toast" || el.hasAttribute("inert")) continue;
+            if (el.matches(".modal-wrap, .popover, .om-wrap")) continue;
+            el.setAttribute("inert", "");
+            if ("inert" in el) el.inert = true;
+            entry.inerted.push(el);
+          }
+        }
+      });
       obs.observe(document.body, { childList: true });
     }
     const origRemove = m.remove.bind(m);

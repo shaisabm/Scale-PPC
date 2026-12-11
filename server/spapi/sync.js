@@ -204,11 +204,12 @@ export async function syncedPeriods(db, profileId, now) {
 
 /**
  * Writes a report's statements. With `reportId`, in one transaction that also closes that open request
- * as DONE: the request leaves the pending list only once the period is stored, so no overlapping run
- * sees it neither pending nor synced and requests it again. False when the request was no longer open
- * (another run failed or stored it), and nothing is written.
+ * (as `status`, DONE unless given): the request leaves the pending list only together with its
+ * period's record, so no overlapping run sees it neither pending nor recorded and requests it again,
+ * and a failed write leaves it open for the next pass. False when the request was no longer open
+ * (another run closed it), and nothing is written.
  */
-async function writeReport(db, stmts, { reportId = null, at }) {
+async function writeReport(db, stmts, { reportId = null, at, status = "DONE", error = null }) {
   if (!reportId) {
     await db.batch(stmts, "write");
     return true;
@@ -216,8 +217,8 @@ async function writeReport(db, stmts, { reportId = null, at }) {
   const tx = await db.transaction("write");
   try {
     const claimed = await tx.execute({
-      sql: "UPDATE sp_report_requests SET status = 'DONE', error = NULL, updated_at = ? WHERE report_id = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS')",
-      args: [at, reportId],
+      sql: "UPDATE sp_report_requests SET status = ?, error = ?, updated_at = ? WHERE report_id = ? AND status IN ('IN_QUEUE', 'IN_PROGRESS')",
+      args: [status, error, at, reportId],
     });
     if (!claimed.rowsAffected) {
       await tx.rollback();
@@ -640,17 +641,14 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
           if (stored) summary.stored++; else summary.empty++;
         } else if (state === "CANCELLED") {
           // Amazon cancels a report that has no data for the period.
-          await db.batch([markSynced(profileId, req.report_type === SALES_TRAFFIC ? SALES_TRAFFIC : `${SQP}|${(options.asins || []).join(",")}`, req.period, req.start_date, req.end_date, "empty", iso())], "write");
-          await setStatus(req.report_id, "CANCELLED");
-          summary.empty++;
+          const empty = markSynced(profileId, req.report_type === SALES_TRAFFIC ? SALES_TRAFFIC : `${SQP}|${(options.asins || []).join(",")}`, req.period, req.start_date, req.end_date, "empty", iso());
+          if (await writeReport(db, [empty], { reportId: req.report_id, at: iso(), status: "CANCELLED" })) summary.empty++;
         } else if (state === "FATAL" || expired) {
           let reason = state === "FATAL" ? "Amazon could not produce the report" : "Not ready after 24 hours";
           if (report.reportDocumentId) reason = await sp.getDocument(report.reportDocumentId).then(t => JSON.parse(t).errorDetails || reason).catch(() => reason);
-          // Closed first, so a request another run already stored isn't counted as failed.
-          if ((await setStatus(req.report_id, "FATAL", reason)).rowsAffected) {
-            await db.batch([markSynced(profileId, req.report_type === SALES_TRAFFIC ? SALES_TRAFFIC : `${SQP}|${(options.asins || []).join(",")}`, req.period, req.start_date, req.end_date, "failed", iso(), reason)], "write");
-            summary.failed++;
-          }
+          // Closed with its failure record, so a request another run already stored isn't counted as failed.
+          const failed = markSynced(profileId, req.report_type === SALES_TRAFFIC ? SALES_TRAFFIC : `${SQP}|${(options.asins || []).join(",")}`, req.period, req.start_date, req.end_date, "failed", iso(), reason);
+          if (await writeReport(db, [failed], { reportId: req.report_id, at: iso(), status: "FATAL", error: reason })) summary.failed++;
         } else if (state && state !== req.status) {
           await setStatus(req.report_id, state);
         }

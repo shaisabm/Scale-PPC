@@ -630,7 +630,7 @@ body.hero .topbar { padding: 0 24px; }
   .prod-edit-cols { grid-template-columns: 1fr; }
   .prod-edit-row { grid-template-columns: 1fr; gap: 6px; }
   .prod-edit-lab { justify-content: flex-start; text-align: left; }
-  .prod-edit-modal .modal-foot { flex-direction: column-reverse; }
+  .prod-edit-modal .modal-foot { flex-direction: column; }
   .prod-edit-modal .modal-foot button { width: 100%; min-width: 0; }
 }
 

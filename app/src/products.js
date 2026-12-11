@@ -1124,6 +1124,8 @@
   const fromProductsApi = p => ({
     ...p,
     sku: p.preferredSku || p.skus?.[0] || "",
+    // The modal edits the stored override, not the fallback the API also calls preferredSku.
+    preferredSku: p.preferredSkuSetting ?? "",
     productionTime: p.productionLeadTime ?? null,
     freightTime: p.freightLeadTime ?? null,
   });
@@ -1200,6 +1202,8 @@
       let reloadRequired = false;
       let opGen = 0;
       let completedGen = 0;
+      // Where a refresh the time limit cut short left off; the next one resumes there.
+      let refreshCursor = null;
 
       const setBusy = on => {
         busy = on;
@@ -1383,6 +1387,8 @@
             const changedCarton = {};
             for (const { key, field, label, integer } of cartonDefs) {
               const val = readOptNumber(form, field, label, { integer });
+              // As the server requires (blank clears): sizes above 0, and at least 1 unit per carton.
+              if (val !== null && (integer ? val < 1 : val <= 0)) throw new Error(`${label} must be ${integer ? "a whole number of 1 or more" : "greater than 0"}.`);
               if (val !== (p.carton?.[key] ?? null)) changedCarton[key] = val;
             }
             if (Object.keys(changedCarton).length) payload.carton = changedCarton;
@@ -1443,8 +1449,14 @@
               modal.remove();
               const optimisticList = products.map(item => (item.asin === p.asin ? mergeProductUpdate(item, payload) : item));
               const nextList = res.products ? res.products.map(fromProductsApi) : optimisticList;
-              if (!applyResponse(seq, () => syncProducts(nextList, { focusAsin: p.asin }))) {
+              if (res?.saved !== true || !applyResponse(seq, () => syncProducts(nextList, { focusAsin: p.asin }))) {
                 focusAfterSave(p.asin);
+              }
+              if (res?.saved !== true) {
+                // Answered without a readable confirmation: show what the server has, without saving again.
+                SP.toast(`Couldn't confirm the save for ${p.asin}; reloading list…`);
+                void load({ focusAsin: p.asin, statusPrefix: `Couldn't confirm the save for ${p.asin}, and couldn't reload the list: ` });
+                return;
               }
               SP.toast(reloadErrorOf(res) ? `Saved ${p.asin}; reloading list…` : `Saved ${p.asin}.`);
               if (!res.products && reloadErrorOf(res)) void load({ focusAsin: p.asin, statusPrefix: `Saved ${p.asin}, but couldn't refresh list: ` });
@@ -1567,7 +1579,16 @@
           setBusy(true);
           showStatus("Refreshing products…");
           try {
-            const res = await SP.api.post("/api/products", { action: "refresh" });
+            const restart = e.shiftKey;
+            const res = await SP.api.post("/api/products", {
+              action: "refresh",
+              ...(refreshCursor && !restart ? { cursor: refreshCursor } : {}),
+              ...(restart ? { reset: true } : {}),
+            });
+            refreshCursor = res.summary?.nextCursor || null;
+            if (refreshBtn) {
+              refreshBtn.title = refreshCursor ? `Partially refreshed. Click to resume from ${refreshCursor} (Shift+click to restart).` : "Refresh products";
+            }
             applyResponse(seq, () => {
               syncProducts((res.products || []).map(fromProductsApi));
               showStatus(res.warnings?.length ? `Refreshed with notes: ${res.warnings.join("; ")}` : "", Boolean(res.warnings?.length));
@@ -1601,17 +1622,23 @@
           let reloadNeeded = false;
           try {
             const res = await SP.api.post("/api/products", { action: "bulkHide", asins: sel, hidden });
-            const selected = new Set(sel);
-            const nextList = res.products ? res.products.map(fromProductsApi) : products.map(p => (selected.has(p.asin) ? { ...p, hidden } : p));
-            applyResponse(seq, () => syncProducts(nextList, { clearChecked: true }));
-            if (root.isConnected) SP.toast(`${sel.length} product${sel.length > 1 ? "s" : ""} updated.`);
-            reloadNeeded = !res.products && Boolean(reloadErrorOf(res));
+            if (res?.saved !== true) {
+              // Answered without a readable confirmation: reload rather than assume it saved.
+              if (root.isConnected) SP.toast("Couldn't confirm the update; reloading list…");
+              reloadNeeded = true;
+            } else {
+              const selected = new Set(sel);
+              const nextList = res.products ? res.products.map(fromProductsApi) : products.map(p => (selected.has(p.asin) ? { ...p, hidden } : p));
+              applyResponse(seq, () => syncProducts(nextList, { clearChecked: true }));
+              if (root.isConnected) SP.toast(`${sel.length} product${sel.length > 1 ? "s" : ""} updated.`);
+              reloadNeeded = !res.products && Boolean(reloadErrorOf(res));
+            }
           } catch (err) {
             if (root.isConnected) SP.toast(err.message);
           } finally {
             setBusy(false);
           }
-          if (reloadNeeded) void load({ statusPrefix: "Changes saved, but couldn't refresh list: " });
+          if (reloadNeeded) void load({ statusPrefix: "Couldn't reload the list after the update: " });
         }
       });
 

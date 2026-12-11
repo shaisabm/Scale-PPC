@@ -205,7 +205,7 @@ describe("/Products/HideShow (live mode)", () => {
         if (body.action === "bulkHide") {
           const set = new Set(body.asins);
           rowsState = rowsState.map(p => (set.has(p.asin) ? { ...p, hidden: body.hidden } : p));
-          return { updated: set.size, products: rowsState };
+          return { saved: true, updated: set.size, products: rowsState };
         }
         if (body.action === "update") {
           if (body.preferredSku === "FAIL") return { status: 500, json: { error: "Save failed on server" } };
@@ -536,5 +536,170 @@ describe("/Products/HideShow edit dialog focus after a refresh", () => {
     await vi.waitFor(() => expect(document.querySelector("[data-act=refresh]").disabled).toBe(false));
     await refreshWhileEditing(structuredClone(LIVE_PRODUCTS).filter(p => p.asin !== "B0GWFSPMYQ"));
     expect(document.activeElement).toBe(document.querySelector('[data-gsearch="hs"]'));
+  });
+});
+
+describe("/Products/HideShow follow-ups", () => {
+  const product = (asin, extra = {}) => ({
+    asin, skus: ["SKU-" + asin.slice(-2)], preferredSku: "SKU-" + asin.slice(-2), preferredSkuSetting: "", title: asin, price: 10, status: "Active",
+    hidden: false, image: null, packageDimensions: null, unitWeight: null, productionCost: null, freightCost: null,
+    productionLeadTime: null, freightLeadTime: null,
+    stocks: { production: 0, inbound: 50, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+    carton: { length: 20, width: null, height: null, weight: null, unitsPerCarton: null },
+    ...extra,
+  });
+  const ready = () => vi.waitFor(() => expect(document.querySelectorAll('[data-grid="hs"] tbody tr[data-k]').length).toBeGreaterThan(0));
+  const openEdit = asin => {
+    document.querySelector(`[data-edit-product="${asin}"]`).click();
+    return document.querySelector(".prod-edit-modal");
+  };
+
+  it("resumes a refresh the time limit cut short, and restarts on Shift+click", async () => {
+    const bodies = [];
+    const answers = [{ nextCursor: "B0RESUME01" }, { nextCursor: null }, { nextCursor: null }];
+    stubFetch({
+      "GET /api/products": () => ({ products: [product("B0AAAAAA01")] }),
+      "POST /api/products": async init => {
+        const body = JSON.parse(init.body);
+        bodies.push(body);
+        return { products: [product("B0AAAAAA01")], summary: answers.shift(), warnings: [] };
+      },
+    });
+    stubNavigation();
+    openApp("/Products/HideShow", { env: "production" });
+    await ready();
+    const refresh = document.querySelector("[data-act=refresh]");
+    const click = async (init = {}) => {
+      refresh.dispatchEvent(new MouseEvent("click", { bubbles: true, ...init }));
+      await vi.waitFor(() => expect(refresh.disabled).toBe(false));
+    };
+    await click();
+    await vi.waitFor(() => expect(bodies).toHaveLength(1));
+    expect(refresh.title).toContain("resume from B0RESUME01");
+    await click();
+    await vi.waitFor(() => expect(bodies).toHaveLength(2));
+    await click({ shiftKey: true });
+    await vi.waitFor(() => expect(bodies).toHaveLength(3));
+    expect(bodies).toEqual([{ action: "refresh" }, { action: "refresh", cursor: "B0RESUME01" }, { action: "refresh", reset: true }]);
+    expect(refresh.title).toBe("Refresh products");
+  });
+
+  it("edits the stored preferred SKU, sends stock and carton changes as partial patches, and reloads when a save isn't confirmed", async () => {
+    const bodies = [];
+    let gets = 0;
+    let answer = body => ({ saved: true, products: [product("B0AAAAAA01", { preferredSkuSetting: body.preferredSku ?? "" })] });
+    stubFetch({
+      "GET /api/products": () => { gets++; return { products: [product("B0AAAAAA01")] }; },
+      "POST /api/products": async init => {
+        const body = JSON.parse(init.body);
+        bodies.push(body);
+        return answer(body);
+      },
+    });
+    stubNavigation();
+    openApp("/Products/HideShow", { env: "production" });
+    await ready();
+    // The grid shows the fallback SKU; the editor shows the (empty) stored override.
+    expect(document.querySelector('tr[data-k="B0AAAAAA01"]').textContent).toContain("SKU-01");
+    let modal = openEdit("B0AAAAAA01");
+    expect(modal.querySelector('[name="preferredSku"]').value).toBe("");
+    // Saving the fallback SKU makes it the stored preference; stock and carton edits name only what changed.
+    modal.querySelector('[name="preferredSku"]').value = "SKU-01";
+    modal.querySelector('[name="stockTpl"]').value = "40";
+    modal.querySelector('[name="cartonWidth"]').value = "10.5";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+    expect(bodies.at(-1)).toEqual({ action: "update", asin: "B0AAAAAA01", preferredSku: "SKU-01", stocks: { tpl: 40 }, carton: { width: 10.5 } });
+
+    // A 200 answer without a readable confirmation isn't shown as saved: the list is read again.
+    answer = () => ({});
+    const getsBefore = gets;
+    modal = openEdit("B0AAAAAA01");
+    modal.querySelector('[name="productionCost"]').value = "9";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(gets).toBe(getsBefore + 1));
+    expect(document.querySelector("#toast").textContent).toContain("Couldn't confirm the save for B0AAAAAA01");
+
+    document.querySelector('[data-gchk="B0AAAAAA01"]').click();
+    document.querySelector("[data-select]").click();
+    [...document.querySelectorAll(".popover button")].find(b => b.textContent === "Yes").click();
+    document.querySelector("[data-update]").click();
+    await vi.waitFor(() => expect(gets).toBe(getsBefore + 2));
+    expect(document.querySelector('tr[data-k="B0AAAAAA01"] td:nth-child(2)').textContent).toBe("No");
+  });
+
+  it("holds carton sizes and units per carton to the server's minimums in sample mode too", async () => {
+    stubFetch({});
+    openApp("/Products/HideShow", { env: "preview", realData: false });
+    const asin = document.querySelector("[data-edit-product]").dataset.editProduct;
+    for (const [field, message] of [["unitsPerCarton", "Units per carton must be a whole number of 1 or more."], ["cartonLength", "Length (Inch) must be greater than 0."]]) {
+      const modal = openEdit(asin);
+      modal.querySelector(`[name="${field}"]`).value = "0";
+      modal.querySelector("[data-ok]").click();
+      expect(modal.querySelector("[data-prod-edit-err]").textContent).toBe(message);
+      expect(document.querySelector(".prod-edit-modal")).toBe(modal);
+      modal.querySelector("[data-close]").click();
+    }
+  });
+
+  it("keeps the page inert until the last open dialog closes, whatever order they close in", async () => {
+    stubFetch({});
+    const SP = openApp("/Products/HideShow", { env: "preview", realData: false });
+    // The page shell: a top-level element that is neither a dialog nor the toast.
+    const page = [...document.body.children].find(el => !el.classList.contains("modal-wrap") && el.id !== "toast");
+    const first = SP.modal("First", "<p>one</p>");
+    const second = SP.modal("Second", "<p>two</p>");
+    expect(page.hasAttribute("inert")).toBe(true);
+    expect(first.hasAttribute("inert")).toBe(true);
+    expect(second.hasAttribute("inert")).toBe(false);
+    // Closing the newer dialog gives the older one back, with the page still inert.
+    second.remove();
+    expect(first.hasAttribute("inert")).toBe(false);
+    expect(page.hasAttribute("inert")).toBe(true);
+    first.remove();
+    expect(page.hasAttribute("inert")).toBe(false);
+
+    // Closing the older dialog first leaves the page inert while the newer one is open.
+    const a = SP.modal("A", "<p>a</p>");
+    const b = SP.modal("B", "<p>b</p>");
+    a.remove();
+    expect(page.hasAttribute("inert")).toBe(true);
+    expect(b.hasAttribute("inert")).toBe(false);
+    b.remove();
+    expect(page.hasAttribute("inert")).toBe(false);
+  });
+
+  it("fails a request cancelled while its body is read, and still reads an unreadable body as empty", async () => {
+    stubFetch({});
+    const SP = openApp("/Products/HideShow", { env: "preview", realData: false });
+    const ac = new AbortController();
+    vi.stubGlobal("fetch", async () => ({
+      ok: true,
+      status: 200,
+      json: () => {
+        // The signal aborts after the headers arrived, so reading the body fails.
+        ac.abort();
+        return Promise.reject(Object.assign(new Error("The operation was aborted."), { name: "AbortError" }));
+      },
+    }));
+    await expect(SP.api.post("/api/products", { action: "update" }, { signal: ac.signal })).rejects.toThrow("The operation was aborted.");
+    vi.stubGlobal("fetch", async () => ({ ok: true, status: 200, json: () => Promise.reject(new SyntaxError("Unexpected end of JSON input")) }));
+    await expect(SP.api.post("/api/products", { action: "update" })).resolves.toEqual({});
+  });
+
+  it("makes what the page adds behind an open dialog inert too, but not pop-ups", async () => {
+    stubFetch({});
+    const SP = openApp("/Products/HideShow", { env: "preview", realData: false });
+    const dialog = SP.modal("Dialog", "<p>body</p>");
+    const banner = document.createElement("div");
+    banner.innerHTML = "<button>Act</button>";
+    document.body.appendChild(banner);
+    const pop = document.createElement("div");
+    pop.className = "popover";
+    document.body.appendChild(pop);
+    await vi.waitFor(() => expect(banner.hasAttribute("inert")).toBe(true));
+    expect(pop.hasAttribute("inert")).toBe(false);
+    dialog.remove();
+    expect(banner.hasAttribute("inert")).toBe(false);
   });
 });

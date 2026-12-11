@@ -404,6 +404,8 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
       price: e.price,
       title: e.title,
       preferredSku,
+      // The stored override alone (preferredSku falls back to the first known SKU), for editors.
+      preferredSkuSetting: String(s?.preferred_sku || "").trim(),
       skus: preferredSku && !e.skus.includes(preferredSku) ? [preferredSku, ...e.skus] : e.skus,
       shortName: String(s?.short_name || ""),
       parentShortName: parentAsin ? String(parentSetting?.short_name || "") : "",
@@ -547,6 +549,12 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
     }
 
     if (parentShortName !== undefined) {
+      const prevParent = (await tx.execute({
+        sql: "SELECT short_name FROM parent_product_settings WHERE profile_id = ? AND parent_asin = ?",
+        args: [profileId, parentAsin],
+      })).rows[0];
+      const prevName = String(prevParent?.short_name || "") || null;
+      if (prevName !== (parentShortName || null)) logs.push(changeLogStmt(profileId, parentAsin, "short_name", prevName, parentShortName || null, at));
       await tx.execute({
         sql: `INSERT INTO parent_product_settings (profile_id, parent_asin, short_name, updated_at)
               VALUES (?, ?, ?, ?)
@@ -623,16 +631,20 @@ export async function bulkSetProductHidden(db, profileId, input, { today = today
   await migrate(db);
   const { asins, hidden } = input || {};
   if (!Array.isArray(asins) || !asins.length) throw new ProductInputError("Select at least one product.");
-  if (asins.length > 1000) throw new ProductInputError("Select at most 1000 products at a time.");
   if (typeof hidden !== "boolean") throw new ProductInputError("Choose Yes or No first.");
   const normalized = [...new Set(asins.map(normalizeAsin))];
   const tx = await db.transaction("write");
   try {
-    const existing = await tx.execute({
-      sql: `SELECT asin, hidden FROM product_settings WHERE profile_id = ? AND asin IN (${normalized.map(() => "?").join(", ")})`,
-      args: [profileId, ...normalized],
-    });
-    const prevByAsin = new Map(existing.rows.map(r => [String(r.asin), Boolean(r.hidden)]));
+    // Read in batches, so a large selection stays within SQLite's limit on bound values.
+    const prevByAsin = new Map();
+    for (let i = 0; i < normalized.length; i += 500) {
+      const part = normalized.slice(i, i + 500);
+      const existing = await tx.execute({
+        sql: `SELECT asin, hidden FROM product_settings WHERE profile_id = ? AND asin IN (${part.map(() => "?").join(", ")})`,
+        args: [profileId, ...part],
+      });
+      for (const r of existing.rows) prevByAsin.set(String(r.asin), Boolean(r.hidden));
+    }
     const stmts = [];
     for (const asin of normalized) {
       stmts.push({

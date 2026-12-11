@@ -472,6 +472,7 @@ const SCHEMA = [
     title TEXT NOT NULL DEFAULT '', brand TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
     price REAL, currency TEXT NOT NULL DEFAULT 'USD', referral_fee REAL, fba_fee REAL, other_fees REAL, fees_price REAL,
     package TEXT, image_url TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+    catalog_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (profile_id, asin, sku)
   )`,
   // Unit costs people enter: start_date '' is the default cost, other rows apply from start_date
@@ -667,8 +668,13 @@ export async function migrate(db) {
       }
       // When a stored period's refresh last failed, so it is tried again after a wait.
       if (!(await columns("sp_synced_periods")).includes("failed_at")) await tx.execute("ALTER TABLE sp_synced_periods ADD COLUMN failed_at TEXT");
-      if (!(await columns("sp_products")).includes("image_url")) {
+      const spProductCols = await columns("sp_products");
+      if (!spProductCols.includes("image_url")) {
         await tx.execute("ALTER TABLE sp_products ADD COLUMN image_url TEXT NOT NULL DEFAULT ''");
+      }
+      // When the catalog details (title, parent, image…) were read, apart from the offer's updated_at.
+      if (!spProductCols.includes("catalog_at")) {
+        await tx.execute("ALTER TABLE sp_products ADD COLUMN catalog_at TEXT NOT NULL DEFAULT ''");
       }
       if (!(await columns("product_roi_settings")).includes("manual_rev")) {
         await tx.execute("ALTER TABLE product_roi_settings ADD COLUMN manual_rev INTEGER NOT NULL DEFAULT 0");

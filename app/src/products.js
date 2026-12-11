@@ -37,6 +37,68 @@
     return num < 0 ? -val : val;
   };
 
+  /**
+   * @param {bigint} num
+   * @param {bigint} den
+   * @param {boolean} [negative]
+   */
+  const centsHalfUp = (num, den, negative = false) => {
+    if (den <= 0n) return null;
+    const quotient = num / den;
+    const remainder = num % den;
+    const cents = remainder * 2n >= den ? quotient + 1n : quotient;
+    if (cents === 0n) return 0;
+    const out = Number(`${cents / 100n}.${String(cents % 100n).padStart(2, "0")}`);
+    return negative ? -out : out;
+  };
+
+  // `amount × price ÷ basePrice` in whole cents, rounded half-up, as the server works it out.
+  const scaleCents = (amount, price, basePrice) => centsHalfUp(
+    BigInt(Math.round(Math.abs(amount) * 100)) * BigInt(Math.round(Math.abs(price) * 100)),
+    BigInt(Math.round(basePrice * 100)),
+    (amount < 0) !== (price < 0),
+  );
+
+  const rateCents = (price, rate) => {
+    const dec = String(Math.abs(rate));
+    if (!/^\d+(?:\.\d+)?$/.test(dec)) return round2(price * rate);
+    const dot = dec.indexOf(".");
+    const frac = dot === -1 ? 0 : dec.length - dot - 1;
+    return centsHalfUp(
+      BigInt(Math.round(Math.abs(price) * 100)) * BigInt(dec.replace(".", "")),
+      10n ** BigInt(frac),
+      (price < 0) !== (rate < 0),
+    );
+  };
+
+  /**
+   * @param {{ cost: number | null, freight: number | null, effFee: number | null, otherFees: number | null, feesPrice: number | null, baseReferral: number | null, rawRate: number | null, rate: number | null }} args
+   */
+  const breakEvenCents = ({ cost, freight, effFee, otherFees, feesPrice, baseReferral, rawRate, rate }) => {
+    if ((cost == null && freight == null) || effFee == null || rate == null || rate >= 1) return null;
+    const fixedCents = BigInt(Math.round(effFee * 100))
+      + BigInt(Math.round((otherFees || 0) * 100))
+      + BigInt(Math.round((cost || 0) * 100))
+      + BigInt(Math.round((freight || 0) * 100));
+    const negative = fixedCents < 0n;
+    const absFixed = negative ? -fixedCents : fixedCents;
+    if (feesPrice > 0 && baseReferral != null && (rawRate == null || Math.abs(rawRate - baseReferral / feesPrice) < 1e-12)) {
+      const baseCents = BigInt(Math.round(feesPrice * 100));
+      const refCents = BigInt(Math.round(baseReferral * 100));
+      return centsHalfUp(absFixed * baseCents, baseCents - refCents, negative);
+    }
+    const dec = String(rate);
+    if (/^-?\d+(?:\.\d+)?$/.test(dec)) {
+      const dot = dec.indexOf(".");
+      const frac = dot === -1 ? 0 : dec.length - dot - 1;
+      const scale = 10n ** BigInt(frac);
+      const rateNum = dec.startsWith("-") ? -BigInt(dec.slice(1).replace(".", "")) : BigInt(dec.replace(".", ""));
+      return centsHalfUp(absFixed * scale, scale - rateNum, negative);
+    }
+    const fixed = effFee + (otherFees || 0) + (cost || 0) + (freight || 0);
+    return round2(fixed / (1 - rate));
+  };
+
   function resolveBaseReferral(item) {
     if (item.feesReferral != null) return optNum(item.feesReferral);
     const price = optNum(item.price);
@@ -66,7 +128,8 @@
     const otherFees = rawOtherFees == null ? null : round2(rawOtherFees);
     const leadTimeDays = optNum(r.leadTimeDays);
     const baseReferral = "_baseReferral" in r ? optNum(r._baseReferral) : resolveBaseReferral(r);
-    const rate = optNum(r.referralRate) ?? (feesPrice && baseReferral != null ? baseReferral / feesPrice : null);
+    const rawRate = optNum(r.referralRate);
+    const rate = rawRate ?? (feesPrice && baseReferral != null ? baseReferral / feesPrice : null);
     r._baseReferral = baseReferral;
     r.referralRate = rate;
 
@@ -74,8 +137,10 @@
     if (price != null) {
       if (feesPrice != null && baseReferral != null && Math.abs(price - feesPrice) < 1e-9) {
         referral = round2(baseReferral);
+      } else if (feesPrice > 0 && baseReferral != null) {
+        referral = scaleCents(baseReferral, price, feesPrice);
       } else if (rate != null) {
-        referral = round2(price * rate);
+        referral = rateCents(price, rate);
       }
     }
 
@@ -88,9 +153,7 @@
     const profit = payout != null && landedCost != null ? round2(payout - landedCost) : null;
     const roi = pctFromCents(profit, landedCost);
     const margin = pctFromCents(profit, price);
-    const breakEvenPrice = hasCost && effFee != null && rate != null && rate < 1
-      ? round2((effFee + (otherFees || 0) + landedCost) / (1 - rate))
-      : null;
+    const breakEvenPrice = breakEvenCents({ cost, freight, effFee, otherFees, feesPrice, baseReferral, rawRate, rate });
     const daysToDouble = leadTimeDays != null && leadTimeDays > 0 && roi != null && roi > 0
       ? round2(leadTimeDays * (100 / roi))
       : null;
@@ -316,11 +379,11 @@
         if (typeof res?.rev === "number") {
           if (res.rev < appliedRev) return false;
           if (res.rev === appliedRev && appliedAsOf && nextAsOf && nextAsOf < appliedAsOf) return false;
-          if (nextAsOf && (res.rev > appliedRev || !appliedAsOf || nextAsOf > appliedAsOf)) appliedAsOf = nextAsOf;
+          if (nextAsOf && (!appliedAsOf || nextAsOf > appliedAsOf)) appliedAsOf = nextAsOf;
           appliedRev = res.rev;
         } else if (localSeq < appliedLocalSeq) {
           return false;
-        } else if (nextAsOf) {
+        } else if (nextAsOf && (!appliedAsOf || nextAsOf > appliedAsOf)) {
           appliedAsOf = nextAsOf;
         }
         if (localSeq > appliedLocalSeq) appliedLocalSeq = localSeq;
@@ -466,12 +529,30 @@
           if (res?.reloadRequired) {
             // An older revision than the one shown is already covered by the newer snapshot.
             const accepted = applySnapshot(localSeq, res, { preserveSim: true });
-            if (accepted) {
-              applyLocalEdit(r.asin, onLocalUpdate);
-              SP.refreshGrid("roi");
-            }
             modal.remove();
-            SP.toast(accepted ? "Saved, but could not reload all rows. Refresh the page to sync." : "Saved on server; kept newer changes.");
+            if (!accepted) {
+              SP.toast("Saved on server; kept newer changes.");
+              return;
+            }
+            applyLocalEdit(r.asin, onLocalUpdate);
+            SP.refreshGrid("roi");
+            // The save's revision is now the one shown, so the answer to an earlier change still in
+            // flight (an expected-fee update, say) would be refused as older: read the list again.
+            const reloadOutcome = await SP.api.get("/api/products?view=roi")
+              .then(d => {
+                if (!root.isConnected) return "gone";
+                if (applySnapshot(++nextLocalSeq, d, { preserveSim: true })) return "synced";
+                return typeof res?.rev === "number" && appliedRev > res.rev ? "superseded" : "stale";
+              })
+              .catch(() => "error");
+            if (!root.isConnected || reloadOutcome === "gone") return;
+            SP.toast(
+              reloadOutcome === "synced"
+                ? "Product changes saved."
+                : reloadOutcome === "superseded"
+                  ? "Saved on server; kept newer changes."
+                  : "Saved, but could not reload all rows. Refresh the page to sync.",
+            );
             return;
           }
           const applied = applySnapshot(localSeq, res, { preserveSim: true });

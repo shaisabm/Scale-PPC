@@ -6,7 +6,7 @@ import { GET as productImage } from "../../api/ads/product-image.js";
 import { refreshProducts } from "../../server/ads/products.js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
 import { getDb, migrate } from "../../server/db.js";
-import { computeRoiMetrics, listRoiProducts, refreshRoiProducts, saveRoiProduct, updateExpectedFulfillmentFees } from "../../server/products/roi.js";
+import { computeRoiMetrics, listRoiProducts, refreshRoiProducts, saveRoiProduct, sortCatalogRowsNewestFirst, updateExpectedFulfillmentFees } from "../../server/products/roi.js";
 import { catalogRemaining, inventorySyncedOn, isNewerTimestamp, refreshCatalog, refreshInventory, storeSalesTraffic } from "../../server/spapi/sync.js";
 
 afterEach(() => {
@@ -1345,19 +1345,14 @@ describe("/api/products route and bulk SP-API actions", () => {
 
     // Checkpoint error on first ASIN leaves catalog/fee committed and next retry still advances to finish second ASIN.
     let failCheckpointOnce = true;
-    const origTransaction = dbCarry.transaction.bind(dbCarry);
-    vi.spyOn(dbCarry, "transaction").mockImplementation(async mode => {
-      const tx = await origTransaction(mode);
-      const txExecute = tx.execute.bind(tx);
-      tx.execute = async stmt => {
-        const sql = typeof stmt === "string" ? stmt : stmt?.sql || "";
-        if (failCheckpointOnce && sql.includes("UPDATE product_roi_refresh") && sql.includes("SET last_asin = CASE")) {
-          failCheckpointOnce = false;
-          throw new Error("checkpoint blip");
-        }
-        return txExecute(stmt);
-      };
-      return tx;
+    const origExecute = dbCarry.execute.bind(dbCarry);
+    vi.spyOn(dbCarry, "execute").mockImplementation(async stmt => {
+      const sql = typeof stmt === "string" ? stmt : stmt?.sql || "";
+      if (failCheckpointOnce && sql.includes("UPDATE product_roi_refresh") && sql.includes("SET last_asin = CASE")) {
+        failCheckpointOnce = false;
+        throw new Error("checkpoint blip");
+      }
+      return origExecute(stmt);
     });
     const ckptFail = await updateExpectedFulfillmentFees(dbCarry, { profileId: profCarry, sp: spCross, now: () => carryClock + 40_000 });
     expect(ckptFail.complete).toBe(false);
@@ -1698,5 +1693,426 @@ describe("catalog failures, inventory checkpoints and image order", () => {
       "https://m.media-amazon.com/images/I/new._SL160_.jpg",
       "https://m.media-amazon.com/images/I/old._SL160_.jpg",
     ]);
+  });
+});
+
+describe("ROI retry bookkeeping, fee amounts, prices and freshness", () => {
+  const MARKETPLACE = "ATVPDKIKX0DER";
+  const NOW = Date.UTC(2026, 11, 11, 20); // 2026-12-11 in Los Angeles
+  const catalogItem = title => ({ status: 200, data: { summaries: [{ itemName: title }], relationships: [], salesRanks: [], attributes: {} } });
+  const offer = (price, sku, channel = "AMAZON") => ({ status: 200, data: { payload: [{ status: "Success", Product: { Offers: [{ BuyingPrice: { ListingPrice: { Amount: price } }, FulfillmentChannel: channel, SellerSKU: sku }] } }] } });
+  const feeEstimate = (fba, total = 3 + fba, extra = []) => ({
+    status: 200,
+    data: { payload: { FeesEstimateResult: { Status: "Success", FeesEstimate: { TotalFeesEstimate: { Amount: total }, FeeDetailList: [{ FeeType: "ReferralFee", FinalFee: { Amount: 3 } }, ...(fba == null ? [] : [{ FeeType: "FBAFees", FinalFee: { Amount: fba } }]), ...extra] } } } },
+  });
+  const feeState = async (db, profileId) => {
+    const row = (await db.execute({ sql: "SELECT status, target_asins FROM product_roi_refresh WHERE profile_id = ? AND kind = 'fee'", args: [profileId] })).rows[0];
+    return { status: row?.status, targets: row?.target_asins ? JSON.parse(row.target_asins) : null };
+  };
+
+  it("counts a fetch as covered when the day's completed snapshot is already stored, copying its fee", async () => {
+    const profileId = nextProfile();
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, fba_fee, updated_at) VALUES (?, 'B0DONE0001', 'S-1', 'T', 20, 6.1, '2026-12-11T10:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, '2026-12-11', 'B0DONE0001', 'done', NULL, '2026-12-11T10:00:00Z')", args: [profileId] },
+    ], "write");
+    const sp = {
+      marketplaceId: MARKETPLACE,
+      async request(_m, path) {
+        if (path.startsWith("/catalog/")) return catalogItem("T");
+        if (path.startsWith("/products/pricing")) return offer(20, "S-1");
+        return { status: 403, data: {} };
+      },
+    };
+    const res = await updateExpectedFulfillmentFees(db, { profileId, sp, now: () => NOW });
+    expect(res).toMatchObject({ complete: true, skipped: [], updatedCount: 1, errors: ["B0DONE0001: fees HTTP 403"] });
+    expect(res.products[0]).toMatchObject({ asin: "B0DONE0001", expFee: 6.1 });
+    expect(await feeState(db, profileId)).toEqual({ status: "idle", targets: null });
+  });
+
+  it("keeps an overlapping run's success when the failed run's progress callback arrives late", async () => {
+    const profileId = nextProfile();
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch(["B0RACE0001", "B0RACE0002"].map(asin => ({
+      sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, ?, ?, 'T', 20, '2026-12-01T00:00:00Z')",
+      args: [profileId, asin, `S-${asin.slice(-1)}`],
+    })), "write");
+
+    // Run A fails the fee for B0RACE0001, then pauses before its progress callback.
+    let aCommitted = false, gateHit = false, aLate = false, releaseGate, aProgressDone;
+    const gate = new Promise(resolve => { releaseGate = resolve; });
+    const aProgress = new Promise(resolve => { aProgressDone = resolve; });
+    const pauseOnce = async () => {
+      if (!aCommitted || gateHit) return false;
+      gateHit = true;
+      await gate;
+      return true;
+    };
+    const origTransaction = db.transaction.bind(db), origExecute = db.execute.bind(db);
+    vi.spyOn(db, "transaction").mockImplementation(async mode => {
+      const paused = await pauseOnce();
+      const tx = await origTransaction(mode);
+      let failedSnapshot = false;
+      const txExecute = tx.execute.bind(tx), commit = tx.commit.bind(tx), close = tx.close.bind(tx);
+      tx.execute = async stmt => {
+        const sql = String(stmt?.sql || stmt);
+        if (sql.includes("sp_catalog_snapshots") && sql.includes("'failed'")) failedSnapshot = true;
+        return txExecute(stmt);
+      };
+      tx.commit = async () => {
+        const out = await commit();
+        if (failedSnapshot) aCommitted = true;
+        return out;
+      };
+      tx.close = () => {
+        close();
+        if (paused) aProgressDone();
+      };
+      return tx;
+    });
+    vi.spyOn(db, "execute").mockImplementation(async stmt => {
+      const paused = String(stmt?.sql || stmt).includes("SET last_asin = CASE") && await pauseOnce();
+      try {
+        return await origExecute(stmt);
+      } finally {
+        if (paused) aProgressDone();
+      }
+    });
+    const spA = {
+      marketplaceId: MARKETPLACE,
+      async request(_m, path, opts) {
+        if (path.startsWith("/catalog/")) return catalogItem("T");
+        if (path.startsWith("/products/pricing")) return offer(20, `S-${opts.query.Asins.slice(-1)}`);
+        return { status: 404, data: {} };
+      },
+    };
+    const runA = updateExpectedFulfillmentFees(db, { profileId, sp: spA, now: () => (aLate ? NOW + 100_000 : NOW), deadline: NOW + 50_000 });
+    await vi.waitFor(() => expect(gateHit).toBe(true));
+
+    // Run B, in the same generation, gets both fees. While it works on the second ASIN, A's callback lands.
+    const spB = {
+      marketplaceId: MARKETPLACE,
+      async request(_m, path, opts) {
+        if (path.startsWith("/catalog/")) {
+          if (path.endsWith("B0RACE0002")) {
+            aLate = true;
+            releaseGate();
+            await aProgress;
+          }
+          return catalogItem("T");
+        }
+        if (path.startsWith("/products/pricing")) return offer(20, `S-${opts.query.Asins.slice(-1)}`);
+        return feeEstimate(5);
+      },
+    };
+    const runB = await updateExpectedFulfillmentFees(db, { profileId, sp: spB, now: () => NOW + 1000 });
+    await runA;
+    expect(runB).toMatchObject({ complete: true, updatedCount: 2, errors: [] });
+    expect(await feeState(db, profileId)).toEqual({ status: "idle", targets: null });
+    expect(runB.products.map(p => [p.asin, p.expFee])).toEqual([["B0RACE0001", 5], ["B0RACE0002", 5]]);
+  });
+
+  it("orders dated offers before legacy timestamps whichever way the rows come in", () => {
+    const a = { sku: "A", updated_at: "2026-12-11T09:00:00Z" };
+    const b = { sku: "B", updated_at: "t0" };
+    const c = { sku: "C", updated_at: "2026-12-11T10:00:00Z" };
+    for (const rows of [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]]) {
+      expect(sortCatalogRowsNewestFirst(rows).map(r => r.sku)).toEqual(["C", "A", "B"]);
+    }
+  });
+
+  it("leaves other fees unknown without an FBA line, and stores a merchant offer's zero FBA fee from an empty breakdown", async () => {
+    const profileId = nextProfile();
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const sp = {
+      marketplaceId: MARKETPLACE,
+      async request(_m, path, opts) {
+        if (path.startsWith("/catalog/")) return catalogItem("T");
+        if (path.startsWith("/products/pricing")) return opts.query.Asins === "B0MERCH002" ? offer(20, "M-1", "MERCHANT") : offer(20, "A-1");
+        if (path.includes("B0MERCH002")) return { status: 200, data: { payload: { FeesEstimateResult: { Status: "Success", FeesEstimate: { TotalFeesEstimate: { Amount: 0 }, FeeDetailList: [] } } } } };
+        return feeEstimate(null, 8);
+      },
+    };
+    expect((await refreshCatalog(db, sp, profileId, "2026-12-11", ["B0NOFBA001", "B0MERCH002"], "2026-12-11T12:00:00Z")).complete).toBe(true);
+    const fees = async asin => ({ ...(await db.execute({ sql: "SELECT referral_fee, fba_fee, other_fees FROM sp_products WHERE profile_id = ? AND asin = ?", args: [profileId, asin] })).rows[0] });
+    expect(await fees("B0NOFBA001")).toEqual({ referral_fee: 3, fba_fee: null, other_fees: null });
+    expect(await fees("B0MERCH002")).toEqual({ referral_fee: null, fba_fee: 0, other_fees: null });
+
+    // With every component listed, other fees are what the total leaves.
+    const spAll = { ...sp, async request(m, path, opts) { return path.includes("feesEstimate") ? feeEstimate(5, 9.5) : sp.request(m, path, opts); } };
+    await refreshCatalog(db, spAll, profileId, "2026-12-11", ["B0NOFBA001"], "2026-12-11T12:01:00Z");
+    expect(await fees("B0NOFBA001")).toEqual({ referral_fee: 3, fba_fee: 5, other_fees: 1.5 });
+  });
+
+  it("works the referral at another price out in cents", () => {
+    expect(computeRoiMetrics({ price: 4.1, fee: 1, referral: 3, feesPrice: 20, otherFees: 0 })).toMatchObject({ referral: 0.62, payout: 2.48 });
+    expect(computeRoiMetrics({ price: 4.1, fee: 1, referralRate: 0.15, otherFees: 0 })).toMatchObject({ referral: 0.62, payout: 2.48 });
+    expect(computeRoiMetrics({ price: 20, fee: 1, referral: 3, feesPrice: 20, otherFees: 0 })).toMatchObject({ referral: 3, payout: 16 });
+  });
+
+  it("keeps the day's newest inventory snapshot when a run for the same day that started earlier finishes late", async () => {
+    const profileId = nextProfile();
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const inventory = summaries => ({
+      marketplaceId: MARKETPLACE,
+      async request(_m, path) {
+        return path.startsWith("/fba/inventory") ? { status: 200, data: { payload: { inventorySummaries: summaries } } } : { status: 404, data: {} };
+      },
+    });
+    const skus = async () => (await db.execute({ sql: "SELECT sku FROM sp_inventory WHERE profile_id = ? AND date = '2026-12-11' ORDER BY sku", args: [profileId] })).rows.map(r => r.sku);
+    const newer = [{ sellerSku: "NEW", asin: "B0INVN0001", productName: "New", totalQuantity: 4 }];
+
+    await refreshInventory(db, inventory(newer), profileId, "2026-12-11", "2026-12-11T12:00:10Z");
+    await refreshInventory(db, inventory([]), profileId, "2026-12-11", "2026-12-11T12:00:00Z");
+    expect(await skus()).toEqual(["NEW"]);
+    await refreshInventory(db, inventory([{ sellerSku: "OLD", asin: "B0INVO0001", productName: "Old", totalQuantity: 1 }]), profileId, "2026-12-11", "2026-12-11T12:00:05Z");
+    expect(await skus()).toEqual(["NEW"]);
+    expect(await inventorySyncedOn(db, profileId, "2026-12-11")).toBe(true);
+
+    // A run that started later replaces the day's rows, even with an empty list.
+    await refreshInventory(db, inventory([]), profileId, "2026-12-11", "2026-12-11T12:00:20Z");
+    expect(await skus()).toEqual([]);
+    expect(await inventorySyncedOn(db, profileId, "2026-12-11")).toBe(true);
+  });
+
+  it("takes the price from the newest offer, falling back to sales rather than an older offer", async () => {
+    const profileId = nextProfile();
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0NOOFFER2', 'OLD', 'T', 25, '2026-12-01T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0NOOFFER2', '', 'T', NULL, '2026-12-10T00:00:00Z')", args: [profileId] },
+    ], "write");
+    const price = async () => (await listRoiProducts(db, { profileId, now: NOW })).products.find(p => p.asin === "B0NOOFFER2").price;
+    expect(await price()).toBeNull();
+
+    await db.execute({
+      sql: `INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, parent_asin, ordered_sales, units)
+            VALUES (?, 'DAY', '2026-12-09', '2026-12-09', 'OLD', 'B0NOOFFER2', '', 45, 2)`,
+      args: [profileId],
+    });
+    expect(await price()).toBe(22.5);
+  });
+
+  it("keeps catalog details read later when a delayed run stores older ones", async () => {
+    const profileId = nextProfile();
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.execute({
+      sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0DETAIL01', 'S-1', 'Dec 9', 20, '2026-12-09T00:00:00Z')",
+      args: [profileId],
+    });
+    const spFor = (title, pricing) => ({
+      marketplaceId: MARKETPLACE,
+      async request(_m, path) {
+        if (path.startsWith("/catalog/")) return catalogItem(title);
+        if (path.startsWith("/products/pricing")) return pricing;
+        return feeEstimate(5);
+      },
+    });
+    const row = async () => ({ ...(await db.execute({ sql: "SELECT title, price, updated_at, catalog_at FROM sp_products WHERE profile_id = ? AND asin = 'B0DETAIL01'", args: [profileId] })).rows[0] });
+
+    await refreshCatalog(db, spFor("Dec 11", { status: 403, data: {} }), profileId, "2026-12-11", ["B0DETAIL01"], "2026-12-11T12:00:00Z");
+    expect(await row()).toEqual({ title: "Dec 11", price: 20, updated_at: "2026-12-09T00:00:00Z", catalog_at: "2026-12-11T12:00:00Z" });
+
+    // A delayed run from the day before, failed or complete, doesn't bring its older details back.
+    await refreshCatalog(db, spFor("Dec 10", { status: 403, data: {} }), profileId, "2026-12-10", ["B0DETAIL01"], "2026-12-10T12:00:00Z");
+    expect((await row()).title).toBe("Dec 11");
+    await refreshCatalog(db, spFor("Dec 10", offer(21, "S-1")), profileId, "2026-12-10", ["B0DETAIL01"], "2026-12-10T12:00:01Z");
+    expect(await row()).toEqual({ title: "Dec 11", price: 21, updated_at: "2026-12-10T12:00:01Z", catalog_at: "2026-12-11T12:00:00Z" });
+  });
+
+  it("carries an Ads metadata pass cut off by its time limit on from the pages it hadn't stored", async () => {
+    const profileId = nextProfile();
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const asins = Array.from({ length: 301 }, (_, i) => `B0RES${String(i + 1).padStart(5, "0")}`);
+    await db.batch(asins.map(asin => ({
+      sql: "INSERT INTO ads_daily (profile_id, date, ad_product, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, '2026-12-11', 'SP', 'c1', 'ag1', ?, 1, 1, 1, 0, 0, 0)",
+      args: [profileId, asin],
+    })), "write");
+    const calls = [];
+    let cutOff = true;
+    const ads = {
+      async request(_m, _path, { body }) {
+        calls.push(body.asins);
+        if (cutOff && calls.length === 2) throw new DOMException("The operation timed out.", "TimeoutError");
+        return { status: 200, data: { ProductMetadataList: body.asins.map(asin => ({ asin, title: asin, imageUrl: "" })) } };
+      },
+    };
+    const first = await refreshRoiProducts(db, { profileId, ads, now: () => NOW });
+    expect(first).toMatchObject({ complete: false, skipped: ["ads"], errors: [] });
+    expect(calls.map(c => c.length)).toEqual([300, 1]);
+
+    cutOff = false;
+    calls.length = 0;
+    const second = await refreshRoiProducts(db, { profileId, ads, now: () => NOW + 60_000 });
+    expect(second).toMatchObject({ complete: true, skipped: [], errors: [] });
+    expect(calls).toEqual([["B0RES00301"]]);
+
+    // The next refresh starts a new pass over every product.
+    calls.length = 0;
+    await refreshRoiProducts(db, { profileId, ads, now: () => NOW + 120_000 });
+    expect(calls.flat()).toHaveLength(301);
+  });
+
+  it("keeps the cent ratio exact in break-even price calculations", () => {
+    expect(computeRoiMetrics({ price: 3, cost: 1, fee: 0.43, referral: 1, feesPrice: 3, otherFees: 0 })).toMatchObject({ breakEvenPrice: 2.15 });
+    expect(computeRoiMetrics({ price: 3, cost: 1, fee: 0.43, referral: 1, feesPrice: 3, referralRate: 1 / 3, otherFees: 0 })).toMatchObject({ breakEvenPrice: 2.15 });
+    expect(computeRoiMetrics({ price: 5, cost: 1, fee: 0.11, referralRate: 0.4, otherFees: 0 })).toMatchObject({ breakEvenPrice: 1.85 });
+    expect(computeRoiMetrics({ price: 5, cost: 1, fee: 1, referral: 3, feesPrice: 3, otherFees: 0 })).toMatchObject({ breakEvenPrice: null });
+  });
+
+  it("includes ASINs known only from Ads history and product-ad sources in the ROI list", async () => {
+    const profileId = nextProfile();
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO ads_search_product_history (profile_id, ad_product, campaign_id, ad_group_id, asins, valid_from, valid_to, observed_at) VALUES (?, 'SB', 'c1', 'ag1', 'B0HIST0001,B0HIST0002', '2026-12-01', '2026-12-11', '2026-12-11T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_sd_product_ads (profile_id, ad_id, campaign_id, ad_group_id, asin, state, synced_at) VALUES (?, 'sd1', 'c2', 'ag2', 'B0SDONLY01', 'enabled', '2026-12-11T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads_daily (profile_id, ad_product, date, campaign_id, ad_group_id, ad_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, 'SP', '2026-12-11', 'c3', 'ag3', 'ad3', 'B0DAILY001', 1, 0, 0, 0, 0, 0)", args: [profileId] },
+      { sql: "INSERT INTO ads_product_ads (profile_id, ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at) VALUES (?, 'SB', 'sb2', 'c4', 'ag4', 'B0NOSKU001', '', 'enabled', '2026-12-11T00:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_sb_ad_product_history (profile_id, ad_id, campaign_id, ad_group_id, ad_format, asins, valid_from, valid_to, observed_at) VALUES (?, 'sbv1', 'c5', 'ag5', 'video', 'B0SBVID001', '2026-12-01', '2026-12-11', '2026-12-11T00:00:00Z')", args: [profileId] },
+    ], "write");
+
+    const listed = await listRoiProducts(db, { profileId, now: NOW });
+    expect(listed.products.map(p => p.asin)).toEqual(["B0DAILY001", "B0HIST0001", "B0HIST0002", "B0NOSKU001", "B0SBVID001", "B0SDONLY01"]);
+  });
+
+  it("compares staleBefore chronologically and skips omitted existing ASINs already attempted in this pass", async () => {
+    const profileId = nextProfile();
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const existing = Array.from({ length: 301 }, (_, i) => `B0EXS${String(i + 1).padStart(5, "0")}`);
+    await db.batch([
+      ...existing.map(asin => ({
+        sql: "INSERT INTO ads_daily (profile_id, date, ad_product, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, '2026-12-11', 'SP', 'c1', 'ag1', ?, 1, 1, 1, 0, 0, 0)",
+        args: [profileId, asin],
+      })),
+      // First 300 existing ASINs have non-ms ISO stamps strictly earlier than passStart 20:00:00.500Z;
+      // B0EXS00301 has a legacy "t0" stamp and equal/older ordering puts it last.
+      ...existing.slice(0, 300).map(asin => ({
+        sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, ?, ?, '', '2026-12-11T20:00:00Z')",
+        args: [profileId, asin, asin],
+      })),
+      {
+        sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, 'B0EXS00301', 'Target', '', 't0')",
+        args: [profileId],
+      },
+      // Chronological cutoff check: at cutoff (20:00:00.500Z) should be skipped while 20:00:00Z stays eligible.
+      {
+        sql: "INSERT INTO ads_daily (profile_id, date, ad_product, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, '2026-12-11', 'SP', 'c1', 'ag1', 'B0EXS00302', 1, 1, 1, 0, 0, 0)",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, 'B0EXS00302', 'AtCutoff', '', '2026-12-11T20:00:00.500Z')",
+        args: [profileId],
+      },
+    ], "write");
+
+    const seen = [];
+    const passStart = "2026-12-11T20:00:00.500Z";
+    const ads = {
+      async request(_m, _path, { body }) {
+        seen.push(body.asins);
+        return { status: 200, data: { ProductMetadataList: [] } };
+      },
+    };
+    await refreshProducts(db, ads, profileId, "2026-12-11T20:00:01.000Z", { staleBefore: passStart });
+    // Legacy "t0" and non-ms "20:00:00Z" timestamps (< "20:00:00.500Z") stay eligible; the equal cutoff does not.
+    expect(seen.flat()).toHaveLength(301);
+    expect(seen[0]).toContain("B0EXS00301");
+    expect(seen.flat()).not.toContain("B0EXS00302");
+
+    // Existing ASINs omitted during Page 1 advance only attempted_at and are skipped on resume so B0OMT00301 is reached.
+    seen.length = 0;
+    const p2 = nextProfile();
+    const list301 = Array.from({ length: 301 }, (_, i) => `B0OMT${String(i + 1).padStart(5, "0")}`);
+    await db.batch([
+      ...list301.map(asin => ({
+        sql: "INSERT INTO ads_daily (profile_id, date, ad_product, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, '2026-12-11', 'SP', 'c1', 'ag1', ?, 1, 1, 1, 0, 0, 0)",
+        args: [p2, asin],
+      })),
+      ...list301.slice(0, 300).map(asin => ({
+        sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, ?, ?, '', '2026-12-11T19:00:00Z')",
+        args: [p2, asin, asin],
+      })),
+      {
+        sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, 'B0OMT00301', 'NeedResume', '', '2026-12-11T19:30:00Z')",
+        args: [p2],
+      },
+    ], "write");
+
+    let omitCutOff = true;
+    const ads2 = {
+      async request(_m, _path, { body }) {
+        seen.push(body.asins);
+        if (omitCutOff && seen.length === 2) throw new DOMException("The operation timed out.", "TimeoutError");
+        return {
+          status: 200,
+          data: { ProductMetadataList: body.asins.includes("B0OMT00301") ? [{ asin: "B0OMT00301", title: "Done301", imageUrl: "" }] : [] },
+        };
+      },
+    };
+    const r1 = await refreshRoiProducts(db, { profileId: p2, ads: ads2, now: () => NOW });
+    expect(r1).toMatchObject({ complete: false, skipped: ["ads"] });
+    expect(seen.map(s => s.length)).toEqual([300, 1]);
+
+    omitCutOff = false;
+    seen.length = 0;
+    const r2 = await refreshRoiProducts(db, { profileId: p2, ads: ads2, now: () => NOW + 60_000 });
+    expect(r2).toMatchObject({ complete: true, skipped: [] });
+    expect(seen).toEqual([["B0OMT00301"]]);
+  });
+
+  it("re-reads listRoiProducts if the clock crosses midnight before the read batch finishes", async () => {
+    const profileId = nextProfile();
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at) VALUES (?, 'B0MIDN0001', '', '', 4, 0, '2026-12-11T10:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at) VALUES (?, 'B0MIDN0001', '2026-12-12', '', 6, 0, '2026-12-12T00:00:01Z')", args: [profileId] },
+    ], "write");
+
+    // 2026-12-11 23:59:59 America/Los_Angeles (PST = UTC-8 -> 2026-12-12T07:59:59Z)
+    let clock = Date.UTC(2026, 11, 12, 7, 59, 59);
+    const origBatch = db.batch.bind(db);
+    vi.spyOn(db, "batch").mockImplementationOnce(async (stmts, mode) => {
+      clock += 2_000;
+      return origBatch(stmts, mode);
+    });
+    const res = await listRoiProducts(db, { profileId, timeZone: "America/Los_Angeles", now: () => clock });
+    expect(res.asOf).toBe("2026-12-12");
+    expect(res.products[0]).toMatchObject({ asin: "B0MIDN0001", cost: 6 });
+  });
+
+  it("does not let a fee ServiceError on the first ASIN stall later ASINs in an ROI catalog pass", async () => {
+    const profileId = nextProfile();
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch(["B0SVC00001", "B0SVC00002"].map((asin, i) => ({
+      sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, ?, ?, ?, 20, '2026-12-01T00:00:00Z')",
+      args: [profileId, asin, `S-${i + 1}`, `Product ${i + 1}`],
+    })), "write");
+
+    let failFirst = true;
+    const catalogCalls = [];
+    const sp = {
+      marketplaceId: MARKETPLACE,
+      async request(_m, path, opts) {
+        if (path.startsWith("/catalog/")) {
+          catalogCalls.push(path.split("/").pop());
+          return catalogItem("T");
+        }
+        if (path.startsWith("/products/pricing")) return offer(20, `S-${opts.query.Asins.slice(-1)}`);
+        if (path.includes("B0SVC00001") && failFirst) return { status: 200, data: { payload: { FeesEstimateResult: { Status: "ServiceError" } } } };
+        return feeEstimate(path.includes("B0SVC00001") ? 4.25 : 5.75);
+      },
+    };
+    const first = await updateExpectedFulfillmentFees(db, { profileId, sp, now: () => NOW });
+    expect(first).toMatchObject({ complete: false, skipped: ["catalog"], updatedCount: 1, errors: ["B0SVC00001: fees ServiceError"] });
+    expect(catalogCalls).toEqual(["B0SVC00001", "B0SVC00002"]);
+    expect(first.products.map(p => [p.asin, p.expFee])).toEqual([["B0SVC00001", null], ["B0SVC00002", 5.75]]);
+
+    failFirst = false;
+    catalogCalls.length = 0;
+    const second = await updateExpectedFulfillmentFees(db, { profileId, sp, now: () => NOW + 10_000 });
+    expect(second).toMatchObject({ complete: true, skipped: [], updatedCount: 1, errors: [] });
+    expect(catalogCalls).toEqual(["B0SVC00001"]);
+    expect(second.products.map(p => [p.asin, p.expFee])).toEqual([["B0SVC00001", 4.25], ["B0SVC00002", 5.75]]);
   });
 });

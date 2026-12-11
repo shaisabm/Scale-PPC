@@ -1,4 +1,4 @@
-import { imageSource, refreshProducts } from "../ads/products.js";
+import { ADS_KNOWN_ASINS_SQL, adsKnownAsinArgs, imageSource, refreshProducts } from "../ads/products.js";
 import { migrate } from "../db.js";
 import { addDays, todayIn } from "../http.js";
 import { costOn } from "../mcp/lib/products.js";
@@ -32,6 +32,60 @@ export function round2(value) {
 
 const optNum = value => (value == null || value === "" || !Number.isFinite(Number(value)) ? null : Number(value));
 
+const centsHalfUp = (num, den, negative = false) => {
+  if (den <= 0n) return null;
+  const quotient = num / den;
+  const remainder = num % den;
+  const cents = remainder * 2n >= den ? quotient + 1n : quotient;
+  if (cents === 0n) return 0;
+  const out = Number(`${cents / 100n}.${String(cents % 100n).padStart(2, "0")}`);
+  return negative ? -out : out;
+};
+
+// `amount × price ÷ basePrice` in whole cents, rounded half-up, so a tie such as $0.615 isn't lost to
+// floating point first (4.10 × 0.15 is 0.6149999…).
+const scaleCents = (amount, price, basePrice) => centsHalfUp(
+  BigInt(Math.round(Math.abs(amount) * 100)) * BigInt(Math.round(Math.abs(price) * 100)),
+  BigInt(Math.round(basePrice * 100)),
+  (amount < 0) !== (price < 0),
+);
+
+const rateCents = (price, rate) => {
+  const dec = String(Math.abs(rate));
+  if (!/^\d+(?:\.\d+)?$/.test(dec)) return round2(price * rate);
+  const dot = dec.indexOf(".");
+  const frac = dot === -1 ? 0 : dec.length - dot - 1;
+  return centsHalfUp(
+    BigInt(Math.round(Math.abs(price) * 100)) * BigInt(dec.replace(".", "")),
+    10n ** BigInt(frac),
+    (price < 0) !== (rate < 0),
+  );
+};
+
+const breakEvenCents = ({ cost, freight, effFee, otherFees, feesPrice, baseReferral, rawRate, referralRate }) => {
+  if ((cost == null && freight == null) || effFee == null || referralRate == null || referralRate >= 1) return null;
+  const fixedCents = BigInt(Math.round(effFee * 100))
+    + BigInt(Math.round((otherFees || 0) * 100))
+    + BigInt(Math.round((cost || 0) * 100))
+    + BigInt(Math.round((freight || 0) * 100));
+  const negative = fixedCents < 0n;
+  const absFixed = negative ? -fixedCents : fixedCents;
+  if (feesPrice > 0 && baseReferral != null && (rawRate == null || Math.abs(rawRate - baseReferral / feesPrice) < 1e-12)) {
+    const baseCents = BigInt(Math.round(feesPrice * 100));
+    const refCents = BigInt(Math.round(baseReferral * 100));
+    return centsHalfUp(absFixed * baseCents, baseCents - refCents, negative);
+  }
+  const dec = String(referralRate);
+  if (/^-?\d+(?:\.\d+)?$/.test(dec)) {
+    const dot = dec.indexOf(".");
+    const frac = dot === -1 ? 0 : dec.length - dot - 1;
+    const scale = 10n ** BigInt(frac);
+    const rateNum = dec.startsWith("-") ? -BigInt(dec.slice(1).replace(".", "")) : BigInt(dec.replace(".", ""));
+    return centsHalfUp(absFixed * scale, scale - rateNum, negative);
+  }
+  const fixed = effFee + (otherFees || 0) + (cost || 0) + (freight || 0);
+  return round2(fixed / (1 - referralRate));
+};
 // Compute `(numerator / denominator) * 100` from exact integer-cent amounts before floating-point division can lose half-up ties (e.g. 57c / 800c = 7.125% -> 7.13%).
 const pctFromCents = (numerator, denominator) => {
   if (numerator == null || denominator == null || denominator <= 0) return null;
@@ -128,15 +182,18 @@ export function computeRoiMetrics(raw) {
   const feesPrice = optNum(raw.feesPrice);
   const leadTimeDays = optNum(raw.leadTimeDays);
   const baseReferral = optNum(raw.feesReferral ?? raw.referral);
-  const referralRate = optNum(raw.referralRate)
+  const rawRate = optNum(raw.referralRate);
+  const referralRate = rawRate
     ?? (feesPrice && baseReferral != null ? baseReferral / feesPrice : null);
 
   let referral = null;
   if (price != null) {
     if (feesPrice != null && baseReferral != null && Math.abs(price - feesPrice) < 1e-9) {
       referral = round2(baseReferral);
+    } else if (feesPrice > 0 && baseReferral != null) {
+      referral = scaleCents(baseReferral, price, feesPrice);
     } else if (referralRate != null) {
-      referral = round2(price * referralRate);
+      referral = rateCents(price, referralRate);
     }
   }
 
@@ -149,9 +206,7 @@ export function computeRoiMetrics(raw) {
   const profit = payout != null && landedCost != null ? round2(payout - landedCost) : null;
   const roi = pctFromCents(profit, landedCost);
   const margin = pctFromCents(profit, price);
-  const breakEvenPrice = hasCost && effFee != null && referralRate != null && referralRate < 1
-    ? round2((effFee + (otherFees || 0) + landedCost) / (1 - referralRate))
-    : null;
+  const breakEvenPrice = breakEvenCents({ cost, freight, effFee, otherFees, feesPrice, baseReferral, rawRate, referralRate });
   const daysToDouble = leadTimeDays != null && leadTimeDays > 0 && roi != null && roi > 0
     ? round2(leadTimeDays * (100 / roi))
     : null;
@@ -179,7 +234,10 @@ export function computeRoiMetrics(raw) {
 
 /** Catalog offers of one ASIN, newest first, then those with a SKU before those without, then by SKU. */
 export function sortCatalogRowsNewestFirst(rows) {
+  const dated = row => /^[0-9]{4}-/.test(String(row.updated_at || ""));
   return [...rows].sort((a, b) => {
+    // Dated offers come before legacy ones (such as "t0"), so the order is the same whichever pair is compared.
+    if (dated(a) !== dated(b)) return dated(a) ? -1 : 1;
     if (isNewerTimestamp(a.updated_at, b.updated_at)) return -1;
     if (isNewerTimestamp(b.updated_at, a.updated_at)) return 1;
     const sa = String(a.sku || "").trim(), sb = String(b.sku || "").trim();
@@ -190,56 +248,62 @@ export function sortCatalogRowsNewestFirst(rows) {
 }
 
 /** Lists all known products with current prices, fees, costs, and ROI metrics for `/Products/ROI`. */
-export async function listRoiProducts(db, { profileId, timeZone = DEFAULT_TIME_ZONE, now = Date.now() } = {}) {
+export async function listRoiProducts(db, { profileId, timeZone = DEFAULT_TIME_ZONE, now = Date.now } = {}) {
   await migrate(db);
-  const asOf = todayIn(timeZone, now);
-  const aspStart = addDays(asOf, -30);
-
-  const [catalog, inventory, parents, aspSales, adsProducts, productAds, knownExtra, costs, settings, revRow] = await retryBusy(() => db.batch([
-    {
-      sql: `SELECT asin, sku, parent_asin, title, price, referral_fee, fba_fee, other_fees, fees_price, image_url, updated_at
-            FROM sp_products WHERE profile_id = ?`,
-      args: [profileId],
-    },
-    {
-      sql: `SELECT asin, sku, product_name FROM sp_inventory
-            WHERE profile_id = ? AND date = (
-              SELECT MAX(d) FROM (
-                SELECT MAX(date) AS d FROM sp_inventory WHERE profile_id = ?
-                UNION ALL
-                SELECT last_asin AS d FROM product_roi_refresh
-                WHERE profile_id = ? AND kind = 'inventory' AND status = 'done' AND last_asin <> ''
+  const getNow = typeof now === "function" ? now : () => now;
+  let asOf;
+  let batch;
+  for (let pass = 0; pass < 2; pass++) {
+    asOf = todayIn(timeZone, getNow());
+    const aspStart = addDays(asOf, -30);
+    batch = await retryBusy(() => db.batch([
+      {
+        sql: `SELECT asin, sku, parent_asin, title, price, referral_fee, fba_fee, other_fees, fees_price, image_url, updated_at
+              FROM sp_products WHERE profile_id = ?`,
+        args: [profileId],
+      },
+      {
+        sql: `SELECT asin, sku, product_name FROM sp_inventory
+              WHERE profile_id = ? AND date = (
+                SELECT MAX(d) FROM (
+                  SELECT MAX(date) AS d FROM sp_inventory WHERE profile_id = ?
+                  UNION ALL
+                  SELECT last_asin AS d FROM product_roi_refresh
+                  WHERE profile_id = ? AND kind = 'inventory' AND status = 'done' AND last_asin <> ''
+                )
               )
-            )
-            ORDER BY total DESC, sku ASC`,
-      args: [profileId, profileId, profileId],
-    },
-    {
-      sql: `SELECT asin, MAX(parent_asin) AS parent_asin FROM sp_sales_traffic
-            WHERE profile_id = ? AND parent_asin <> '' GROUP BY asin`,
-      args: [profileId],
-    },
-    {
-      sql: `SELECT asin, SUM(ordered_sales) AS sales, SUM(units) AS units FROM sp_sales_traffic
-            WHERE profile_id = ? AND period = 'DAY' AND start_date BETWEEN ? AND ? GROUP BY asin`,
-      args: [profileId, aspStart, asOf],
-    },
-    { sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] },
-    {
-      sql: `SELECT asin, sku FROM ads_product_ads WHERE profile_id = ? AND asin <> '' AND sku <> ''
-            ORDER BY CASE WHEN state = 'enabled' THEN 0 WHEN state = 'paused' THEN 1 ELSE 2 END, synced_at DESC`,
-      args: [profileId],
-    },
-    {
-      sql: `SELECT asin FROM ads_daily WHERE profile_id = ? AND asin <> ''
-            UNION SELECT asin FROM sp_sales_traffic
-            WHERE profile_id = ? AND asin <> '' AND period = 'DAY' AND start_date >= date(?, '-90 days')`,
-      args: [profileId, profileId, asOf],
-    },
-    { sql: "SELECT * FROM product_costs WHERE profile_id = ?", args: [profileId] },
-    { sql: "SELECT asin, expected_fulfillment_fee, updated_at FROM product_roi_settings WHERE profile_id = ?", args: [profileId] },
-    { sql: "SELECT COALESCE(SUM(rev), 0) AS rev FROM product_roi_refresh WHERE profile_id = ?", args: [profileId] },
-  ], "read"));
+              ORDER BY total DESC, sku ASC`,
+        args: [profileId, profileId, profileId],
+      },
+      {
+        sql: `SELECT asin, MAX(parent_asin) AS parent_asin FROM sp_sales_traffic
+              WHERE profile_id = ? AND parent_asin <> '' GROUP BY asin`,
+        args: [profileId],
+      },
+      {
+        sql: `SELECT asin, SUM(ordered_sales) AS sales, SUM(units) AS units FROM sp_sales_traffic
+              WHERE profile_id = ? AND period = 'DAY' AND start_date BETWEEN ? AND ? GROUP BY asin`,
+        args: [profileId, aspStart, asOf],
+      },
+      { sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] },
+      {
+        sql: `SELECT asin, sku FROM ads_product_ads WHERE profile_id = ? AND asin <> '' AND sku <> ''
+              ORDER BY CASE WHEN state = 'enabled' THEN 0 WHEN state = 'paused' THEN 1 ELSE 2 END, synced_at DESC`,
+        args: [profileId],
+      },
+      {
+        sql: `${ADS_KNOWN_ASINS_SQL}
+              UNION SELECT asin FROM sp_sales_traffic
+              WHERE profile_id = ? AND asin <> '' AND period = 'DAY' AND start_date >= date(?, '-90 days')`,
+        args: [...adsKnownAsinArgs(profileId), profileId, asOf],
+      },
+      { sql: "SELECT * FROM product_costs WHERE profile_id = ?", args: [profileId] },
+      { sql: "SELECT asin, expected_fulfillment_fee, updated_at FROM product_roi_settings WHERE profile_id = ?", args: [profileId] },
+      { sql: "SELECT COALESCE(SUM(rev), 0) AS rev FROM product_roi_refresh WHERE profile_id = ?", args: [profileId] },
+    ], "read"));
+    if (typeof now !== "function" || todayIn(timeZone, getNow()) === asOf) break;
+  }
+  const [catalog, inventory, parents, aspSales, adsProducts, productAds, knownExtra, costs, settings, revRow] = batch;
 
   const byAsin = new Map();
   const ensure = asin => {
@@ -254,7 +318,7 @@ export async function listRoiProducts(db, { profileId, timeZone = DEFAULT_TIME_Z
         title: "",
         price: null,
         fee: null,
-        checkedFee: false,
+        checkedOffer: false,
         referral: null,
         feesPrice: null,
         hasFeePair: false,
@@ -275,9 +339,11 @@ export async function listRoiProducts(db, { profileId, timeZone = DEFAULT_TIME_Z
     if (!entry.sku && sku) entry.sku = sku;
     if (!entry.parent && r.parent_asin) entry.parent = String(r.parent_asin).trim();
     if (!entry.title && r.title) entry.title = String(r.title);
-    if (entry.price == null && r.price != null) entry.price = Number(r.price);
-    if (!entry.checkedFee) {
-      entry.checkedFee = true;
+    // The newest offer's price and FBA fee stand even when unknown: an older offer's are out of date.
+    // A failed price lookup leaves the stored offer as it was, so its last price still shows.
+    if (!entry.checkedOffer) {
+      entry.checkedOffer = true;
+      if (r.price != null) entry.price = Number(r.price);
       if (r.fba_fee != null) entry.fee = Number(r.fba_fee);
     }
     // Keep referral_fee and its fees_price from the same catalog row so rates are never mixed across SKUs.
@@ -317,7 +383,7 @@ export async function listRoiProducts(db, { profileId, timeZone = DEFAULT_TIME_Z
     if (entry && entry.price == null && Number(r.units) > 0) entry.price = Number(r.sales) / Number(r.units);
   }
   for (const r of knownExtra.rows) {
-    ensure(r.asin);
+    for (const part of String(r.asin || "").split(",")) ensure(part);
   }
 
   const costsByAsin = new Map();
@@ -477,15 +543,15 @@ async function allKnownProductAsins(db, profileId) {
   const [fromSync, extra] = await Promise.all([
     knownAsins(db, profileId, profileId),
     db.execute({
-      sql: `SELECT asin FROM sp_products WHERE profile_id = ?
+      sql: `${ADS_KNOWN_ASINS_SQL}
+            UNION SELECT asin FROM sp_products WHERE profile_id = ?
             UNION SELECT asin FROM ads_products WHERE profile_id = ?
-            UNION SELECT asin FROM ads_product_ads WHERE profile_id = ? AND asin <> ''
             UNION SELECT asin FROM product_costs WHERE profile_id = ?
             UNION SELECT asin FROM product_roi_settings WHERE profile_id = ? AND expected_fulfillment_fee IS NOT NULL`,
-      args: [profileId, profileId, profileId, profileId, profileId],
+      args: [...adsKnownAsinArgs(profileId), profileId, profileId, profileId, profileId],
     }),
   ]);
-  return [...new Set([...fromSync, ...extra.rows.map(r => String(r.asin || "").trim().toUpperCase())])]
+  return [...new Set([...fromSync, ...extra.rows.flatMap(r => String(r.asin || "").split(",")).map(s => s.trim().toUpperCase())])]
     .filter(a => ASIN_RE.test(a))
     .sort();
 }
@@ -514,7 +580,7 @@ const serializeTargetState = ({ all, todo, cutoffs, retry }) => JSON.stringify({
 });
 
 // A catalog 404 counts as covered for the day, as in the scheduled sync's catalogRemaining.
-const needsRetry = (meta, writeResult) => meta?.status === "failed"
+const needsRetry = (meta, writeResult) => (meta?.status === "failed" || meta?.status === "retry")
   && !/^catalog HTTP 404\b/.test(String(meta.error || ""))
   && !writeResult?.snapshotDone;
 
@@ -660,6 +726,23 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
     const newest = sortCatalogRowsNewestFirst(prodRows)[0];
     return newest?.fba_fee ?? null;
   };
+  // The retry list changes in the transaction that accepts each outcome, so an overlapping run's
+  // result for the same ASIN can't be undone by a callback that arrives late.
+  const recordRetry = async (tx, asin, retry) => {
+    const row = (await tx.execute({
+      sql: "SELECT target_asins FROM product_roi_refresh WHERE profile_id = ? AND kind = ? AND generation = ? AND status = 'partial'",
+      args: [profileId, kind, claim.generation],
+    })).rows[0];
+    const state = row ? parseTargetState(String(row.target_asins || "")) : null;
+    if (!state || state.retry.includes(asin) === retry) return;
+    const retrySet = new Set(state.retry);
+    if (retry) retrySet.add(asin);
+    else retrySet.delete(asin);
+    await tx.execute({
+      sql: "UPDATE product_roi_refresh SET target_asins = ? WHERE profile_id = ? AND kind = ? AND generation = ? AND status = 'partial'",
+      args: [serializeTargetState({ ...state, retry: [...retrySet].sort() }), profileId, kind, claim.generation],
+    });
+  };
   const cat = await refreshCatalog(db, sp, profileId, today, claim.targetAsins, at, {
     timeUp,
     stepTimeUp: timeUp,
@@ -675,63 +758,35 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
           return { status: "rejected", feeSaved: false };
         }
         const res = await applyCatalogWrite(tx, { profileId, date: today, at, fetched });
-        if (res.status === "covered") {
-          let feeSaved = false;
-          if (persistExpectedFee) {
-            const fee = await resolveStoredFbaFee(tx, fetched.meta.asin);
-            if (fee != null && await saveExpectedFeeIfAllowed(tx, fetched.meta.asin, fee)) {
-              await tx.execute({
-                sql: "UPDATE product_roi_refresh SET rev = rev + 1, updated_at = ? WHERE profile_id = ? AND kind = ? AND generation = ?",
-                args: [new Date(now()).toISOString(), profileId, kind, claim.generation],
-              });
-              feeSaved = true;
-            }
-          }
-          return { status: "covered", feeSaved };
-        }
-        if (res.status !== "committed") return { status: res.status, feeSaved: false };
+        if (res.status === "rejected") return { status: "rejected", feeSaved: false };
+        await recordRetry(tx, fetched.meta.asin, needsRetry(fetched.meta, res));
+        // A newer completed snapshot of the day stands in for this fetch: its stored fee is the one to copy.
+        const coveredByNewer = res.status === "covered" || (res.status === "preserved" && res.snapshotDone);
         let feeSaved = false;
-        if (persistExpectedFee && fetched.kind === "done") {
-          const resolvedFee = await resolveStoredFbaFee(tx, fetched.meta.asin);
-          if (resolvedFee != null && Number.isFinite(Number(resolvedFee))) {
-            feeSaved = await saveExpectedFeeIfAllowed(tx, fetched.meta.asin, resolvedFee);
-          }
+        if (persistExpectedFee && (coveredByNewer || (res.status === "committed" && fetched.kind === "done"))) {
+          const fee = await resolveStoredFbaFee(tx, fetched.meta.asin);
+          if (fee != null && Number.isFinite(Number(fee))) feeSaved = await saveExpectedFeeIfAllowed(tx, fetched.meta.asin, fee);
         }
-        await tx.execute({
-          sql: "UPDATE product_roi_refresh SET rev = rev + 1, updated_at = ? WHERE profile_id = ? AND kind = ? AND generation = ?",
-          args: [new Date(now()).toISOString(), profileId, kind, claim.generation],
-        });
-        return { status: "committed", feeSaved };
+        if (res.status === "committed" || feeSaved) {
+          await tx.execute({
+            sql: "UPDATE product_roi_refresh SET rev = rev + 1, updated_at = ? WHERE profile_id = ? AND kind = ? AND generation = ?",
+            args: [new Date(now()).toISOString(), profileId, kind, claim.generation],
+          });
+        }
+        return { status: res.status, feeSaved };
       });
       if (saved.feeSaved) updatedCount++;
       return { status: saved.status };
     },
-    async onProgress(asin, outcome, meta, writeResult) {
+    async onProgress(asin, outcome) {
       if (outcome === "done") refreshed++;
-      const retry = needsRetry(meta, writeResult);
-      await withWriteTx(db, async tx => {
-        const row = (await tx.execute({
-          sql: "SELECT target_asins FROM product_roi_refresh WHERE profile_id = ? AND kind = ? AND generation = ? AND status = 'partial'",
-          args: [profileId, kind, claim.generation],
-        })).rows[0];
-        if (!row) return;
-        let targetAsins = String(row.target_asins || "");
-        const state = parseTargetState(targetAsins);
-        if (state && state.retry.includes(asin) !== retry) {
-          const retrySet = new Set(state.retry);
-          if (retry) retrySet.add(asin);
-          else retrySet.delete(asin);
-          targetAsins = serializeTargetState({ ...state, retry: [...retrySet].sort() });
-        }
-        await tx.execute({
-          sql: `UPDATE product_roi_refresh
-                SET last_asin = CASE WHEN last_asin < ? THEN ? ELSE last_asin END,
-                    target_asins = ?,
-                    updated_at = ?
-                WHERE profile_id = ? AND kind = ? AND generation = ? AND status = 'partial'`,
-          args: [asin, asin, targetAsins, new Date(now()).toISOString(), profileId, kind, claim.generation],
-        });
-      });
+      await retryBusy(() => db.execute({
+        sql: `UPDATE product_roi_refresh
+              SET last_asin = CASE WHEN last_asin < ? THEN ? ELSE last_asin END,
+                  updated_at = ?
+              WHERE profile_id = ? AND kind = ? AND generation = ? AND status = 'partial'`,
+        args: [asin, asin, new Date(now()).toISOString(), profileId, kind, claim.generation],
+      }));
     },
   });
 
@@ -832,10 +887,28 @@ export async function refreshRoiProducts(db, {
   if (ads) {
     const remainingMs = Number.isFinite(deadline) ? deadline - now() : 8000;
     let adsSkipped = remainingMs < 200;
+    let passStart = "";
     if (!adsSkipped) {
       try {
-        const timeoutMs = Math.min(8000, remainingMs);
-        await refreshProducts(db, ads, profileId, new Date(now()).toISOString(), { timeoutMs });
+        // The 'ads' row (its last_asin holds when the pass began) lets a pass cut off by the time
+        // limit carry on with the metadata pages it hadn't stored, instead of starting over.
+        passStart = await withWriteTx(db, async tx => {
+          const row = (await tx.execute({
+            sql: "SELECT status, last_asin FROM product_roi_refresh WHERE profile_id = ? AND kind = 'ads'",
+            args: [profileId],
+          })).rows[0];
+          if (row?.status === "partial" && row.last_asin) return String(row.last_asin);
+          const start = new Date(now()).toISOString();
+          await tx.execute({
+            sql: `INSERT INTO product_roi_refresh (profile_id, kind, status, generation, last_asin, started_rev, target_asins, rev, updated_at)
+                  VALUES (?, 'ads', 'partial', 0, ?, 0, '', 0, ?)
+                  ON CONFLICT (profile_id, kind) DO UPDATE SET status = 'partial', last_asin = excluded.last_asin, updated_at = excluded.updated_at`,
+            args: [profileId, start, start],
+          });
+          return start;
+        });
+        const timeoutMs = Math.max(1, Math.min(8000, deadline - now()));
+        await refreshProducts(db, ads, profileId, new Date(now()).toISOString(), { timeoutMs, staleBefore: passStart });
       } catch (err) {
         adsSkipped = true;
         if (err.name !== "AbortError" && err.name !== "TimeoutError" && !timeUp()) {
@@ -853,6 +926,10 @@ export async function refreshRoiProducts(db, {
             args: [new Date(now()).toISOString(), profileId, catalogGen],
           });
         }
+        await tx.execute({
+          sql: "UPDATE product_roi_refresh SET status = 'idle', last_asin = '', updated_at = ? WHERE profile_id = ? AND kind = 'ads' AND last_asin = ?",
+          args: [new Date(now()).toISOString(), profileId, passStart],
+        });
         await bumpRoiRevision(tx, profileId, new Date(now()).toISOString(), "refresh");
       });
     }

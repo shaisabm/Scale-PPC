@@ -628,7 +628,7 @@ describe("/Products/ROI", () => {
     document.querySelector(".modal [data-ok]").click();
     await vi.waitFor(() => expect(rowByAsin("B0DRAFT001").children[5].textContent).toBe("$6.50"));
     expect(document.querySelector(".modal")).toBeNull();
-    expect(document.querySelector("#toast").textContent).toContain("Saved, but could not reload all rows");
+    await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Saved, but could not reload all rows"));
   });
   it("puts a reload-required save on the row now in the grid, skips it for an older revision, and escapes SKUs in modal titles", async () => {
     const row = {
@@ -673,7 +673,7 @@ describe("/Products/ROI", () => {
     expect(rowByAsin("B0RELOAD01").children[4].textContent).toBe("$30.00");
     expect(rowByAsin("B0RELOAD01").children[11].textContent).toBe("$13.00");
     expect(document.querySelector(".modal")).toBeNull();
-    expect(document.querySelector("#toast").textContent).toContain("Saved, but could not reload all rows");
+    await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Saved, but could not reload all rows"));
 
     // A reload-required answer older than the revision shown doesn't apply what was submitted.
     saveReply = null;
@@ -688,5 +688,88 @@ describe("/Products/ROI", () => {
     await vi.waitFor(() => expect(document.querySelector(".modal")).toBeNull());
     expect(rowByAsin("B0RELOAD01").children[6].textContent).toBe("$1.00");
     expect(document.querySelector("#toast").textContent).toContain("Saved on server; kept newer changes.");
+  });
+
+  it("reloads the list after a reload-required save, so an expected-fee update still in flight isn't lost", async () => {
+    const row = {
+      asin: "B0RELOAD02", sku: "SLX-R2", parent: "", title: "Reload Two", image: null,
+      price: 20, cost: 4, freight: 1, expFee: null, fee: null, referral: 3, feesPrice: 20, referralRate: 0.15, otherFees: 0, daysToDouble: null,
+    };
+    let server = { rev: 5, products: [row] };
+    let feeReply = null;
+    stubNavigation();
+    stubFetch({
+      "GET /api/products": () => ({ rev: server.rev, asOf: "2026-12-11", products: server.products }),
+      "POST /api/products": init => {
+        const body = JSON.parse(init.body);
+        if (body.action === "updateExpectedFees") return new Promise(resolve => { feeReply = resolve; });
+        // The fee update committed as rev 6, then the cost save as rev 7, but its list couldn't be read.
+        server = { rev: 7, products: [{ ...row, expFee: 6, cost: body.productionCost }] };
+        return { ok: true, reloadRequired: true, rev: 7, asOf: "2026-12-11", products: null };
+      },
+    });
+    openApp("/Products/ROI", { env: "production", realData: true });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+
+    document.querySelector('[data-act="fee"]').click();
+    await vi.waitFor(() => expect(feeReply).toBeTypeOf("function"));
+    rowByAsin("B0RELOAD02").querySelector('[data-edit-cost="cost"]').click();
+    document.querySelector('.modal [name="c"]').value = "7";
+    document.querySelector(".modal [data-ok]").click();
+
+    await vi.waitFor(() => expect(rowByAsin("B0RELOAD02").children[7].textContent).toBe("$6.00"));
+    expect(rowByAsin("B0RELOAD02").children[5].textContent).toBe("$7.00");
+    await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toBe("Product changes saved."));
+
+    // The fee update's own answer (rev 6) arrives last and changes nothing.
+    feeReply({ ok: true, rev: 6, asOf: "2026-12-11", updatedCount: 1, errors: [], products: [{ ...row, expFee: 6 }] });
+    await vi.waitFor(() => expect(document.querySelector('[data-act="fee"]').disabled).toBe(false));
+    expect(rowByAsin("B0RELOAD02").children[5].textContent).toBe("$7.00");
+    expect(rowByAsin("B0RELOAD02").children[7].textContent).toBe("$6.00");
+
+    // If a newer full snapshot overtakes a reload-required save's follow-up GET, don't tell the user to refresh.
+    let resolveLateGet = null;
+    stubFetch({
+      "GET /api/products": () => new Promise(resolve => { resolveLateGet = resolve; }),
+      "POST /api/products": init => {
+        const body = JSON.parse(init.body);
+        if (body.action === "updateExpectedFees") return { ok: true, rev: 9, asOf: "2026-12-11", updatedCount: 1, errors: [], products: [{ ...row, cost: 8, expFee: 6.25 }] };
+        return { ok: true, reloadRequired: true, rev: 8, asOf: "2026-12-11", products: null };
+      },
+    });
+    rowByAsin("B0RELOAD02").querySelector('[data-edit-cost="cost"]').click();
+    document.querySelector('.modal [name="c"]').value = "8";
+    document.querySelector(".modal [data-ok]").click();
+    await vi.waitFor(() => expect(resolveLateGet).toBeTypeOf("function"));
+    document.querySelector('[data-act="fee"]').click();
+    await vi.waitFor(() => expect(rowByAsin("B0RELOAD02").children[7].textContent).toBe("$6.25"));
+    resolveLateGet({ rev: 8, asOf: "2026-12-11", products: [{ ...row, cost: 8, expFee: 6 }] });
+    await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toBe("Saved on server; kept newer changes."));
+    expect(rowByAsin("B0RELOAD02").children[7].textContent).toBe("$6.25");
+  });
+
+  it("works the referral at a simulated price out in cents, as the server does", async () => {
+    stubNavigation();
+    stubFetch({
+      "GET /api/products": () => ({
+        rev: 1, asOf: "2026-12-11",
+        products: [
+          { asin: "B0CENTS001", sku: "C-1", parent: "", title: "Cents", image: null, price: 20, cost: 1, freight: null, expFee: null, fee: 1, referral: 3, feesPrice: 20, referralRate: 0.15, otherFees: 0, daysToDouble: null },
+          { asin: "B0CENTS002", sku: "C-2", parent: "", title: "Rate Only", image: null, price: 20, cost: 1, freight: null, expFee: null, fee: 1, referral: null, feesPrice: null, referralRate: 0.15, otherFees: 0, daysToDouble: null },
+          { asin: "B0CENTS003", sku: "C-3", parent: "", title: "BreakEven", image: null, price: 3, cost: 1, freight: null, expFee: null, fee: 0.43, referral: 1, feesPrice: 3, referralRate: 1 / 3, otherFees: 0, daysToDouble: null },
+        ],
+      }),
+    });
+    openApp("/Products/ROI", { env: "production", realData: true });
+    await vi.waitFor(() => expect(rows()).toHaveLength(3));
+    expect(rowByAsin("B0CENTS003").children[14].textContent).toBe("$2.15");
+    for (const asin of ["B0CENTS001", "B0CENTS002"]) {
+      rowByAsin(asin).querySelector(`[data-sim-price="${asin}"]`).click();
+      const sim = document.querySelector(`[data-sim-input="${asin}"]`);
+      sim.value = "4.10";
+      sim.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      expect(rowByAsin(asin).children[9].textContent).toBe("$0.62");
+      expect(rowByAsin(asin).children[10].textContent).toBe("$2.48");
+    }
   });
 });

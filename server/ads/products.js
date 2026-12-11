@@ -21,24 +21,39 @@ const normalizeAdState = value => {
   return PRODUCT_AD_STATES.has(s) ? s : "unknown";
 };
 
+export const ADS_KNOWN_ASINS_SQL = `SELECT DISTINCT asin FROM ads_daily WHERE profile_id = ? AND asin <> ''
+  UNION SELECT asins FROM ads_search_product_history WHERE profile_id = ?
+  UNION SELECT asin FROM ads_sd_product_ads WHERE profile_id = ?
+  UNION SELECT asin FROM ads_product_ads WHERE profile_id = ? AND asin <> ''
+  UNION SELECT asin FROM ads_product_ads_daily WHERE profile_id = ? AND asin <> ''
+  UNION SELECT asins AS asin FROM ads_sb_ad_product_history WHERE profile_id = ? AND ad_format = 'video' AND asins <> '' AND instr(asins, ',') = 0`;
+
+export const adsKnownAsinArgs = profileId => [profileId, profileId, profileId, profileId, profileId, profileId];
+
+const beforeCutoff = (ts, cutoff, cutoffMs) => {
+  if (!cutoff) return true;
+  const s = String(ts || "");
+  if (!/^\d{4}-/.test(s)) return true;
+  const ms = Date.parse(s);
+  if (!Number.isFinite(ms)) return true;
+  return Number.isFinite(cutoffMs) ? ms < cutoffMs : s < cutoff;
+};
+
 /**
  * Titles and image URLs for every ASIN the stored ads data mentions, from the read-only product
  * metadata lookup. Products Amazon doesn't return keep whatever was stored before. A page that
- * stores any product also moves the /Products/ROI revision on, in the same batch.
+ * stores any product also moves the /Products/ROI revision on, in the same batch. With
+ * `staleBefore` (an ISO time), ASINs stored or tried since then are skipped, so a pass cut off by
+ * its time limit carries on where it stopped.
  */
-export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false } = {}) {
+export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, staleBefore = "" } = {}) {
   await migrate(db);
   const deadline = signal ?? AbortSignal.timeout(timeoutMs);
   // History rows list an ad group's ASINs comma-separated; a group advertising several needs them all.
   const [known, existingRows, attemptRows] = await db.batch([
     {
-      sql: `SELECT DISTINCT asin FROM ads_daily WHERE profile_id = ? AND asin <> ''
-            UNION SELECT asins FROM ads_search_product_history WHERE profile_id = ?
-            UNION SELECT asin FROM ads_sd_product_ads WHERE profile_id = ?
-            UNION SELECT asin FROM ads_product_ads WHERE profile_id = ? AND asin <> ''
-            UNION SELECT asin FROM ads_product_ads_daily WHERE profile_id = ? AND asin <> ''
-            UNION SELECT asins AS asin FROM ads_sb_ad_product_history WHERE profile_id = ? AND ad_format = 'video' AND asins <> '' AND instr(asins, ',') = 0`,
-      args: [profileId, profileId, profileId, profileId, profileId, profileId],
+      sql: ADS_KNOWN_ASINS_SQL,
+      args: adsKnownAsinArgs(profileId),
     },
     { sql: "SELECT asin, updated_at FROM ads_products WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT asin, attempted_at FROM ads_product_metadata_attempts WHERE profile_id = ?", args: [profileId] },
@@ -63,8 +78,16 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
     })
     : attemptedMissing;
   const existing = allAsins.filter(a => updatedByAsin.has(a)).sort(byOldestStamp(updatedByAsin));
+  const staleMs = staleBefore && /^\d{4}-/.test(staleBefore) ? Date.parse(staleBefore) : NaN;
+  const notThisPass = stampMap => a => beforeCutoff(stampMap.get(a), staleBefore, staleMs);
   // Prioritize unattempted ASINs, then oldest omitted attempts, then oldest refreshed ASINs so retries always advance.
-  const asins = missingOnly ? [...unattemptedMissing, ...eligibleAttemptedMissing] : [...unattemptedMissing, ...attemptedMissing, ...existing];
+  const asins = missingOnly
+    ? [...unattemptedMissing, ...eligibleAttemptedMissing]
+    : [
+      ...unattemptedMissing,
+      ...attemptedMissing.filter(notThisPass(attemptedByAsin)),
+      ...existing.filter(a => notThisPass(updatedByAsin)(a) && notThisPass(attemptedByAsin)(a)),
+    ];
   let updated = 0;
   for (let i = 0; i < asins.length; i += PAGE) {
     deadline.throwIfAborted();

@@ -19,7 +19,7 @@
     const out = mag > 0 && mag < 1e15 && !/e/i.test(String(mag))
       ? Number(`${Math.round(Number(`${mag}e2`))}e-2`)
       : Math.round(mag * 100) / 100;
-    if (!Number.isFinite(out)) return null;
+    if (!Number.isFinite(out) || out === 0) return Number.isFinite(out) ? 0 : null;
     return n < 0 ? -out : out;
   };
   const optNum = v => (v == null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
@@ -56,13 +56,14 @@
     const rawFreight = optNum(r.freight);
     const rawExpFee = optNum(r.expFee);
     const rawFee = optNum(r.fee);
+    const rawOtherFees = optNum(r.otherFees);
     const price = rawPrice == null ? null : round2(rawPrice);
     const cost = rawCost == null ? null : round2(rawCost);
     const freight = rawFreight == null ? null : round2(rawFreight);
     const expFee = rawExpFee == null ? null : round2(rawExpFee);
     const fee = rawFee == null ? null : round2(rawFee);
     const feesPrice = optNum(r.feesPrice);
-    const otherFees = optNum(r.otherFees);
+    const otherFees = rawOtherFees == null ? null : round2(rawOtherFees);
     const leadTimeDays = optNum(r.leadTimeDays);
     const baseReferral = "_baseReferral" in r ? optNum(r._baseReferral) : resolveBaseReferral(r);
     const rate = optNum(r.referralRate) ?? (feesPrice && baseReferral != null ? baseReferral / feesPrice : null);
@@ -262,9 +263,39 @@
     wire(root, data) {
       const g = SP._grids.roi;
       let appliedRev = typeof data?.rev === "number" ? data.rev : 0;
+      let appliedAsOf = typeof data?.asOf === "string" ? data.asOf : "";
       let nextLocalSeq = 0;
       let appliedLocalSeq = 0;
+      const hiddenDrafts = new Map();
+      const openSimInput = (td, row, val = row.price ?? "", { select = true, start = null, end = null } = {}) => {
+        if (!td || !row) return false;
+        td.innerHTML = `<input class="cellin" type="number" step="0.01" min="0" data-sim-input="${SP.esc(row._k)}" value="${SP.esc(val)}" aria-label="Simulate selling price for ${SP.esc(row.sku || row.asin)}">`;
+        const nextInput = $("[data-sim-input]", td);
+        if (!(nextInput instanceof HTMLInputElement)) return false;
+        nextInput.focus();
+        if (select) nextInput.select();
+        else if (typeof start === "number") {
+          try { nextInput.setSelectionRange(start, end ?? start); } catch { /* Ignore non-selectable input types. */ }
+        }
+        return true;
+      };
+      const restoreHiddenDrafts = () => {
+        if (!hiddenDrafts.size || !root.isConnected) return;
+        for (const [asin, draft] of [...hiddenDrafts.entries()]) {
+          const btn = $(`[data-sim-price="${asin}"]`, root);
+          const row = g.rows.find(x => x._k === asin);
+          if (openSimInput(btn?.closest("td"), row, draft.value, { select: false, start: draft.start, end: draft.end })) {
+            hiddenDrafts.delete(asin);
+          }
+        }
+      };
       const syncFromServer = (products, { preserveSim = true } = {}) => {
+        if (!preserveSim) hiddenDrafts.clear();
+        const activeEl = document.activeElement;
+        const activeDraft = preserveSim && activeEl instanceof HTMLInputElement && root.contains(activeEl) && activeEl.dataset.simInput
+          ? { asin: activeEl.dataset.simInput, value: activeEl.value, start: activeEl.selectionStart, end: activeEl.selectionEnd }
+          : null;
+        if (activeDraft) hiddenDrafts.set(activeDraft.asin, activeDraft);
         const simByAsin = preserveSim
           ? new Map(g.rows.filter(r => r._simPrice != null).map(r => [r.asin, r._simPrice]))
           : new Map();
@@ -278,16 +309,23 @@
           return row;
         });
         SP.refreshGrid("roi");
+        restoreHiddenDrafts();
       };
       const applySnapshot = (localSeq, res, { preserveSim = true } = {}) => {
+        const nextAsOf = typeof res?.asOf === "string" ? res.asOf : "";
         if (typeof res?.rev === "number") {
           if (res.rev < appliedRev) return false;
+          if (res.rev === appliedRev && appliedAsOf && nextAsOf && nextAsOf < appliedAsOf) return false;
+          if (nextAsOf && (res.rev > appliedRev || !appliedAsOf || nextAsOf > appliedAsOf)) appliedAsOf = nextAsOf;
           appliedRev = res.rev;
         } else if (localSeq < appliedLocalSeq) {
           return false;
+        } else if (nextAsOf) {
+          appliedAsOf = nextAsOf;
         }
         if (localSeq > appliedLocalSeq) appliedLocalSeq = localSeq;
-        syncFromServer(res?.products, { preserveSim });
+        if (!Array.isArray(res?.products)) return Boolean(res?.reloadRequired);
+        syncFromServer(res.products, { preserveSim });
         return true;
       };
 
@@ -303,14 +341,6 @@
           const v = row[col.key];
           td.innerHTML = col.fmt ? col.fmt(v, row) : (v == null ? "" : SP.esc(v));
         });
-      };
-
-      const openSimInput = (td, row, val = row.price ?? "") => {
-        if (!td || !row) return;
-        td.innerHTML = `<input class="cellin" type="number" step="0.01" min="0" data-sim-input="${SP.esc(row._k)}" value="${SP.esc(val)}" aria-label="Simulate selling price for ${SP.esc(row.sku || row.asin)}">`;
-        const nextInput = $("[data-sim-input]", td);
-        nextInput?.focus();
-        nextInput?.select();
       };
 
       const focusRestoreTarget = el => {
@@ -361,11 +391,18 @@
         pointerDown = false;
         if (pendingBlurRefresh) reconcileGridAfterBlur(document.activeElement);
       }, sig);
+      document.addEventListener("click", () => {
+        if (hiddenDrafts.size) setTimeout(restoreHiddenDrafts, 0);
+      }, { ...sig, capture: true });
+      document.addEventListener("input", () => {
+        if (hiddenDrafts.size) setTimeout(restoreHiddenDrafts, 0);
+      }, { ...sig, capture: true });
 
       const commitSimPrice = (input, { refresh = true } = {}) => {
         if (!input || input.dataset.done === "1") return;
         input.dataset.done = "1";
         const asin = input.dataset.simInput;
+        hiddenDrafts.delete(asin);
         const tr = input.closest("tr");
         const r = g.rows.find(x => x._k === asin);
         if (!r) return;
@@ -418,6 +455,15 @@
         try {
           const res = await SP.api.post("/api/products", { action: "save", asin: r.asin, ...payload });
           if (!root.isConnected) return;
+          if (res?.reloadRequired) {
+            applySnapshot(localSeq, res, { preserveSim: true });
+            onLocalUpdate();
+            recomputeRoiRow(r);
+            SP.refreshGrid("roi");
+            modal.remove();
+            SP.toast("Saved, but could not reload all rows. Refresh the page to sync.");
+            return;
+          }
           const applied = applySnapshot(localSeq, res, { preserveSim: true });
           modal.remove();
           SP.toast(applied ? "Product changes saved." : "Saved on server; kept newer changes.");
@@ -605,6 +651,7 @@
         } else if (e.key === "Escape") {
           e.preventDefault();
           input.dataset.done = "1";
+          hiddenDrafts.delete(input.dataset.simInput);
           SP.refreshGrid("roi");
         }
       });

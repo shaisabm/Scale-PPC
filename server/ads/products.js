@@ -24,7 +24,7 @@ const normalizeAdState = value => {
  * Titles and image URLs for every ASIN the stored ads data mentions, from the read-only product
  * metadata lookup. Products Amazon doesn't return keep whatever was stored before.
  */
-export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false } = {}) {
+export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, onWriteStmts = null } = {}) {
   await migrate(db);
   const deadline = signal ?? AbortSignal.timeout(timeoutMs);
   // History rows list an ad group's ASINs comma-separated; a group advertising several needs them all.
@@ -102,7 +102,10 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
         args: [profileId, asin, at],
       });
     }
-    if (pageStmts.length) await db.batch(pageStmts, "write");
+    if (pageStmts.length) {
+      if (returnedCount && onWriteStmts) pageStmts.push(...onWriteStmts());
+      await db.batch(pageStmts, "write");
+    }
     updated += returnedCount;
   }
   return updated;

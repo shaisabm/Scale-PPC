@@ -522,4 +522,104 @@ describe("/Products/ROI", () => {
     expect(rowTwoInput).not.toBeNull();
     expect(document.activeElement).toBe(rowTwoInput);
   });
+
+  it("rejects older asOf on equal rev and preserves active inline simulation draft during live fee updates", async () => {
+    let resolveFee;
+    let state = [{
+      asin: "B0DRAFT001", sku: "SLX-D1", parent: "", title: "Draft Row",
+      image: null, price: 20, cost: 4, freight: 1,
+      expFee: null, fee: 5, referral: 3, feesPrice: 20, referralRate: 0.15, otherFees: 0,
+      payout: 12, profit: 7, roi: 140, margin: 35, breakEvenPrice: 11.76, daysToDouble: null,
+    }];
+    stubNavigation();
+    stubFetch({
+      "GET /api/products": () => ({ rev: 5, asOf: "2026-12-11", hasSpCredentials: true, products: state }),
+      "POST /api/products": init => {
+        const body = JSON.parse(init.body);
+        if (body.action === "updateExpectedFees") {
+          return new Promise(resolve => { resolveFee = resolve; });
+        }
+        return { rev: 5, asOf: "2026-12-10", products: [{ ...state[0], cost: 99 }] };
+      },
+    });
+
+    openApp("/Products/ROI", { env: "production", realData: true });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+
+    // Equal rev (5 === 5) with older asOf ("2026-12-10" < "2026-12-11") must NOT overwrite current costs.
+    document.querySelector('[data-act="fee"]').click();
+    await vi.waitFor(() => expect(typeof resolveFee).toBe("function"));
+
+    // Start typing a simulated price without committing; release fee update with preserveSim: true.
+    rowByAsin("B0DRAFT001").querySelector('[data-sim-price="B0DRAFT001"]').click();
+    const draftInput = document.querySelector('[data-sim-input="B0DRAFT001"]');
+    draftInput.value = "31.5";
+    draftInput.focus();
+
+    resolveFee({ ok: true, rev: 5, asOf: "2026-12-10", updatedCount: 0, errors: [], products: [{ ...state[0], cost: 99 }] });
+    await vi.waitFor(() => expect(document.querySelector('[data-act="fee"]').disabled).toBe(false));
+    expect(rowByAsin("B0DRAFT001").children[5].textContent).toBe("$4.00");
+    const keptDraft = document.querySelector('[data-sim-input="B0DRAFT001"]');
+    expect(keptDraft).not.toBeNull();
+    expect(keptDraft.value).toBe("31.5");
+    expect(document.activeElement).toBe(keptDraft);
+
+    // Higher rev (6 > 5) applies even with older asOf and still keeps the active draft mounted.
+    let resolveNextFee;
+    stubFetch({
+      "POST /api/products": () => new Promise(resolve => { resolveNextFee = resolve; }),
+    });
+    document.querySelector('[data-act="fee"]').click();
+    await vi.waitFor(() => expect(typeof resolveNextFee).toBe("function"));
+    keptDraft.focus();
+    resolveNextFee({ ok: true, rev: 6, asOf: "2026-12-10", updatedCount: 1, errors: [], products: [{ ...state[0], expFee: 5 }] });
+    await vi.waitFor(() => expect(rowByAsin("B0DRAFT001").children[7].textContent).toBe("$5.00"));
+    expect(document.querySelector('[data-sim-input="B0DRAFT001"]')?.value).toBe("31.5");
+    document.querySelector('[data-sim-input="B0DRAFT001"]').dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+
+    // Draft survives when an active price filter removes the row mid-edit and restores once cleared.
+    let resolveHideNow;
+    stubFetch({
+      "POST /api/products": init => {
+        const body = JSON.parse(init.body);
+        if (body.action === "save") return { ok: true, reloadRequired: true, rev: 8, asOf: "2026-12-12", products: null };
+        return new Promise(resolve => { resolveHideNow = resolve; });
+      },
+    });
+    document.querySelector('[data-act="fee"]').click();
+    await vi.waitFor(() => expect(typeof resolveHideNow).toBe("function"));
+    resolveHideNow({ ok: true, rev: 7, asOf: "2026-12-11", updatedCount: 0, errors: [], products: [{ ...state[0], price: 28, expFee: 5 }] });
+    await vi.waitFor(() => expect(rowByAsin("B0DRAFT001").children[4].textContent).toBe("$28.00"));
+
+    grid().querySelector('[data-gfilter="price"]').click();
+    const minFilter = document.querySelector('.grid-num-filter-pop [data-gfilter-val="0"]');
+    minFilter.value = "24";
+    minFilter.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector(".grid-num-filter-pop [data-gfilter-apply]").click();
+    expect(rows()).toHaveLength(1);
+
+    resolveHideNow = null;
+    rowByAsin("B0DRAFT001").querySelector('[data-sim-price="B0DRAFT001"]').click();
+    const visibleDraft = document.querySelector('[data-sim-input="B0DRAFT001"]');
+    visibleDraft.value = "33.75";
+    document.querySelector('[data-act="fee"]').click();
+    await vi.waitFor(() => expect(typeof resolveHideNow).toBe("function"));
+    visibleDraft.focus();
+    resolveHideNow({ ok: true, rev: 8, asOf: "2026-12-11", updatedCount: 1, errors: [], products: [{ ...state[0], price: 20, expFee: 5 }] });
+    await vi.waitFor(() => expect(rows()).toHaveLength(0));
+
+    // Remove the price filter: B0DRAFT001 reappears with the "33.75" draft restored!
+    grid().querySelector('[data-gfilter="price"]').click();
+    document.querySelector(".grid-num-filter-pop [data-gfilter-remove]").click();
+    await vi.waitFor(() => expect(document.querySelector('[data-sim-input="B0DRAFT001"]')?.value).toBe("33.75"));
+    document.querySelector('[data-sim-input="B0DRAFT001"]').dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+
+    // Post-commit read error (`reloadRequired: true`) closes Save modal, keeps optimistic local row, and warns clearly.
+    rowByAsin("B0DRAFT001").querySelector('[data-edit-cost="cost"]').click();
+    document.querySelector('.modal [name="c"]').value = "6.50";
+    document.querySelector(".modal [data-ok]").click();
+    await vi.waitFor(() => expect(rowByAsin("B0DRAFT001").children[5].textContent).toBe("$6.50"));
+    expect(document.querySelector(".modal")).toBeNull();
+    expect(document.querySelector("#toast").textContent).toContain("Saved, but could not reload all rows");
+  });
 });

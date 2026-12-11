@@ -326,7 +326,7 @@ export async function inventorySyncedOn(runner, profileId, date) {
  * which won't change within the day.
  */
 export async function catalogRemaining(db, profileId, date, asins) {
-  const { rows } = await db.execute({ sql: "SELECT asin FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND (status = 'done' OR (status = 'failed' AND error LIKE '%HTTP 404%'))", args: [profileId, date] });
+  const { rows } = await db.execute({ sql: "SELECT asin FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND (status = 'done' OR (status = 'failed' AND error LIKE '%catalog HTTP 404%'))", args: [profileId, date] });
   const done = new Set(rows.map(r => String(r.asin)));
   return asins.filter(a => !done.has(a));
 }
@@ -437,13 +437,14 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       if (pricing.status !== 200 && pricing.status !== 404) throw new Error(`pricing HTTP ${pricing.status}`);
       const offers = pricing.status === 200 ? (pricing.data?.payload || [])[0]?.Product?.Offers || [] : [];
       const offer = offers[0];
+      const channel = String(offer?.FulfillmentChannel || "AMAZON").toUpperCase();
       const listPrice = optional(item.data.attributes?.list_price?.[0]?.value);
       const price = optional(offer?.BuyingPrice?.ListingPrice) ?? listPrice;
       let fees = { referral: null, fba: null, other: null };
       if (price) {
         if (stepTimeUp?.()) return { errors, complete: false };
         const est = await sp.request("POST", `/products/fees/v0/items/${asin}/feesEstimate`, { body: { FeesEstimateRequest: {
-          MarketplaceId: sp.marketplaceId, IsAmazonFulfilled: (offer?.FulfillmentChannel || "AMAZON") === "AMAZON",
+          MarketplaceId: sp.marketplaceId, IsAmazonFulfilled: channel === "AMAZON",
           PriceToEstimateFees: { ListingPrice: { CurrencyCode: "USD", Amount: price } }, Identifier: `scale-ppc-${asin}`,
         } } });
         if (est.status !== 200) throw new Error(`fees HTTP ${est.status}`);
@@ -459,7 +460,7 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
         };
         const total = optional(est.data?.payload?.FeesEstimateResult?.FeesEstimate?.TotalFeesEstimate);
         // A merchant-fulfilled offer has no FBA fee: zero, known.
-        const merchant = offer?.FulfillmentChannel === "MERCHANT";
+        const merchant = channel === "MERCHANT";
         const referral = fee("ReferralFee"), fba = fee("FBAFees") ?? (merchant ? 0 : null);
         if (list.length) fees = { referral, fba, other: total == null ? null : Math.max(0, total - (referral || 0) - (fba || 0)) };
       }
@@ -486,7 +487,7 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       errors.push(`${asin}: ${err.message}`);
       // Throttled, failing on Amazon's side, or cut off at the time limit: leave this ASIN and the
       // rest unmarked, for the next run.
-      if (/HTTP (429|5\d\d)/.test(err.message) || err.name === "AbortError" || err.name === "TimeoutError" || timeUp()) return { errors, complete: false };
+      if (/HTTP (429|5\d\d)|^fees ServiceError\b/.test(err.message) || err.name === "AbortError" || err.name === "TimeoutError" || timeUp()) return { errors, complete: false };
       const snapshotStmt = { sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'failed', ?, ?)", args: [profileId, date, asin, err.message, at] };
       fetched = {
         kind: "failed",

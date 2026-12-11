@@ -26,7 +26,7 @@ export function round2(value) {
   const out = mag > 0 && mag < 1e15 && !/e/i.test(String(mag))
     ? Number(`${Math.round(Number(`${mag}e2`))}e-2`)
     : Math.round(mag * 100) / 100;
-  if (!Number.isFinite(out)) return null;
+  if (!Number.isFinite(out) || out === 0) return Number.isFinite(out) ? 0 : null;
   return n < 0 ? -out : out;
 }
 
@@ -79,7 +79,8 @@ const withWriteTx = (db, fn) => retryBusy(async () => {
 });
 
 function parseAsin(raw) {
-  const asin = String(raw || "").trim().toUpperCase();
+  if (typeof raw !== "string") throw new RoiInputError("Choose a valid 10-character ASIN.");
+  const asin = raw.trim().toUpperCase();
   if (!ASIN_RE.test(asin)) throw new RoiInputError("Choose a valid 10-character ASIN.");
   return asin;
 }
@@ -117,13 +118,14 @@ export function computeRoiMetrics(raw) {
   const rawFreight = optNum(raw.freight);
   const rawExpFee = optNum(raw.expFee);
   const rawFee = optNum(raw.fee);
+  const rawOtherFees = optNum(raw.otherFees);
   const price = rawPrice == null ? null : round2(rawPrice);
   const cost = rawCost == null ? null : round2(rawCost);
   const freight = rawFreight == null ? null : round2(rawFreight);
   const expFee = rawExpFee == null ? null : round2(rawExpFee);
   const fee = rawFee == null ? null : round2(rawFee);
+  const otherFees = rawOtherFees == null ? null : round2(rawOtherFees);
   const feesPrice = optNum(raw.feesPrice);
-  const otherFees = optNum(raw.otherFees);
   const leadTimeDays = optNum(raw.leadTimeDays);
   const baseReferral = optNum(raw.feesReferral ?? raw.referral);
   const referralRate = optNum(raw.referralRate)
@@ -200,9 +202,16 @@ export async function listRoiProducts(db, { profileId, timeZone = DEFAULT_TIME_Z
     },
     {
       sql: `SELECT asin, sku, product_name FROM sp_inventory
-            WHERE profile_id = ? AND date = (SELECT MAX(date) FROM sp_inventory WHERE profile_id = ?)
+            WHERE profile_id = ? AND date = (
+              SELECT MAX(d) FROM (
+                SELECT MAX(date) AS d FROM sp_inventory WHERE profile_id = ?
+                UNION ALL
+                SELECT last_asin AS d FROM product_roi_refresh
+                WHERE profile_id = ? AND kind = 'inventory' AND status = 'done' AND last_asin <> ''
+              )
+            )
             ORDER BY total DESC, sku ASC`,
-      args: [profileId, profileId],
+      args: [profileId, profileId, profileId],
     },
     {
       sql: `SELECT asin, MAX(parent_asin) AS parent_asin FROM sp_sales_traffic
@@ -381,15 +390,18 @@ export async function saveRoiProduct(db, {
   hasFreightCost = false,
   hasExpectedFee = false,
   timeZone = DEFAULT_TIME_ZONE,
-  now = Date.now(),
+  now = Date.now,
 } = {}) {
   await migrate(db);
   const asin = parseAsin(rawAsin);
   const parsedProd = hasProductionCost ? parseCostInput(productionCost, "Production cost") : undefined;
   const parsedFreight = hasFreightCost ? parseCostInput(freightCost, "Freight cost") : undefined;
   const parsedExpFee = hasExpectedFee ? parseCostInput(expectedFee, "Expected fulfillment fee") : undefined;
-  const at = new Date(now).toISOString();
-  const asOf = todayIn(timeZone, now);
+  const getNow = typeof now === "function" ? now : () => now;
+  const editNow = getNow();
+  const at = new Date(editNow).toISOString();
+  const asOf = todayIn(timeZone, editNow);
+  let committedRev = null;
 
   if (hasProductionCost || hasFreightCost || hasExpectedFee) {
     // Select effective cost row and mutate inside one write transaction so overlapping
@@ -406,7 +418,8 @@ export async function saveRoiProduct(db, {
         const nextProd = hasProductionCost ? parsedProd : optNum(target?.production_cost);
         const nextFreight = hasFreightCost ? parsedFreight : optNum(target?.freight_cost);
 
-        if (nextProd == null && nextFreight == null) {
+        const fallback = target && costOn(rows.filter(r => String(r.start_date || "") !== startDate), asOf);
+        if (nextProd == null && nextFreight == null && !fallback) {
           if (target) {
             await tx.execute({
               sql: "DELETE FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ?",
@@ -427,11 +440,11 @@ export async function saveRoiProduct(db, {
       }
 
       await bumpRoiRevision(tx, profileId, at);
+      committedRev = Number((await tx.execute({
+        sql: "SELECT COALESCE(SUM(rev), 0) AS rev FROM product_roi_refresh WHERE profile_id = ?",
+        args: [profileId],
+      })).rows[0]?.rev || 0);
       if (hasExpectedFee) {
-        const manualRev = Number((await tx.execute({
-          sql: "SELECT COALESCE(SUM(rev), 0) AS rev FROM product_roi_refresh WHERE profile_id = ?",
-          args: [profileId],
-        })).rows[0]?.rev || 0);
         await tx.execute({
           sql: `INSERT INTO product_roi_settings (profile_id, asin, expected_fulfillment_fee, manual_rev, updated_at)
                 VALUES (?, ?, ?, ?, ?)
@@ -439,12 +452,24 @@ export async function saveRoiProduct(db, {
                   expected_fulfillment_fee = excluded.expected_fulfillment_fee,
                   manual_rev = excluded.manual_rev,
                   updated_at = excluded.updated_at`,
-          args: [profileId, asin, parsedExpFee, manualRev, at],
+          args: [profileId, asin, parsedExpFee, committedRev, at],
         });
       }
     });
   }
-  return listRoiProducts(db, { profileId, timeZone, now });
+  const readNow = getNow();
+  try {
+    return await listRoiProducts(db, { profileId, timeZone, now: readNow });
+  } catch (err) {
+    if (committedRev == null) throw err;
+    return {
+      products: null,
+      asOf: todayIn(timeZone, readNow),
+      updatedAt: at,
+      rev: committedRev,
+      reloadRequired: true,
+    };
+  }
 }
 
 async function allKnownProductAsins(db, profileId) {
@@ -468,8 +493,11 @@ function parseTargetState(raw) {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return { all: parsed, todo: parsed };
-    if (parsed && Array.isArray(parsed.all) && Array.isArray(parsed.todo)) return parsed;
+    if (Array.isArray(parsed)) return { all: parsed, todo: parsed, cutoffs: {} };
+    if (parsed && Array.isArray(parsed.all) && Array.isArray(parsed.todo)) {
+      const cutoffs = parsed.cutoffs && typeof parsed.cutoffs === "object" ? parsed.cutoffs : {};
+      return { all: parsed.all, todo: parsed.todo, cutoffs };
+    }
   } catch { /* Treat corrupt checkpoint metadata as forcing a fresh generation. */ }
   return null;
 }
@@ -521,6 +549,15 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
     const prevTodo = prevState?.todo || [];
     const remainingPrev = lastAsin ? prevTodo.filter(a => a > lastAsin) : prevTodo;
     const hasNewTargets = resuming && asins.some(a => !prevAll.has(a));
+    if (resuming && prevState && !hasNewTargets && !remainingPrev.length) {
+      const nextStatus = adsPending ? "ads" : "idle";
+      const generation = Number(existing.generation || 1);
+      await tx.execute({
+        sql: "UPDATE product_roi_refresh SET status = ?, last_asin = '', target_asins = '', updated_at = ? WHERE profile_id = ? AND kind = ?",
+        args: [nextStatus, at, profileId, kind],
+      });
+      return { mode: adsPending ? "ads" : "done", generation, startedRev: Number(existing.started_rev || 0), cutoffs: {}, targetAsins: [] };
+    }
     const pendingSet = new Set(remainingPrev);
     const targetAsins = !resuming
       ? asins
@@ -528,13 +565,22 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
         ? asins.filter(a => !prevAll.has(a) || pendingSet.has(a))
         : (remainingPrev.length ? remainingPrev : asins);
     const startFresh = !resuming || hasNewTargets || !remainingPrev.length;
+    const existingStartedRev = Number(existing?.started_rev || 0);
+    const prevCutoffs = prevState?.cutoffs || {};
+    const cutoffs = {};
+    if (resuming && hasNewTargets && prevState) {
+      for (const a of targetAsins) {
+        if (pendingSet.has(a)) cutoffs[a] = Number(prevCutoffs[a] ?? existingStartedRev);
+      }
+    }
 
     if (timeUp()) {
-      return { mode: "deadline", generation: Number(existing?.generation || 0), startedRev: totalRev, targetAsins: [] };
+      return { mode: "deadline", generation: Number(existing?.generation || 0), startedRev: totalRev, cutoffs: {}, targetAsins: [] };
     }
 
     if (startFresh) {
       const generation = Number(existing?.generation || 0) + 1;
+      const meta = Object.keys(cutoffs).length ? { all: asins, todo: targetAsins, cutoffs } : { all: asins, todo: targetAsins };
       await tx.execute({
         sql: `INSERT INTO product_roi_refresh (profile_id, kind, status, generation, last_asin, started_rev, target_asins, rev, updated_at)
               VALUES (?, ?, 'partial', ?, '', ?, ?, 0, ?)
@@ -545,12 +591,12 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
                 started_rev = excluded.started_rev,
                 target_asins = excluded.target_asins,
                 updated_at = excluded.updated_at`,
-        args: [profileId, kind, generation, totalRev, JSON.stringify({ all: asins, todo: targetAsins }), at],
+        args: [profileId, kind, generation, totalRev, JSON.stringify(meta), at],
       });
-      return { mode: "catalog", generation, startedRev: totalRev, targetAsins };
+      return { mode: "catalog", generation, startedRev: totalRev, cutoffs, targetAsins };
     }
 
-    return { mode: "catalog", generation: Number(existing.generation || 1), startedRev: Number(existing.started_rev || 0), targetAsins };
+    return { mode: "catalog", generation: Number(existing.generation || 1), startedRev: existingStartedRev, cutoffs: prevCutoffs, targetAsins };
   });
 
   if (claim.mode !== "catalog") {
@@ -573,7 +619,8 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
       sql: "SELECT manual_rev FROM product_roi_settings WHERE profile_id = ? AND asin = ?",
       args: [profileId, asin],
     })).rows[0];
-    if (Number(existingSetting?.manual_rev || 0) > claim.startedRev) return false;
+    const cutoffRev = claim.cutoffs && Object.hasOwn(claim.cutoffs, asin) ? claim.cutoffs[asin] : claim.startedRev;
+    if (Number(existingSetting?.manual_rev || 0) > cutoffRev) return false;
     const feeAt = new Date(now()).toISOString();
     await tx.execute({
       sql: `INSERT INTO product_roi_settings (profile_id, asin, expected_fulfillment_fee, manual_rev, updated_at)
@@ -748,7 +795,10 @@ export async function refreshRoiProducts(db, {
     if (!adsSkipped) {
       try {
         const timeoutMs = Math.min(8000, remainingMs);
-        await refreshProducts(db, ads, profileId, at, { timeoutMs });
+        await refreshProducts(db, ads, profileId, new Date(now()).toISOString(), {
+          timeoutMs,
+          onWriteStmts: () => [roiRevisionStmt(profileId, new Date(now()).toISOString(), "refresh")],
+        });
       } catch (err) {
         adsSkipped = true;
         if (err.name !== "AbortError" && err.name !== "TimeoutError" && !timeUp()) {

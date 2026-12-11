@@ -57,13 +57,13 @@ describe("Inventory Value server service", () => {
         args: [profileId],
       },
       {
-        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, fc_transfer, awd_on_hand, total, synced_at)
-              VALUES (?, '2026-12-07', 'SLX-BLK-01', 'B0GWFSPMYQ', 120, 1, 0, 121, '2026-12-07T14:00:00Z')`,
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, inbound_working, inbound_shipped, inbound_receiving, fc_transfer, awd_on_hand, total, synced_at)
+              VALUES (?, '2026-12-07', 'SLX-BLK-01', 'B0GWFSPMYQ', 120, 50, 6, 4, 1, 0, 181, '2026-12-07T14:00:00Z')`,
         args: [profileId],
       },
       {
-        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, fc_transfer, awd_on_hand, total, synced_at)
-              VALUES (?, '2026-12-07', 'SLX-BLK-02', 'B0GWFSPMYQ', 10, 0, 0, 10, '2026-12-07T14:00:00Z')`,
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, inbound_working, inbound_shipped, inbound_receiving, fc_transfer, awd_on_hand, total, synced_at)
+              VALUES (?, '2026-12-07', 'SLX-BLK-02', 'B0GWFSPMYQ', 10, 0, 2, 0, 0, 0, 12, '2026-12-07T14:00:00Z')`,
         args: [profileId],
       },
       {
@@ -110,12 +110,13 @@ describe("Inventory Value server service", () => {
     expect(blk).toMatchObject({
       price: 26.99,
       payout: 14.67,
+      inbound: 12,
       avail: 130,
       transfer: 1,
-      totalStock: 131,
+      totalStock: 143,
       incomingValue: null,
-      inAmazonValue: 1921.77,
-      totalValue: 1921.77,
+      inAmazonValue: 2097.81,
+      totalValue: 2097.81,
       image: "/api/ads/product-image?asin=B0GWFSPMYQ",
     });
 
@@ -145,13 +146,14 @@ describe("Inventory Value server service", () => {
     expect(result.totals).toMatchObject({
       prod: 10,
       freight: 5,
+      inbound: 12,
       avail: 181,
       transfer: 3,
       awd: 3,
-      totalStock: 202,
+      totalStock: 214,
       incomingValue: 180,
-      inAmazonValue: 2671.26,
-      totalValue: 2851.26,
+      inAmazonValue: 2847.30,
+      totalValue: 3027.30,
     });
   });
 
@@ -222,6 +224,9 @@ describe("Inventory Value server service", () => {
                   totalQuantity: 131,
                   inventoryDetails: {
                     fulfillableQuantity: 130,
+                    inboundWorkingQuantity: 40,
+                    inboundShippedQuantity: 5,
+                    inboundReceivingQuantity: 3,
                     reservedQuantity: { fcProcessingQuantity: 1, pendingTransshipmentQuantity: 0 },
                   },
                 }],
@@ -290,10 +295,11 @@ describe("Inventory Value server service", () => {
       asin: "B0GWFSPMYQ",
       price: 26.99,
       payout: 14.67,
+      inbound: 8,
       avail: 130,
       transfer: 1,
-      totalStock: 131,
-      inAmazonValue: 1921.77,
+      totalStock: 139,
+      inAmazonValue: 2039.13,
       image: "/api/ads/product-image?asin=B0GWFSPMYQ",
     });
 

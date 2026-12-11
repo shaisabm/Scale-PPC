@@ -48,13 +48,14 @@ export function computeInventoryRow(row) {
   const toawd = Number(row.toawd || 0);
   const tpl = Number(row.tpl || 0);
   const tplfba = Number(row.tplfba || 0);
+  const inbound = Number(row.inbound || 0);
   const avail = Number(row.avail || 0);
   const transfer = Number(row.transfer || 0);
   const awdToFba = Number(row.awdToFba || 0);
   const awd = Number(row.awd || 0);
 
   const incomingUnits = prod + freight + to3pl + toawd + tpl + tplfba;
-  const inAmazonUnits = avail + transfer + awdToFba + awd;
+  const inAmazonUnits = inbound + avail + transfer + awdToFba + awd;
   const totalStock = incomingUnits + inAmazonUnits;
   const incomingValue = payout != null && incomingUnits > 0 ? round(incomingUnits * payout) : null;
   const inAmazonValue = payout != null && inAmazonUnits > 0 ? round(inAmazonUnits * payout) : null;
@@ -74,6 +75,7 @@ export function computeInventoryRow(row) {
     toawd,
     tpl,
     tplfba,
+    inbound,
     avail,
     transfer,
     awdToFba,
@@ -108,6 +110,7 @@ export function summarizeInventoryRows(rows) {
     toawd: sumInt("toawd"),
     tpl: sumInt("tpl"),
     tplfba: sumInt("tplfba"),
+    inbound: sumInt("inbound"),
     avail: sumInt("avail"),
     transfer: sumInt("transfer"),
     awdToFba: sumInt("awdToFba"),
@@ -167,9 +170,10 @@ async function readInventoryState(db, { profileId, today }) {
   for (const r of invRes.rows) {
     const asin = String(r.asin || "").trim().toUpperCase();
     if (!ASIN_RE.test(asin)) continue;
-    const prev = invByAsin.get(asin) || { sku: "", title: "", avail: 0, transfer: 0, awd: 0 };
+    const prev = invByAsin.get(asin) || { sku: "", title: "", inbound: 0, avail: 0, transfer: 0, awd: 0 };
     if (!prev.sku && r.sku) prev.sku = String(r.sku);
     if (!prev.title && r.product_name) prev.title = String(r.product_name);
+    prev.inbound += Number(r.inbound_shipped || 0) + Number(r.inbound_receiving || 0);
     prev.avail += Number(r.fulfillable || 0);
     prev.transfer += Number(r.fc_transfer || 0);
     prev.awd += Number(r.awd_on_hand || 0);
@@ -233,6 +237,7 @@ function buildRows(state) {
       toawd: Number(loc?.to_awd || 0),
       tpl: Number(loc?.tpl || 0),
       tplfba: Number(loc?.tpl_to_fba || 0),
+      inbound: inv?.inbound || 0,
       avail: inv?.avail || 0,
       transfer: inv?.transfer || 0,
       awdToFba: 0,

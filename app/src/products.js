@@ -55,7 +55,7 @@
       ? invRound(row.price - (row.price * f.referralRate + f.fbaFee + f.otherFees))
       : null;
     const incomingUnits = (row.prod || 0) + (row.freight || 0) + (row.to3pl || 0) + (row.toawd || 0) + (row.tpl || 0) + (row.tplfba || 0);
-    const inAmazonUnits = (row.avail || 0) + (row.transfer || 0) + (row.awdToFba || 0) + (row.awd || 0);
+    const inAmazonUnits = (row.inbound || 0) + (row.avail || 0) + (row.transfer || 0) + (row.awdToFba || 0) + (row.awd || 0);
     const totalUnits = incomingUnits + inAmazonUnits;
     row.totalStock = totalUnits > 0 ? totalUnits : null;
     row.incomingValue = row.payout != null && incomingUnits > 0 ? invRound(incomingUnits * row.payout) : null;
@@ -86,6 +86,7 @@
       toawd: zeroNull(raw.toawd),
       tpl: zeroNull(raw.tpl),
       tplfba: zeroNull(raw.tplfba),
+      inbound: zeroNull(raw.inbound),
       avail: zeroNull(raw.avail),
       transfer: zeroNull(raw.transfer),
       awdToFba: zeroNull(raw.awdToFba),
@@ -100,9 +101,9 @@
 
   function sampleInventoryData() {
     const sampleStock = [
-      { avail: 150, transfer: 2, fbaFee: 8.27 },
-      { avail: 78, transfer: 2, fbaFee: 8.27 },
-      { avail: 0, transfer: 0, fbaFee: 5.53 },
+      { inbound: 10, avail: 150, transfer: 2, fbaFee: 8.27 },
+      { inbound: 0, avail: 78, transfer: 2, fbaFee: 8.27 },
+      { inbound: 0, avail: 0, transfer: 0, fbaFee: 5.53 },
     ];
     const rows = P.map((p, i) => ({
       asin: p.asin,
@@ -114,6 +115,7 @@
       fbaFee: sampleStock[i].fbaFee,
       otherFees: 0,
       hasFees: true,
+      inbound: sampleStock[i].inbound,
       avail: sampleStock[i].avail,
       transfer: sampleStock[i].transfer,
       awdToFba: 0,
@@ -146,6 +148,7 @@
       toawd: sumInt("toawd"),
       tpl: sumInt("tpl"),
       tplfba: sumInt("tplfba"),
+      inbound: sumInt("inbound"),
       avail: sumInt("avail"),
       transfer: sumInt("transfer"),
       awdToFba: sumInt("awdToFba"),
@@ -223,6 +226,7 @@
       manualCol(INV_LOCATIONS[3]),
       manualCol(INV_LOCATIONS[4], { label: invInfo("3PL", "Stocks in 3PL warehouse."), ariaLabel: "3PL" }),
       manualCol(INV_LOCATIONS[5]),
+      { key: "inbound", label: invInfo("Inbound", "FBA inbound shipments shipped to or being received at Amazon."), ariaLabel: "Inbound", group: "Stock location", align: "r", filterable: false, fmt: invStock },
       { key: "avail", label: "Available", group: "Stock location", align: "r", filterable: false, fmt: invStock },
       { key: "transfer", label: invInfo("Transfer", "Stocks being internally transferred between Amazon warehouses."), ariaLabel: "Transfer", group: "Stock location", align: "r", filterable: false, fmt: invStock },
       { key: "awdToFba", label: "AWD to FBA", group: "Stock location", align: "r", blankZero: true, fmt: invStock },
@@ -578,7 +582,7 @@
           const csvMoney = v => (v == null ? "" : Number(v).toFixed(2));
           const csvInt = v => (v == null ? "" : String(v));
           SP.downloadCSV("inventory-value.csv", [
-            ["ASIN", "SKU", "Title", "Price", "Payout", "Production", "Freight", "To 3PL", "To AWD", "3PL", "3PL to FBA", "Available", "Transfer", "AWD to FBA", "AWD", "Total Stock", "Incoming Value", "In Amazon Value", "Total Value"],
+            ["ASIN", "SKU", "Title", "Price", "Payout", "Production", "Freight", "To 3PL", "To AWD", "3PL", "3PL to FBA", "Inbound", "Available", "Transfer", "AWD to FBA", "AWD", "Total Stock", "Incoming Value", "In Amazon Value", "Total Value"],
             ...filtered.map(r => [
               r.asin,
               r.p.sku,
@@ -591,6 +595,7 @@
               csvInt(r.toawd),
               csvInt(r.tpl),
               csvInt(r.tplfba),
+              csvInt(r.inbound),
               csvInt(r.avail),
               csvInt(r.transfer),
               csvInt(r.awdToFba),

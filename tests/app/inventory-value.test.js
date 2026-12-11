@@ -20,13 +20,13 @@ describe("/Products/InventoryValue", () => {
 
     expect(groupHeaders()).toEqual([
       ["", 4],
-      ["Stock location", 11],
+      ["Stock location", 12],
       ["Payout value", 3],
       ["", 1],
     ]);
     expect(headers()).toEqual([
       "Product", "ASIN", "Price", "Payout",
-      "Production", "Freight", "To 3PL", "To AWD", "3PL", "3PL to FBA", "Available", "Transfer", "AWD to FBA", "AWD", "Total",
+      "Production", "Freight", "To 3PL", "To AWD", "3PL", "3PL to FBA", "Inbound", "Available", "Transfer", "AWD to FBA", "AWD", "Total",
       "Incoming", "In Amazon", "Total",
       "Action",
     ]);
@@ -41,6 +41,7 @@ describe("/Products/InventoryValue", () => {
     const tips = [...document.querySelectorAll('[data-grid="inv"] thead th .i')].map(el => el.getAttribute("title"));
     expect(tips).toEqual([
       "Stocks in 3PL warehouse.",
+      "FBA inbound shipments shipped to or being received at Amazon.",
       "Stocks being internally transferred between Amazon warehouses.",
       "Stocks in AWD warehouse.",
       "Estimated value of stocks currently in production or in freight based on payout from Amazon.",
@@ -49,19 +50,21 @@ describe("/Products/InventoryValue", () => {
 
     // Total row at top with blue Payout value totals.
     expect(sumRow().children[0].textContent).toBe("▾ Total");
-    expect(sumRow().children[10].textContent).toBe("228");
-    expect(sumRow().children[11].textContent).toBe("4");
-    expect(sumRow().children[14].textContent).toBe("232");
-    expect(sumRow().children[16].textContent).toBe("$3,009.04");
-    expect(sumRow().children[16].classList.contains("inv-sum-blue")).toBe(true);
-    expect(sumRow().children[17].textContent).toBe("$3,009.04");
+    expect(sumRow().children[10].textContent).toBe("10");
+    expect(sumRow().children[11].textContent).toBe("228");
+    expect(sumRow().children[12].textContent).toBe("4");
+    expect(sumRow().children[15].textContent).toBe("242");
+    expect(sumRow().children[17].textContent).toBe("$3,138.74");
     expect(sumRow().children[17].classList.contains("inv-sum-blue")).toBe(true);
+    expect(sumRow().children[18].textContent).toBe("$3,138.74");
+    expect(sumRow().children[18].classList.contains("inv-sum-blue")).toBe(true);
 
     // Zero-stock row sorts last and keeps location/value cells blank.
     expect(gridRows().map(r => r.dataset.k)).toEqual(["DEMO1001AA", "DEMO1002BB", "DEMO1003CC"]);
     expect(gridRows()[2].children[10].textContent).toBe("");
-    expect(gridRows()[2].children[14].textContent).toBe("");
-    expect(gridRows()[2].children[16].textContent).toBe("");
+    expect(gridRows()[2].children[11].textContent).toBe("");
+    expect(gridRows()[2].children[15].textContent).toBe("");
+    expect(gridRows()[2].children[17].textContent).toBe("");
     expect(document.querySelector(".grid-foot").textContent).toContain("Items 1 to 3 of 3");
   });
 
@@ -76,21 +79,21 @@ describe("/Products/InventoryValue", () => {
           image: "/api/ads/product-image?asin=B0GWFSPMYQ",
           price: 26.99, referralRate: 4.05 / 26.99, fbaFee: 8.27, otherFees: 0, hasFees: true,
           prod: 0, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0,
-          avail: 130, transfer: 1, awdToFba: 0, awd: 0,
+          inbound: 5, avail: 130, transfer: 1, awdToFba: 0, awd: 0,
         },
         {
           asin: "B0GV9B5Z8H", sku: "SLX-PNK-01", title: "Pink Jump Rope",
           image: "/api/ads/product-image?asin=B0GV9B5Z8H",
           price: 26.99, referralRate: 4.05 / 26.99, fbaFee: 8.27, otherFees: 0, hasFees: true,
           prod: 0, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0,
-          avail: 45, transfer: 2, awdToFba: 0, awd: 0,
+          inbound: 0, avail: 45, transfer: 2, awdToFba: 0, awd: 0,
         },
         {
           asin: "B0HMPR79CZ", sku: "SLX-CNT-01", title: "Counter Jump Rope",
           image: "/api/ads/product-image?asin=B0HMPR79CZ",
           price: 14.99, referralRate: 2.25 / 14.99, fbaFee: 5.53, otherFees: 0, hasFees: true,
           prod: 0, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0,
-          avail: 0, transfer: 0, awdToFba: 0, awd: 0,
+          inbound: 0, avail: 0, transfer: 0, awdToFba: 0, awd: 0,
         },
       ],
     };
@@ -110,9 +113,11 @@ describe("/Products/InventoryValue", () => {
     // Verify exact reference totals and product image URL.
     expect(gridRows()[0].querySelector("img.zero-thumb").getAttribute("src")).toBe("/api/ads/product-image?asin=B0GWFSPMYQ");
     expect(gridRows()[0].children[3].textContent).toBe("$14.67");
-    expect(gridRows()[0].children[16].textContent).toBe("$1,921.77");
-    expect(sumRow().children[14].textContent).toBe("178");
-    expect(sumRow().children[16].textContent).toBe("$2,611.26");
+    expect(gridRows()[0].children[10].textContent).toBe("5");
+    expect(gridRows()[0].children[17].textContent).toBe("$1,995.12");
+    expect(sumRow().children[10].textContent).toBe("5");
+    expect(sumRow().children[15].textContent).toBe("183");
+    expect(sumRow().children[17].textContent).toBe("$2,684.61");
 
     // Simulate price change on B0GWFSPMYQ: 26.99 -> 24.99 (no PUT/POST call).
     const callsBeforeSim = fetch.mock.calls.length;
@@ -124,8 +129,8 @@ describe("/Products/InventoryValue", () => {
 
     expect(fetch.mock.calls.length).toBe(callsBeforeSim);
     expect(gridRows()[0].children[3].textContent).toBe("$12.97");
-    expect(gridRows()[0].children[16].textContent).toBe("$1,699.07");
-    expect(sumRow().children[16].textContent).toBe("$2,388.56");
+    expect(gridRows()[0].children[17].textContent).toBe("$1,763.92");
+    expect(sumRow().children[17].textContent).toBe("$2,453.41");
 
     // Edit Production inline on B0GWFSPMYQ -> 20, persists via PUT /api/products?view=inventory-value.
     const putCalls = () => fetch.mock.calls.filter(([, i]) => i?.method === "PUT");
@@ -138,11 +143,11 @@ describe("/Products/InventoryValue", () => {
     await vi.waitFor(() => expect(putCalls()).toHaveLength(putCountBeforeInline + 1));
     expect(putCalls()[putCountBeforeInline][0]).toBe("/api/products?view=inventory-value");
     expect(JSON.parse(putCalls()[putCountBeforeInline][1].body)).toMatchObject({ asin: "B0GWFSPMYQ", prod: 20 });
-    expect(gridRows()[0].children[14].textContent).toBe("151");
-    expect(gridRows()[0].children[15].textContent).toBe("$259.40");
-    expect(gridRows()[0].children[17].textContent).toBe("$1,958.47");
-    expect(sumRow().children[15].textContent).toBe("$259.40");
-    expect(sumRow().children[17].textContent).toBe("$2,647.96");
+    expect(gridRows()[0].children[15].textContent).toBe("156");
+    expect(gridRows()[0].children[16].textContent).toBe("$259.40");
+    expect(gridRows()[0].children[18].textContent).toBe("$2,023.32");
+    expect(sumRow().children[16].textContent).toBe("$259.40");
+    expect(sumRow().children[18].textContent).toBe("$2,712.81");
 
     // Action button opens modal to edit pipeline stock for B0GV9B5Z8H.
     const putCountBeforeModal = putCalls().length;
@@ -154,7 +159,7 @@ describe("/Products/InventoryValue", () => {
     await vi.waitFor(() => expect(putCalls()).toHaveLength(putCountBeforeModal + 1));
     expect(putCalls()[putCountBeforeModal][0]).toBe("/api/products?view=inventory-value");
     expect(JSON.parse(putCalls()[putCountBeforeModal][1].body)).toMatchObject({ asin: "B0GV9B5Z8H", freight: 10 });
-    await vi.waitFor(() => expect(gridRows()[1].children[15].textContent).toBe("$146.70"));
+    await vi.waitFor(() => expect(gridRows()[1].children[16].textContent).toBe("$146.70"));
 
     // Escape cancels price edit without changing values; switching directly between inline editors commits the first.
     document.querySelector('[data-inv-price][data-asin="B0GWFSPMYQ"]').click();
@@ -181,7 +186,7 @@ describe("/Products/InventoryValue", () => {
     search.value = "Pink Jump";
     search.dispatchEvent(new Event("input", { bubbles: true }));
     expect(gridRows().map(r => r.dataset.k)).toEqual(["B0GV9B5Z8H"]);
-    expect(sumRow().children[14].textContent).toBe("57");
+    expect(sumRow().children[15].textContent).toBe("57");
     search.value = "";
     search.dispatchEvent(new Event("input", { bubbles: true }));
     expect(gridRows()).toHaveLength(3);
@@ -196,10 +201,10 @@ describe("/Products/InventoryValue", () => {
     document.querySelector('.grid-num-filter-pop [data-gfilter-apply]').click();
 
     expect(gridRows().map(r => r.dataset.k)).toEqual(["B0GWFSPMYQ"]);
-    expect(sumRow().children[14].textContent).toBe("151");
+    expect(sumRow().children[15].textContent).toBe("156");
     expect(document.querySelector(".grid-foot").textContent).toContain("Items 1 to 1 of 1");
 
-    // CSV export includes only the filtered row.
+    // CSV export includes only the filtered row and the Inbound column.
     const save = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:inv-csv");
     const anchor = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
     try {
@@ -207,7 +212,9 @@ describe("/Products/InventoryValue", () => {
       const reader = new FileReader();
       reader.readAsText(save.mock.calls[0][0]);
       await vi.waitFor(() => {
+        expect(reader.result).toContain("Inbound,Available");
         expect(reader.result).toContain("B0GWFSPMYQ");
+        expect(reader.result).toContain(",5,130,1,");
         expect(reader.result).not.toContain("B0GV9B5Z8H");
       });
     } finally {
@@ -219,7 +226,7 @@ describe("/Products/InventoryValue", () => {
     document.querySelector('[data-gfilter="totalStock"]').click();
     document.querySelector('.grid-num-filter-pop [data-gfilter-remove]').click();
     document.querySelector('[data-act="refresh"]').click();
-    await vi.waitFor(() => expect(gridRows()[0].children[10].textContent).toBe("140"));
+    await vi.waitFor(() => expect(gridRows()[0].children[11].textContent).toBe("140"));
     expect(document.querySelector("#toast").textContent).toContain("Products refreshed.");
   });
 
@@ -250,7 +257,7 @@ describe("/Products/InventoryValue", () => {
     input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
 
     await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Save failed."));
-    expect(gridRows()[0].children[14].textContent).toBe("10");
+    expect(gridRows()[0].children[15].textContent).toBe("10");
   });
 
   it("serializes per-ASIN saves, isolates partial rollbacks, and preserves edits across refresh", async () => {
@@ -318,7 +325,7 @@ describe("/Products/InventoryValue", () => {
     expect(putQueue[1].body).toMatchObject({ asin: "B0GWFSPMYQ", prod: 0, freight: 20 });
     expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("..");
     expect(document.querySelector('[data-inv-loc="freight"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("20");
-    expect(gridRows()[0].children[14].textContent).toBe("30");
+    expect(gridRows()[0].children[15].textContent).toBe("30");
 
     putQueue[1].resolve(new Response(JSON.stringify({ asin: "B0GWFSPMYQ", prod: 0, freight: 20 }), {
       status: 200,
@@ -367,10 +374,10 @@ describe("/Products/InventoryValue", () => {
       rows: [{ ...baseRow, avail: 12, prod: 5, freight: 20 }],
     }), { status: 200, headers: { "Content-Type": "application/json" } }));
 
-    await vi.waitFor(() => expect(gridRows()[0].children[10].textContent).toBe("12"));
+    await vi.waitFor(() => expect(gridRows()[0].children[11].textContent).toBe("12"));
     expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("15");
     expect(document.querySelector('[data-inv-loc="freight"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("25");
-    expect(gridRows()[0].children[14].textContent).toBe("52");
+    expect(gridRows()[0].children[15].textContent).toBe("52");
 
     putQueue[4].resolve(new Response(JSON.stringify({ asin: "B0GWFSPMYQ", prod: 15, freight: 25 }), {
       status: 200,

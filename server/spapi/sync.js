@@ -411,10 +411,11 @@ export async function applyCatalogWrite(tx, { profileId, date, at, fetched }) {
 async function writeCatalogDetails(tx, { profileId, asin, at, catalog: c }) {
   const { rows } = await tx.execute({ sql: "SELECT sku, updated_at, catalog_at FROM sp_products WHERE profile_id = ? AND asin = ?", args: [profileId, asin] });
   if (!rows.length) {
+    // No offer has been read yet: keep updated_at empty so this catalog placeholder never outranks a valid offer.
     await tx.execute({
       sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, package, image_url, updated_at, catalog_at)
-            VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)`,
-      args: [profileId, asin, c.parent, c.title, c.brand, c.category, c.package, c.imageUrl, at, at],
+            VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, '', ?)`,
+      args: [profileId, asin, c.parent, c.title, c.brand, c.category, c.package, c.imageUrl, at],
     });
     return true;
   }

@@ -1256,8 +1256,8 @@ describe("/api/products route and bulk SP-API actions", () => {
 
     // 4) Newest offer with null fba_fee uses user's expFee instead of falling back to an older SKU's fee.
     await dbGen.batch([
-      { sql: "INSERT OR REPLACE INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, fees_price, updated_at) VALUES (?, 'B0ADSPA001', 'SPA-OLD', 'Old', 20, 3, 9, 20, '2026-12-10T09:00:00Z')", args: [profGen] },
-      { sql: "INSERT OR REPLACE INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, fees_price, updated_at) VALUES (?, 'B0ADSPA001', 'SPA-NEW', 'New', 20, 3, NULL, 20, '2026-12-10T15:00:00Z')", args: [profGen] },
+      { sql: "INSERT OR REPLACE INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at) VALUES (?, 'B0ADSPA001', 'SPA-OLD', 'Old', 20, 3, 9, 0, 20, '2026-12-10T09:00:00Z')", args: [profGen] },
+      { sql: "INSERT OR REPLACE INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at) VALUES (?, 'B0ADSPA001', 'SPA-NEW', 'New', 20, 3, NULL, 0, 20, '2026-12-10T15:00:00Z')", args: [profGen] },
       { sql: "INSERT OR REPLACE INTO product_roi_settings (profile_id, asin, expected_fulfillment_fee, manual_rev, updated_at) VALUES (?, 'B0ADSPA001', 5, 1, '2026-12-10T15:00:00Z')", args: [profGen] },
     ], "write");
     const listedWithNull = await listRoiProducts(dbGen, { profileId: profGen, now: Date.UTC(2026, 11, 10, 15, 5) });
@@ -1477,7 +1477,7 @@ describe("catalog failures, inventory checkpoints and image order", () => {
     data: { payload: { FeesEstimateResult: { Status: "Success", FeesEstimate: { TotalFeesEstimate: { Amount: 3 + fba }, FeeDetailList: [{ FeeType: "ReferralFee", FinalFee: { Amount: 3 } }, { FeeType: "FBAFees", FinalFee: { Amount: fba } }] } } } },
   });
   const productRows = async (db, profileId, asin) => (await db.execute({
-    sql: "SELECT sku, title, price, referral_fee, fba_fee, fees_price, updated_at FROM sp_products WHERE profile_id = ? AND asin = ? ORDER BY sku",
+    sql: "SELECT sku, title, price, referral_fee, fba_fee, fees_price, updated_at, catalog_at FROM sp_products WHERE profile_id = ? AND asin = ? ORDER BY sku",
     args: [profileId, asin],
   })).rows.map(r => ({ ...r }));
   const snapshot = async (db, profileId, asin) => {
@@ -1507,7 +1507,8 @@ describe("catalog failures, inventory checkpoints and image order", () => {
     const res = await refreshCatalog(db, sp, profileId, "2026-12-11", ["B0PRICE403"], "2026-12-11T12:00:00Z");
     expect(res).toEqual({ errors: ["B0PRICE403: pricing HTTP 403"], complete: true });
     expect(await productRows(db, profileId, "B0PRICE403")).toEqual([{
-      sku: "SKU-1", title: "New Title", price: 25, referral_fee: 3.75, fba_fee: 6.1, fees_price: 25, updated_at: "2026-12-10T00:00:00Z",
+      sku: "SKU-1", title: "New Title", price: 25, referral_fee: 3.75, fba_fee: 6.1, fees_price: 25,
+      updated_at: "2026-12-10T00:00:00Z", catalog_at: "2026-12-11T12:00:00Z",
     }]);
     const ranks = (await db.execute({ sql: "SELECT category_id, rank FROM sp_bsr WHERE profile_id = ? AND asin = 'B0PRICE403'", args: [profileId] })).rows;
     expect(ranks.map(r => [r.category_id, r.rank])).toEqual([["c1", 42]]);
@@ -1515,12 +1516,14 @@ describe("catalog failures, inventory checkpoints and image order", () => {
     expect(await catalogRemaining(db, profileId, "2026-12-11", ["B0PRICE403"])).toEqual(["B0PRICE403"]);
     expect((await listRoiProducts(db, { profileId })).rev).toBeGreaterThan(revBefore);
 
-    // A fee lookup refused for an ASIN with nothing stored yet keeps its catalog details, without a price or fees.
+    // A fee lookup refused for an ASIN with nothing stored yet keeps its catalog details in catalog_at,
+    // without claiming offer freshness (`updated_at: ""`), price, or fees.
     sp.pricing = offer(30, "SKU-2");
     const feeRes = await refreshCatalog(db, sp, profileId, "2026-12-11", ["B0FEE40301"], "2026-12-11T12:01:00Z");
     expect(feeRes).toEqual({ errors: ["B0FEE40301: fees HTTP 403"], complete: true });
     expect(await productRows(db, profileId, "B0FEE40301")).toEqual([{
-      sku: "", title: "Fresh Title", price: null, referral_fee: null, fba_fee: null, fees_price: null, updated_at: "2026-12-11T12:01:00Z",
+      sku: "", title: "Fresh Title", price: null, referral_fee: null, fba_fee: null, fees_price: null,
+      updated_at: "", catalog_at: "2026-12-11T12:01:00Z",
     }]);
     expect(await catalogRemaining(db, profileId, "2026-12-11", ["B0FEE40301"])).toEqual(["B0FEE40301"]);
   });
@@ -2114,5 +2117,101 @@ describe("ROI retry bookkeeping, fee amounts, prices and freshness", () => {
     expect(second).toMatchObject({ complete: true, skipped: [], updatedCount: 1, errors: [] });
     expect(catalogCalls).toEqual(["B0SVC00001"]);
     expect(second.products.map(p => [p.asin, p.expFee])).toEqual([["B0SVC00001", 4.25], ["B0SVC00002", 5.75]]);
+  });
+
+  it("keeps dependent ROI metrics null while otherFees is unknown", async () => {
+    expect(computeRoiMetrics({
+      price: 20, cost: 4, freight: 1, expFee: 5, fee: 5, referral: 3, feesPrice: 20, otherFees: null, leadTimeDays: 60,
+    })).toMatchObject({
+      otherFees: null,
+      payout: null,
+      profit: null,
+      roi: null,
+      margin: null,
+      breakEvenPrice: null,
+      daysToDouble: null,
+    });
+
+    const profileId = nextProfile();
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0NOOTH001', 'S1', 'Missing Total', 20, 3, 5, NULL, 20, '2026-12-11T10:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at) VALUES (?, 'B0NOOTH001', '', '', 4, 1, 't')",
+        args: [profileId],
+      },
+    ], "write");
+    const row = (await listRoiProducts(db, { profileId, now: NOW })).products[0];
+    expect(row).toMatchObject({
+      asin: "B0NOOTH001", otherFees: null, payout: null, profit: null, roi: null, margin: null, breakEvenPrice: null,
+    });
+  });
+
+  it("does not let a newer partial placeholder mask an older overlapping valid offer or FBA fee", async () => {
+    const profileId = stubEnv();
+    const db = await migrate(getDb());
+    const itemWithImage = (title, link) => ({
+      status: 200,
+      data: {
+        summaries: [{ itemName: title }],
+        relationships: [],
+        salesRanks: [],
+        attributes: {},
+        images: [{ marketplaceId: MARKETPLACE, images: [{ variant: "MAIN", link }] }],
+      },
+    });
+    const spPartial = {
+      marketplaceId: MARKETPLACE,
+      async request(_m, path) {
+        if (path.startsWith("/catalog/")) return itemWithImage("New Placeholder Title", "https://m.media-amazon.com/images/I/newph.jpg");
+        if (path.startsWith("/products/pricing")) return offer(25, "SKU-1");
+        return { status: 403, data: {} };
+      },
+    };
+    const spOffer = {
+      marketplaceId: MARKETPLACE,
+      async request(_m, path) {
+        if (path.startsWith("/catalog/")) return itemWithImage("Old Offer Title", "https://m.media-amazon.com/images/I/oldoff.jpg");
+        if (path.startsWith("/products/pricing")) return offer(25, "SKU-1");
+        return feeEstimate(6.1);
+      },
+    };
+
+    // Newer partial fetch commits first with no existing rows, then older overlapping valid offer commits.
+    await refreshCatalog(db, spPartial, profileId, "2026-12-11", ["B0PHOLD001"], "2026-12-11T12:01:00Z");
+    await refreshCatalog(db, spOffer, profileId, "2026-12-11", ["B0PHOLD001"], "2026-12-11T12:00:00Z");
+
+    const listed = await listRoiProducts(db, { profileId, now: NOW });
+    expect(listed.updatedAt).toBe("2026-12-11T12:01:00Z");
+    expect(listed.products[0]).toMatchObject({
+      asin: "B0PHOLD001",
+      sku: "SKU-1",
+      title: "New Placeholder Title",
+      price: 25,
+      fee: 6.1,
+    });
+
+    // updateExpectedFulfillmentFees resolves the stored 6.10 fee when covered by today's done snapshot.
+    await db.execute({
+      sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, '2026-12-11', 'B0PHOLD001', 'done', NULL, '2026-12-11T13:00:00Z')",
+      args: [profileId],
+    });
+    const feeUpdated = await updateExpectedFulfillmentFees(db, {
+      profileId,
+      sp: { ...spPartial, async request(m, p) { return p.startsWith("/products/fees") ? { status: 403, data: {} } : spPartial.request(m, p); } },
+      now: () => NOW + 3600_000,
+    });
+    expect(feeUpdated.updatedCount).toBe(1);
+    expect(feeUpdated.products[0]).toMatchObject({ asin: "B0PHOLD001", expFee: 6.1 });
+
+    // Image route prefers the newer catalog_at placeholder image ahead of the older offer image.
+    const fetchMock = vi.fn(async () => new Response(new Uint8Array([1]), { headers: { "Content-Type": "image/jpeg" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    expect((await productImage(signedIn("https://app.test/api/ads/product-image?asin=B0PHOLD001"))).status).toBe(200);
+    expect(fetchMock.mock.calls[0][0]).toBe("https://m.media-amazon.com/images/I/newph._SL160_.jpg");
   });
 });

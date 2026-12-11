@@ -757,12 +757,19 @@ describe("/Products/ROI", () => {
           { asin: "B0CENTS001", sku: "C-1", parent: "", title: "Cents", image: null, price: 20, cost: 1, freight: null, expFee: null, fee: 1, referral: 3, feesPrice: 20, referralRate: 0.15, otherFees: 0, daysToDouble: null },
           { asin: "B0CENTS002", sku: "C-2", parent: "", title: "Rate Only", image: null, price: 20, cost: 1, freight: null, expFee: null, fee: 1, referral: null, feesPrice: null, referralRate: 0.15, otherFees: 0, daysToDouble: null },
           { asin: "B0CENTS003", sku: "C-3", parent: "", title: "BreakEven", image: null, price: 3, cost: 1, freight: null, expFee: null, fee: 0.43, referral: 1, feesPrice: 3, referralRate: 1 / 3, otherFees: 0, daysToDouble: null },
+          { asin: "B0NOOTH001", sku: "C-4", parent: "", title: "UnknownOther", image: null, price: 20, cost: 4, freight: null, expFee: null, fee: 5, referral: 3, feesPrice: 20, referralRate: 0.15, otherFees: null, daysToDouble: 60 },
         ],
       }),
     });
     openApp("/Products/ROI", { env: "production", realData: true });
-    await vi.waitFor(() => expect(rows()).toHaveLength(3));
+    await vi.waitFor(() => expect(rows()).toHaveLength(4));
     expect(rowByAsin("B0CENTS003").children[14].textContent).toBe("$2.15");
+    for (const colIdx of [10, 11, 12, 13, 14, 15]) expect(rowByAsin("B0NOOTH001").children[colIdx].textContent).toBe("");
+    rowByAsin("B0NOOTH001").querySelector('[data-sim-price="B0NOOTH001"]').click();
+    const simNoOther = document.querySelector('[data-sim-input="B0NOOTH001"]');
+    simNoOther.value = "25.00";
+    simNoOther.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    for (const colIdx of [10, 11, 12, 13, 14, 15]) expect(rowByAsin("B0NOOTH001").children[colIdx].textContent).toBe("");
     for (const asin of ["B0CENTS001", "B0CENTS002"]) {
       rowByAsin(asin).querySelector(`[data-sim-price="${asin}"]`).click();
       const sim = document.querySelector(`[data-sim-input="${asin}"]`);

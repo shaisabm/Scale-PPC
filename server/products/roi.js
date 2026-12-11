@@ -63,9 +63,9 @@ const rateCents = (price, rate) => {
 };
 
 const breakEvenCents = ({ cost, freight, effFee, otherFees, feesPrice, baseReferral, rawRate, referralRate }) => {
-  if ((cost == null && freight == null) || effFee == null || referralRate == null || referralRate >= 1) return null;
+  if ((cost == null && freight == null) || effFee == null || otherFees == null || referralRate == null || referralRate >= 1) return null;
   const fixedCents = BigInt(Math.round(effFee * 100))
-    + BigInt(Math.round((otherFees || 0) * 100))
+    + BigInt(Math.round(otherFees * 100))
     + BigInt(Math.round((cost || 0) * 100))
     + BigInt(Math.round((freight || 0) * 100));
   const negative = fixedCents < 0n;
@@ -83,7 +83,7 @@ const breakEvenCents = ({ cost, freight, effFee, otherFees, feesPrice, baseRefer
     const rateNum = dec.startsWith("-") ? -BigInt(dec.slice(1).replace(".", "")) : BigInt(dec.replace(".", ""));
     return centsHalfUp(absFixed * scale, scale - rateNum, negative);
   }
-  const fixed = effFee + (otherFees || 0) + (cost || 0) + (freight || 0);
+  const fixed = effFee + otherFees + (cost || 0) + (freight || 0);
   return round2(fixed / (1 - referralRate));
 };
 // Compute `(numerator / denominator) * 100` from exact integer-cent amounts before floating-point division can lose half-up ties (e.g. 57c / 800c = 7.125% -> 7.13%).
@@ -198,8 +198,8 @@ export function computeRoiMetrics(raw) {
   }
 
   const effFee = fee != null ? fee : expFee;
-  const payout = price != null && referral != null && effFee != null
-    ? round2(price - effFee - referral - (otherFees || 0))
+  const payout = price != null && referral != null && effFee != null && otherFees != null
+    ? round2(price - effFee - referral - otherFees)
     : null;
   const hasCost = cost != null || freight != null;
   const landedCost = hasCost ? (cost || 0) + (freight || 0) : null;
@@ -232,14 +232,15 @@ export function computeRoiMetrics(raw) {
   };
 }
 
-/** Catalog offers of one ASIN, newest first, then those with a SKU before those without, then by SKU. */
-export function sortCatalogRowsNewestFirst(rows) {
-  const dated = row => /^[0-9]{4}-/.test(String(row.updated_at || ""));
+/** Catalog rows of one ASIN, newest first by `stamp`, then those with a SKU before those without, then by SKU. */
+export function sortCatalogRowsNewestFirst(rows, stamp = row => row.updated_at) {
+  const dated = row => /^[0-9]{4}-/.test(String(stamp(row) || ""));
   return [...rows].sort((a, b) => {
-    // Dated offers come before legacy ones (such as "t0"), so the order is the same whichever pair is compared.
+    // Dated rows come before legacy ones (such as "t0"), so the order is the same whichever pair is compared.
     if (dated(a) !== dated(b)) return dated(a) ? -1 : 1;
-    if (isNewerTimestamp(a.updated_at, b.updated_at)) return -1;
-    if (isNewerTimestamp(b.updated_at, a.updated_at)) return 1;
+    const saTs = stamp(a), sbTs = stamp(b);
+    if (isNewerTimestamp(saTs, sbTs)) return -1;
+    if (isNewerTimestamp(sbTs, saTs)) return 1;
     const sa = String(a.sku || "").trim(), sb = String(b.sku || "").trim();
     const ea = sa === "" ? 1 : 0, eb = sb === "" ? 1 : 0;
     if (ea !== eb) return ea - eb;
@@ -258,7 +259,7 @@ export async function listRoiProducts(db, { profileId, timeZone = DEFAULT_TIME_Z
     const aspStart = addDays(asOf, -30);
     batch = await retryBusy(() => db.batch([
       {
-        sql: `SELECT asin, sku, parent_asin, title, price, referral_fee, fba_fee, other_fees, fees_price, image_url, updated_at
+        sql: `SELECT asin, sku, parent_asin, title, price, referral_fee, fba_fee, other_fees, fees_price, image_url, updated_at, catalog_at
               FROM sp_products WHERE profile_id = ?`,
         args: [profileId],
       },
@@ -337,8 +338,6 @@ export async function listRoiProducts(db, { profileId, timeZone = DEFAULT_TIME_Z
     const sku = String(r.sku || "").trim();
     // Ordered chronologically newest first, so newest offer wins price/fees while first non-empty SKU provides the label.
     if (!entry.sku && sku) entry.sku = sku;
-    if (!entry.parent && r.parent_asin) entry.parent = String(r.parent_asin).trim();
-    if (!entry.title && r.title) entry.title = String(r.title);
     // The newest offer's price and FBA fee stand even when unknown: an older offer's are out of date.
     // A failed price lookup leaves the stored offer as it was, so its last price still shows.
     if (!entry.checkedOffer) {
@@ -353,8 +352,17 @@ export async function listRoiProducts(db, { profileId, timeZone = DEFAULT_TIME_Z
       if (r.other_fees != null) entry.otherFees = Number(r.other_fees);
       entry.hasFeePair = true;
     }
+  }
+  // Catalog details (title, parent, image) follow `catalog_at` so a newer partial fetch updates them
+  // without displacing an offer's `updated_at` order above.
+  for (const r of sortCatalogRowsNewestFirst(catalog.rows, row => row.catalog_at || row.updated_at)) {
+    const entry = ensure(r.asin);
+    if (!entry) continue;
+    if (!entry.parent && r.parent_asin) entry.parent = String(r.parent_asin).trim();
+    if (!entry.title && r.title) entry.title = String(r.title);
     if (!entry.imageUrl && imageSource(r.image_url)) entry.imageUrl = String(r.image_url);
-    if (r.updated_at && (!entry.updatedAt || isNewerTimestamp(r.updated_at, entry.updatedAt))) entry.updatedAt = String(r.updated_at);
+    const detAt = r.catalog_at || r.updated_at;
+    if (detAt && (!entry.updatedAt || isNewerTimestamp(detAt, entry.updatedAt))) entry.updatedAt = String(detAt);
   }
 
   for (const r of inventory.rows) {

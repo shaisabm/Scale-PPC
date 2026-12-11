@@ -75,9 +75,9 @@
    * @param {{ cost: number | null, freight: number | null, effFee: number | null, otherFees: number | null, feesPrice: number | null, baseReferral: number | null, rawRate: number | null, rate: number | null }} args
    */
   const breakEvenCents = ({ cost, freight, effFee, otherFees, feesPrice, baseReferral, rawRate, rate }) => {
-    if ((cost == null && freight == null) || effFee == null || rate == null || rate >= 1) return null;
+    if ((cost == null && freight == null) || effFee == null || otherFees == null || rate == null || rate >= 1) return null;
     const fixedCents = BigInt(Math.round(effFee * 100))
-      + BigInt(Math.round((otherFees || 0) * 100))
+      + BigInt(Math.round(otherFees * 100))
       + BigInt(Math.round((cost || 0) * 100))
       + BigInt(Math.round((freight || 0) * 100));
     const negative = fixedCents < 0n;
@@ -95,7 +95,7 @@
       const rateNum = dec.startsWith("-") ? -BigInt(dec.slice(1).replace(".", "")) : BigInt(dec.replace(".", ""));
       return centsHalfUp(absFixed * scale, scale - rateNum, negative);
     }
-    const fixed = effFee + (otherFees || 0) + (cost || 0) + (freight || 0);
+    const fixed = effFee + otherFees + (cost || 0) + (freight || 0);
     return round2(fixed / (1 - rate));
   };
 
@@ -145,8 +145,8 @@
     }
 
     const effFee = fee != null ? fee : expFee;
-    const payout = price != null && referral != null && effFee != null
-      ? round2(price - effFee - referral - (otherFees || 0))
+    const payout = price != null && referral != null && effFee != null && otherFees != null
+      ? round2(price - effFee - referral - otherFees)
       : null;
     const hasCost = cost != null || freight != null;
     const landedCost = hasCost ? (cost || 0) + (freight || 0) : null;

@@ -15,7 +15,7 @@ export async function GET(request) {
   const pid = process.env.AMAZON_ADS_PROFILE_ID;
   const [ads, catalog] = await db.batch([
     { sql: "SELECT image_url FROM ads_products WHERE profile_id = ? AND asin = ? AND image_url <> ''", args: [pid, asin] },
-    { sql: "SELECT image_url, sku, updated_at FROM sp_products WHERE profile_id = ? AND asin = ? AND image_url <> ''", args: [pid, asin] },
+    { sql: "SELECT image_url, sku, COALESCE(NULLIF(catalog_at, ''), updated_at) AS updated_at FROM sp_products WHERE profile_id = ? AND asin = ? AND image_url <> ''", args: [pid, asin] },
   ], "read");
   // The Ads image first, then the catalog's offers in the order the ROI list reads them, newest first.
   const rows = [...ads.rows, ...sortCatalogRowsNewestFirst(catalog.rows)];

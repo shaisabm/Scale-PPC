@@ -2,6 +2,7 @@ import { imageSource } from "../../server/ads/products.js";
 import { requireUser } from "../../server/auth.js";
 import { getDb, migrate } from "../../server/db.js";
 import { json } from "../../server/http.js";
+import { sortCatalogRowsNewestFirst } from "../../server/products/roi.js";
 
 // GET /api/ads/product-image?asin=B0... Fetches the product's image here and passes it on, so
 // the viewer's browser never contacts Amazon.
@@ -12,13 +13,12 @@ export async function GET(request) {
   if (!/^[A-Z0-9]{10}$/.test(asin) || !process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Unknown product." }, 404);
   const db = await migrate(getDb());
   const pid = process.env.AMAZON_ADS_PROFILE_ID;
-  const { rows } = await db.execute({
-    sql: `SELECT image_url, 1 pri FROM ads_products WHERE profile_id = ? AND asin = ? AND image_url <> ''
-          UNION ALL
-          SELECT image_url, 2 pri FROM sp_products WHERE profile_id = ? AND asin = ? AND image_url <> ''
-          ORDER BY pri`,
-    args: [pid, asin, pid, asin],
-  });
+  const [ads, catalog] = await db.batch([
+    { sql: "SELECT image_url FROM ads_products WHERE profile_id = ? AND asin = ? AND image_url <> ''", args: [pid, asin] },
+    { sql: "SELECT image_url, sku, updated_at FROM sp_products WHERE profile_id = ? AND asin = ? AND image_url <> ''", args: [pid, asin] },
+  ], "read");
+  // The Ads image first, then the catalog's offers in the order the ROI list reads them, newest first.
+  const rows = [...ads.rows, ...sortCatalogRowsNewestFirst(catalog.rows)];
   const sources = [...new Set(rows.map(r => imageSource(r.image_url)).filter(Boolean))];
   if (!sources.length) return json({ error: "No image for this product." }, 404);
   const signal = AbortSignal.timeout(10_000);

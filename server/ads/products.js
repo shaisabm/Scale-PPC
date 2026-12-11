@@ -1,5 +1,6 @@
 import { migrate } from "../db.js";
 import { addDays, isoDate, todayIn } from "../http.js";
+import { roiRevisionStmt } from "../spapi/sync.js";
 import { normalizeProductSet, productList } from "./zero-sales.js";
 
 const METADATA_REQUEST = "application/vnd.productmetadatarequest.v1+json";
@@ -22,9 +23,10 @@ const normalizeAdState = value => {
 
 /**
  * Titles and image URLs for every ASIN the stored ads data mentions, from the read-only product
- * metadata lookup. Products Amazon doesn't return keep whatever was stored before.
+ * metadata lookup. Products Amazon doesn't return keep whatever was stored before. A page that
+ * stores any product also moves the /Products/ROI revision on, in the same batch.
  */
-export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, onWriteStmts = null } = {}) {
+export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false } = {}) {
   await migrate(db);
   const deadline = signal ?? AbortSignal.timeout(timeoutMs);
   // History rows list an ad group's ASINs comma-separated; a group advertising several needs them all.
@@ -102,10 +104,9 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
         args: [profileId, asin, at],
       });
     }
-    if (pageStmts.length) {
-      if (returnedCount && onWriteStmts) pageStmts.push(...onWriteStmts());
-      await db.batch(pageStmts, "write");
-    }
+    // A page where Amazon returned nothing only records attempts, which the ROI list doesn't read.
+    if (returnedCount) pageStmts.push(roiRevisionStmt(profileId, at));
+    if (pageStmts.length) await db.batch(pageStmts, "write");
     updated += returnedCount;
   }
   return updated;

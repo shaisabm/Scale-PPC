@@ -437,13 +437,21 @@
         return { ok: true, value };
       };
 
+      // A snapshot may have replaced the row objects since the modal opened, so local edits go to
+      // the row now in the grid for this ASIN. Its simulated price stays as it is.
+      const applyLocalEdit = (asin, onLocalUpdate) => {
+        const row = g.rows.find(x => x.asin === asin);
+        if (!row) return;
+        onLocalUpdate(row);
+        recomputeRoiRow(row);
+      };
+
       const saveChanges = async (modal, r, payload, onLocalUpdate) => {
         const errEl = $("[data-modal-err]", modal);
         if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
         if (!SP.usesRealData()) {
           appliedLocalSeq = ++nextLocalSeq;
-          onLocalUpdate();
-          recomputeRoiRow(r);
+          applyLocalEdit(r.asin, onLocalUpdate);
           SP.refreshGrid("roi");
           modal.remove();
           SP.toast("Saved for this sample.");
@@ -456,12 +464,14 @@
           const res = await SP.api.post("/api/products", { action: "save", asin: r.asin, ...payload });
           if (!root.isConnected) return;
           if (res?.reloadRequired) {
-            applySnapshot(localSeq, res, { preserveSim: true });
-            onLocalUpdate();
-            recomputeRoiRow(r);
-            SP.refreshGrid("roi");
+            // An older revision than the one shown is already covered by the newer snapshot.
+            const accepted = applySnapshot(localSeq, res, { preserveSim: true });
+            if (accepted) {
+              applyLocalEdit(r.asin, onLocalUpdate);
+              SP.refreshGrid("roi");
+            }
             modal.remove();
-            SP.toast("Saved, but could not reload all rows. Refresh the page to sync.");
+            SP.toast(accepted ? "Saved, but could not reload all rows. Refresh the page to sync." : "Saved on server; kept newer changes.");
             return;
           }
           const applied = applySnapshot(localSeq, res, { preserveSim: true });
@@ -474,14 +484,14 @@
       };
 
       const openSingleModal = (r, { title, note = "", fieldLabel, inputLabel, inputName, rowKey, payloadKey }) => {
-        const m = SP.modal(`${title} — ${r.sku || r.asin}`, `
+        const m = SP.modal(`${title} — ${SP.esc(r.sku || r.asin)}`, `
           ${note ? `<p class="muted">${SP.esc(note)}</p>` : ""}
           <label class="field"><span>${inputLabel}</span><input type="number" step="0.01" min="0" name="${inputName}" value="${r[rowKey] ?? ""}" placeholder="Leave blank to clear"></label>
           <p data-modal-err class="neg" hidden></p>`, modal => {
           const parsed = parseModalNumber($(`[name=${inputName}]`, modal), fieldLabel);
           const errEl = $("[data-modal-err]", modal);
           if (!parsed.ok) { errEl.hidden = false; errEl.textContent = parsed.error; return false; }
-          saveChanges(modal, r, { [payloadKey]: parsed.value }, () => { r[rowKey] = parsed.value; });
+          saveChanges(modal, r, { [payloadKey]: parsed.value }, row => { row[rowKey] = parsed.value; });
           return false;
         });
         $(`[name=${inputName}]`, m)?.focus();
@@ -535,7 +545,7 @@
         const initialCost = r.cost ?? null;
         const initialFreight = r.freight ?? null;
         const initialExpFee = r.expFee ?? null;
-        const m = SP.modal(`Edit Product — ${r.sku || r.asin}`, `
+        const m = SP.modal(`Edit Product — ${SP.esc(r.sku || r.asin)}`, `
           <p class="roi-modal-meta"><strong>${SP.esc(r.title || r.asin)}</strong><br><small class="muted">ASIN: ${SP.esc(r.asin)}${r.sku ? ` · SKU: ${SP.esc(r.sku)}` : ""}</small></p>
           <div class="detgrid">
             <label class="field"><span>Production cost ($)</span><input type="number" step="0.01" min="0" name="cost" value="${r.cost ?? ""}" placeholder="Blank to clear"></label>
@@ -551,14 +561,14 @@
           if (bad) { errEl.hidden = false; errEl.textContent = bad.error; return false; }
           const payload = {};
           const applyLocal = [];
-          if (prod.value !== initialCost) { payload.productionCost = prod.value; applyLocal.push(() => { r.cost = prod.value; }); }
-          if (freight.value !== initialFreight) { payload.freightCost = freight.value; applyLocal.push(() => { r.freight = freight.value; }); }
-          if (expFee.value !== initialExpFee) { payload.expectedFee = expFee.value; applyLocal.push(() => { r.expFee = expFee.value; }); }
+          if (prod.value !== initialCost) { payload.productionCost = prod.value; applyLocal.push(row => { row.cost = prod.value; }); }
+          if (freight.value !== initialFreight) { payload.freightCost = freight.value; applyLocal.push(row => { row.freight = freight.value; }); }
+          if (expFee.value !== initialExpFee) { payload.expectedFee = expFee.value; applyLocal.push(row => { row.expFee = expFee.value; }); }
           if (!Object.keys(payload).length) {
             modal.remove();
             return false;
           }
-          saveChanges(modal, r, payload, () => applyLocal.forEach(fn => fn()));
+          saveChanges(modal, r, payload, row => applyLocal.forEach(fn => fn(row)));
           return false;
         });
         $("[name=cost]", m)?.focus();
@@ -610,7 +620,18 @@
           await runBulkAction(refreshBtn, "refresh", {
             loadingMsg: "Refreshing products…",
             preserveSim: false,
-            onSample: () => { syncFromServer(sampleRoiRows(), { preserveSim: false }); SP.toast("Products refreshed."); },
+            onSample: () => {
+              // Sample rows keep their edited costs and fees; only simulated prices go back.
+              hiddenDrafts.clear();
+              g.rows.forEach(r => {
+                if (r._simPrice == null && r.price === r._basePrice) return;
+                r._simPrice = null;
+                r.price = r._basePrice;
+                recomputeRoiRow(r);
+              });
+              SP.refreshGrid("roi");
+              SP.toast("Products refreshed.");
+            },
             formatDone: res => {
               const base = res.errors?.length ? `Refreshed ${res.refreshed} products (${res.errors.length} warnings).` : `Refreshed ${res.refreshed} products.`;
               if (res.complete === false) {

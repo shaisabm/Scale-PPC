@@ -183,6 +183,14 @@ describe("/Products/ROI", () => {
     expect(rowByAsin("DEMO1001AA").children[4].textContent).toBe("$24.99");
     expect(rowByAsin("DEMO1001AA").querySelector(".thumb")).not.toBeNull();
     expect(fetch).not.toHaveBeenCalled();
+    expect(document.querySelector("#toast").textContent).toContain("Products refreshed.");
+
+    // It keeps the costs and expected fee edited above, and recomputes from them.
+    const kept = rowByAsin("DEMO1003CC");
+    expect(kept.children[5].textContent).toBe("$2.30");
+    expect(kept.children[7].textContent).toBe("$5.53");
+    expect(kept.children[12].textContent).toBe("213.48%");
+    expect(rowByAsin("DEMO1002BB").children[6].textContent).toBe("$10.00");
   });
 
   it("loads live data from /api/products, redirects on 401, persists saves, and preserves simulated price", async () => {
@@ -621,5 +629,64 @@ describe("/Products/ROI", () => {
     await vi.waitFor(() => expect(rowByAsin("B0DRAFT001").children[5].textContent).toBe("$6.50"));
     expect(document.querySelector(".modal")).toBeNull();
     expect(document.querySelector("#toast").textContent).toContain("Saved, but could not reload all rows");
+  });
+  it("puts a reload-required save on the row now in the grid, skips it for an older revision, and escapes SKUs in modal titles", async () => {
+    const row = {
+      asin: "B0RELOAD01", sku: "<b>SKU&1</b>", parent: "", title: "Reload Row", image: null,
+      price: 20, cost: 4, freight: 1, expFee: null, fee: 5, referral: 3, feesPrice: 20, referralRate: 0.15, otherFees: 0, daysToDouble: null,
+    };
+    let saveReply = null;
+    stubNavigation();
+    stubFetch({
+      "GET /api/products": () => ({ rev: 5, asOf: "2026-12-11", products: [row] }),
+      "POST /api/products": init => {
+        const body = JSON.parse(init.body);
+        if (body.action === "save") return new Promise(resolve => { saveReply = resolve; });
+        return { ok: true, rev: 6, asOf: "2026-12-11", updatedCount: 1, errors: [], products: [{ ...row, expFee: 5 }] };
+      },
+    });
+    openApp("/Products/ROI", { env: "production", realData: true });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+
+    rowByAsin("B0RELOAD01").querySelector('[data-sim-price="B0RELOAD01"]').click();
+    const sim = document.querySelector('[data-sim-input="B0RELOAD01"]');
+    sim.value = "30";
+    sim.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    expect(rowByAsin("B0RELOAD01").children[4].textContent).toBe("$30.00");
+
+    // The SKU shows as text in the modal title, not as markup.
+    rowByAsin("B0RELOAD01").querySelector('[data-edit-cost="cost"]').click();
+    const costTitle = document.querySelector(".modal h3");
+    expect(costTitle.querySelector("b")).toBeNull();
+    expect(costTitle.textContent).toBe("Production cost — <b>SKU&1</b>");
+
+    // An expected-fee update replaces the row objects while the save is in flight.
+    document.querySelector('.modal [name="c"]').value = "6.50";
+    document.querySelector(".modal [data-ok]").click();
+    await vi.waitFor(() => expect(saveReply).toBeTypeOf("function"));
+    document.querySelector('[data-act="fee"]').click();
+    await vi.waitFor(() => expect(rowByAsin("B0RELOAD01").children[7].textContent).toBe("$5.00"));
+
+    // The reload-required answer lands on the row now shown, keeping its simulated price.
+    saveReply({ ok: true, reloadRequired: true, rev: 7, asOf: "2026-12-11", products: null });
+    await vi.waitFor(() => expect(rowByAsin("B0RELOAD01").children[5].textContent).toBe("$6.50"));
+    expect(rowByAsin("B0RELOAD01").children[4].textContent).toBe("$30.00");
+    expect(rowByAsin("B0RELOAD01").children[11].textContent).toBe("$13.00");
+    expect(document.querySelector(".modal")).toBeNull();
+    expect(document.querySelector("#toast").textContent).toContain("Saved, but could not reload all rows");
+
+    // A reload-required answer older than the revision shown doesn't apply what was submitted.
+    saveReply = null;
+    rowByAsin("B0RELOAD01").querySelector('[data-edit-product="B0RELOAD01"]').click();
+    const editTitle = document.querySelector(".modal h3");
+    expect(editTitle.querySelector("b")).toBeNull();
+    expect(editTitle.textContent).toBe("Edit Product — <b>SKU&1</b>");
+    document.querySelector('.modal [name="freight"]').value = "2";
+    document.querySelector(".modal [data-ok]").click();
+    await vi.waitFor(() => expect(saveReply).toBeTypeOf("function"));
+    saveReply({ ok: true, reloadRequired: true, rev: 6, asOf: "2026-12-11", products: null });
+    await vi.waitFor(() => expect(document.querySelector(".modal")).toBeNull());
+    expect(rowByAsin("B0RELOAD01").children[6].textContent).toBe("$1.00");
+    expect(document.querySelector("#toast").textContent).toContain("Saved on server; kept newer changes.");
   });
 });

@@ -177,7 +177,8 @@ export function computeRoiMetrics(raw) {
   };
 }
 
-function sortCatalogRowsNewestFirst(rows) {
+/** Catalog offers of one ASIN, newest first, then those with a SKU before those without, then by SKU. */
+export function sortCatalogRowsNewestFirst(rows) {
   return [...rows].sort((a, b) => {
     if (isNewerTimestamp(a.updated_at, b.updated_at)) return -1;
     if (isNewerTimestamp(b.updated_at, a.updated_at)) return 1;
@@ -489,18 +490,33 @@ async function allKnownProductAsins(db, profileId) {
     .sort();
 }
 
+// `retry` holds the generation's targets whose catalog, offer or fee fetch failed: every resumed run
+// tries them again, and the generation isn't complete while any is left.
 function parseTargetState(raw) {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return { all: parsed, todo: parsed, cutoffs: {} };
+    if (Array.isArray(parsed)) return { all: parsed, todo: parsed, cutoffs: {}, retry: [] };
     if (parsed && Array.isArray(parsed.all) && Array.isArray(parsed.todo)) {
       const cutoffs = parsed.cutoffs && typeof parsed.cutoffs === "object" ? parsed.cutoffs : {};
-      return { all: parsed.all, todo: parsed.todo, cutoffs };
+      const retry = Array.isArray(parsed.retry) ? parsed.retry.filter(a => typeof a === "string") : [];
+      return { all: parsed.all, todo: parsed.todo, cutoffs, retry };
     }
   } catch { /* Treat corrupt checkpoint metadata as forcing a fresh generation. */ }
   return null;
 }
+
+const serializeTargetState = ({ all, todo, cutoffs, retry }) => JSON.stringify({
+  all,
+  todo,
+  ...(Object.keys(cutoffs || {}).length ? { cutoffs } : {}),
+  ...(retry?.length ? { retry } : {}),
+});
+
+// A catalog 404 counts as covered for the day, as in the scheduled sync's catalogRemaining.
+const needsRetry = (meta, writeResult) => meta?.status === "failed"
+  && !/^catalog HTTP 404\b/.test(String(meta.error || ""))
+  && !writeResult?.snapshotDone;
 
 /**
  * Claims or resumes a catalog refresh generation atomically per `kind` (`'refresh'` or `'fee'`),
@@ -547,7 +563,10 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
     const prevState = resuming ? parseTargetState(existing?.target_asins) : null;
     const prevAll = new Set(prevState?.all || []);
     const prevTodo = prevState?.todo || [];
-    const remainingPrev = lastAsin ? prevTodo.filter(a => a > lastAsin) : prevTodo;
+    const remainingPrev = [...new Set([
+      ...(lastAsin ? prevTodo.filter(a => a > lastAsin) : prevTodo),
+      ...(prevState?.retry || []),
+    ])].sort();
     const hasNewTargets = resuming && asins.some(a => !prevAll.has(a));
     if (resuming && prevState && !hasNewTargets && !remainingPrev.length) {
       const nextStatus = adsPending ? "ads" : "idle";
@@ -687,15 +706,32 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
       if (saved.feeSaved) updatedCount++;
       return { status: saved.status };
     },
-    async onProgress(asin, outcome) {
+    async onProgress(asin, outcome, meta, writeResult) {
       if (outcome === "done") refreshed++;
-      await retryBusy(() => db.execute({
-        sql: `UPDATE product_roi_refresh
-              SET last_asin = CASE WHEN last_asin < ? THEN ? ELSE last_asin END,
-                  updated_at = ?
-              WHERE profile_id = ? AND kind = ? AND generation = ? AND status = 'partial'`,
-        args: [asin, asin, new Date(now()).toISOString(), profileId, kind, claim.generation],
-      }));
+      const retry = needsRetry(meta, writeResult);
+      await withWriteTx(db, async tx => {
+        const row = (await tx.execute({
+          sql: "SELECT target_asins FROM product_roi_refresh WHERE profile_id = ? AND kind = ? AND generation = ? AND status = 'partial'",
+          args: [profileId, kind, claim.generation],
+        })).rows[0];
+        if (!row) return;
+        let targetAsins = String(row.target_asins || "");
+        const state = parseTargetState(targetAsins);
+        if (state && state.retry.includes(asin) !== retry) {
+          const retrySet = new Set(state.retry);
+          if (retry) retrySet.add(asin);
+          else retrySet.delete(asin);
+          targetAsins = serializeTargetState({ ...state, retry: [...retrySet].sort() });
+        }
+        await tx.execute({
+          sql: `UPDATE product_roi_refresh
+                SET last_asin = CASE WHEN last_asin < ? THEN ? ELSE last_asin END,
+                    target_asins = ?,
+                    updated_at = ?
+                WHERE profile_id = ? AND kind = ? AND generation = ? AND status = 'partial'`,
+          args: [asin, asin, targetAsins, new Date(now()).toISOString(), profileId, kind, claim.generation],
+        });
+      });
     },
   });
 
@@ -709,12 +745,15 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
       })).rows[0];
       if (!row) return false;
       if (row.status !== "partial") return true;
-      const persisted = parseTargetState(row.target_asins)?.todo;
+      const state = parseTargetState(row.target_asins);
+      const persisted = state?.todo;
       const coveredSet = new Set(claim.targetAsins);
       const lastDone = String(row.last_asin || "");
       if (!persisted || persisted.some(t => !coveredSet.has(t) && t > lastDone)) {
         return false;
       }
+      // Failed fetches keep the generation open for the next run to try again.
+      if (state.retry.length) return false;
       await tx.execute({
         sql: `UPDATE product_roi_refresh
               SET status = ?, last_asin = '', target_asins = '', updated_at = ?
@@ -766,8 +805,9 @@ export async function refreshRoiProducts(db, {
         try {
           await refreshInventory(db, sp, profileId, today, at, { timeUp });
         } catch (err) {
-          if (err instanceof DeadlineReached) skipped.push("inventory");
-          else errors.push(`Inventory: ${err.message}`);
+          // Today's stock isn't stored either way, so the refresh isn't complete.
+          skipped.push("inventory");
+          if (!(err instanceof DeadlineReached)) errors.push(`Inventory: ${err.message}`);
         }
       }
     }
@@ -795,10 +835,7 @@ export async function refreshRoiProducts(db, {
     if (!adsSkipped) {
       try {
         const timeoutMs = Math.min(8000, remainingMs);
-        await refreshProducts(db, ads, profileId, new Date(now()).toISOString(), {
-          timeoutMs,
-          onWriteStmts: () => [roiRevisionStmt(profileId, new Date(now()).toISOString(), "refresh")],
-        });
+        await refreshProducts(db, ads, profileId, new Date(now()).toISOString(), { timeoutMs });
       } catch (err) {
         adsSkipped = true;
         if (err.name !== "AbortError" && err.name !== "TimeoutError" && !timeUp()) {

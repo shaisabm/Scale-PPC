@@ -295,13 +295,15 @@ export async function refreshInventory(db, sp, profileId, date, at, { timeUp = (
     });
   }
   stmts.push(roiRevisionStmt(profileId, at));
+  // The checkpoint names the newest day stored: a run for an earlier day that finishes late leaves it.
   stmts.push({
     sql: `INSERT INTO product_roi_refresh (profile_id, kind, status, generation, last_asin, started_rev, target_asins, rev, updated_at)
           VALUES (?, 'inventory', 'done', 0, ?, 0, '', 0, ?)
           ON CONFLICT (profile_id, kind) DO UPDATE SET
             status = 'done',
             last_asin = excluded.last_asin,
-            updated_at = excluded.updated_at`,
+            updated_at = excluded.updated_at
+          WHERE product_roi_refresh.last_asin <= excluded.last_asin`,
     args: [profileId, date, at],
   });
   await db.batch(stmts, "write");
@@ -385,10 +387,40 @@ export async function applyCatalogWrite(tx, { profileId, date, at, fetched }) {
     args: [profileId, date, asin],
   })).rows[0];
   if (existingSnap && (existingSnap.status === "done" || isNewerTimestamp(existingSnap.synced_at, at))) {
-    return { status: "preserved", productWritten: false, dayWritten: false };
+    return { status: "preserved", productWritten: false, dayWritten: false, snapshotDone: existingSnap.status === "done" };
   }
+  const productWritten = fetched.kind === "partial" ? await writeCatalogDetails(tx, { profileId, asin, at, catalog: fetched.catalog }) : false;
   for (const stmt of fetched.asinDayStmts) await tx.execute(stmt);
-  return { status: "committed", productWritten: false, dayWritten: true };
+  return { status: "committed", productWritten, dayWritten: true };
+}
+
+/**
+ * Catalog details read while the ASIN's offer or fee lookup failed. They go onto its stored offers
+ * that no later fetch refreshed, keeping each one's price, fee estimates and updated_at, or onto a
+ * new row without an offer when none is stored. Returns whether any row changed.
+ */
+async function writeCatalogDetails(tx, { profileId, asin, at, catalog: c }) {
+  const { rows } = await tx.execute({ sql: "SELECT sku, updated_at FROM sp_products WHERE profile_id = ? AND asin = ?", args: [profileId, asin] });
+  if (!rows.length) {
+    await tx.execute({
+      sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, package, image_url, updated_at)
+            VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?)`,
+      args: [profileId, asin, c.parent, c.title, c.brand, c.category, c.package, c.imageUrl, at],
+    });
+    return true;
+  }
+  let written = false;
+  for (const r of rows) {
+    if (isNewerTimestamp(r.updated_at, at)) continue;
+    await tx.execute({
+      sql: `UPDATE sp_products SET parent_asin = ?, title = ?, brand = ?, category = ?, package = ?,
+              image_url = CASE WHEN ? <> '' THEN ? ELSE image_url END
+            WHERE profile_id = ? AND asin = ? AND sku = ?`,
+      args: [c.parent, c.title, c.brand, c.category, c.package, c.imageUrl, c.imageUrl, profileId, asin, String(r.sku)],
+    });
+    written = true;
+  }
+  return written;
 }
 
 async function commitCatalogDefault(db, { profileId, date, at, fetched }) {
@@ -418,6 +450,11 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
     if (timeUp()) return { errors, complete: false };
     const rankStmts = [{ sql: "DELETE FROM sp_bsr WHERE profile_id = ? AND date = ? AND asin = ?", args: [profileId, date, asin] }];
     let fetched;
+    // Throttled, failing on Amazon's side, or cut off at the time limit: leave this ASIN and the
+    // rest unmarked, for the next run.
+    const retryLater = err => /HTTP (429|5\d\d)|^fees ServiceError\b|^pricing ServerError\b/.test(err.message)
+      || err.name === "AbortError" || err.name === "TimeoutError" || timeUp();
+    const failedSnapshot = message => ({ sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'failed', ?, ?)", args: [profileId, date, asin, message, at] });
     try {
       const item = await sp.request("GET", `/catalog/2022-04-01/items/${asin}`, { query: { marketplaceIds: sp.marketplaceId, includedData: "summaries,salesRanks,relationships,attributes,images" } });
       if (item.status !== 200) throw new Error(`catalog HTTP ${item.status}`);
@@ -431,64 +468,87 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
         for (const r of ranks.classificationRanks || []) rankStmts.push({ sql: "INSERT OR REPLACE INTO sp_bsr VALUES (?, ?, ?, 'classification', ?, ?, ?)", args: [profileId, date, asin, String(r.classificationId), String(r.title || ""), num(r.rank)] });
         for (const r of ranks.displayGroupRanks || []) rankStmts.push({ sql: "INSERT OR REPLACE INTO sp_bsr VALUES (?, ?, ?, 'display_group', ?, ?, ?)", args: [profileId, date, asin, String(r.websiteDisplayGroup), String(r.title || ""), num(r.rank)] });
       }
-      if (stepTimeUp?.()) return { errors, complete: false };
-      const pricing = await sp.request("GET", "/products/pricing/v0/price", { query: { MarketplaceId: sp.marketplaceId, ItemType: "Asin", Asins: asin } });
-      // Throttled or failing on Amazon's side (allow 404 for offers absent): try again later rather than storing partial null data.
-      if (pricing.status !== 200 && pricing.status !== 404) throw new Error(`pricing HTTP ${pricing.status}`);
-      const offers = pricing.status === 200 ? (pricing.data?.payload || [])[0]?.Product?.Offers || [] : [];
-      const offer = offers[0];
-      const channel = String(offer?.FulfillmentChannel || "AMAZON").toUpperCase();
-      const listPrice = optional(item.data.attributes?.list_price?.[0]?.value);
-      const price = optional(offer?.BuyingPrice?.ListingPrice) ?? listPrice;
-      let fees = { referral: null, fba: null, other: null };
-      if (price) {
-        if (stepTimeUp?.()) return { errors, complete: false };
-        const est = await sp.request("POST", `/products/fees/v0/items/${asin}/feesEstimate`, { body: { FeesEstimateRequest: {
-          MarketplaceId: sp.marketplaceId, IsAmazonFulfilled: channel === "AMAZON",
-          PriceToEstimateFees: { ListingPrice: { CurrencyCode: "USD", Amount: price } }, Identifier: `scale-ppc-${asin}`,
-        } } });
-        if (est.status !== 200) throw new Error(`fees HTTP ${est.status}`);
-        const estResult = est.data?.payload?.FeesEstimateResult;
-        if (estResult?.Status && estResult.Status !== "Success") {
-          throw new Error(`fees ${estResult.Status}`);
-        }
-        const list = estResult?.FeesEstimate?.FeeDetailList || [];
-        // A fee Amazon didn't list, or listed without a usable amount, is unknown (null), not zero.
-        const fee = type => {
-          const parts = list.filter(f => f.FeeType === type).map(f => optional(f.FinalFee));
-          return parts.length && parts.every(v => v != null) ? parts.reduce((s, v) => s + v, 0) : null;
-        };
-        const total = optional(est.data?.payload?.FeesEstimateResult?.FeesEstimate?.TotalFeesEstimate);
-        // A merchant-fulfilled offer has no FBA fee: zero, known.
-        const merchant = channel === "MERCHANT";
-        const referral = fee("ReferralFee"), fba = fee("FBAFees") ?? (merchant ? 0 : null);
-        if (list.length) fees = { referral, fba, other: total == null ? null : Math.max(0, total - (referral || 0) - (fba || 0)) };
-      }
       const pkg = item.data.attributes?.item_package_dimensions?.[0] || null;
       const weight = item.data.attributes?.item_package_weight?.[0] || null;
-      const sku = String(offer?.SellerSKU || "");
-      const meta = { asin, sku, price, fbaFee: fees.fba, referral: fees.referral, otherFees: fees.other, feesPrice: price, status: "done" };
-      const productStmt = {
-        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, image_url, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?, ?)
-              ON CONFLICT (profile_id, asin, sku) DO UPDATE SET parent_asin = excluded.parent_asin, title = excluded.title, brand = excluded.brand,
-              category = excluded.category, price = excluded.price, referral_fee = excluded.referral_fee, fba_fee = excluded.fba_fee,
-              other_fees = excluded.other_fees, fees_price = excluded.fees_price, package = excluded.package,
-              image_url = CASE WHEN excluded.image_url <> '' THEN excluded.image_url ELSE sp_products.image_url END,
-              updated_at = excluded.updated_at`,
-        args: [profileId, asin, sku, parent, String(summary.itemName || ""), String(summary.brand || ""),
-          String(summary.browseClassification?.displayName || ""), price, fees.referral, fees.fba, fees.other, price,
-          pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, imageUrl, at],
+      const catalog = {
+        parent, title: String(summary.itemName || ""), brand: String(summary.brand || ""),
+        category: String(summary.browseClassification?.displayName || ""),
+        package: pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, imageUrl,
       };
-      const snapshotStmt = { sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'done', NULL, ?)", args: [profileId, date, asin, at] };
-      const asinDayStmts = [...rankStmts, snapshotStmt];
-      fetched = { kind: "done", productStmt, asinDayStmts, stmts: [...asinDayStmts, productStmt], meta };
+      if (stepTimeUp?.()) return { errors, complete: false };
+      let offer, price, fees = { referral: null, fba: null, other: null };
+      try {
+        const pricing = await sp.request("GET", "/products/pricing/v0/price", { query: { MarketplaceId: sp.marketplaceId, ItemType: "Asin", Asins: asin } });
+        // A 404 means the ASIN has no offers; any other answer but a 200 leaves the price unknown.
+        if (pricing.status !== 200 && pricing.status !== 404) throw new Error(`pricing HTTP ${pricing.status}`);
+        const priced = pricing.status === 200 ? (pricing.data?.payload || [])[0] : null;
+        // Each ASIN in the answer has its own status: without Success, a missing Product doesn't mean no offers.
+        if (priced?.status && priced.status !== "Success") throw new Error(`pricing ${priced.status}`);
+        offer = (priced?.Product?.Offers || [])[0];
+        const channel = String(offer?.FulfillmentChannel || "AMAZON").toUpperCase();
+        const listPrice = optional(item.data.attributes?.list_price?.[0]?.value);
+        price = optional(offer?.BuyingPrice?.ListingPrice) ?? listPrice;
+        if (price) {
+          if (stepTimeUp?.()) return { errors, complete: false };
+          const est = await sp.request("POST", `/products/fees/v0/items/${asin}/feesEstimate`, { body: { FeesEstimateRequest: {
+            MarketplaceId: sp.marketplaceId, IsAmazonFulfilled: channel === "AMAZON",
+            PriceToEstimateFees: { ListingPrice: { CurrencyCode: "USD", Amount: price } }, Identifier: `scale-ppc-${asin}`,
+          } } });
+          if (est.status !== 200) throw new Error(`fees HTTP ${est.status}`);
+          const estResult = est.data?.payload?.FeesEstimateResult;
+          if (estResult?.Status && estResult.Status !== "Success") {
+            throw new Error(`fees ${estResult.Status}`);
+          }
+          const list = estResult?.FeesEstimate?.FeeDetailList || [];
+          // A fee Amazon didn't list, or listed without a usable amount, is unknown (null), not zero.
+          const fee = type => {
+            const parts = list.filter(f => f.FeeType === type).map(f => optional(f.FinalFee));
+            return parts.length && parts.every(v => v != null) ? parts.reduce((s, v) => s + v, 0) : null;
+          };
+          const total = optional(est.data?.payload?.FeesEstimateResult?.FeesEstimate?.TotalFeesEstimate);
+          // A merchant-fulfilled offer has no FBA fee: zero, known.
+          const merchant = channel === "MERCHANT";
+          const referral = fee("ReferralFee"), fba = fee("FBAFees") ?? (merchant ? 0 : null);
+          if (list.length) fees = { referral, fba, other: total == null ? null : Math.max(0, total - (referral || 0) - (fba || 0)) };
+        }
+      } catch (err) {
+        if (retryLater(err)) throw err;
+        // The offer or its fees couldn't be read: the catalog details and ranks just read are still
+        // stored, the stored price and fee estimates stay, and the day is marked failed so the next
+        // run asks again.
+        errors.push(`${asin}: ${err.message}`);
+        const asinDayStmts = [...rankStmts, failedSnapshot(err.message)];
+        fetched = {
+          kind: "partial",
+          productStmt: null,
+          catalog,
+          asinDayStmts,
+          stmts: asinDayStmts,
+          meta: { asin, sku: "", fbaFee: null, status: "failed", error: err.message },
+        };
+      }
+      if (!fetched) {
+        const sku = String(offer?.SellerSKU || "");
+        const meta = { asin, sku, price, fbaFee: fees.fba, referral: fees.referral, otherFees: fees.other, feesPrice: price, status: "done" };
+        const productStmt = {
+          sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, image_url, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (profile_id, asin, sku) DO UPDATE SET parent_asin = excluded.parent_asin, title = excluded.title, brand = excluded.brand,
+                category = excluded.category, price = excluded.price, referral_fee = excluded.referral_fee, fba_fee = excluded.fba_fee,
+                other_fees = excluded.other_fees, fees_price = excluded.fees_price, package = excluded.package,
+                image_url = CASE WHEN excluded.image_url <> '' THEN excluded.image_url ELSE sp_products.image_url END,
+                updated_at = excluded.updated_at`,
+          args: [profileId, asin, sku, catalog.parent, catalog.title, catalog.brand, catalog.category, price, fees.referral, fees.fba, fees.other, price,
+            catalog.package, catalog.imageUrl, at],
+        };
+        const snapshotStmt = { sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'done', NULL, ?)", args: [profileId, date, asin, at] };
+        const asinDayStmts = [...rankStmts, snapshotStmt];
+        fetched = { kind: "done", productStmt, asinDayStmts, stmts: [...asinDayStmts, productStmt], meta };
+      }
     } catch (err) {
       errors.push(`${asin}: ${err.message}`);
-      // Throttled, failing on Amazon's side, or cut off at the time limit: leave this ASIN and the
-      // rest unmarked, for the next run.
-      if (/HTTP (429|5\d\d)|^fees ServiceError\b/.test(err.message) || err.name === "AbortError" || err.name === "TimeoutError" || timeUp()) return { errors, complete: false };
-      const snapshotStmt = { sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'failed', ?, ?)", args: [profileId, date, asin, err.message, at] };
+      if (retryLater(err)) return { errors, complete: false };
+      const snapshotStmt = failedSnapshot(err.message);
       fetched = {
         kind: "failed",
         productStmt: null,

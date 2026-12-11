@@ -1125,6 +1125,11 @@
   const fromProductsApi = p => ({
     ...p,
     sku: p.preferredSku || p.skus?.[0] || "",
+    defaultSku: "defaultSku" in p
+      ? (p.defaultSku || "")
+      : (p.preferredSkuSetting
+        ? ((p.skus || []).find(s => s !== p.preferredSkuSetting) || "")
+        : (p.preferredSku || p.skus?.[0] || "")),
     // The modal edits the stored override, not the fallback the API also calls preferredSku.
     preferredSku: p.preferredSkuSetting ?? "",
     productionTime: p.productionLeadTime ?? null,
@@ -1243,9 +1248,7 @@
       const mergeProductUpdate = (item, patch) => {
         let nextSku = item.sku;
         if ("preferredSku" in patch) {
-          if (patch.preferredSku) nextSku = patch.preferredSku;
-          // Sample data has no server reload to resolve the catalog fallback after clearing.
-          else if (!real && "defaultSku" in item) nextSku = item.defaultSku;
+          nextSku = patch.preferredSku || item.defaultSku || "";
         }
         return {
           ...item,

@@ -367,11 +367,18 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     const e = ensure(r.asin);
     if (!e) continue;
     settingsMap.set(e.asin, r);
+    e.defaultSku ??= e.skus[0] || "";
     if (r.preferred_sku) addSku(e, r.preferred_sku);
     bumpUpdated(e, r.updated_at);
   }
   const parentMap = new Map(parentRows.rows.map(r => [String(r.parent_asin).trim().toUpperCase(), r]));
-  const cartonMap = new Map(cartonRows.rows.map(r => [String(r.asin).trim().toUpperCase(), r]));
+  const cartonMap = new Map();
+  for (const r of cartonRows.rows) {
+    const e = ensure(r.asin);
+    if (!e) continue;
+    cartonMap.set(e.asin, r);
+    bumpUpdated(e, r.updated_at);
+  }
   const numOrNull = v => (v != null ? Number(v) : null);
   for (const r of costRows.rows) {
     const e = ensure(r.asin);
@@ -409,6 +416,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
       price: e.price,
       title: e.title,
       preferredSku,
+      defaultSku: e.defaultSku ?? (e.skus[0] || ""),
       // The stored override alone (preferredSku falls back to the first known SKU), for editors.
       preferredSkuSetting: String(s?.preferred_sku || "").trim(),
       skus: preferredSku && !e.skus.includes(preferredSku) ? [preferredSku, ...e.skus] : e.skus,

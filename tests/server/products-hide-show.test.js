@@ -549,4 +549,27 @@ describe("Products settings and collector follow-ups", () => {
     const synced = await db.execute({ sql: "SELECT status, attempts, error FROM sp_synced_periods WHERE profile_id = ?", args: [PROFILE] });
     expect(synced.rows).toEqual([{ status: "empty", attempts: 0, error: null }]);
   });
+
+  it("includes carton timestamps in listProducts().updatedAt and returns defaultSku separately from preferred_sku", async () => {
+    const db = await memDb();
+    await db.batch([
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES (?, ?, 'CAT-SKU', '2026-12-01T00:00:00Z')", args: [PROFILE, ASIN] },
+      { sql: "INSERT INTO product_settings (profile_id, asin, preferred_sku, updated_at) VALUES (?, ?, 'OVR-SKU', '2026-12-02T00:00:00Z')", args: [PROFILE, ASIN] },
+      { sql: "INSERT INTO product_cartons (profile_id, asin, length_in, updated_at) VALUES (?, ?, 18.5, '2026-12-10T15:30:00Z')", args: [PROFILE, ASIN] },
+      { sql: "INSERT INTO product_cartons (profile_id, asin, length_in, updated_at) VALUES (?, 'B0CART0001', 12, '2026-12-10T16:00:00Z')", args: [PROFILE] },
+    ], "write");
+
+    const listed = await listProducts(db, PROFILE, { today: "2026-12-10" });
+    expect(listed.updatedAt).toBe("2026-12-10T16:00:00Z");
+    expect(listed.products.find(p => p.asin === ASIN)).toMatchObject({
+      preferredSku: "OVR-SKU",
+      preferredSkuSetting: "OVR-SKU",
+      defaultSku: "CAT-SKU",
+    });
+    expect(listed.products.find(p => p.asin === "B0CART0001")).toMatchObject({
+      asin: "B0CART0001",
+      carton: { length: 12 },
+      defaultSku: "",
+    });
+  });
 });

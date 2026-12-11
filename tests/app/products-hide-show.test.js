@@ -946,4 +946,56 @@ describe("/Products/HideShow follow-ups", () => {
     document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true, bubbles: true }));
     expect(document.querySelector(".prod-edit-modal")).toBeNull();
   });
+
+  it("restores fallback SKU in grid, search, and CSV on real-mode optimistic save when preferredSku is cleared and reload fails", async () => {
+    let gets = 0;
+    stubFetch({
+      "GET /api/products": () => {
+        gets++;
+        if (gets > 1) return { status: 500, json: { error: "Reload down" } };
+        return {
+          products: [product("B0AAAAAA01", {
+            skus: ["SKU-01", "SKU-OVR"],
+            preferredSku: "SKU-OVR",
+            preferredSkuSetting: "SKU-OVR",
+            defaultSku: "SKU-01",
+          })],
+        };
+      },
+      "POST /api/products": () => ({ saved: true, refreshFailed: true, refreshError: "Reload down" }),
+    });
+    stubNavigation();
+    openApp("/Products/HideShow", { env: "production" });
+    await ready();
+    expect(document.querySelector('tr[data-k="B0AAAAAA01"] td:nth-child(8)').textContent).toBe("SKU-OVR");
+
+    const modal = openEdit("B0AAAAAA01");
+    modal.querySelector('[name="preferredSku"]').value = "";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+    await vi.waitFor(() => expect(document.querySelector('tr[data-k="B0AAAAAA01"] td:nth-child(8)').textContent).toBe("SKU-01"));
+
+    const search = document.querySelector('[data-gsearch="hs"]');
+    search.value = "SKU-01";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(document.querySelectorAll('[data-grid="hs"] tbody tr[data-k]')).toHaveLength(1);
+    search.value = "SKU-OVR";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(document.querySelectorAll('[data-grid="hs"] tbody tr[data-k]')).toHaveLength(0);
+    search.value = "";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+
+    const saveUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:real-clr-csv");
+    const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      document.querySelector("[data-act=hscsv]").click();
+      const reader = new FileReader();
+      reader.readAsText(saveUrl.mock.calls[0][0]);
+      await vi.waitFor(() => expect(reader.result).toContain("SKU-01"));
+      expect(reader.result).not.toContain("SKU-OVR");
+    } finally {
+      saveUrl.mockRestore();
+      anchorClick.mockRestore();
+    }
+  });
 });

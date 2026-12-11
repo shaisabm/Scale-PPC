@@ -24,7 +24,7 @@ const normalizeAdState = value => {
  * Titles and image URLs for every ASIN the stored ads data mentions, from the read-only product
  * metadata lookup. Products Amazon doesn't return keep whatever was stored before.
  */
-export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, missingImageOnly = false, extraAsins = [], extraOnly = false } = {}) {
+export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, missingImageOnly = false, extraAsins = [], extraOnly = false, onStored } = {}) {
   await migrate(db);
   const deadline = signal ?? AbortSignal.timeout(timeoutMs);
   // History rows list an ad group's ASINs comma-separated; a group advertising several needs them all.
@@ -98,9 +98,14 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
         args: [profileId, asin, String(p.title || ""), imageUrl, at],
       });
       if (imageUrl !== "") {
+        // Runs after the upsert above: an image that lost to a newer stored row must not clear that
+        // newer lookup's cooldown.
         pageStmts.push({
-          sql: "DELETE FROM ads_product_metadata_attempts WHERE profile_id = ? AND asin = ?",
-          args: [profileId, asin],
+          sql: `DELETE FROM ads_product_metadata_attempts
+                WHERE profile_id = ? AND asin = ?
+                  AND ${isOlderSnapshot("attempted_at", "?")}
+                  AND EXISTS (SELECT 1 FROM ads_products p WHERE p.profile_id = ? AND p.asin = ? AND p.image_url <> '')`,
+          args: [profileId, asin, at, profileId, asin],
         });
       } else if (missingImageOnly) {
         pageStmts.push({
@@ -123,6 +128,8 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
     }
     if (pageStmts.length) await db.batch(pageStmts, "write");
     updated += returnedCount;
+    // Reported per committed page, so a caller still learns about earlier pages when a later one fails.
+    if (returnedCount) onStored?.(returnedCount);
   }
   return updated;
 }

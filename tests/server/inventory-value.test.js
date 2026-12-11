@@ -215,24 +215,82 @@ describe("Inventory Value server service", () => {
         },
       })),
     };
-    const res = await getInventoryValue(db, { profileId, today: "2026-12-07", ads, hasSpCreds: true });
-    expect(ads.request).toHaveBeenCalledTimes(1);
-    expect(ads.request).toHaveBeenCalledWith("POST", "/product/metadata", expect.objectContaining({
-      body: expect.objectContaining({ asins: ["B0TITLE001", "B0TITLE002"] }),
-    }));
-    expect(res.rows.find(r => r.asin === "B0TITLE001")?.image).toBe("/api/ads/product-image?asin=B0TITLE001");
-    expect(res.rows.find(r => r.asin === "B0TITLE002")?.image).toBeNull();
+    // getInventoryValue stamps its lookup with the clock: pin it after the seeded rows and before the
+    // full refresh below, so every write lands in the intended order whatever day the tests run.
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-07T00:01:00Z") });
+    try {
+      const batchSpy = vi.spyOn(db, "batch");
+      const stateReads = () => batchSpy.mock.calls.filter(([stmts]) => String(stmts[0]?.sql || "").includes("FROM sp_products WHERE profile_id")).length;
 
-    // Immediately reloading must not re-query B0TITLE002 because an empty-image attempt was recorded.
-    await getInventoryValue(db, { profileId, today: "2026-12-07", ads, hasSpCreds: true });
-    expect(ads.request).toHaveBeenCalledTimes(1);
+      const res = await getInventoryValue(db, { profileId, today: "2026-12-07", ads, hasSpCreds: true });
+      expect(ads.request).toHaveBeenCalledTimes(1);
+      expect(ads.request).toHaveBeenCalledWith("POST", "/product/metadata", expect.objectContaining({
+        body: expect.objectContaining({ asins: ["B0TITLE001", "B0TITLE002"] }),
+      }));
+      expect(res.rows.find(r => r.asin === "B0TITLE001")?.image).toBe("/api/ads/product-image?asin=B0TITLE001");
+      expect(res.rows.find(r => r.asin === "B0TITLE002")?.image).toBeNull();
+      // The lookup stored metadata, so the rows were read again.
+      expect(stateReads()).toBe(2);
 
-    // A full refresh returning no image must preserve B0TITLE002's cooldown attempt.
-    await db.execute({ sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'ad-t2', 'c1', 'g1', 'B0TITLE002', '', 'enabled', 't')", args: [profileId] });
-    await refreshProducts(db, ads, profileId, "2026-12-07T00:05:00Z");
-    const cooled = await refreshProducts(db, ads, profileId, "2026-12-07T00:06:00Z", { missingImageOnly: true, extraOnly: true, extraAsins: ["B0TITLE002"] });
-    expect(cooled).toBe(0);
+      // Immediately reloading must not re-query B0TITLE002 because an empty-image attempt was recorded,
+      // and with nothing stored it reads the rows only once.
+      vi.setSystemTime(new Date("2026-12-07T00:02:00Z"));
+      batchSpy.mockClear();
+      const again = await getInventoryValue(db, { profileId, today: "2026-12-07", ads, hasSpCreds: true });
+      expect(ads.request).toHaveBeenCalledTimes(1);
+      expect(stateReads()).toBe(1);
+      expect(again.rows.find(r => r.asin === "B0TITLE001")?.image).toBe("/api/ads/product-image?asin=B0TITLE001");
+
+      // A full refresh returning no image must preserve B0TITLE002's cooldown attempt.
+      await db.execute({ sql: "INSERT INTO ads_product_ads VALUES (?, 'SP', 'ad-t2', 'c1', 'g1', 'B0TITLE002', '', 'enabled', 't')", args: [profileId] });
+      await refreshProducts(db, ads, profileId, "2026-12-07T00:05:00Z");
+      const stored = await db.execute({ sql: "SELECT updated_at FROM ads_products WHERE profile_id = ? AND asin = 'B0TITLE002'", args: [profileId] });
+      expect(stored.rows[0]?.updated_at).toBe("2026-12-07T00:05:00Z");
+      const attempt = await db.execute({ sql: "SELECT attempted_at FROM ads_product_metadata_attempts WHERE profile_id = ? AND asin = 'B0TITLE002'", args: [profileId] });
+      expect(attempt.rows[0]?.attempted_at).toBe("2026-12-07T00:01:00.000Z");
+      const cooled = await refreshProducts(db, ads, profileId, "2026-12-07T00:06:00Z", { missingImageOnly: true, extraOnly: true, extraAsins: ["B0TITLE002"] });
+      expect(cooled).toBe(0);
+      expect(ads.request).toHaveBeenCalledTimes(2);
+
+      // Once the 15-minute cooldown has passed, a page load asks again.
+      vi.setSystemTime(new Date("2026-12-07T00:17:00Z"));
+      await getInventoryValue(db, { profileId, today: "2026-12-07", ads, hasSpCreds: true });
+      expect(ads.request).toHaveBeenCalledTimes(3);
+      expect(ads.request).toHaveBeenLastCalledWith("POST", "/product/metadata", expect.objectContaining({
+        body: expect.objectContaining({ asins: ["B0TITLE002"] }),
+      }));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a newer lookup's cooldown when an older lookup's image is rejected", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    // A 12:01 lookup stored a title-only row and recorded its attempt.
+    await db.batch([
+      { sql: "INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at) VALUES (?, 'B0RACE0001', 'Race', '', '2026-12-07T12:01:00Z')", args: [profileId] },
+      { sql: "INSERT INTO ads_product_metadata_attempts (profile_id, asin, attempted_at) VALUES (?, 'B0RACE0001', '2026-12-07T12:01:00Z')", args: [profileId] },
+    ], "write");
+    const ads = {
+      request: vi.fn(async () => ({
+        status: 200,
+        data: { ProductMetadataList: [{ asin: "B0RACE0001", title: "Race", imageUrl: "https://m.media-amazon.com/images/I/race.jpg" }] },
+      })),
+    };
+    const attempts = async () => (await db.execute({ sql: "SELECT attempted_at FROM ads_product_metadata_attempts WHERE profile_id = ? AND asin = 'B0RACE0001'", args: [profileId] })).rows;
+    const image = async () => (await db.execute({ sql: "SELECT image_url FROM ads_products WHERE profile_id = ? AND asin = 'B0RACE0001'", args: [profileId] })).rows[0]?.image_url;
+
+    // A lookup that started at 12:00 answers late with an image: the newer row wins and keeps its cooldown.
+    await refreshProducts(db, ads, profileId, "2026-12-07T12:00:00Z", { extraOnly: true, extraAsins: ["B0RACE0001"] });
+    expect(ads.request).toHaveBeenCalledTimes(1);
+    expect(await image()).toBe("");
+    expect(await attempts()).toEqual([expect.objectContaining({ attempted_at: "2026-12-07T12:01:00Z" })]);
+
+    // A current lookup after the cooldown stores the image and clears the attempt.
+    await refreshProducts(db, ads, profileId, "2026-12-07T12:20:00Z", { missingImageOnly: true, extraOnly: true, extraAsins: ["B0RACE0001"] });
     expect(ads.request).toHaveBeenCalledTimes(2);
+    expect(await image()).toBe("https://m.media-amazon.com/images/I/race.jpg");
+    expect(await attempts()).toEqual([]);
   });
 
   it("restricts inventory thumbnail backfill to inventory ASINs, trims blank URLs, and keeps partial Ads pages", async () => {
@@ -479,6 +537,68 @@ describe("Inventory Value server service", () => {
 
     const res = await getInventoryValue(db, { profileId, today: "2026-12-07", hasSpCreds: true });
     expect(res.rows[0]).toMatchObject({ asin: "B0REPL0001", sku: "NEW-SKU", price: 22, payout: null, avail: 10 });
+  });
+
+  it("never values current stock with a retired SKU's offer when the current SKU is not in the catalog yet", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, image_url, updated_at)
+              VALUES (?, 'B0REPL0002', 'OLD-SKU', 'Retired Listing', 29.99, 4.5, 8.0, 0, 29.99, 'https://m.media-amazon.com/images/I/old.jpg', '2026-12-01T00:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, total, synced_at)
+              VALUES (?, '2026-12-07', 'NEW-SKU', 'B0REPL0002', 10, 10, '2026-12-07T14:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_sales_traffic (profile_id, period, start_date, end_date, sku, asin, ordered_sales, units)
+              VALUES (?, 'DAY', '2026-12-01', '2026-12-01', 'NEW-SKU', 'B0REPL0002', 44.00, 2)`,
+        args: [profileId],
+      },
+    ], "write");
+
+    const res = await getInventoryValue(db, { profileId, today: "2026-12-07", hasSpCreds: true });
+    expect(res.rows[0]).toMatchObject({
+      asin: "B0REPL0002",
+      sku: "NEW-SKU",
+      title: "Retired Listing",
+      image: "/api/ads/product-image?asin=B0REPL0002",
+      price: 22,
+      referralRate: null,
+      fbaFee: null,
+      payout: null,
+      inAmazonValue: null,
+      avail: 10,
+    });
+  });
+
+  it("looks up thumbnails on Refresh for products entered only through manual stock counts", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await saveProductStockLocations(db, { profileId, asin: "B0STOCK001", locations: { prod: 50 } });
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(_m, path) {
+        if (path === "/fba/inventory/v1/summaries") return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path.startsWith("/awd/")) return { status: 404, data: {} };
+        throw new Error(`unexpected ${path}`);
+      },
+    };
+    const ads = {
+      request: vi.fn(async () => ({
+        status: 200,
+        data: { ProductMetadataList: [{ asin: "B0STOCK001", title: "Stock Only", imageUrl: "https://m.media-amazon.com/images/I/stock.jpg" }] },
+      })),
+    };
+
+    const out = await refreshInventoryValue(db, { sp, ads, profileId, today: "2026-12-07" });
+    expect(out.warning).toBeUndefined();
+    expect(ads.request).toHaveBeenCalledWith("POST", "/product/metadata", expect.objectContaining({
+      body: expect.objectContaining({ asins: ["B0STOCK001"] }),
+    }));
+    expect(out.rows).toHaveLength(1);
+    expect(out.rows[0]).toMatchObject({ asin: "B0STOCK001", prod: 50, title: "Stock Only", image: "/api/ads/product-image?asin=B0STOCK001" });
   });
 
   it("advances past completed catalog ASINs after a deadline stop and ignores older catalog overwrites", async () => {

@@ -188,10 +188,11 @@ async function readInventoryState(db, { profileId, today }) {
   const catalog = new Map();
   for (const [asin, list] of catalogRowsByAsin) {
     const activeSkus = invByAsin.get(asin)?.skus;
+    const isCurrent = r => activeSkus.has(String(r.sku || "").trim());
     list.sort((a, b) => {
       if (activeSkus?.size) {
-        const aCur = activeSkus.has(String(a.sku || "").trim()) ? 0 : 1;
-        const bCur = activeSkus.has(String(b.sku || "").trim()) ? 0 : 1;
+        const aCur = isCurrent(a) ? 0 : 1;
+        const bCur = isCurrent(b) ? 0 : 1;
         if (aCur !== bCur) return aCur - bCur;
       }
       const aPrice = a.price != null ? 0 : 1;
@@ -205,9 +206,15 @@ async function readInventoryState(db, { profileId, today }) {
       if (aSku !== bSku) return aSku - bSku;
       return String(b.updated_at || "").localeCompare(String(a.updated_at || ""));
     });
-    const best = { ...list[0] };
-    for (const other of list.slice(1)) {
-      if (!best.sku && other.sku) best.sku = other.sku;
+    // Inventory names this ASIN's SKUs but no catalog row is one of them (the catalog refresh has not
+    // stored the current SKU yet): a retired offer's price and fees would misvalue the stock, so those
+    // rows only lend a title and image, and the row falls back to the inventory SKU and the ASP.
+    const retiredOnly = Boolean(activeSkus?.size) && !list.some(isCurrent);
+    const best = retiredOnly
+      ? { asin, sku: "", title: "", image_url: "", price: null, referral_fee: null, fba_fee: null, other_fees: null, fees_price: null }
+      : { ...list[0] };
+    for (const other of retiredOnly ? list : list.slice(1)) {
+      if (!retiredOnly && !best.sku && other.sku) best.sku = other.sku;
       if (!best.title && other.title) best.title = other.title;
       if (!best.image_url && other.image_url) best.image_url = other.image_url;
     }
@@ -287,15 +294,21 @@ export async function getInventoryValue(db, { profileId, today = todayIn("Americ
   let state = await readInventoryState(db, { profileId, today });
   const missingImages = state.allAsins.filter(asin => !state.adsProd.get(asin)?.imageUrl && !state.catalog.get(asin)?.image_url);
   if (ads && missingImages.length) {
+    let stored = 0;
     try {
-      await refreshProducts(db, ads, profileId, new Date().toISOString(), { timeoutMs: 4000, missingImageOnly: true, extraOnly: true, extraAsins: missingImages });
+      await refreshProducts(db, ads, profileId, new Date().toISOString(), {
+        timeoutMs: 4000, missingImageOnly: true, extraOnly: true, extraAsins: missingImages, onStored: n => { stored += n; },
+      });
     } catch {
       // Missing thumbnails are non-fatal; any earlier pages stored in Turso are still read below.
     }
-    try {
-      state = await readInventoryState(db, { profileId, today });
-    } catch {
-      // Retain prior snapshot if reread fails.
+    // A lookup that stored nothing (every candidate cooling down, or Amazon returned none) changes no row.
+    if (stored > 0) {
+      try {
+        state = await readInventoryState(db, { profileId, today });
+      } catch {
+        // Retain prior snapshot if reread fails.
+      }
     }
   }
   const rows = buildRows(state);
@@ -340,10 +353,15 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
       }
     }
   }
+  // Products entered only through manual stock counts are on the grid but in none of the synced tables.
+  const stockRes = await db.execute({ sql: "SELECT asin FROM product_stock_locations WHERE profile_id = ?", args: [profileId] });
+  const imageAsins = [...new Set([...asins, ...stockRes.rows.map(r => String(r.asin || "").trim().toUpperCase())])]
+    .filter(a => ASIN_RE.test(a))
+    .sort();
   const adsBudgetMs = deadline === Infinity ? 5000 : Math.min(5000, Math.floor(deadline - Date.now() - 2000));
-  if (ads && asins.length && adsBudgetMs >= 250) {
+  if (ads && imageAsins.length && adsBudgetMs >= 250) {
     try {
-      await refreshProducts(db, ads, profileId, at, { timeoutMs: adsBudgetMs, missingImageOnly: true, extraOnly: true, extraAsins: asins });
+      await refreshProducts(db, ads, profileId, at, { timeoutMs: adsBudgetMs, missingImageOnly: true, extraOnly: true, extraAsins: imageAsins });
     } catch {
       // Non-fatal; catalog images or placeholders are still used.
     }

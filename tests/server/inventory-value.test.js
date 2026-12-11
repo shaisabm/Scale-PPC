@@ -648,6 +648,83 @@ describe("Inventory Value server service", () => {
     expect(out.rows.find(r => r.asin === "B0STOCK001")).toMatchObject({ prod: 50, title: "Stock Only", image: "/api/ads/product-image?asin=B0STOCK001" });
   });
 
+  it("refreshes catalog price, fees, and payout for products entered only through manual stock counts", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await saveProductStockLocations(db, { profileId, asin: "B0MANUAL01", locations: { prod: 10, freight: 5 } });
+
+    const before = await getInventoryValue(db, { profileId, today: "2026-12-07" });
+    expect(before.rows[0]).toMatchObject({
+      asin: "B0MANUAL01",
+      price: null,
+      payout: null,
+      incomingValue: null,
+      totalValue: null,
+    });
+
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      request: vi.fn(async (_m, path) => {
+        if (path === "/fba/inventory/v1/summaries") return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path === "/awd/2024-05-09/inventory") return { status: 404, data: {} };
+        if (path === "/catalog/2022-04-01/items/B0MANUAL01") {
+          return {
+            status: 200,
+            data: {
+              summaries: [{ itemName: "Manual Pipeline Item" }],
+              images: [{ images: [{ variant: "MAIN", link: "https://m.media-amazon.com/images/I/manual.jpg" }] }],
+              relationships: [],
+              attributes: {},
+              salesRanks: [],
+            },
+          };
+        }
+        if (path === "/products/pricing/v0/price") {
+          return {
+            status: 200,
+            data: { payload: [{ Product: { Offers: [{ BuyingPrice: { ListingPrice: { Amount: 26.99 } }, FulfillmentChannel: "AMAZON", SellerSKU: "SLX-MAN-1" }] } }] },
+          };
+        }
+        if (path === "/products/fees/v0/items/B0MANUAL01/feesEstimate") {
+          return {
+            status: 200,
+            data: {
+              payload: {
+                FeesEstimateResult: {
+                  FeesEstimate: {
+                    TotalFeesEstimate: { Amount: 12.32 },
+                    FeeDetailList: [
+                      { FeeType: "ReferralFee", FinalFee: { Amount: 4.05 } },
+                      { FeeType: "FBAFees", FinalFee: { Amount: 8.27 } },
+                    ],
+                  },
+                },
+              },
+            },
+          };
+        }
+        return { status: 404, data: {} };
+      }),
+    };
+
+    const out = await refreshInventoryValue(db, { sp, profileId, today: "2026-12-07" });
+    expect(out.warning).toBeUndefined();
+    expect(sp.request).toHaveBeenCalledWith("GET", "/catalog/2022-04-01/items/B0MANUAL01", expect.anything());
+    expect(out.rows).toHaveLength(1);
+    expect(out.rows[0]).toMatchObject({
+      asin: "B0MANUAL01",
+      sku: "SLX-MAN-1",
+      title: "Manual Pipeline Item",
+      price: 26.99,
+      payout: 14.67,
+      prod: 10,
+      freight: 5,
+      totalStock: 15,
+      incomingValue: 220.05,
+      totalValue: 220.05,
+      image: "/api/ads/product-image?asin=B0MANUAL01",
+    });
+  });
+
   it("returns stored rows with a warning when Refresh's catalog or image queries fail", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     await saveProductStockLocations(db, { profileId, asin: "B0STOCK001", locations: { prod: 50 } });

@@ -321,6 +321,10 @@ export async function getInventoryValue(db, { profileId, today = todayIn("Americ
   };
 }
 
+const STOCK_LOCATION_ASINS_SQL = "SELECT asin FROM product_stock_locations WHERE profile_id = ?";
+const normAsin = v => String(v || "").trim().toUpperCase();
+const mergeAsins = (...lists) => [...new Set(lists.flat().map(normAsin))].filter(a => ASIN_RE.test(a)).sort();
+
 /**
  * Refresh's candidates for the Ads image lookup: the known ASINs plus products entered only through
  * manual stock counts (on the grid but in none of the synced tables), skipping any that already have
@@ -328,18 +332,15 @@ export async function getInventoryValue(db, { profileId, today = todayIn("Americ
  */
 async function missingImageAsins(db, profileId, knownList) {
   const [stockRes, imagedRes] = await db.batch([
-    { sql: "SELECT asin FROM product_stock_locations WHERE profile_id = ?", args: [profileId] },
+    { sql: STOCK_LOCATION_ASINS_SQL, args: [profileId] },
     {
       sql: `SELECT asin FROM sp_products WHERE profile_id = ? AND TRIM(image_url) <> ''
             UNION SELECT asin FROM ads_products WHERE profile_id = ? AND TRIM(image_url) <> ''`,
       args: [profileId, profileId],
     },
   ], "read");
-  const norm = v => String(v || "").trim().toUpperCase();
-  const imaged = new Set(imagedRes.rows.map(r => norm(r.asin)));
-  return [...new Set([...knownList, ...stockRes.rows.map(r => norm(r.asin))])]
-    .filter(a => ASIN_RE.test(a) && !imaged.has(a))
-    .sort();
+  const imaged = new Set(imagedRes.rows.map(r => normAsin(r.asin)));
+  return mergeAsins(knownList, stockRes.rows.map(r => r.asin)).filter(a => !imaged.has(a));
 }
 
 /** Runs a read-only SP-API inventory & catalog refresh plus Ads image lookup, then returns updated rows. */
@@ -359,7 +360,11 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
   }
   let asins = [];
   try {
-    asins = await knownAsins(db, profileId, adsProfileId);
+    const [known, stockRes] = await Promise.all([
+      knownAsins(db, profileId, adsProfileId),
+      db.execute({ sql: STOCK_LOCATION_ASINS_SQL, args: [profileId] }),
+    ]);
+    asins = mergeAsins(known, stockRes.rows.map(r => r.asin));
   } catch (err) {
     errors.push(`Catalog: ${err.message}`);
   }

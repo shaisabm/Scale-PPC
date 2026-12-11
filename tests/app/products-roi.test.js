@@ -260,4 +260,198 @@ describe("/Products/ROI", () => {
     openApp("/Products/ROI", { env: "production", realData: true });
     await vi.waitFor(() => expect(assign).toHaveBeenCalledWith("/Identity/Login?next=%2FProducts%2FROI"));
   });
+
+  it("reapplies active price filter on blur without losing click target, rejects out-of-range inputs, and checks tooltip/warnings", async () => {
+    stubNavigation();
+    stubFetch({});
+    openApp("/Products/ROI", { env: "preview", realData: false });
+    await vi.waitFor(() => expect(rows()).toHaveLength(3));
+
+    expect(rowByAsin("DEMO1001AA").querySelector('[data-edit-expfee="DEMO1001AA"]').getAttribute("title")).toContain(
+      "when Amazon's fulfillment fee is unavailable",
+    );
+
+    // Reject 1e19 in modal instead of sending null and clearing the saved cost.
+    rowByAsin("DEMO1001AA").querySelector('[data-edit-cost="cost"]').click();
+    document.querySelector('.modal [name="c"]').value = "1e19";
+    document.querySelector(".modal [data-ok]").click();
+    expect(document.querySelector(".modal [data-modal-err]").hidden).toBe(false);
+    expect(document.querySelector(".modal")).not.toBeNull();
+    document.querySelector(".modal [data-close]").click();
+    expect(rowByAsin("DEMO1001AA").children[5].textContent).toBe("$8.50");
+
+    // Raise DEMO1001AA price to $28 so price >= $24 shows DEMO1001AA ($28) and DEMO1002BB ($24.99).
+    rowByAsin("DEMO1001AA").querySelector('[data-sim-price="DEMO1001AA"]').click();
+    const bumpInput = document.querySelector('[data-sim-input="DEMO1001AA"]');
+    bumpInput.value = "28";
+    bumpInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+
+    grid().querySelector('[data-gfilter="price"]').click();
+    const minBox = document.querySelector('.grid-num-filter-pop [data-gfilter-val="0"]');
+    minBox.value = "24";
+    minBox.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector(".grid-num-filter-pop [data-gfilter-apply]").click();
+    expect(rows()).toHaveLength(2);
+
+    // Edit DEMO1001AA to $20 and simulate clicking DEMO1002BB's Add freight button across mousedown -> focusout -> mouseup -> click.
+    rowByAsin("DEMO1001AA").querySelector('[data-sim-price="DEMO1001AA"]').click();
+    const input = document.querySelector('[data-sim-input="DEMO1001AA"]');
+    input.value = "20";
+    const targetBtn = rowByAsin("DEMO1002BB").querySelector('[data-edit-cost="freight"]');
+    targetBtn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    input.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: targetBtn }));
+    targetBtn.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    targetBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+
+    // Next click target still opened its modal, and DEMO1001AA ($20) was filtered out cleanly.
+    expect(document.querySelector(".modal h3").textContent).toContain("DEMO-02-GRY");
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].dataset.k).toBe("DEMO1002BB");
+    document.querySelector(".modal [data-close]").click();
+  });
+
+  it("orders server snapshots by rev, accepts newer overlapping refresh after save, and shows expected-fee warnings", async () => {
+    const initialRow = {
+      asin: "B0GWFSPMYQ", sku: "SLX-HGS-01-New", parent: "", title: "Weighted Jump Rope",
+      image: null, price: 30, cost: 4, freight: 1,
+      expFee: null, fee: 5, referral: 4.5, feesPrice: 20, referralRate: 0.15, otherFees: 0,
+      payout: 20.5, profit: 15.5, roi: 310, margin: 51.67, breakEvenPrice: 10.59, daysToDouble: null,
+    };
+    const refreshQueue = [];
+    stubNavigation();
+    stubFetch({
+      "GET /api/products": () => ({ products: [initialRow], rev: 1, hasSpCredentials: true }),
+      "POST /api/products": init => {
+        const body = JSON.parse(init.body);
+        if (body.action === "refresh") {
+          return new Promise(resolve => { refreshQueue.push(resolve); });
+        }
+        if (body.action === "save") {
+          return {
+            ok: true,
+            rev: body.freightCost === 2 ? 2 : 3,
+            products: [{ ...initialRow, freight: body.freightCost }],
+          };
+        }
+        if (body.action === "updateExpectedFees") {
+          return {
+            ok: true,
+            rev: 5,
+            updatedCount: 1,
+            complete: true,
+            errors: ["B0FAIL: HTTP 404"],
+            products: [{ ...initialRow, freight: 3, fee: 7, expFee: 7 }],
+          };
+        }
+        return { status: 400, json: { error: "Unexpected action" } };
+      },
+    });
+
+    openApp("/Products/ROI", { env: "production", realData: true });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+
+    // Simulating price = feesPrice (20) must use 3.00 referral (20 * 0.15), not 4.50 from price = 30.
+    rowByAsin("B0GWFSPMYQ").querySelector('[data-sim-price="B0GWFSPMYQ"]').click();
+    const simInput = document.querySelector('[data-sim-input="B0GWFSPMYQ"]');
+    simInput.value = "20";
+    simInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    expect(rowByAsin("B0GWFSPMYQ").children[9].textContent).toBe("$3.00");
+    expect(rowByAsin("B0GWFSPMYQ").children[10].textContent).toBe("$12.00");
+    expect(rowByAsin("B0GWFSPMYQ").children[11].textContent).toBe("$7.00");
+    expect(rowByAsin("B0GWFSPMYQ").children[12].textContent).toBe("140.00%");
+    expect(rowByAsin("B0GWFSPMYQ").children[13].textContent).toBe("35.00%");
+
+    // 1. Stale refresh (rev 1) arrives after save (rev 2) and must NOT replace freight=2.
+    document.querySelector('[data-act="refresh"]').click();
+    await vi.waitFor(() => expect(refreshQueue).toHaveLength(1));
+
+    rowByAsin("B0GWFSPMYQ").querySelector('[data-edit-cost="freight"]').click();
+    document.querySelector('.modal [name="c"]').value = "2.00";
+    document.querySelector(".modal [data-ok]").click();
+    await vi.waitFor(() => expect(rowByAsin("B0GWFSPMYQ").children[6].textContent).toBe("$2.00"));
+
+    refreshQueue.shift()({ ok: true, rev: 1, refreshed: 1, complete: true, errors: [], products: [initialRow] });
+    await vi.waitFor(() => expect(document.querySelector('[data-act="refresh"]').disabled).toBe(false));
+    expect(rowByAsin("B0GWFSPMYQ").children[6].textContent).toBe("$2.00");
+    expect(rowByAsin("B0GWFSPMYQ").children[4].textContent).toBe("$20.00");
+
+    // 2. Refresh started before save (rev 3) commits new fee AFTER save and returns rev 4 (>= 3): MUST apply both!
+    document.querySelector('[data-act="refresh"]').click();
+    await vi.waitFor(() => expect(refreshQueue).toHaveLength(1));
+
+    rowByAsin("B0GWFSPMYQ").querySelector('[data-edit-cost="freight"]').click();
+    document.querySelector('.modal [name="c"]').value = "3.00";
+    document.querySelector(".modal [data-ok]").click();
+    await vi.waitFor(() => expect(rowByAsin("B0GWFSPMYQ").children[6].textContent).toBe("$3.00"));
+
+    refreshQueue.shift()({ ok: true, rev: 4, refreshed: 1, complete: true, errors: [], products: [{ ...initialRow, freight: 3, fee: 7 }] });
+    await vi.waitFor(() => expect(rowByAsin("B0GWFSPMYQ").children[8].textContent).toBe("$7.00"));
+    expect(rowByAsin("B0GWFSPMYQ").children[6].textContent).toBe("$3.00");
+
+    // 3. Expected-fee warnings appear in toast even when complete: true.
+    document.querySelector('[data-act="fee"]').click();
+    await vi.waitFor(() => expect(rowByAsin("B0GWFSPMYQ").children[7].textContent).toBe("$7.00"));
+    expect(document.querySelector("#toast").textContent).toContain("1 warnings");
+  });
+
+  it("keeps same-row action buttons mounted across price blur, rejects badInput numbers, and matches server cent rounding", async () => {
+    let rowState = {
+      asin: "B0ROUND001", sku: "SLX-RND", parent: "", title: "Rounding Test",
+      image: null, price: 1.004, cost: 0.4, freight: null,
+      expFee: null, fee: 0.2, referral: 0.15, feesPrice: 1, referralRate: 0.15, otherFees: 0,
+      payout: 0.65, profit: 0.25, roi: 62.5, margin: 25, breakEvenPrice: 0.71, daysToDouble: null,
+    };
+    stubNavigation();
+    stubFetch({
+      "GET /api/products": () => ({ rev: 1, hasSpCredentials: true, products: [rowState] }),
+      "POST /api/products": init => {
+        const body = JSON.parse(init.body);
+        rowState = { ...rowState, cost: body.productionCost ?? rowState.cost };
+        return { ok: true, rev: 2, products: [rowState] };
+      },
+    });
+
+    openApp("/Products/ROI", { env: "production", realData: true });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+
+    // Displays rounded price ($1.00) and computes margin from the displayed rounded price (25.00%).
+    const r0 = rowByAsin("B0ROUND001");
+    expect(r0.children[4].textContent).toBe("$1.00");
+    expect(r0.children[13].textContent).toBe("25.00%");
+
+    // Clicking another cell on the SAME row while editing selling price must keep that button mounted on blur.
+    r0.querySelector('[data-sim-price="B0ROUND001"]').click();
+    const sim = document.querySelector('[data-sim-input="B0ROUND001"]');
+    sim.value = "2.00";
+    const sameRowCostBtn = r0.querySelector('[data-edit-cost="cost"]');
+    const sameRowEditBtn = r0.querySelector('[data-edit-product="B0ROUND001"]');
+    sim.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: sameRowCostBtn }));
+    expect(sameRowCostBtn.isConnected).toBe(true);
+    expect(sameRowEditBtn.isConnected).toBe(true);
+    expect(r0.children[4].textContent).toBe("$2.00");
+
+    // Same-row cost button remains clickable immediately after blur and rejects badInput (e.g. "1e") instead of clearing cost.
+    sameRowCostBtn.click();
+    const costInput = document.querySelector('.modal [name="c"]');
+    expect(costInput).not.toBeNull();
+    Object.defineProperty(costInput, "validity", { value: { badInput: true }, configurable: true });
+    costInput.value = "";
+    document.querySelector(".modal [data-ok]").click();
+    expect(document.querySelector(".modal [data-modal-err]").hidden).toBe(false);
+    expect(document.querySelector(".modal [data-modal-err]").textContent).toContain("valid number");
+    document.querySelector(".modal [data-close]").click();
+    expect(r0.children[5].textContent).toBe("$0.40");
+
+    // Client-side margin tie-rounding (0.57 / 8.00 = 7.125% -> 7.13%) matches server pctFromCents logic.
+    r0.querySelector('[data-sim-price="B0ROUND001"]').click();
+    const simTie = document.querySelector('[data-sim-input="B0ROUND001"]');
+    simTie.value = "8.00";
+    simTie.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    rowByAsin("B0ROUND001").querySelector('[data-edit-cost="cost"]').click();
+    document.querySelector('.modal [name="c"]').value = "6.03";
+    document.querySelector(".modal [data-ok]").click();
+    await vi.waitFor(() => expect(rowByAsin("B0ROUND001").children[5].textContent).toBe("$6.03"));
+    expect(rowByAsin("B0ROUND001").children[11].textContent).toBe("$0.57");
+    expect(rowByAsin("B0ROUND001").children[13].textContent).toBe("7.13%");
+  });
 });

@@ -484,8 +484,21 @@ const SCHEMA = [
   // User-entered ROI settings per ASIN (Scale PPC's own data, never sent to Amazon).
   `CREATE TABLE IF NOT EXISTS product_roi_settings (
     profile_id TEXT NOT NULL, asin TEXT NOT NULL,
-    expected_fulfillment_fee REAL, updated_at TEXT NOT NULL,
+    expected_fulfillment_fee REAL, manual_rev INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, asin)
+  )`,
+  // Continuation state and monotonic read revision for /Products/ROI refreshes and edits.
+  `CREATE TABLE IF NOT EXISTS product_roi_refresh (
+    profile_id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'refresh',
+    status TEXT NOT NULL DEFAULT 'idle',
+    generation INTEGER NOT NULL DEFAULT 0,
+    last_asin TEXT NOT NULL DEFAULT '',
+    started_rev INTEGER NOT NULL DEFAULT 0,
+    target_asins TEXT NOT NULL DEFAULT '',
+    rev INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (profile_id, kind)
   )`,
   // Organic rank checks of tracked search terms, imported from a rank tracker (scripts/import-ranks.mjs).
   `CREATE TABLE IF NOT EXISTS rank_tracked (
@@ -657,6 +670,13 @@ export async function migrate(db) {
       if (!(await columns("sp_products")).includes("image_url")) {
         await tx.execute("ALTER TABLE sp_products ADD COLUMN image_url TEXT NOT NULL DEFAULT ''");
       }
+      if (!(await columns("product_roi_settings")).includes("manual_rev")) {
+        await tx.execute("ALTER TABLE product_roi_settings ADD COLUMN manual_rev INTEGER NOT NULL DEFAULT 0");
+      }
+      const roiRefreshCols = await columns("product_roi_refresh");
+      const missingRoiRefresh = ["started_rev INTEGER NOT NULL DEFAULT 0", "target_asins TEXT NOT NULL DEFAULT ''"]
+        .filter(c => !roiRefreshCols.includes(c.split(" ")[0]));
+      if (missingRoiRefresh.length) await tx.batch(missingRoiRefresh.map(c => `ALTER TABLE product_roi_refresh ADD COLUMN ${c}`));
       const sets = await columns("mcp_change_sets");
       const setColumns = ["claimed_at TEXT", "approved_at TEXT", "approved_for TEXT", "claim_id TEXT"].filter(c => !sets.includes(c.split(" ")[0]));
       if (setColumns.length) await tx.batch(setColumns.map(c => `ALTER TABLE mcp_change_sets ADD COLUMN ${c}`));

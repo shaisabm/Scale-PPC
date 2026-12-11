@@ -8,28 +8,63 @@
 
   const DAYS_TO_DOUBLE_TIP = "Calculates how long it takes to double investment, assuming stock sells at the same rate as restock rate and factoring overall lead time. Lower number indicates better cashflow.\n\nExample: Product A has 100% ROI, 100 days lead time, doubling their investments every 100 days.\n\nProduct B has 50% ROI, 40 days lead time, doubling their investments every 80 days even with lower ROI.";
   const MARGIN_TIP = "Margin is the same as the product breakeven ACOS.";
-  const EXP_FEE_TIP = "Click to edit the expected fulfillment fee. This will be used as the fulfillment fee for each order until the actual fulfillment fee is available.";
+  const EXP_FEE_TIP = "Click to edit the expected fulfillment fee. Used in ROI calculations when Amazon's fulfillment fee is unavailable.";
+  const MAX_AMOUNT = 1_000_000_000;
 
   const round2 = v => {
     if (v == null || v === "") return null;
     const n = Number(v);
     if (!Number.isFinite(n)) return null;
-    const r = Math.round(Number(`${Math.abs(n)}e2`));
-    const out = Number.isFinite(r) ? Number(`${r}e-2`) : Math.round(Math.abs(n) * 100) / 100;
+    const mag = Math.abs(n);
+    const out = mag > 0 && mag < 1e15 && !/e/i.test(String(mag))
+      ? Number(`${Math.round(Number(`${mag}e2`))}e-2`)
+      : Math.round(mag * 100) / 100;
+    if (!Number.isFinite(out)) return null;
     return n < 0 ? -out : out;
   };
   const optNum = v => (v == null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
+  const pctFromCents = (num, den) => {
+    if (num == null || den == null || den <= 0) return null;
+    const numCents = BigInt(Math.round(Math.abs(num) * 100));
+    const denCents = BigInt(Math.round(den * 100));
+    if (denCents <= 0n || numCents === 0n) return 0;
+    const scaled = numCents * 10000n;
+    const quotient = scaled / denCents;
+    const remainder = scaled % denCents;
+    const bp = remainder * 2n >= denCents ? quotient + 1n : quotient;
+    if (bp === 0n) return 0;
+    const val = Number(`${bp / 100n}.${String(bp % 100n).padStart(2, "0")}`);
+    return num < 0 ? -val : val;
+  };
+
+  function resolveBaseReferral(item) {
+    if (item.feesReferral != null) return optNum(item.feesReferral);
+    const price = optNum(item.price);
+    const feesPrice = optNum(item.feesPrice);
+    const referral = optNum(item.referral);
+    const rate = optNum(item.referralRate);
+    if (feesPrice != null && price != null && Math.abs(price - feesPrice) < 1e-9 && referral != null) {
+      return referral;
+    }
+    if (feesPrice != null && rate != null) return round2(feesPrice * rate);
+    return feesPrice == null ? referral : null;
+  }
 
   function recomputeRoiRow(r) {
-    const price = optNum(r.price);
-    const cost = optNum(r.cost);
-    const freight = optNum(r.freight);
-    const expFee = optNum(r.expFee);
-    const fee = optNum(r.fee);
+    const rawPrice = optNum(r.price);
+    const rawCost = optNum(r.cost);
+    const rawFreight = optNum(r.freight);
+    const rawExpFee = optNum(r.expFee);
+    const rawFee = optNum(r.fee);
+    const price = rawPrice == null ? null : round2(rawPrice);
+    const cost = rawCost == null ? null : round2(rawCost);
+    const freight = rawFreight == null ? null : round2(rawFreight);
+    const expFee = rawExpFee == null ? null : round2(rawExpFee);
+    const fee = rawFee == null ? null : round2(rawFee);
     const feesPrice = optNum(r.feesPrice);
     const otherFees = optNum(r.otherFees);
     const leadTimeDays = optNum(r.leadTimeDays);
-    const baseReferral = optNum(r._baseReferral ?? r.referral);
+    const baseReferral = "_baseReferral" in r ? optNum(r._baseReferral) : resolveBaseReferral(r);
     const rate = optNum(r.referralRate) ?? (feesPrice && baseReferral != null ? baseReferral / feesPrice : null);
     r._baseReferral = baseReferral;
     r.referralRate = rate;
@@ -50,8 +85,8 @@
     const hasCost = cost != null || freight != null;
     const landedCost = hasCost ? (cost || 0) + (freight || 0) : null;
     const profit = payout != null && landedCost != null ? round2(payout - landedCost) : null;
-    const roi = profit != null && landedCost != null && landedCost > 0 ? round2((profit / landedCost) * 100) : null;
-    const margin = profit != null && price != null && price > 0 ? round2((profit / price) * 100) : null;
+    const roi = pctFromCents(profit, landedCost);
+    const margin = pctFromCents(profit, price);
     const breakEvenPrice = hasCost && effFee != null && rate != null && rate < 1
       ? round2((effFee + (otherFees || 0) + landedCost) / (1 - rate))
       : null;
@@ -79,7 +114,7 @@
     _k: item.asin,
     p: sampleProd,
     _basePrice: item.price ?? null,
-    _baseReferral: item.referral ?? null,
+    _baseReferral: resolveBaseReferral(item),
     _simPrice: null,
   });
 
@@ -224,8 +259,11 @@
           empty: data?.sample ? "No products found." : "No products found yet. Run a Selling Partner sync or click Refresh products.",
         })}`;
     },
-    wire(root) {
+    wire(root, data) {
       const g = SP._grids.roi;
+      let appliedRev = typeof data?.rev === "number" ? data.rev : 0;
+      let nextLocalSeq = 0;
+      let appliedLocalSeq = 0;
       const syncFromServer = (products, { preserveSim = true } = {}) => {
         const simByAsin = preserveSim
           ? new Map(g.rows.filter(r => r._simPrice != null).map(r => [r.asin, r._simPrice]))
@@ -241,12 +279,25 @@
         });
         SP.refreshGrid("roi");
       };
+      const applySnapshot = (localSeq, res, { preserveSim = true } = {}) => {
+        if (typeof res?.rev === "number") {
+          if (res.rev < appliedRev) return false;
+          appliedRev = res.rev;
+        } else if (localSeq < appliedLocalSeq) {
+          return false;
+        }
+        if (localSeq > appliedLocalSeq) appliedLocalSeq = localSeq;
+        syncFromServer(res?.products, { preserveSim });
+        return true;
+      };
 
+      const SIM_PAINT_KEYS = new Set(["price", "referral", "payout", "profit", "roi", "margin", "breakEvenPrice", "daysToDouble"]);
       const paintRowInPlace = (tr, row) => {
         if (!tr) return;
         const vis = g.cols.filter(c => !g.hidden.has(c.key));
         const offset = (g.check ? 1 : 0) + (g.details ? 1 : 0);
         vis.forEach((col, i) => {
+          if (!SIM_PAINT_KEYS.has(col.key)) return;
           const td = tr.children[offset + i];
           if (!td) return;
           const v = row[col.key];
@@ -254,35 +305,92 @@
         });
       };
 
+      const focusRestoreTarget = el => {
+        if (!(el instanceof HTMLElement) || !root.contains(el)) return null;
+        if (el.dataset.simPrice) return `[data-sim-price="${el.dataset.simPrice}"]`;
+        if (el.dataset.editCost && el.dataset.asin) return `[data-edit-cost="${el.dataset.editCost}"][data-asin="${el.dataset.asin}"]`;
+        if (el.dataset.editExpfee) return `[data-edit-expfee="${el.dataset.editExpfee}"]`;
+        if (el.dataset.editProduct) return `[data-edit-product="${el.dataset.editProduct}"]`;
+        return null;
+      };
+
+      let pointerDown = false;
+      let pendingBlurRefresh = false;
+      const ac = new AbortController();
+      const sig = { signal: ac.signal };
+
+      const reconcileGridAfterBlur = relatedTarget => {
+        pendingBlurRefresh = false;
+        if (!root.isConnected) { ac.abort(); return; }
+        const selector = focusRestoreTarget(relatedTarget);
+        SP.refreshGrid("roi");
+        if (selector) {
+          const next = $(selector, root);
+          if (next instanceof HTMLElement) next.focus();
+        }
+      };
+
+      const onPointerStart = () => {
+        if (!root.isConnected) { ac.abort(); return; }
+        pointerDown = true;
+      };
+      const onPointerEnd = () => {
+        pointerDown = false;
+        if (pendingBlurRefresh) setTimeout(() => { if (pendingBlurRefresh) reconcileGridAfterBlur(null); }, 0);
+      };
+      document.addEventListener("pointerdown", onPointerStart, { ...sig, capture: true });
+      document.addEventListener("mousedown", onPointerStart, { ...sig, capture: true });
+      window.addEventListener("pointerup", onPointerEnd, sig);
+      window.addEventListener("mouseup", onPointerEnd, sig);
+      window.addEventListener("pointercancel", onPointerEnd, sig);
+      document.addEventListener("click", () => {
+        pointerDown = false;
+        if (pendingBlurRefresh) reconcileGridAfterBlur(null);
+      }, sig);
+
       const commitSimPrice = (input, { refresh = true } = {}) => {
-        if (!input || input.dataset.canceled === "1") return;
+        if (!input || input.dataset.done === "1") return;
+        input.dataset.done = "1";
         const asin = input.dataset.simInput;
         const tr = input.closest("tr");
         const r = g.rows.find(x => x._k === asin);
         if (!r) return;
         const raw = input.value.trim();
-        if (raw !== "" && Number.isFinite(Number(raw)) && Number(raw) >= 0) {
-          const next = round2(Number(raw));
-          r._simPrice = r._basePrice != null && Math.abs(next - r._basePrice) < 1e-9 ? null : next;
-          r.price = next;
-          recomputeRoiRow(r);
+        const n = raw === "" ? NaN : Number(raw);
+        if (raw !== "" && Number.isFinite(n) && n >= 0 && n <= MAX_AMOUNT) {
+          const next = round2(n);
+          if (next != null && Number.isFinite(next)) {
+            r._simPrice = r._basePrice != null && Math.abs(next - r._basePrice) < 1e-9 ? null : next;
+            r.price = next;
+            recomputeRoiRow(r);
+          }
         }
         if (refresh) SP.refreshGrid("roi");
         else paintRowInPlace(tr, r);
       };
 
       const parseModalNumber = (input, label) => {
+        if (input?.validity?.badInput) {
+          return { ok: false, error: `${label} must be a valid number.` };
+        }
         const raw = input.value.trim();
         if (raw === "") return { ok: true, value: null };
         const n = Number(raw);
-        if (!Number.isFinite(n) || n < 0) return { ok: false, error: `${label} must be 0 or more.` };
-        return { ok: true, value: round2(n) };
+        if (!Number.isFinite(n) || n < 0 || n > MAX_AMOUNT) {
+          return { ok: false, error: `${label} must be between 0 and ${MAX_AMOUNT.toLocaleString("en-US")}.` };
+        }
+        const value = round2(n);
+        if (value == null || !Number.isFinite(value)) {
+          return { ok: false, error: `${label} must be between 0 and ${MAX_AMOUNT.toLocaleString("en-US")}.` };
+        }
+        return { ok: true, value };
       };
 
       const saveChanges = async (modal, r, payload, onLocalUpdate) => {
         const errEl = $("[data-modal-err]", modal);
         if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
         if (!SP.usesRealData()) {
+          appliedLocalSeq = ++nextLocalSeq;
           onLocalUpdate();
           recomputeRoiRow(r);
           SP.refreshGrid("roi");
@@ -292,12 +400,13 @@
         }
         const okBtn = $("[data-ok]", modal);
         if (okBtn) { okBtn.disabled = true; okBtn.textContent = "Saving…"; }
+        const localSeq = ++nextLocalSeq;
         try {
           const res = await SP.api.post("/api/products", { action: "save", asin: r.asin, ...payload });
           if (!root.isConnected) return;
-          syncFromServer(res.products, { preserveSim: true });
+          const applied = applySnapshot(localSeq, res, { preserveSim: true });
           modal.remove();
-          SP.toast("Product changes saved.");
+          SP.toast(applied ? "Product changes saved." : "Saved on server; kept newer changes.");
         } catch (err) {
           if (errEl) { errEl.hidden = false; errEl.textContent = err.message; }
           if (okBtn) { okBtn.disabled = false; okBtn.textContent = "Save"; }
@@ -348,11 +457,13 @@
         }
         btn.disabled = true;
         SP.toast(loadingMsg);
+        const localSeq = ++nextLocalSeq;
         try {
           const res = await SP.api.post("/api/products", { action });
           if (!root.isConnected) return;
-          syncFromServer(res.products, { preserveSim });
-          SP.toast(formatDone(res));
+          const applied = applySnapshot(localSeq, res, { preserveSim });
+          const msg = formatDone(res);
+          SP.toast(applied ? msg : `${msg} Kept newer changes.`);
         } catch (err) {
           SP.toast(err.message);
         } finally {
@@ -441,7 +552,14 @@
             loadingMsg: "Refreshing products…",
             preserveSim: false,
             onSample: () => { syncFromServer(sampleRoiRows(), { preserveSim: false }); SP.toast("Products refreshed."); },
-            formatDone: res => (res.errors?.length ? `Refreshed ${res.refreshed} products (${res.errors.length} warnings).` : `Refreshed ${res.refreshed} products.`),
+            formatDone: res => {
+              const base = res.errors?.length ? `Refreshed ${res.refreshed} products (${res.errors.length} warnings).` : `Refreshed ${res.refreshed} products.`;
+              if (res.complete === false) {
+                const adsOnly = res.skipped?.length === 1 && res.skipped[0] === "ads";
+                return `${base} ${adsOnly ? "Click Refresh products again to finish Ad metadata." : "Click Refresh products again to finish remaining items."}`;
+              }
+              return base;
+            },
           });
           return;
         }
@@ -456,7 +574,11 @@
               SP.refreshGrid("roi");
               SP.toast("Expected fulfillment fees updated.");
             },
-            formatDone: res => `Updated expected fulfillment fees for ${res.updatedCount} products.`,
+            formatDone: res => {
+              const warn = res.errors?.length ? ` (${res.errors.length} warnings)` : "";
+              const base = `Updated expected fulfillment fees for ${res.updatedCount} products${warn}.`;
+              return res.complete === false ? `${base} Click again to finish refreshing remaining catalog items.` : base;
+            },
           });
         }
       });
@@ -469,14 +591,21 @@
           commitSimPrice(input, { refresh: true });
         } else if (e.key === "Escape") {
           e.preventDefault();
-          input.dataset.canceled = "1";
+          input.dataset.done = "1";
           SP.refreshGrid("roi");
         }
       });
 
       root.addEventListener("focusout", e => {
         const input = e.target.closest("[data-sim-input]");
-        if (input && input.dataset.canceled !== "1") commitSimPrice(input, { refresh: false });
+        if (!input || input.dataset.done === "1") return;
+        commitSimPrice(input, { refresh: false });
+        if (!g.columnFilters?.size && !g.q && !g.sortKey) return;
+        if (pointerDown) {
+          pendingBlurRefresh = true;
+          return;
+        }
+        reconcileGridAfterBlur(e.relatedTarget);
       });
     },
   };

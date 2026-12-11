@@ -19,12 +19,23 @@ export async function GET(request) {
           ORDER BY pri`,
     args: [pid, asin, pid, asin],
   });
-  const source = rows.map(r => imageSource(r.image_url)).find(Boolean);
-  if (!source) return json({ error: "No image for this product." }, 404);
-  // A redirect could lead away from the host imageSource checked, so it counts as a failure.
-  const res = await fetch(source, { redirect: "manual", signal: AbortSignal.timeout(10_000) }).catch(() => null);
-  const type = res?.headers.get("content-type") || "";
-  if (!res?.ok || !type.startsWith("image/")) return json({ error: "The product image is unavailable." }, 502);
-  // no-cache makes the browser ask again each time, so a signed-out viewer gets requireUser's 401.
-  return new Response(await res.arrayBuffer(), { headers: { "Content-Type": type, "Cache-Control": "private, no-cache" } });
+  const sources = [...new Set(rows.map(r => imageSource(r.image_url)).filter(Boolean))];
+  if (!sources.length) return json({ error: "No image for this product." }, 404);
+  const signal = AbortSignal.timeout(10_000);
+  for (const source of sources) {
+    try {
+      // A redirect could lead away from the host imageSource checked, so it counts as a failure.
+      const res = await fetch(source, { redirect: "manual", signal });
+      const type = res?.headers.get("content-type") || "";
+      if (res?.ok && type.startsWith("image/")) {
+        const body = await res.arrayBuffer();
+        // no-cache makes the browser ask again each time, so a signed-out viewer gets requireUser's 401.
+        return new Response(body, { headers: { "Content-Type": type, "Cache-Control": "private, no-cache" } });
+      }
+    } catch {
+      // Fall through to the next candidate source unless the overall timeout fired.
+    }
+    if (signal.aborted) break;
+  }
+  return json({ error: "The product image is unavailable." }, 502);
 }

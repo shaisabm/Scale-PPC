@@ -226,6 +226,7 @@ export async function storeSalesTraffic(db, { profileId, period, start, end, tex
         totals.browserSessions, totals.mobileSessions, totals.buyBoxPct],
     });
   }
+  stmts.push(roiRevisionStmt(profileId, at));
   stmts.push(markSynced(profileId, SALES_TRAFFIC, period, start, end, hasDates || merged.size ? "done" : "empty", at));
   await db.batch(stmts, "write");
   return merged.size;
@@ -293,8 +294,30 @@ export async function refreshInventory(db, sp, profileId, date, at, { timeUp = (
         num(d.unfulfillableQuantity?.totalUnfulfillableQuantity), a.onHand, a.inbound, num(r.totalQuantity), at],
     });
   }
+  stmts.push(roiRevisionStmt(profileId, at));
+  stmts.push({
+    sql: `INSERT INTO product_roi_refresh (profile_id, kind, status, generation, last_asin, started_rev, target_asins, rev, updated_at)
+          VALUES (?, 'inventory', 'done', 0, ?, 0, '', 0, ?)
+          ON CONFLICT (profile_id, kind) DO UPDATE SET
+            status = 'done',
+            last_asin = excluded.last_asin,
+            updated_at = excluded.updated_at`,
+    args: [profileId, date, at],
+  });
   await db.batch(stmts, "write");
   return rows.length;
+}
+
+/** Whether today's inventory refresh has already succeeded (either rows stored or empty snapshot checkpointed). */
+export async function inventorySyncedOn(runner, profileId, date) {
+  const { rows } = await runner.execute({
+    sql: `SELECT 1 FROM sp_inventory WHERE profile_id = ? AND date = ?
+          UNION ALL
+          SELECT 1 FROM product_roi_refresh WHERE profile_id = ? AND kind = 'inventory' AND status = 'done' AND last_asin = ?
+          LIMIT 1`,
+    args: [profileId, date, profileId, date],
+  });
+  return rows.length > 0;
 }
 
 /**
@@ -308,18 +331,93 @@ export async function catalogRemaining(db, profileId, date, asins) {
   return asins.filter(a => !done.has(a));
 }
 
+/** Compares two ISO-formatted catalog timestamps chronologically so fractional seconds order accurately. */
+export function isNewerTimestamp(stored, incoming) {
+  const s = String(stored || ""), i = String(incoming || "");
+  if (!/^[0-9]{4}-/.test(s) || !/^[0-9]{4}-/.test(i)) return false;
+  const msS = Date.parse(s), msI = Date.parse(i);
+  if (Number.isFinite(msS) && Number.isFinite(msI)) return msS > msI;
+  return s > i;
+}
+
+/** Statement incrementing the ROI cache/read revision row monotonically within a caller transaction or batch. */
+export function roiRevisionStmt(profileId, at, kind = "refresh") {
+  return {
+    sql: `INSERT INTO product_roi_refresh (profile_id, kind, status, generation, last_asin, started_rev, target_asins, rev, updated_at)
+          VALUES (?, ?, 'idle', 0, '', 0, '', 1, ?)
+          ON CONFLICT (profile_id, kind) DO UPDATE SET rev = product_roi_refresh.rev + 1`,
+    args: [profileId, kind, at],
+  };
+}
+
+/**
+ * Applies a catalog fetch within a caller's write transaction, enforcing SKU-level freshness on
+ * `sp_products` and ASIN/day freshness on rank and `sp_catalog_snapshots` writes separately.
+ */
+export async function applyCatalogWrite(tx, { profileId, date, at, fetched }) {
+  const { asin } = fetched.meta;
+  const sku = fetched.meta.sku || "";
+  if (fetched.kind === "done") {
+    const existingProd = (await tx.execute({
+      sql: "SELECT updated_at FROM sp_products WHERE profile_id = ? AND asin = ? AND sku = ?",
+      args: [profileId, asin, sku],
+    })).rows[0];
+    const existingSnap = (await tx.execute({
+      sql: "SELECT status, synced_at FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND asin = ?",
+      args: [profileId, date, asin],
+    })).rows[0];
+    const skuFresh = !existingProd || !isNewerTimestamp(existingProd.updated_at, at);
+    if (!skuFresh) {
+      if (existingSnap?.status === "done" && isNewerTimestamp(existingSnap.synced_at, at)) {
+        return { status: "covered", productWritten: false, dayWritten: false };
+      }
+      return { status: "rejected", productWritten: false, dayWritten: false };
+    }
+    const dayFresh = !existingSnap || !isNewerTimestamp(existingSnap.synced_at, at);
+    if (fetched.productStmt) await tx.execute(fetched.productStmt);
+    if (dayFresh) {
+      for (const stmt of fetched.asinDayStmts) await tx.execute(stmt);
+    }
+    return { status: "committed", productWritten: true, dayWritten: dayFresh };
+  }
+  const existingSnap = (await tx.execute({
+    sql: "SELECT status, synced_at FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND asin = ?",
+    args: [profileId, date, asin],
+  })).rows[0];
+  if (existingSnap && (existingSnap.status === "done" || isNewerTimestamp(existingSnap.synced_at, at))) {
+    return { status: "preserved", productWritten: false, dayWritten: false };
+  }
+  for (const stmt of fetched.asinDayStmts) await tx.execute(stmt);
+  return { status: "committed", productWritten: false, dayWritten: true };
+}
+
+async function commitCatalogDefault(db, { profileId, date, at, fetched }) {
+  const tx = await db.transaction("write");
+  try {
+    const res = await applyCatalogWrite(tx, { profileId, date, at, fetched });
+    if (res.status === "committed") {
+      if (res.productWritten) await tx.execute(roiRevisionStmt(profileId, at));
+      await tx.commit();
+    }
+    return res;
+  } finally {
+    tx.close();
+  }
+}
+
 /**
  * Catalog details, Best Seller Rank, the offer price and Amazon's fee estimate at it, per ASIN.
  * Each ASIN is stored as soon as it's read, with a mark in sp_catalog_snapshots, so a run that
  * reaches `timeUp` (or is throttled) keeps what it did and the next run carries on from there.
  * Returns the errors and whether every ASIN was covered.
  */
-export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeUp = () => false } = {}) {
+export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeUp = () => false, stepTimeUp = null, onProgress, commitWrite } = {}) {
   const errors = [];
   await db.execute({ sql: "DELETE FROM sp_catalog_snapshots WHERE profile_id = ? AND date < ?", args: [profileId, addDays(date, -7)] });
   for (const asin of asins) {
     if (timeUp()) return { errors, complete: false };
-    const stmts = [{ sql: "DELETE FROM sp_bsr WHERE profile_id = ? AND date = ? AND asin = ?", args: [profileId, date, asin] }];
+    const rankStmts = [{ sql: "DELETE FROM sp_bsr WHERE profile_id = ? AND date = ? AND asin = ?", args: [profileId, date, asin] }];
+    let fetched;
     try {
       const item = await sp.request("GET", `/catalog/2022-04-01/items/${asin}`, { query: { marketplaceIds: sp.marketplaceId, includedData: "summaries,salesRanks,relationships,attributes,images" } });
       if (item.status !== 200) throw new Error(`catalog HTTP ${item.status}`);
@@ -330,9 +428,10 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       const mainImage = images.find(im => im.variant === "MAIN" && im.link) || images.find(im => im.link);
       const imageUrl = String(mainImage?.link || "");
       for (const ranks of item.data.salesRanks || []) {
-        for (const r of ranks.classificationRanks || []) stmts.push({ sql: "INSERT OR REPLACE INTO sp_bsr VALUES (?, ?, ?, 'classification', ?, ?, ?)", args: [profileId, date, asin, String(r.classificationId), String(r.title || ""), num(r.rank)] });
-        for (const r of ranks.displayGroupRanks || []) stmts.push({ sql: "INSERT OR REPLACE INTO sp_bsr VALUES (?, ?, ?, 'display_group', ?, ?, ?)", args: [profileId, date, asin, String(r.websiteDisplayGroup), String(r.title || ""), num(r.rank)] });
+        for (const r of ranks.classificationRanks || []) rankStmts.push({ sql: "INSERT OR REPLACE INTO sp_bsr VALUES (?, ?, ?, 'classification', ?, ?, ?)", args: [profileId, date, asin, String(r.classificationId), String(r.title || ""), num(r.rank)] });
+        for (const r of ranks.displayGroupRanks || []) rankStmts.push({ sql: "INSERT OR REPLACE INTO sp_bsr VALUES (?, ?, ?, 'display_group', ?, ?, ?)", args: [profileId, date, asin, String(r.websiteDisplayGroup), String(r.title || ""), num(r.rank)] });
       }
+      if (stepTimeUp?.()) return { errors, complete: false };
       const pricing = await sp.request("GET", "/products/pricing/v0/price", { query: { MarketplaceId: sp.marketplaceId, ItemType: "Asin", Asins: asin } });
       // Throttled or failing on Amazon's side: try this ASIN again later instead of storing it half-read.
       if (pricing.status === 429 || pricing.status >= 500) throw new Error(`pricing HTTP ${pricing.status}`);
@@ -342,6 +441,7 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       const price = optional(offer?.BuyingPrice?.ListingPrice) ?? listPrice;
       let fees = { referral: null, fba: null, other: null };
       if (price) {
+        if (stepTimeUp?.()) return { errors, complete: false };
         const est = await sp.request("POST", `/products/fees/v0/items/${asin}/feesEstimate`, { body: { FeesEstimateRequest: {
           MarketplaceId: sp.marketplaceId, IsAmazonFulfilled: (offer?.FulfillmentChannel || "AMAZON") === "AMAZON",
           PriceToEstimateFees: { ListingPrice: { CurrencyCode: "USD", Amount: price } }, Identifier: `scale-ppc-${asin}`,
@@ -361,7 +461,9 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       }
       const pkg = item.data.attributes?.item_package_dimensions?.[0] || null;
       const weight = item.data.attributes?.item_package_weight?.[0] || null;
-      stmts.push({
+      const sku = String(offer?.SellerSKU || "");
+      const meta = { asin, sku, price, fbaFee: fees.fba, referral: fees.referral, otherFees: fees.other, feesPrice: price, status: "done" };
+      const productStmt = {
         sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, image_url, updated_at)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT (profile_id, asin, sku) DO UPDATE SET parent_asin = excluded.parent_asin, title = excluded.title, brand = excluded.brand,
@@ -369,18 +471,54 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
               other_fees = excluded.other_fees, fees_price = excluded.fees_price, package = excluded.package,
               image_url = CASE WHEN excluded.image_url <> '' THEN excluded.image_url ELSE sp_products.image_url END,
               updated_at = excluded.updated_at`,
-        args: [profileId, asin, String(offer?.SellerSKU || ""), parent, String(summary.itemName || ""), String(summary.brand || ""),
+        args: [profileId, asin, sku, parent, String(summary.itemName || ""), String(summary.brand || ""),
           String(summary.browseClassification?.displayName || ""), price, fees.referral, fees.fba, fees.other, price,
           pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, imageUrl, at],
-      });
-      stmts.push({ sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'done', NULL, ?)", args: [profileId, date, asin, at] });
-      await db.batch(stmts, "write");
+      };
+      const snapshotStmt = { sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'done', NULL, ?)", args: [profileId, date, asin, at] };
+      const asinDayStmts = [...rankStmts, snapshotStmt];
+      fetched = { kind: "done", productStmt, asinDayStmts, stmts: [...asinDayStmts, productStmt], meta };
     } catch (err) {
       errors.push(`${asin}: ${err.message}`);
       // Throttled, failing on Amazon's side, or cut off at the time limit: leave this ASIN and the
       // rest unmarked, for the next run.
       if (/HTTP (429|5\d\d)/.test(err.message) || err.name === "AbortError" || err.name === "TimeoutError" || timeUp()) return { errors, complete: false };
-      await db.execute({ sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'failed', ?, ?)", args: [profileId, date, asin, err.message, at] });
+      const snapshotStmt = { sql: "INSERT OR REPLACE INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) VALUES (?, ?, ?, 'failed', ?, ?)", args: [profileId, date, asin, err.message, at] };
+      fetched = {
+        kind: "failed",
+        productStmt: null,
+        asinDayStmts: [snapshotStmt],
+        stmts: [snapshotStmt],
+        meta: { asin, sku: "", fbaFee: null, status: "failed", error: err.message },
+      };
+    }
+
+    let rawResult;
+    try {
+      rawResult = commitWrite
+        ? await commitWrite(db, fetched.stmts, fetched.meta, fetched)
+        : await commitCatalogDefault(db, { profileId, date, at, fetched });
+    } catch (err) {
+      // Local persistence errors stay retryable: leave snapshots untouched and do not advance cursor.
+      errors.push(`Write ${asin}: ${err.message}`);
+      return { errors, complete: false };
+    }
+    const writeResult = typeof rawResult === "boolean"
+      ? { status: rawResult ? "committed" : "rejected" }
+      : (rawResult || { status: "rejected" });
+    if (writeResult.status === "rejected") return { errors, complete: false };
+
+    if (onProgress) {
+      // Checkpoint errors must stay separate so a committed catalog snapshot isn't marked failed.
+      try {
+        const progressKind = writeResult.status === "preserved" || writeResult.status === "covered"
+          ? "preserved"
+          : fetched.kind;
+        await onProgress(asin, progressKind, fetched.meta, writeResult);
+      } catch (err) {
+        errors.push(`Checkpoint ${asin}: ${err.message}`);
+        return { errors, complete: false };
+      }
     }
   }
   return { errors, complete: true };
@@ -459,7 +597,7 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
   await collect();
 
   // Today's snapshots, once a day. The catalog carries on from where a stopped run left it.
-  const inventoryDone = (await db.execute({ sql: "SELECT 1 FROM sp_inventory WHERE profile_id = ? AND date = ? LIMIT 1", args: [profileId, today] })).rows.length > 0;
+  const inventoryDone = await inventorySyncedOn(db, profileId, today);
   if (!inventoryDone && !timeUp()) {
     try { await refreshInventory(db, sp, profileId, today, iso(), { timeUp }); }
     catch (err) { if (err instanceof DeadlineReached) stop(); else summary.errors.push(`Inventory: ${err.message}`); }
@@ -467,7 +605,7 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
   const catalogDue = await catalogRemaining(db, profileId, today, await knownAsins(db, profileId, adsProfileId));
   if (catalogDue.length && !timeUp()) {
     try {
-      const { errors, complete } = await refreshCatalog(db, sp, profileId, today, catalogDue, iso(), { timeUp });
+      const { errors, complete } = await refreshCatalog(db, sp, profileId, today, catalogDue, iso(), { timeUp, stepTimeUp: () => now() >= deadline });
       summary.errors.push(...errors.map(e => `Catalog ${e}`));
       if (!complete && timeUp()) stop();
     } catch (err) { summary.errors.push(`Catalog: ${err.message}`); }

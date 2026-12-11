@@ -13,7 +13,8 @@ import { settleBy, syncSellingPartner } from "../../server/spapi/sync.js";
 export const SP_DEADLINE_MS = 52_000;
 const SP_ANSWER_MS = 55_000;
 
-// Vercel Cron calls GET with "Authorization: Bearer <CRON_SECRET>". A signed-in person can POST to sync now.
+// The scheduled jobs in crons.json call GET with "Authorization: Bearer <CRON_SECRET>". A signed-in person
+// can POST to sync now.
 export async function GET(request) {
   const startedAt = Date.now();
   const auth = request.headers.get("authorization") || "";

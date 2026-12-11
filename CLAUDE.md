@@ -13,6 +13,12 @@ Scale PPC is a static web app with Vercel Functions behind it. `app/build.mjs` c
 - `api/[route].js` serves every single-segment route: sign-in (`/api/login`, `/api/logout`, `/api/session`), the remote MCP server (`/api/mcp`) and its OAuth endpoints (`/api/authorize`, `/api/token`, `/api/register`, and `/.well-known/*`, rewritten to it in `vercel.json`).
 - `scripts/` are local tools; `tests/` are the Vitest suites.
 
+## Hosting
+
+- The site also runs self-hosted on Coolify (Oracle VM), built from `Dockerfile`. `server/standalone.js` stands in for Vercel there: it serves `app/dist`, calls the `api/` functions at the paths Vercel gives them (a file beats a `[dynamic]` segment), applies `vercel.json`'s `rewrites`, and runs the scheduled jobs in `crons.json` (UTC, production only, with `CRON_SECRET`). The jobs stay out of `vercel.json` on purpose, so Vercel never schedules them and the sync runs once: add a new job to `crons.json`, never to `vercel.json`.
+- Coolify sets `VERCEL_ENV=production` as both a build and a runtime variable, so the build marks pages `production` and the Amazon write guards behave as on Vercel production. A container without it builds as `development`.
+- To run the same server locally: `cd app && npm run build && cd .. && node --env-file=.env.local server/standalone.js` (port 3000).
+
 ## Commands
 
 In `app/`:
@@ -43,7 +49,7 @@ CI (`.github/workflows/ci.yml`) runs Lint (both configs), Typecheck and Test on 
 - Writes to the real profile are for the app's human users, in production.
 - Send every Amazon Ads call through `createAdsClient` in `server/amazon/ads.js`. Its write guard (`assertAllowed`) lets reads through (GETs, report requests, the `/product/metadata` lookup, `/list` endpoints) and allows a write only on the test profile, or on the real profile when `VERCEL_ENV` is `production` and the caller passes `humanApproved`. Never bypass or loosen it.
 - The real profile's seller ID and its Ads profile ID (`AMAZON_ADS_PROFILE_ID`, the US seller profile) are sensitive. Never write them in code, comments, docs, commits, PRs, logs or messages. Call the profile Shaisab.
-- Ads data flow: `/api/sync/ads` requests daily reports (Sponsored Products per advertised ASIN for 90 days, Sponsored Brands and Sponsored Display per campaign for 60 days, which is as far back as Amazon keeps them), waits for them, and stores them in Turso (`ads_daily`, `ads_synced_days`, `ads_report_requests`). Missing days are fetched once. The last 14 days are refreshed daily, and the day that just left that window is refreshed once it is 20 hours old. Vercel Cron calls it at 13:00 and 14:00 UTC; signed-in people can also POST to it ("Sync now"). Pages read from Turso through `/api/ads/trend`, never from Amazon directly.
+- Ads data flow: `/api/sync/ads` requests daily reports (Sponsored Products per advertised ASIN for 90 days, Sponsored Brands and Sponsored Display per campaign for 60 days, which is as far back as Amazon keeps them), waits for them, and stores them in Turso (`ads_daily`, `ads_synced_days`, `ads_report_requests`). Missing days are fetched once. The last 14 days are refreshed daily, and the day that just left that window is refreshed once it is 20 hours old. The Coolify server calls it at 13:00 and 14:00 UTC (`crons.json`); signed-in people can also POST to it ("Sync now"). Pages read from Turso through `/api/ads/trend`, never from Amazon directly.
 - The word insight ("Missing good Word In Title") and the Main words page (`/Ads/MainKeywords`) split the stored search terms into words on spaces and add them up per product set and ad type, through `/api/ads/search-terms` with `view=word-insight` (one card page) or `view=words` (grouped by product, each word with its search terms). A word is in the title when every product the row names has it in its title.
 - `api/` holds 10 functions; the Hobby plan allows 12, so new data goes through an existing route rather than a new file where it can.
 - Sponsored Products reports also store 14-day attribution (`orders14`, `units14`, `sales14`) and Sponsored Display reports click-only attribution (`orders_click`, `units_click`, `sales_click`) next to the console's columns, which the pages keep using. The MCP tools use the 14-day figures, as other Amazon Ads tools report them, except for placements, whose 14-day figures Amazon under-reports. The sync fetches again any stored day whose rows lack them (`refetchDates`).
@@ -58,7 +64,7 @@ CI (`.github/workflows/ci.yml`) runs Lint (both configs), Typecheck and Test on 
   - `AMAZON_ADS_TEST_REFRESH_TOKEN`: Amazon Ads API, separate test login that manages no real ad accounts. Use it for creating and writing to Ads test accounts.
   - `AMAZON_ADS_PROFILE_ID`: the real US profile (reads only). `AMAZON_ADS_TEST_PROFILE_ID`: the test account's profile.
   - `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`: the Turso database `scale-insights-database`, added on Vercel by the Turso integration
-  - `APP_PASSWORD`: the sign-in password, a readable (not Secret) variable on Vercel so the owner can look it up. `SESSION_SECRET` signs session cookies. `CRON_SECRET` authenticates Vercel Cron.
+  - `APP_PASSWORD`: the sign-in password, a readable (not Secret) variable on Vercel so the owner can look it up. `SESSION_SECRET` signs session cookies. `CRON_SECRET` authenticates the scheduled sync (`crons.json`) and is set on Coolify production only.
 - They are server-side secrets. Read them only in server code (`api/`, `server/`, `scripts/`), never in `app/src/`, which is copied to `app/dist/` and served publicly.
 - Never print or commit credential values. `vercel env pull` rewrites `.env.local` from the Development variables.
 
@@ -73,7 +79,7 @@ CI (`.github/workflows/ci.yml`) runs Lint (both configs), Typecheck and Test on 
 
 - Commit only as the repo-local git identity (Shaisab Mistry, already set in `.git/config`). No co-authors.
 - No `Co-Authored-By` trailers, no "Generated with ..." lines, and no mention of the tools or assistants used to make a change. This applies to commit messages, PR titles and bodies, branch names, code comments and committed files.
-- Every change goes through a branch and a PR into `main`. Never commit to or push `main` directly. The `main` ruleset rejects direct and force pushes and requires a PR, a successful Vercel deployment and Copilot code review.
+- Every change goes through a branch and a PR into `main`. Never commit to or push `main` directly. The `main` ruleset rejects direct and force pushes and requires a PR whose review threads are all resolved, with a successful Coolify preview deployment (GitHub environment `scale-ppc (preview)`). Coolify builds that preview from the PR branch's `Dockerfile` and comments on the PR with the result, so a branch made before the `Dockerfile` landed needs `main` merged in first. PRs from forks get no preview, and the ruleset has no bypass list, so merging one means turning that rule off first. No status checks are required, so confirm that CI passes before merging.
 - Keep `.claude/` out of commits. It is excluded locally through `.git/info/exclude`.
 
 ## Tests

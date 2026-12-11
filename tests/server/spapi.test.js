@@ -200,6 +200,25 @@ describe("Selling Partner sync limits and recovery", () => {
     expect((await db.execute("SELECT COUNT(*) n FROM sp_bsr")).rows[0].n).toBe(3);
   });
 
+  it("keeps a product row a newer run stored when an older overlapping run commits after it", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const withSize = inches => ({ ...item, attributes: { item_package_dimensions: [{ length: { unit: "inches", value: inches } }] } });
+    const spFor = catalog => ({ marketplaceId: "M", async request(method, path) {
+      if (path.startsWith("/catalog/")) return { status: 200, data: catalog };
+      return { status: 404, data: {} };
+    } });
+    const stored = async () => (await db.execute("SELECT package, updated_at FROM sp_products WHERE asin = 'B0AAAAAAAA'")).rows.map(r => [JSON.parse(r.package).dimensions.length.value, r.updated_at]);
+
+    // The run that started at 18:00 finishes first; the one that started at 17:59 writes its older snapshot afterwards.
+    await refreshCatalog(db, spFor(withSize(5)), "111", "2026-12-02", ["B0AAAAAAAA"], "2026-12-02T18:00:00.000Z");
+    await refreshCatalog(db, spFor(withSize(4)), "111", "2026-12-02", ["B0AAAAAAAA"], "2026-12-02T17:59:00.000Z");
+    expect(await stored()).toEqual([[5, "2026-12-02T18:00:00.000Z"]]);
+
+    // A later run still replaces it, as before.
+    await refreshCatalog(db, spFor(withSize(6)), "111", "2026-12-02", ["B0AAAAAAAA"], "2026-12-02T18:05:00.000Z");
+    expect(await stored()).toEqual([[6, "2026-12-02T18:05:00.000Z"]]);
+  });
+
   it("starts nothing that calls Amazon within 5 seconds of the deadline", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     await db.execute("INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('r1', '111', ?, 'DAY', '2026-11-29', '2026-11-29', '{}', 'IN_QUEUE', '2026-12-02T10:00:00Z', 't')", [SALES_TRAFFIC]);

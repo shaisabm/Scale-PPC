@@ -361,6 +361,8 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
       }
       const pkg = item.data.attributes?.item_package_dimensions?.[0] || null;
       const weight = item.data.attributes?.item_package_weight?.[0] || null;
+      // `at` stamps the run's snapshot. When runs overlap (the cron and a Refresh, or two tabs), one
+      // that started earlier and writes later is stale: the row a newer run stored is kept.
       stmts.push({
         sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, brand, category, price, currency, referral_fee, fba_fee, other_fees, fees_price, package, image_url, updated_at)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?, ?)
@@ -368,7 +370,8 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
               category = excluded.category, price = excluded.price, referral_fee = excluded.referral_fee, fba_fee = excluded.fba_fee,
               other_fees = excluded.other_fees, fees_price = excluded.fees_price, package = excluded.package,
               image_url = CASE WHEN excluded.image_url <> '' THEN excluded.image_url ELSE sp_products.image_url END,
-              updated_at = excluded.updated_at`,
+              updated_at = excluded.updated_at
+              WHERE excluded.updated_at >= sp_products.updated_at`,
         args: [profileId, asin, String(offer?.SellerSKU || ""), parent, String(summary.itemName || ""), String(summary.brand || ""),
           String(summary.browseClassification?.displayName || ""), price, fees.referral, fees.fba, fees.other, price,
           pkg || weight ? JSON.stringify({ dimensions: pkg, weight }) : null, imageUrl, at],

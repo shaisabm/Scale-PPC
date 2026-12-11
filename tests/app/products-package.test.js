@@ -135,6 +135,7 @@ describe("/Products/Package", () => {
       ],
     };
     let rejectSave = true;
+    let refreshes = 0;
     const fetch = stubFetch({
       "GET /api/products": initial,
       "PUT /api/products": init => {
@@ -152,6 +153,7 @@ describe("/Products/Package", () => {
           initial.products[1],
         ],
         refreshed: true,
+        ...(++refreshes > 1 ? { complete: false, nextAsin: "B0GWFSPMYQ", warning: "Catalog refresh paused before finishing all products. Click Refresh products again to resume." } : {}),
       }),
     });
 
@@ -189,6 +191,17 @@ describe("/Products/Package", () => {
     document.querySelector('[data-act="refresh"]').click();
     await vi.waitFor(() => expect(rows().find(r => r.dataset.k === "B0GWFSPMYQ").textContent).toContain("30"));
     expect(fetch).toHaveBeenCalledWith("/api/products?view=package", expect.objectContaining({ method: "POST" }));
+    // Loading and saving go to the same package view as the refresh.
+    expect(fetch).toHaveBeenCalledWith("/api/products?view=package", expect.objectContaining({ method: "GET" }));
+    expect(fetch).toHaveBeenCalledWith("/api/products?view=package", expect.objectContaining({ method: "PUT" }));
+    expect(fetch.mock.calls.every(([url]) => url === "/api/products?view=package")).toBe(true);
+
+    // A refresh that pauses says so, and the button stays available to resume it.
+    const refreshBtn = document.querySelector('[data-act="refresh"]');
+    await vi.waitFor(() => expect(refreshBtn.disabled).toBe(false));
+    refreshBtn.click();
+    await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toBe("Catalog refresh paused before finishing all products. Click Refresh products again to resume."));
+    await vi.waitFor(() => expect(refreshBtn.disabled).toBe(false));
   });
 
   it("preserves carton edits saved while a refresh request is in flight", async () => {
@@ -249,6 +262,136 @@ describe("/Products/Package", () => {
     expect(rows()[0].textContent).toContain("22");
     expect(rows()[0].textContent).toContain("29");
     expect(rows()[0].textContent).toContain("14");
+  });
+
+  it("sends one ASIN's carton saves in submission order across closing and reopening the modal, and quotes carriage returns in the CSV", async () => {
+    stubNavigation();
+    const initial = {
+      products: [{
+        asin: "B0GWFSPMYQ",
+        parent: null,
+        title: "Rope\rTwo",
+        sku: "SLX-BLK",
+        image: null,
+        package: { length: 3, width: 8, height: 18, weight: 4 },
+        carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null },
+      }],
+    };
+    const puts = [];
+    stubFetch({
+      "GET /api/products": initial,
+      "PUT /api/products": init => new Promise(resolve => puts.push({ body: JSON.parse(init.body), resolve })),
+    });
+    const reply = put => put.resolve({ asin: put.body.asin, carton: put.body.carton, updatedAt: "2026-12-06T00:00:00Z" });
+    const cartonLength = () => rows()[0].querySelectorAll("td")[7].textContent;
+
+    openApp("/Products/Package", { env: "production" });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+
+    // A positive length that rounds to 0 at 4 decimals, or overflows, is refused before any request.
+    document.querySelector('[data-pkg-edit="B0GWFSPMYQ"]').click();
+    let modal = document.querySelector(".modal");
+    modal.querySelector('[name="cl"]').value = "0.00001";
+    modal.querySelector("[data-ok]").click();
+    expect(modal.querySelector("[data-pkg-error]").textContent).toBe("Carton length (inch) must be at least 0.0001.");
+    modal.querySelector('[name="cl"]').value = "1e305";
+    modal.querySelector("[data-ok]").click();
+    expect(modal.querySelector("[data-pkg-error]").textContent).toBe("Carton length (inch) is too large.");
+    modal.querySelector('[name="cl"]').value = "20";
+    modal.querySelector('[name="units"]').value = "9007199254740993";
+    modal.querySelector("[data-ok]").click();
+    expect(modal.querySelector("[data-pkg-error]").textContent).toBe("Units per carton must be a whole number of 1 or more.");
+    expect(puts).toHaveLength(0);
+
+    // The first save goes out, and the modal is closed while it is in flight.
+    modal.querySelector('[name="cl"]').value = "20";
+    modal.querySelector('[name="units"]').value = "10";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(puts).toHaveLength(1));
+    modal.querySelector("[data-close]").click();
+    expect(document.querySelector(".modal")).toBeNull();
+
+    // Reopened, the form starts from the save in flight, and a second save waits for the first.
+    document.querySelector('[data-pkg-edit="B0GWFSPMYQ"]').click();
+    modal = document.querySelector(".modal");
+    expect(modal.querySelector('[name="cl"]').value).toBe("20");
+    expect(modal.querySelector('[name="units"]').value).toBe("10");
+    modal.querySelector('[name="cl"]').value = "25";
+    modal.querySelector("[data-ok]").click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(puts).toHaveLength(1);
+
+    // The first commits to the grid before the second is sent; the second then commits its own result.
+    reply(puts[0]);
+    await vi.waitFor(() => expect(puts).toHaveLength(2));
+    expect(cartonLength()).toBe("20");
+    expect(document.querySelector(".modal")).not.toBeNull();
+    reply(puts[1]);
+    await vi.waitFor(() => expect(document.querySelector(".modal")).toBeNull());
+    expect(puts.map(p => p.body.carton.length)).toEqual([20, 25]);
+    expect(cartonLength()).toBe("25");
+
+    // The CSV has the committed carton, and the title's carriage return stays inside one quoted field.
+    let blob = null;
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(b => { blob = b; return "blob:pkg"; });
+    URL.revokeObjectURL = vi.fn();
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      document.querySelector('[data-act="pkgcsv"]').click();
+      const text = await blob.text();
+      expect(text.split("\n")[1]).toBe(',B0GWFSPMYQ,SLX-BLK,"Rope\rTwo",3,8,18,4,25,,,,10');
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it("keeps a carton save that finishes while the page's data is loading again", async () => {
+    stubNavigation();
+    const product = {
+      asin: "B0GWFSPMYQ",
+      parent: null,
+      title: "Black/Pink Rope",
+      sku: "SLX-BLK",
+      image: null,
+      package: { length: 3, width: 8, height: 18, weight: 4 },
+      carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null },
+    };
+    let gets = 0;
+    let resolveGet;
+    let put;
+    stubFetch({
+      "GET /api/products": () => (++gets === 1 ? { products: [product] } : new Promise(resolve => { resolveGet = resolve; })),
+      "PUT /api/products": init => new Promise(resolve => { put = { body: JSON.parse(init.body), resolve }; }),
+    });
+    const cartonLength = () => rows()[0].querySelectorAll("td")[7].textContent;
+
+    openApp("/Products/Package", { env: "preview", realData: true });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+
+    document.querySelector('[data-pkg-edit="B0GWFSPMYQ"]').click();
+    const modal = document.querySelector(".modal");
+    modal.querySelector('[name="cl"]').value = "20";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(put).toBeDefined());
+    modal.querySelector("[data-close]").click();
+
+    // Turning Real data off and on loads the page again; that GET reads the carton from before the save.
+    const realData = document.querySelector(".data-switch input");
+    realData.checked = false;
+    realData.dispatchEvent(new Event("change"));
+    realData.checked = true;
+    realData.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => expect(typeof resolveGet).toBe("function"));
+
+    // The save finishes before the page renders the stale answer, and is kept.
+    put.resolve({ asin: put.body.asin, carton: put.body.carton, updatedAt: "2026-12-06T00:00:00Z" });
+    await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toBe("Carton details saved."));
+    resolveGet({ products: [product] });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+    expect(cartonLength()).toBe("20");
   });
 
   it("redirects signed-out users to login when real data is enabled", async () => {

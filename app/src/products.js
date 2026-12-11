@@ -190,13 +190,17 @@
       if (!raw) return null;
       const n = Number(raw);
       if (!Number.isFinite(n) || n <= 0) throw new Error(`${label} must be greater than 0.`);
-      return Math.round(n * 10000) / 10000;
+      const rounded = Math.round(n * 10000) / 10000;
+      // Stored to 4 decimals: a value that rounds to 0 or overflows can't be saved as entered.
+      if (!Number.isFinite(rounded)) throw new Error(`${label} is too large.`);
+      if (rounded <= 0) throw new Error(`${label} must be at least 0.0001.`);
+      return rounded;
     };
     const rawUnits = $("[name=units]", modal).value.trim();
     let unitsPerCarton = null;
     if (rawUnits) {
       const n = Number(rawUnits);
-      if (!Number.isInteger(n) || n < 1) throw new Error("Units per carton must be a whole number of 1 or more.");
+      if (!Number.isSafeInteger(n) || n < 1) throw new Error("Units per carton must be a whole number of 1 or more.");
       unitsPerCarton = n;
     }
     return {
@@ -216,18 +220,55 @@
     row.cwt = carton?.weight ?? null;
     row.units = carton?.unitsPerCarton ?? null;
   }
+  // Carton saves in flight per ASIN, kept outside any modal: closing and reopening the modal keeps
+  // an active save, and each ASIN's PUTs go out one after another in the order they were submitted,
+  // each committing its own result to `savedCartons` and the grid (which the CSV reads) before the
+  // next is sent.
+  const pendingCartons = new Map();
+  function queueCartonSave(asin, carton) {
+    const entry = pendingCartons.get(asin) || { tail: Promise.resolve(), latest: null, count: 0 };
+    pendingCartons.set(asin, entry);
+    entry.latest = carton;
+    entry.count += 1;
+    const done = entry.tail.then(() => SP.api.put("/api/products?view=package", { asin, carton })).then(res => {
+      const saved = res.carton || carton;
+      const committed = {
+        length: saved.length ?? null,
+        width: saved.width ?? null,
+        height: saved.height ?? null,
+        weight: saved.weight ?? null,
+        unitsPerCarton: saved.unitsPerCarton ?? null,
+      };
+      cartonSaveSeq += 1;
+      savedCartons.set(asin, { seq: cartonSaveSeq, carton: committed });
+      const target = SP._grids.pkg?.rows.find(r => r.asin === asin);
+      if (target) applyCartonToRow(target, committed);
+      if (SP._grids.pkg) SP.refreshGrid("pkg");
+      return committed;
+    });
+    entry.tail = done.catch(() => {}).finally(() => {
+      entry.count -= 1;
+      if (!entry.count && pendingCartons.get(asin) === entry) pendingCartons.delete(asin);
+    });
+    return done;
+  }
   function openCartonModal(row) {
     const pkgDims = [row.l, row.w, row.h].every(v => v != null) ? `${row.l} × ${row.w} × ${row.h} in` : "Unavailable";
     const pkgWeight = row.wt != null ? `${row.wt} lb` : "Unavailable";
     const meta = [row.p?.title, row.p?.sku].filter(Boolean).map(SP.esc).join(" · ");
+    // While a save is in flight, the form starts from the carton last submitted, not the grid's.
+    const pending = pendingCartons.get(row.asin)?.latest;
+    const v = pending
+      ? { cl: pending.length, cw: pending.width, ch: pending.height, cwt: pending.weight, units: pending.unitsPerCarton }
+      : row;
     const body = `${meta ? `<p class="pkg-modal-meta">${meta}</p>` : ""}
       <div class="pkg-modal-ref"><b>Amazon Package:</b> ${pkgDims} · ${pkgWeight}</div>
       <div class="pkg-modal-grid">
-        <label class="field"><span>Carton length (inch)</span><input type="number" step="any" min="0" name="cl" value="${row.cl ?? ""}"></label>
-        <label class="field"><span>Carton width (inch)</span><input type="number" step="any" min="0" name="cw" value="${row.cw ?? ""}"></label>
-        <label class="field"><span>Carton height (inch)</span><input type="number" step="any" min="0" name="ch" value="${row.ch ?? ""}"></label>
-        <label class="field"><span>Carton weight (lb)</span><input type="number" step="any" min="0" name="cwt" value="${row.cwt ?? ""}"></label>
-        <label class="field"><span>Units per carton</span><input type="number" step="1" min="1" name="units" value="${row.units ?? ""}"></label>
+        <label class="field"><span>Carton length (inch)</span><input type="number" step="any" min="0" name="cl" value="${v.cl ?? ""}"></label>
+        <label class="field"><span>Carton width (inch)</span><input type="number" step="any" min="0" name="cw" value="${v.cw ?? ""}"></label>
+        <label class="field"><span>Carton height (inch)</span><input type="number" step="any" min="0" name="ch" value="${v.ch ?? ""}"></label>
+        <label class="field"><span>Carton weight (lb)</span><input type="number" step="any" min="0" name="cwt" value="${v.cwt ?? ""}"></label>
+        <label class="field"><span>Units per carton</span><input type="number" step="1" min="1" name="units" value="${v.units ?? ""}"></label>
       </div>
       <p class="pkg-modal-error" data-pkg-error role="alert" hidden></p>`;
     SP.modal(`Edit carton — ${SP.esc(row.asin)}`, body, modal => {
@@ -249,29 +290,16 @@
         return;
       }
       saveBtn.disabled = true;
-      SP.api.put("/api/products?view=package", { asin: row.asin, carton }).then(res => {
-        const saved = res.carton || carton;
-        cartonSaveSeq += 1;
-        savedCartons.set(row.asin, {
-          seq: cartonSaveSeq,
-          carton: {
-            length: saved.length ?? null,
-            width: saved.width ?? null,
-            height: saved.height ?? null,
-            weight: saved.weight ?? null,
-            unitsPerCarton: saved.unitsPerCarton ?? null,
-          },
-        });
-        const target = SP._grids.pkg?.rows.find(r => r.asin === row.asin) || row;
-        applyCartonToRow(target, saved);
+      queueCartonSave(row.asin, carton).then(() => {
         if (document.contains(modal)) modal.remove();
-        if (SP._grids.pkg) SP.refreshGrid("pkg");
         SP.toast("Carton details saved.");
       }, err => {
         if (document.contains(modal)) {
           saveBtn.disabled = false;
           errEl.textContent = err.message;
           errEl.hidden = false;
+        } else {
+          SP.toast(err.message);
         }
       });
       return false;
@@ -279,11 +307,21 @@
   }
   SP.pages["/Products/Package"] = {
     title: "Package & carton",
-    load: () => (SP.usesRealData() ? SP.api.get("/api/products?view=package") : Promise.resolve(samplePackageProducts())),
+    load() {
+      if (!SP.usesRealData()) return Promise.resolve(samplePackageProducts());
+      // A carton save that finishes after this may be missing from the answer: render() applies it.
+      const sinceSeq = cartonSaveSeq;
+      return SP.api.get("/api/products?view=package").then(data => ({ ...data, sinceSeq }));
+    },
     render(data) {
-      cartonSaveSeq = 0;
-      savedCartons = new Map();
       const rows = toPackageRows(data?.products);
+      if (data?.sinceSeq != null) {
+        for (const row of rows) {
+          const saved = savedCartons.get(row.asin);
+          if (saved && saved.seq > data.sinceSeq) applyCartonToRow(row, saved.carton);
+        }
+      }
+      savedCartons = new Map();
       return `${SP.actions([{ icon: "refresh", label: "Refresh products", act: "refresh" }, { icon: "download", label: "Download as CSV", act: "pkgcsv" }])}
         ${SP.grid({ id: "pkg", cls: "fit pkg-grid", columnFilters: new Map(), colWidths: new Map(), cols: packageCols(), rows })}`;
     },

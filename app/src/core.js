@@ -281,7 +281,7 @@
     clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 2600);
   };
   SP.downloadCSV = (name, rows) => {
-    const csv = rows.map(r => r.map(c => (/[",\n]/.test(String(c)) ? `"${String(c).replace(/"/g, '""')}"` : c)).join(",")).join("\n");
+    const csv = rows.map(r => r.map(c => (/[",\r\n]/.test(String(c)) ? `"${String(c).replace(/"/g, '""')}"` : c)).join(",")).join("\n");
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
     a.download = name; a.click();

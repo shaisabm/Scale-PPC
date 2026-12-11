@@ -61,6 +61,18 @@ describe("parsePackageDimensions", () => {
       weight: { unit: "grams", value: 500 },
     })).toEqual({ length: null, width: null, height: null, weight: 1.1023 });
   });
+
+  it("treats a malformed stored unit or value as missing instead of throwing, and still trims units", () => {
+    expect(parsePackageDimensions(JSON.stringify({
+      dimensions: {
+        length: { unit: { toString: null }, value: 3 },
+        width: { unit: "constructor", value: 2 },
+        height: { unit: "inches", value: { valueOf: null, toString: null } },
+      },
+      weight: { unit: " Pounds ", value: 1.5 },
+    }))).toEqual({ length: null, width: null, height: null, weight: 1.5 });
+    expect(parsePackageDimensions({ dimensions: { length: { unit: " Inches ", value: "4" } } }).length).toBe(4);
+  });
 });
 
 describe("listProductPackages & saveProductCarton", () => {
@@ -173,6 +185,22 @@ describe("listProductPackages & saveProductCarton", () => {
     expect((await db.execute({ sql: "SELECT * FROM product_cartons WHERE profile_id = ?", args: [profileId] })).rows).toHaveLength(0);
   });
 
+  it("takes the title from the newest catalog row that has one, apart from the row that gives the package", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const pkg = JSON.stringify({ dimensions: { length: { unit: "inches", value: 3 }, width: { unit: "inches", value: 8 }, height: { unit: "inches", value: 18 } }, weight: { unit: "pounds", value: 4 } });
+    await db.batch([
+      // Older row with the package and the old title; newer rows without a package.
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, package, updated_at) VALUES (?, 'B0GWFSPMYQ', 'SLX-BLK-01', 'Old Rope Title', ?, '2026-12-01T00:00:00Z')", args: [profileId, pkg] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, package, updated_at) VALUES (?, 'B0GWFSPMYQ', '', 'New Rope Title', NULL, '2026-12-03T00:00:00Z')", args: [profileId] },
+      // The newest row has a blank title, so it doesn't replace the newer non-empty one.
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, package, updated_at) VALUES (?, 'B0GWFSPMYQ', 'SLX-BLK-02', '  ', NULL, '2026-12-04T00:00:00Z')", args: [profileId] },
+    ], "write");
+
+    const [product] = (await listProductPackages(db, { profileId })).products;
+    expect(product.title).toBe("New Rope Title");
+    expect(product.package).toEqual({ length: 3, width: 8, height: 18, weight: 4 });
+  });
+
   it("treats sp_products as authoritative for parentless ASINs and uses the latest Sales & Traffic parent otherwise", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     await db.batch([
@@ -231,6 +259,13 @@ describe("listProductPackages & saveProductCarton", () => {
 
     const listed = await listProductPackages(db, { profileId });
     const byAsin = new Map(listed.products.map(p => [p.asin, p.parent]));
+    // Only the newest Sales & Traffic row per ASIN is read, not every period's row.
+    const batch = vi.spyOn(db, "batch");
+    await listProductPackages(db, { profileId });
+    const results = (await Promise.all(batch.mock.results.map(r => r.value))).flat();
+    const salesRows = results.find(r => r?.columns?.join() === "asin,parent_asin");
+    expect(salesRows.rows.map(r => r.asin).sort()).toEqual(["B0DETACH01", "B0DETACH02", "B0GWFSPMYQ", "B0MOVED001", "B0SOLESALE"]);
+
     expect(byAsin.get("B0GWFSPMYQ")).toBeNull();
     expect(byAsin.get("B0DETACH01")).toBeNull();
     expect(byAsin.get("B0MOVED001")).toBe("B0AAAA1111");
@@ -244,6 +279,12 @@ describe("listProductPackages & saveProductCarton", () => {
     await expect(saveProductCarton(db, { profileId, asin: "bad", carton: { length: 1 } })).rejects.toThrow(/valid ASIN/);
     await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: { length: 0 } })).rejects.toThrow(/greater than 0/);
     await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: { weight: -2 } })).rejects.toThrow(/greater than 0/);
+    // Positive but rounding to 0 at 4 decimals, or overflowing when rounded, is refused too.
+    await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: { length: 0.00001 } })).rejects.toThrow(/at least 0.0001/);
+    await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: { weight: 1e305 } })).rejects.toThrow(/too large/);
+    expect((await db.execute({ sql: "SELECT * FROM product_cartons WHERE profile_id = ?", args: [profileId] })).rows).toHaveLength(0);
+    // The smallest value that rounds to 0.0001 is kept as before.
+    expect((await saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: { length: 0.00005 } })).carton.length).toBe(0.0001);
     await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: { unitsPerCarton: 2.5 } })).rejects.toThrow(/whole number/);
     await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: { unitsPerCarton: 0 } })).rejects.toThrow(/whole number/);
 
@@ -260,6 +301,10 @@ describe("listProductPackages & saveProductCarton", () => {
     await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ" })).rejects.toThrow(/object/);
     await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: { lengt: 10 } })).rejects.toThrow(/Unknown carton field/);
     await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: { asin: "B0GWFSPMYQ" } })).rejects.toThrow(/at least one carton field/);
+    // An empty-string key is unknown too: it must not turn the save into a clear.
+    await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: { "": 12, length: null } })).rejects.toThrow(/Unknown carton field/);
+    // A count past Number.MAX_SAFE_INTEGER would be stored rounded, so it's refused.
+    await expect(saveProductCarton(db, { profileId, asin: "B0GWFSPMYQ", carton: { unitsPerCarton: "9007199254740993" } })).rejects.toThrow(/whole number/);
 
     const preserved = await listProductPackages(db, { profileId });
     expect(preserved.products[0].carton).toEqual({ length: 18, width: 12, height: 14, weight: 25, unitsPerCarton: 12 });
@@ -387,6 +432,56 @@ describe("listProductPackages & saveProductCarton", () => {
     requested.length = 0;
     const third = await refreshProductPackages(db, { profileId, sp, now: () => t, deadline: t + 30_000 });
     expect(third.complete).toBe(true);
+    expect(requested).toEqual(["B0ASIN0001", "B0ASIN0002", "B0ASIN0003"]);
+  });
+
+  it("ignores the resume point of a refresh that started before a newer one finished the cycle", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.execute({
+      sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, updated_at)
+            VALUES (?, 'B0ASIN0001', 'SKU-1', '', 'One', '2026-12-01T00:00:00.000Z'),
+                   (?, 'B0ASIN0002', 'SKU-2', '', 'Two', '2026-12-01T00:00:00.000Z'),
+                   (?, 'B0ASIN0003', 'SKU-3', '', 'Three', '2026-12-01T00:00:00.000Z')`,
+      args: [profileId, profileId, profileId],
+    });
+    const catalogItem = asin => ({ status: 200, data: { summaries: [{ itemName: asin }], relationships: [], attributes: {}, images: [] } });
+    const requested = [];
+    const spWith = onCatalog => ({
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(method, path) {
+        if (!path.startsWith("/catalog/")) return { status: 200, data: { payload: [] } };
+        const asin = path.split("/").pop();
+        requested.push(asin);
+        await onCatalog?.(asin);
+        return catalogItem(asin);
+      },
+    });
+
+    // Refresh A starts first and is held on its first product; it runs out of time after it.
+    let tA = Date.UTC(2026, 11, 5, 18);
+    let releaseA;
+    const heldA = new Promise(resolve => { releaseA = resolve; });
+    const runA = refreshProductPackages(db, {
+      profileId,
+      sp: spWith(async () => { await heldA; tA += 5_000; }),
+      now: () => tA,
+      deadline: tA + 8_000,
+    });
+    await vi.waitFor(() => expect(requested).toEqual(["B0ASIN0001"]));
+
+    // Refresh B starts a minute later, in another tab, and finishes the whole cycle.
+    const tB = Date.UTC(2026, 11, 5, 18, 1);
+    expect((await refreshProductPackages(db, { profileId, sp: spWith(), now: () => tB, deadline: tB + 30_000 })).complete).toBe(true);
+
+    // A then stops at B0ASIN0002; its resume point is older than B's finished cycle and is dropped.
+    releaseA();
+    const a = await runA;
+    expect(a.complete).toBe(false);
+    expect(a.nextAsin).toBe("B0ASIN0002");
+
+    requested.length = 0;
+    const tC = Date.UTC(2026, 11, 5, 19);
+    await refreshProductPackages(db, { profileId, sp: spWith(), now: () => tC, deadline: tC + 30_000 });
     expect(requested).toEqual(["B0ASIN0001", "B0ASIN0002", "B0ASIN0003"]);
   });
 

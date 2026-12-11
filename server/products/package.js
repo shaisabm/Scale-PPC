@@ -45,10 +45,13 @@ const WEIGHT_TO_POUNDS = {
 
 function convertMeasure(measure, factors, decimals) {
   if (!measure || measure.value == null || measure.value === "") return null;
+  // Malformed stored JSON (a value or unit that isn't a plain number or string) counts as missing
+  // instead of throwing and failing the whole list.
+  if (typeof measure.value !== "number" && typeof measure.value !== "string") return null;
   const value = Number(measure.value);
   if (!Number.isFinite(value) || value < 0) return null;
-  const unit = String(measure.unit || "").trim().toLowerCase();
-  const factor = factors[unit];
+  const unit = typeof measure.unit === "string" ? measure.unit.trim().toLowerCase() : "";
+  const factor = Object.hasOwn(factors, unit) ? factors[unit] : null;
   if (!factor) return null;
   return round(value * factor, decimals);
 }
@@ -90,6 +93,7 @@ function mergeProductPackageRow(byAsin, rawAsin) {
       _parentStamp: "",
       _seenSalesParent: false,
       title: "",
+      _titleStamp: "",
       sku: "",
       _skus: new Set(),
       imageUrl: "",
@@ -122,14 +126,19 @@ export async function listProductPackages(db, { profileId }) {
                      CASE WHEN sku <> '' THEN 0 ELSE 1 END`,
       args: [profileId],
     },
+    // Only the newest row per ASIN, whatever its parent (an empty or self parent wins too).
     {
-      sql: `SELECT asin, parent_asin
-            FROM sp_sales_traffic
-            WHERE profile_id = ? AND asin <> ''
-            ORDER BY end_date DESC,
-                     CASE period WHEN 'DAY' THEN 0 WHEN 'WEEK' THEN 1 ELSE 2 END,
-                     start_date DESC,
-                     sku ASC`,
+      sql: `SELECT asin, parent_asin FROM (
+              SELECT asin, parent_asin, ROW_NUMBER() OVER (
+                       PARTITION BY UPPER(TRIM(asin))
+                       ORDER BY end_date DESC,
+                                CASE period WHEN 'DAY' THEN 0 WHEN 'WEEK' THEN 1 ELSE 2 END,
+                                start_date DESC,
+                                sku ASC
+                     ) AS pick
+              FROM sp_sales_traffic
+              WHERE profile_id = ? AND asin <> ''
+            ) WHERE pick = 1`,
       args: [profileId],
     },
     {
@@ -174,7 +183,11 @@ export async function listProductPackages(db, { profileId }) {
     }
     const sku = String(row.sku || "").trim();
     if (sku) item._skus.add(sku);
-    if (!item.title && row.title) item.title = String(row.title);
+    // The title comes from the newest catalog row that has one, whichever row gives the package.
+    if (String(row.title || "").trim() && (!item.title || stamp > item._titleStamp)) {
+      item.title = String(row.title);
+      item._titleStamp = stamp;
+    }
     if (!item.imageUrl && row.image_url && imageSource(row.image_url)) item.imageUrl = String(row.image_url);
     if (!item._hasPackage && row.package) {
       const parsed = parsePackageDimensions(row.package);
@@ -250,13 +263,17 @@ function parsePositiveMeasure(raw, label) {
   if (raw == null || raw === "") return null;
   const num = Number(raw);
   if (!Number.isFinite(num) || num <= 0) throw new Error(`${label} must be greater than 0.`);
-  return round(num, 4);
+  const rounded = round(num, 4);
+  // Stored to 4 decimals: a value that rounds to 0 or overflows can't be saved as entered.
+  if (!Number.isFinite(rounded)) throw new Error(`${label} is too large.`);
+  if (rounded <= 0) throw new Error(`${label} must be at least 0.0001.`);
+  return rounded;
 }
 
 function parseUnitsPerCarton(raw) {
   if (raw == null || raw === "") return null;
   const num = Number(raw);
-  if (!Number.isInteger(num) || num < 1) throw new Error("Units per carton must be a whole number of 1 or more.");
+  if (!Number.isSafeInteger(num) || num < 1) throw new Error("Units per carton must be a whole number of 1 or more.");
   return num;
 }
 
@@ -280,7 +297,7 @@ export async function saveProductCarton(db, { profileId, asin, carton, now = () 
   if (!isPlainObject(carton)) throw new Error("Carton details must be an object.");
   const keys = Object.keys(carton);
   const badKey = keys.find(key => !CARTON_FIELDS.has(key) && !BODY_ENVELOPE_FIELDS.has(key));
-  if (badKey) throw new Error(`Unknown carton field: ${badKey}.`);
+  if (badKey !== undefined) throw new Error(`Unknown carton field: ${badKey}.`);
   const hasCartonField = keys.some(key => CARTON_FIELDS.has(key));
   if (keys.length > 0 && !hasCartonField) {
     throw new Error("Carton details must include at least one carton field or be an empty object.");
@@ -358,19 +375,19 @@ export async function refreshProductPackages(db, { profileId, sp, ads = null, ti
     const result = await refreshCatalog(db, sp, profileId, today, catalogQueue, at, { timeUp });
     errors = result.errors;
     complete = result.complete;
-    if (!complete) {
-      nextAsin = result.nextAsin || catalogQueue[0];
-      await db.execute({
-        sql: `INSERT INTO sp_catalog_refresh_state (profile_id, next_asin, updated_at)
-              VALUES (?, ?, ?)
-              ON CONFLICT (profile_id) DO UPDATE SET
-                next_asin = excluded.next_asin,
-                updated_at = excluded.updated_at`,
-        args: [profileId, nextAsin, at],
-      });
-    } else {
-      await db.execute({ sql: "DELETE FROM sp_catalog_refresh_state WHERE profile_id = ?", args: [profileId] });
-    }
+    if (!complete) nextAsin = result.nextAsin || catalogQueue[0];
+    // Where the next refresh starts: the ASIN this one stopped at, or '' (a full cycle) once a cycle
+    // finishes. A finished cycle is recorded rather than deleted, so a refresh that started before
+    // the stored state (another tab, say) and ends after it can't leave a stale resume point.
+    await db.execute({
+      sql: `INSERT INTO sp_catalog_refresh_state (profile_id, next_asin, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT (profile_id) DO UPDATE SET
+              next_asin = excluded.next_asin,
+              updated_at = excluded.updated_at
+            WHERE excluded.updated_at >= sp_catalog_refresh_state.updated_at`,
+      args: [profileId, nextAsin || "", at],
+    });
   } else if (resumeRow) {
     await db.execute({ sql: "DELETE FROM sp_catalog_refresh_state WHERE profile_id = ?", args: [profileId] });
   }

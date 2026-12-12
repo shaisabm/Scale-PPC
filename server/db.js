@@ -499,6 +499,7 @@ const SCHEMA = [
     price REAL, currency TEXT NOT NULL DEFAULT 'USD', referral_fee REAL, fba_fee REAL, other_fees REAL, fees_price REAL,
     package TEXT, image_url TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '',
     status_updated_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+    catalog_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (profile_id, asin, sku)
   )`,
   // User-managed product metadata per child ASIN (short name, preferred SKU, lead times, note, flags).
@@ -537,6 +538,25 @@ const SCHEMA = [
     profile_id TEXT NOT NULL, asin TEXT NOT NULL, start_date TEXT NOT NULL DEFAULT '', end_date TEXT NOT NULL DEFAULT '',
     production_cost REAL, freight_cost REAL, updated_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, asin, start_date)
+  )`,
+  // User-entered ROI settings per ASIN (Scale PPC's own data, never sent to Amazon).
+  `CREATE TABLE IF NOT EXISTS product_roi_settings (
+    profile_id TEXT NOT NULL, asin TEXT NOT NULL,
+    expected_fulfillment_fee REAL, manual_rev INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, asin)
+  )`,
+  // Continuation state and monotonic read revision for /Products/ROI refreshes and edits.
+  `CREATE TABLE IF NOT EXISTS product_roi_refresh (
+    profile_id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'refresh',
+    status TEXT NOT NULL DEFAULT 'idle',
+    generation INTEGER NOT NULL DEFAULT 0,
+    last_asin TEXT NOT NULL DEFAULT '',
+    started_rev INTEGER NOT NULL DEFAULT 0,
+    target_asins TEXT NOT NULL DEFAULT '',
+    rev INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (profile_id, kind)
   )`,
   // Organic rank checks of tracked search terms, imported from a rank tracker (scripts/import-ranks.mjs).
   `CREATE TABLE IF NOT EXISTS rank_tracked (
@@ -706,9 +726,21 @@ export async function migrate(db) {
       // When a stored period's refresh last failed, so it is tried again after a wait.
       if (!(await columns("sp_synced_periods")).includes("failed_at")) await tx.execute("ALTER TABLE sp_synced_periods ADD COLUMN failed_at TEXT");
       const spProductCols = await columns("sp_products");
-      const spMissing = ["image_url TEXT NOT NULL DEFAULT ''", "status TEXT NOT NULL DEFAULT ''", "status_updated_at TEXT NOT NULL DEFAULT ''"]
-        .filter(c => !spProductCols.includes(c.split(" ")[0]));
+      // When the catalog details (title, parent, image…) were read, apart from the offer's updated_at.
+      const spMissing = [
+        "image_url TEXT NOT NULL DEFAULT ''",
+        "status TEXT NOT NULL DEFAULT ''",
+        "status_updated_at TEXT NOT NULL DEFAULT ''",
+        "catalog_at TEXT NOT NULL DEFAULT ''",
+      ].filter(c => !spProductCols.includes(c.split(" ")[0]));
       if (spMissing.length) await tx.batch(spMissing.map(c => `ALTER TABLE sp_products ADD COLUMN ${c}`));
+      if (!(await columns("product_roi_settings")).includes("manual_rev")) {
+        await tx.execute("ALTER TABLE product_roi_settings ADD COLUMN manual_rev INTEGER NOT NULL DEFAULT 0");
+      }
+      const roiRefreshCols = await columns("product_roi_refresh");
+      const missingRoiRefresh = ["started_rev INTEGER NOT NULL DEFAULT 0", "target_asins TEXT NOT NULL DEFAULT ''"]
+        .filter(c => !roiRefreshCols.includes(c.split(" ")[0]));
+      if (missingRoiRefresh.length) await tx.batch(missingRoiRefresh.map(c => `ALTER TABLE product_roi_refresh ADD COLUMN ${c}`));
       // product_settings may predate some columns, or come from an earlier Hide/show build that kept
       // lead times as production_time/freight_time and cartons in carton_* columns: add what's
       // missing and carry those values over once, when the lead-time columns are first added.

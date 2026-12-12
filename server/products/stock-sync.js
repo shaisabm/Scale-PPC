@@ -34,14 +34,34 @@ export const stocksFromLocations = row => Object.fromEntries(
 /**
  * Resolves canonical stock counts across product_settings and product_stock_locations.
  * product_stock_locations wins whenever present unless product_settings has non-zero stocks
- * with a strictly newer timestamp (legacy pre-sync or direct test writes).
+ * with a strictly newer stock timestamp (legacy pre-sync or direct test writes).
  */
 export function resolveSyncedStocks(settingRow, locRow) {
   if (!locRow) return stocksFromSettings(settingRow);
-  if (hasNonZeroSettingStocks(settingRow) && locRow.updated_at && cmpTsDesc(settingRow.updated_at, locRow.updated_at) < 0) {
+  const settingStocksAt = settingRow?.stocks_updated_at || settingRow?.updated_at;
+  if (hasNonZeroSettingStocks(settingRow) && locRow.updated_at && cmpTsDesc(settingStocksAt, locRow.updated_at) < 0) {
     return stocksFromSettings(settingRow);
   }
   return stocksFromLocations(locRow);
+}
+
+/**
+ * Resolves next stock counts and stock-specific timestamp (`stocks_updated_at`) for writes so
+ * non-stock updates (note, carton, cost, visibility) reconcile legacy stock rows without advancing
+ * stock freshness ahead of `product_stock_locations.updated_at`.
+ */
+export function nextStockSyncState(settingRow, locRow, { stocks, at } = {}) {
+  const currentStocks = resolveSyncedStocks(settingRow, locRow);
+  if (stocks !== undefined) {
+    const nextStocks = Object.fromEntries(
+      STOCK_STAGE_MAP.map(s => [s.key, Object.prototype.hasOwnProperty.call(stocks, s.key) ? stocks[s.key] : currentStocks[s.key]]),
+    );
+    return { currentStocks, nextStocks, stocksUpdatedAt: at };
+  }
+  const settingAt = settingRow?.stocks_updated_at || (hasNonZeroSettingStocks(settingRow) ? String(settingRow?.updated_at || "") : "");
+  const locAt = locRow?.updated_at ? String(locRow.updated_at) : "";
+  const stocksUpdatedAt = locAt && (!settingAt || cmpTsDesc(settingAt, locAt) >= 0) ? locAt : settingAt;
+  return { currentStocks, nextStocks: currentStocks, stocksUpdatedAt };
 }
 
 /** Mirrors canonical stock counts into product_stock_locations inside an open write transaction. */

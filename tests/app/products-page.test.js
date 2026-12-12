@@ -455,4 +455,24 @@ describe("/Products (Product details) page", () => {
     await flush();
     expect(document.querySelector('[data-pd-edit="freightCost"][data-asin="B0GWFSPMYQ"]').textContent).toContain("$3.45");
   });
+
+  it("persists sample parentShortName across sibling products after navigating away and back", async () => {
+    stubFetch({});
+    await openApp("/Products", { env: "preview", realData: false });
+    await waitForSelector('[data-grid="pd"]');
+
+    document.querySelector('[data-pd-edit="parentShortName"][data-asin="DEMO1001AA"]').click();
+    const input = document.querySelector(".pd-inline-in");
+    input.value = "Weighted Rope Series";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await flush();
+    expect(document.querySelector('[data-pd-edit="parentShortName"][data-asin="DEMO1002BB"]').textContent).toBe("Weighted Rope Series");
+
+    document.querySelector('#subnav a[href="/Products/ROI"]').click();
+    await waitForSelector('[data-grid="roi"]');
+    document.querySelector('#subnav a[href="/Products"]').click();
+    await waitForSelector('[data-grid="pd"]');
+    expect(document.querySelector('[data-pd-edit="parentShortName"][data-asin="DEMO1001AA"]').textContent).toBe("Weighted Rope Series");
+    expect(document.querySelector('[data-pd-edit="parentShortName"][data-asin="DEMO1002BB"]').textContent).toBe("Weighted Rope Series");
+  });
 });

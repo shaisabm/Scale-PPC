@@ -990,4 +990,89 @@ describe("/Products/ROI", () => {
     await vi.waitFor(() => expect(document.querySelector('[data-act="fee"]').disabled).toBe(false));
     expect(rowByAsin("B0ROIHIJ01")).toBeUndefined();
   });
+
+  it("prevents an older Refresh or Update Expected Fees snapshot from reverting costs saved via the ROI modal", async () => {
+    const initialRow = {
+      asin: "B0ROICST01", sku: "SKU-C1", parent: "", title: "Cost Concurrent Item", image: null,
+      price: 25, cost: 4, freight: 1, costStartDate: "", expFee: null, fee: 6, referral: 3.75, feesPrice: 25, referralRate: 0.15, otherFees: 0, daysToDouble: null,
+    };
+    const bulkQueue = [];
+    let nextRev = 2;
+    let returnRev = true;
+    stubNavigation();
+    vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+      const m = init.method || "GET";
+      if (m === "GET" && String(url).includes("asin=B0ROICST01")) {
+        return new Response(JSON.stringify({
+          product: {
+            asin: "B0ROICST01", title: "Cost Concurrent Item", preferredSku: "SKU-C1", skus: ["SKU-C1"],
+            productionCost: 4, freightCost: 1, hidden: false, settingsVersion: "1:2026-12-10",
+          },
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (m === "GET") {
+        return new Response(JSON.stringify({ rev: 1, asOf: "2026-12-11", products: [initialRow] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      const body = JSON.parse(init.body);
+      if (body.action === "refresh" || body.action === "updateExpectedFees") {
+        return await new Promise(resolve => {
+          bulkQueue.push(payload => resolve(new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } })));
+        });
+      }
+      return new Response(JSON.stringify({
+        saved: true,
+        ...(returnRev ? { rev: nextRev } : {}),
+        product: {
+          asin: "B0ROICST01",
+          preferredSku: "SKU-C1",
+          productionCost: body.productionCost ?? 4,
+          freightCost: body.freightCost ?? 1,
+          landingCosts: [],
+          hidden: false,
+          settingsVersion: "2:2026-12-11",
+        },
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+
+    openApp("/Products/ROI", { env: "production", realData: true });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+
+    // Case 1: Refresh starts before modal save commits (older rev 1), save gets bumped rev 2, stale Refresh must not overwrite $12.00.
+    document.querySelector('[data-act="refresh"]').click();
+    await vi.waitFor(() => expect(bulkQueue).toHaveLength(1));
+
+    rowByAsin("B0ROICST01").querySelector('[data-edit-product="B0ROICST01"]').click();
+    const modal1 = document.querySelector(".prod-edit-modal");
+    await vi.waitFor(() => expect(modal1.querySelector('[name="productionCost"]').value).toBe("4.00"));
+    modal1.querySelector('[name="productionCost"]').value = "12.00";
+    modal1.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+    expect(rowByAsin("B0ROICST01").children[5].textContent).toBe("$12.00");
+
+    bulkQueue.shift()({ ok: true, rev: 1, refreshed: 1, complete: true, errors: [], asOf: "2026-12-11", products: [initialRow] });
+    await vi.waitFor(() => expect(document.querySelector('[data-act="refresh"]').disabled).toBe(false));
+    expect(rowByAsin("B0ROICST01").children[5].textContent).toBe("$12.00");
+
+    // Case 2: Update Expected Fees starts before a rev-less modal update (cost 14, freight 3); fee update returns higher rev with expFee 6.50
+    // and stale cost 4 -> must apply new expFee 6.50 while keeping modal's newer $14.00 / $3.00 costs until a post-save refresh.
+    returnRev = false;
+    document.querySelector('[data-act="fee"]').click();
+    await vi.waitFor(() => expect(bulkQueue).toHaveLength(1));
+
+    rowByAsin("B0ROICST01").querySelector('[data-edit-product="B0ROICST01"]').click();
+    const modal2 = document.querySelector(".prod-edit-modal");
+    await vi.waitFor(() => expect(modal2.querySelector('[name="productionCost"]').value).toBe("12.00"));
+    modal2.querySelector('[name="productionCost"]').value = "14.00";
+    modal2.querySelector('[name="freightCost"]').value = "3.00";
+    modal2.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+    expect(rowByAsin("B0ROICST01").children[5].textContent).toBe("$14.00");
+    expect(rowByAsin("B0ROICST01").children[6].textContent).toBe("$3.00");
+
+    bulkQueue.shift()({ ok: true, rev: 3, updatedCount: 1, complete: true, errors: [], asOf: "2026-12-11", products: [{ ...initialRow, expFee: 6.5 }] });
+    await vi.waitFor(() => expect(document.querySelector('[data-act="fee"]').disabled).toBe(false));
+    expect(rowByAsin("B0ROICST01").children[5].textContent).toBe("$14.00");
+    expect(rowByAsin("B0ROICST01").children[6].textContent).toBe("$3.00");
+    expect(rowByAsin("B0ROICST01").children[7].textContent).toBe("$6.50");
+  });
 });

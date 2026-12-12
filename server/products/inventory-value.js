@@ -476,7 +476,7 @@ export async function saveProductStockLocations(db, { profileId, asin, locations
     args: [profileId, cleanAsin],
   };
   const setStmt = {
-    sql: "SELECT stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba, updated_at FROM product_settings WHERE profile_id = ? AND asin = ?",
+    sql: "SELECT stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba, updated_at, stocks_updated_at FROM product_settings WHERE profile_id = ? AND asin = ?",
     args: [profileId, cleanAsin],
   };
   let merged;
@@ -494,8 +494,8 @@ export async function saveProductStockLocations(db, { profileId, asin, locations
       }
       await writeStockLocationsTx(tx, { profileId, asin: cleanAsin, stocks: merged, at });
       await tx.execute({
-        sql: `INSERT INTO product_settings (profile_id, asin, stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba, settings_version, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        sql: `INSERT INTO product_settings (profile_id, asin, stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba, stocks_updated_at, settings_version, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
               ON CONFLICT (profile_id, asin) DO UPDATE SET
                 stock_production = excluded.stock_production,
                 stock_inbound = excluded.stock_inbound,
@@ -503,9 +503,10 @@ export async function saveProductStockLocations(db, { profileId, asin, locations
                 stock_inbound_awd = excluded.stock_inbound_awd,
                 stock_3pl = excluded.stock_3pl,
                 stock_3pl_fba = excluded.stock_3pl_fba,
+                stocks_updated_at = excluded.stocks_updated_at,
                 settings_version = product_settings.settings_version + 1,
                 updated_at = excluded.updated_at`,
-        args: [profileId, cleanAsin, ...STOCK_STAGE_MAP.map(s => merged[s.key]), at],
+        args: [profileId, cleanAsin, ...STOCK_STAGE_MAP.map(s => merged[s.key]), at, at],
       });
       await tx.commit();
     } catch (err) {

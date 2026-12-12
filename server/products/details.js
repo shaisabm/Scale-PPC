@@ -7,9 +7,9 @@ import { addDays, isoDate, json, todayIn } from "../http.js";
 import { costOn } from "../mcp/lib/products.js";
 import { HIDDEN_ASINS_SQL, toHiddenAsinSet } from "./hidden.js";
 import { parseCartonFields, parsePackageDimensions } from "./package.js";
-import { STOCK_STAGE_MAP, cmpTsDesc, resolveSyncedStocks, writeStockLocationsTx } from "./stock-sync.js";
+import { STOCK_STAGE_MAP, cmpTsDesc, nextStockSyncState, resolveSyncedStocks, writeStockLocationsTx } from "./stock-sync.js";
 import { createSpClient, hasSpCredentials, spConfig } from "../spapi/client.js";
-import { catalogAsins, refreshCatalog, refreshInventory } from "../spapi/sync.js";
+import { catalogAsins, refreshCatalog, refreshInventory, roiRevisionStmt } from "../spapi/sync.js";
 
 const ASIN_RE = /^[A-Z0-9]{10}$/;
 const MAX_ADS_IMAGE_HYDRATION_ATTEMPTS = 3;
@@ -502,6 +502,7 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
   const expectedParentAsin = hasExpectedParent ? String(input.expectedParentAsin || "").trim().toUpperCase() : "";
 
   let parentAsin = "";
+  let committedRev = null;
   const tx = await db.transaction("write");
   try {
     if (expectedVersion !== undefined) {
@@ -533,7 +534,10 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
       if (JSON.stringify(oldValue) !== JSON.stringify(newValue)) logs.push(changeLogStmt(profileId, asin, field, oldValue, newValue, at));
     };
     const touchesSettings = [obsolete, hidden, preferredSku, shortName, productionLeadTime, freightLeadTime, note, stocks].some(v => v !== undefined);
-    if (touchesSettings) {
+    const touchesCostOrCarton = productionCost !== undefined || freightCost !== undefined || Boolean(carton && Object.keys(carton).length);
+    let existing = null;
+    let existingLoc = null;
+    if (touchesSettings || touchesCostOrCarton) {
       const [existingRes, existingLocRes] = await Promise.all([
         tx.execute({
           sql: "SELECT * FROM product_settings WHERE profile_id = ? AND asin = ?",
@@ -544,9 +548,11 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
           args: [profileId, asin],
         }),
       ]);
-      const existing = existingRes.rows[0];
-      const existingLoc = existingLocRes.rows[0];
-      const currentStocks = resolveSyncedStocks(existing, existingLoc);
+      existing = existingRes.rows[0] || null;
+      existingLoc = existingLocRes.rows[0] || null;
+    }
+    if (touchesSettings) {
+      const { currentStocks, nextStocks, stocksUpdatedAt } = nextStockSyncState(existing, existingLoc, { stocks, at });
       const next = {
         obsolete: obsolete !== undefined ? (obsolete ? 1 : 0) : Number(existing?.obsolete || 0),
         hidden: hidden !== undefined ? (hidden ? 1 : 0) : Number(existing?.hidden || 0),
@@ -555,7 +561,7 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
         productionLeadTime: productionLeadTime !== undefined ? productionLeadTime : (existing?.production_lead_time ?? null),
         freightLeadTime: freightLeadTime !== undefined ? freightLeadTime : (existing?.freight_lead_time ?? null),
         note: note !== undefined ? note : String(existing?.note || ""),
-        stocks: Object.fromEntries(STOCK_FIELDS.map(([key]) => [key, stocks && has(stocks, key) ? stocks[key] : currentStocks[key]])),
+        stocks: nextStocks,
       };
       const prevStocks = currentStocks;
       logIfChanged("hidden", Boolean(existing?.hidden), Boolean(next.hidden));
@@ -569,8 +575,8 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
       logIfChanged("stocks", prevStocks, next.stocks);
       await tx.execute({
         sql: `INSERT INTO product_settings (profile_id, asin, obsolete, hidden, preferred_sku, short_name, production_lead_time, freight_lead_time, note,
-                stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba, settings_version, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba, stocks_updated_at, settings_version, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
               ON CONFLICT (profile_id, asin) DO UPDATE SET
                 obsolete = excluded.obsolete,
                 hidden = excluded.hidden,
@@ -580,6 +586,7 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
                 stock_inbound_awd = excluded.stock_inbound_awd,
                 stock_3pl = excluded.stock_3pl,
                 stock_3pl_fba = excluded.stock_3pl_fba,
+                stocks_updated_at = excluded.stocks_updated_at,
                 preferred_sku = excluded.preferred_sku,
                 short_name = excluded.short_name,
                 production_lead_time = excluded.production_lead_time,
@@ -588,7 +595,7 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
                 settings_version = product_settings.settings_version + 1,
                 updated_at = excluded.updated_at`,
         args: [profileId, asin, next.obsolete, next.hidden, next.preferredSku, next.shortName, next.productionLeadTime, next.freightLeadTime, next.note,
-          ...STOCK_FIELDS.map(([key]) => next.stocks[key]), at],
+          ...STOCK_FIELDS.map(([key]) => next.stocks[key]), stocksUpdatedAt, at],
       });
       if (stocks !== undefined) {
         await writeStockLocationsTx(tx, { profileId, asin, stocks: next.stocks, at });
@@ -611,7 +618,6 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
       });
     }
 
-    const touchesCostOrCarton = productionCost !== undefined || freightCost !== undefined || Boolean(carton && Object.keys(carton).length);
     if (productionCost !== undefined || freightCost !== undefined) {
       const def = (await tx.execute({
         sql: "SELECT production_cost, freight_cost FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ''",
@@ -665,13 +671,34 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
         });
       }
     }
-    // Advance monotonic settings_version even when cost/carton edits leave timestamps equal or delete rows.
+    // Advance monotonic settings_version even when cost/carton edits leave timestamps equal or delete rows,
+    // while reconciling legacy stock rows without advancing stock freshness ahead of location stock.
     if (!touchesSettings && touchesCostOrCarton) {
+      const { nextStocks, stocksUpdatedAt } = nextStockSyncState(existing, existingLoc);
       await tx.execute({
-        sql: `INSERT INTO product_settings (profile_id, asin, settings_version, updated_at) VALUES (?, ?, 1, ?)
-              ON CONFLICT (profile_id, asin) DO UPDATE SET settings_version = product_settings.settings_version + 1, updated_at = excluded.updated_at`,
-        args: [profileId, asin, at],
+        sql: `INSERT INTO product_settings (profile_id, asin,
+                stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba,
+                stocks_updated_at, settings_version, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+              ON CONFLICT (profile_id, asin) DO UPDATE SET
+                stock_production = excluded.stock_production,
+                stock_inbound = excluded.stock_inbound,
+                stock_inbound_3pl = excluded.stock_inbound_3pl,
+                stock_inbound_awd = excluded.stock_inbound_awd,
+                stock_3pl = excluded.stock_3pl,
+                stock_3pl_fba = excluded.stock_3pl_fba,
+                stocks_updated_at = excluded.stocks_updated_at,
+                settings_version = product_settings.settings_version + 1,
+                updated_at = excluded.updated_at`,
+        args: [profileId, asin, ...STOCK_FIELDS.map(([key]) => nextStocks[key]), stocksUpdatedAt, at],
       });
+    }
+    if (touchesSettings || touchesCostOrCarton) {
+      await tx.execute(roiRevisionStmt(profileId, at, "manual"));
+      committedRev = Number((await tx.execute({
+        sql: "SELECT COALESCE(SUM(rev), 0) AS rev FROM product_roi_refresh WHERE profile_id = ?",
+        args: [profileId],
+      })).rows[0]?.rev || 0);
     }
     if (logs.length) await tx.batch(logs);
     await tx.commit();
@@ -679,7 +706,8 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
     tx.close();
   }
 
-  return refreshAfterMutation(db, profileId, asin, today, { includeHidden });
+  const out = await refreshAfterMutation(db, profileId, asin, today, { includeHidden });
+  return committedRev != null ? { ...out, rev: committedRev } : out;
 }
 
 /** Sets the Hide/show flag for one or more ASINs, logging each change. */
@@ -693,24 +721,53 @@ export async function bulkSetProductHidden(db, profileId, input, { today = today
   try {
     // Read in batches, so a large selection stays within SQLite's limit on bound values.
     const prevByAsin = new Map();
+    const settingByAsin = new Map();
+    const locByAsin = new Map();
     for (let i = 0; i < normalized.length; i += 500) {
       const part = normalized.slice(i, i + 500);
-      const existing = await tx.execute({
-        sql: `SELECT asin, hidden FROM product_settings WHERE profile_id = ? AND asin IN (${part.map(() => "?").join(", ")})`,
-        args: [profileId, ...part],
-      });
-      for (const r of existing.rows) prevByAsin.set(String(r.asin), Boolean(r.hidden));
+      const placeholders = part.map(() => "?").join(", ");
+      const [existing, existingLocs] = await Promise.all([
+        tx.execute({
+          sql: `SELECT * FROM product_settings WHERE profile_id = ? AND asin IN (${placeholders})`,
+          args: [profileId, ...part],
+        }),
+        tx.execute({
+          sql: `SELECT asin, production, freight, to_3pl, to_awd, tpl, tpl_to_fba, updated_at FROM product_stock_locations WHERE profile_id = ? AND asin IN (${placeholders})`,
+          args: [profileId, ...part],
+        }),
+      ]);
+      for (const r of existing.rows) {
+        const key = String(r.asin);
+        prevByAsin.set(key, Boolean(r.hidden));
+        settingByAsin.set(key, r);
+      }
+      for (const r of existingLocs.rows) locByAsin.set(String(r.asin), r);
     }
     const stmts = [];
     for (const asin of normalized) {
+      const { nextStocks, stocksUpdatedAt } = nextStockSyncState(settingByAsin.get(asin), locByAsin.get(asin));
       stmts.push({
-        sql: `INSERT INTO product_settings (profile_id, asin, hidden, settings_version, updated_at) VALUES (?, ?, ?, 1, ?)
-              ON CONFLICT (profile_id, asin) DO UPDATE SET hidden = excluded.hidden, settings_version = product_settings.settings_version + 1, updated_at = excluded.updated_at`,
-        args: [profileId, asin, hidden ? 1 : 0, at],
+        sql: `INSERT INTO product_settings (profile_id, asin, hidden,
+                stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba,
+                stocks_updated_at, settings_version, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+              ON CONFLICT (profile_id, asin) DO UPDATE SET
+                hidden = excluded.hidden,
+                stock_production = excluded.stock_production,
+                stock_inbound = excluded.stock_inbound,
+                stock_inbound_3pl = excluded.stock_inbound_3pl,
+                stock_inbound_awd = excluded.stock_inbound_awd,
+                stock_3pl = excluded.stock_3pl,
+                stock_3pl_fba = excluded.stock_3pl_fba,
+                stocks_updated_at = excluded.stocks_updated_at,
+                settings_version = product_settings.settings_version + 1,
+                updated_at = excluded.updated_at`,
+        args: [profileId, asin, hidden ? 1 : 0, ...STOCK_FIELDS.map(([key]) => nextStocks[key]), stocksUpdatedAt, at],
       });
       const prev = prevByAsin.get(asin) ?? false;
       if (prev !== hidden) stmts.push(changeLogStmt(profileId, asin, "hidden", prev, hidden, at));
     }
+    stmts.push(roiRevisionStmt(profileId, at, "manual"));
     await tx.batch(stmts);
     await tx.commit();
   } finally {
@@ -779,6 +836,7 @@ export async function saveLandingCost(db, profileId, input, { today = todayIn(pr
         args: [profileId, asin, startDate, endDate, nextProd, nextFreight, at],
       });
     }
+    await tx.execute(roiRevisionStmt(profileId, at, "manual"));
     await tx.commit();
   } finally {
     tx.close();
@@ -788,15 +846,18 @@ export async function saveLandingCost(db, profileId, input, { today = todayIn(pr
 }
 
 /** Deletes a dated landing cost row from product_costs. */
-export async function deleteLandingCost(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), includeHidden = true } = {}) {
+export async function deleteLandingCost(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), at = new Date().toISOString(), includeHidden = true } = {}) {
   await migrate(db);
   if (!input || typeof input !== "object") throw new ProductInputError("Invalid delete payload.");
   const asin = normalizeAsin(input.asin);
   const startDate = validDate(input.startDate, "Start date", { required: true });
-  await db.execute({
-    sql: "DELETE FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ?",
-    args: [profileId, asin, startDate],
-  });
+  await db.batch([
+    {
+      sql: "DELETE FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ?",
+      args: [profileId, asin, startDate],
+    },
+    roiRevisionStmt(profileId, at, "manual"),
+  ], "write");
   return refreshAfterMutation(db, profileId, asin, today, { includeHidden });
 }
 

@@ -876,5 +876,25 @@ describe("Products settings and collector follow-ups", () => {
       const locRow2 = (await db.execute({ sql: "SELECT production, freight FROM product_stock_locations WHERE profile_id = ? AND asin = 'B0LOCMRG02'", args: [PROFILE] })).rows[0];
       expect([Number(locRow2.production), Number(locRow2.freight)]).toEqual([5, 23]);
     });
+
+    it("keeps newer location stocks authoritative across carton, cost, and bulk hide edits", async () => {
+      const db = await memDb();
+      await db.batch([
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0CARTLOC1', 'S-C1', 'Carton Stock Conflict', 20, 'Active', '2026-12-01T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_settings (profile_id, asin, stock_production, settings_version, updated_at) VALUES (?, 'B0CARTLOC1', 5, 1, '2026-12-01T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_stock_locations (profile_id, asin, production, updated_at) VALUES (?, 'B0CARTLOC1', 20, '2026-12-10T00:00:00Z')", args: [PROFILE] },
+      ], "write");
+
+      const afterCarton = await save(db, { asin: "B0CARTLOC1", carton: { unitsPerCarton: 12 } }, "2026-12-11T00:00:00Z");
+      expect(afterCarton.rev).toBeGreaterThanOrEqual(1);
+      expect(afterCarton.product.stocks.production).toBe(20);
+      const afterRow1 = (await db.execute({ sql: "SELECT stock_production, stocks_updated_at FROM product_settings WHERE profile_id = ? AND asin = 'B0CARTLOC1'", args: [PROFILE] })).rows[0];
+      expect(Number(afterRow1.stock_production)).toBe(20);
+      expect(afterRow1.stocks_updated_at).toBe("2026-12-10T00:00:00Z");
+
+      await bulkSetProductHidden(db, PROFILE, { asins: ["B0CARTLOC1"], hidden: true }, { today: "2026-12-10", at: "2026-12-12T00:00:00Z" });
+      await bulkSetProductHidden(db, PROFILE, { asins: ["B0CARTLOC1"], hidden: false }, { today: "2026-12-10", at: "2026-12-12T01:00:00Z" });
+      expect((await productOf(db, "B0CARTLOC1")).stocks.production).toBe(20);
+    });
   });
 });

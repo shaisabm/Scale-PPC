@@ -1078,6 +1078,11 @@
             for (const sibling of sampleList) {
               if (sibling.parentAsin === item.parentAsin) sibling.parentShortName = payload.parentShortName;
             }
+            for (const sibling of sampleProducts) {
+              if (sibling.parentAsin === item.parentAsin && sibling.asin !== item.asin) {
+                applySampleProductUpdate(sibling.asin, { parentShortName: payload.parentShortName });
+              }
+            }
           }
           if (Object.hasOwn(payload, "obsolete")) {
             item.obsolete = Boolean(payload.obsolete);
@@ -2417,6 +2422,7 @@
       let appliedLocalSeq = 0;
       const roiEditCache = new Map();
       const roiHiddenAtSeq = new Map();
+      const roiPendingEdits = new Map();
       const hiddenDrafts = new Map();
       const openSimInput = (td, row, val = row.price ?? "", { select = true, start = null, end = null } = {}) => {
         if (!td || !row) return false;
@@ -2452,6 +2458,19 @@
           : new Map();
         g.rows = (products || []).filter(item => !item.hidden && (roiHiddenAtSeq.get(item.asin) || 0) <= localSeq).map(item => {
           const row = normalizeRoiRow(item);
+          const pendingEdit = roiPendingEdits.get(row.asin);
+          if (pendingEdit) {
+            if (pendingEdit.seq <= localSeq) {
+              roiPendingEdits.delete(row.asin);
+            } else {
+              let edited = false;
+              if ("cost" in pendingEdit) { row.cost = pendingEdit.cost; edited = true; }
+              if ("freight" in pendingEdit) { row.freight = pendingEdit.freight; edited = true; }
+              if ("costStartDate" in pendingEdit) row.costStartDate = pendingEdit.costStartDate;
+              if ("sku" in pendingEdit && pendingEdit.sku) row.sku = pendingEdit.sku;
+              if (edited) recomputeRoiRow(row);
+            }
+          }
           if (simByAsin.has(row.asin)) {
             row._simPrice = simByAsin.get(row.asin);
             row.price = row._simPrice;
@@ -2774,6 +2793,7 @@
             if (completeSeq > appliedLocalSeq) appliedLocalSeq = completeSeq;
             if (payload.hidden || res?.product?.hidden || (res && "product" in res && !res.product && !res.refreshFailed)) {
               roiHiddenAtSeq.set(targetAsin, completeSeq);
+              roiPendingEdits.delete(targetAsin);
               roiEditCache.delete(targetAsin);
               g.rows = g.rows.filter(x => x.asin !== targetAsin);
               SP.refreshGrid("roi");
@@ -2784,6 +2804,8 @@
             if (payload.hidden === false || res?.product?.hidden === false) {
               roiHiddenAtSeq.delete(targetAsin);
             }
+            const hasRev = typeof res?.rev === "number";
+            if (hasRev && res.rev > appliedRev) appliedRev = res.rev;
             const savedProd = res?.product ? fromProductsApi(res.product) : mergeProductUpdate(current, payload);
             roiEditCache.set(targetAsin, savedProd);
             applyLocalEdit(targetAsin, row => {
@@ -2814,6 +2836,17 @@
                 if ("productionCost" in payload) row.cost = payload.productionCost;
                 if ("freightCost" in payload) row.freight = payload.freightCost;
                 if ("preferredSku" in payload) row.sku = savedProd.sku || row.sku;
+              }
+              if (hasRev) {
+                roiPendingEdits.delete(targetAsin);
+              } else if ("productionCost" in payload || "freightCost" in payload || "preferredSku" in payload || res?.product) {
+                roiPendingEdits.set(targetAsin, {
+                  seq: completeSeq,
+                  cost: row.cost,
+                  freight: row.freight,
+                  costStartDate: row.costStartDate || "",
+                  sku: row.sku || "",
+                });
               }
             });
             SP.refreshGrid("roi");

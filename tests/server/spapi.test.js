@@ -405,6 +405,7 @@ describe("Selling Partner sync limits and recovery", () => {
     expect([statusRow.status, statusRow.updated_at]).toEqual(["Inactive", "2026-12-11T11:00:00Z"]);
     const snapRow = (await db.execute("SELECT status, synced_at FROM sp_catalog_snapshots WHERE profile_id = '111' AND date = '2026-12-11' AND asin = 'B0DELIST01'")).rows[0];
     expect([snapRow.status, snapRow.synced_at]).toEqual(["done", "2026-12-11T10:00:00Z"]);
+    expect(await catalogRemaining(db, "111", "2026-12-11", ["B0DELIST01"], { staleBefore: "2026-12-11T10:30:00Z" })).toEqual([]);
   });
 
   it("stores each catalog product as it goes, so a run stopped by its time limit or a throttle carries on next time", async () => {
@@ -668,6 +669,44 @@ describe("catalog snapshot retries and planning", () => {
     });
     expect(summary).toMatchObject({ requested: 1, pending: 1, stopped: "time_limit" });
     expect(order).toEqual(["report:2026-12-01", "catalog:B0CAT00001"]);
+  });
+
+  it("skips a previously done ASIN for the rest of the day once an hourly refresh gets catalog HTTP 404", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const date = "2026-12-02";
+    const t0 = Date.UTC(2026, 11, 2, 20);
+    const staleAt = new Date(t0 - 60 * 60_000).toISOString();
+    await db.batch([
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES ('111', 'B0DELIST01', 'S1', ?)", args: [staleAt] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES ('111', 'B0STALE002', 'S2', ?)", args: [staleAt] },
+      { sql: "INSERT INTO sp_catalog_snapshots VALUES ('111', ?, 'B0DELIST01', 'done', NULL, ?)", args: [date, staleAt] },
+      { sql: "INSERT INTO sp_catalog_snapshots VALUES ('111', ?, 'B0STALE002', 'done', NULL, ?)", args: [date, staleAt] },
+    ], "write");
+
+    const catalogCalls = [];
+    const sp = {
+      marketplaceId: "M",
+      async request(_method, path) {
+        if (path.startsWith("/fba/inventory/")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path.startsWith("/catalog/")) {
+          const asin = path.split("/").pop();
+          catalogCalls.push(asin);
+          return asin === "B0DELIST01" ? { status: 404, data: {} } : { status: 200, data: item };
+        }
+        if (path.startsWith("/products/pricing")) {
+          return { status: 200, data: { payload: [{ ASIN: "B0STALE002", status: "Success", Product: { Offers: [{ BuyingPrice: { ListingPrice: { Amount: 19.99 } }, FulfillmentChannel: "AMAZON", SellerSKU: "S2" }] } }] } };
+        }
+        return { status: 200, data: { payload: { FeesEstimateResult: { FeesEstimate: { FeeDetailList: [] } } } } };
+      },
+    };
+
+    await syncSellingPartner({ db, sp, profileId: "111", budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, now: () => t0 });
+    expect(catalogCalls.sort()).toEqual(["B0DELIST01", "B0STALE002"]);
+    expect((await db.execute("SELECT status FROM sp_product_statuses WHERE profile_id = '111' AND asin = 'B0DELIST01'")).rows[0]?.status).toBe("Inactive");
+
+    catalogCalls.length = 0;
+    await syncSellingPartner({ db, sp, profileId: "111", budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, now: () => t0 + 60 * 60_000 });
+    expect(catalogCalls).toEqual(["B0STALE002"]);
   });
 });
 

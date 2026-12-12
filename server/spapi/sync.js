@@ -407,7 +407,7 @@ export async function inventorySyncedOn(runner, profileId, date, { staleBefore =
  */
 export async function catalogRemaining(db, profileId, date, asins, { staleBefore = "" } = {}) {
   const { rows } = await db.execute({
-    sql: "SELECT asin, status, synced_at FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND (status = 'done' OR (status = 'failed' AND error LIKE '%catalog HTTP 404%'))",
+    sql: "SELECT asin, status, synced_at, error FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND (status = 'done' OR (status = 'failed' AND error LIKE '%catalog HTTP 404%'))",
     args: [profileId, date],
   });
   if (!staleBefore) {
@@ -419,7 +419,7 @@ export async function catalogRemaining(db, profileId, date, asins, { staleBefore
   const staleAt = new Map();
   for (const r of rows) {
     const asin = String(r.asin);
-    if (r.status !== "done") {
+    if (r.status !== "done" || String(r.error || "").includes("catalog HTTP 404")) {
       covered.add(asin);
       continue;
     }
@@ -502,7 +502,8 @@ export async function applyCatalogWrite(tx, { profileId, date, at, fetched }) {
   }
   if (snapDone || snapNewer) {
     // A newer partial fetch still updates catalog details (guarded per row by catalog_at / updated_at),
-    // and a newer catalog 404 marks the ASIN Inactive while keeping today's done/newer snapshot unchanged.
+    // and a newer catalog 404 marks the ASIN Inactive while keeping today's done/newer snapshot's
+    // status and timestamp unchanged (recording the 404 error so hourly runs skip it for the day).
     const productWritten = fetched.kind === "partial" && !snapNewer
       ? await writeCatalogDetails(tx, { profileId, asin, at, catalog: fetched.catalog })
       : false;
@@ -512,6 +513,13 @@ export async function applyCatalogWrite(tx, { profileId, date, at, fetched }) {
         const r = await tx.execute(stmt);
         if (r.rowsAffected > 0) statusWritten = true;
       }
+    }
+    if (snapDone && !snapNewer && statusWritten && String(fetched.meta?.error || "").includes("catalog HTTP 404")) {
+      await tx.execute({
+        sql: `UPDATE sp_catalog_snapshots SET error = ?
+              WHERE profile_id = ? AND date = ? AND asin = ? AND status = 'done'`,
+        args: [fetched.meta.error, profileId, date, asin],
+      });
     }
     return { status: "preserved", productWritten, statusWritten, dayWritten: false, snapshotDone: snapDone };
   }

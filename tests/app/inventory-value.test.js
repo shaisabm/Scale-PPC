@@ -773,5 +773,36 @@ describe("/Products/InventoryValue", () => {
       expect(gridRows()).toHaveLength(1);
       expect(prodCell().textContent.trim()).toBe("9");
     });
+
+    it("does not recreate a hidden product after overlapping stock edits, failed PUT rollback, or stale edit modal submission", async () => {
+      await openStockOnly();
+      document.querySelector('[data-act="refresh"]').click();
+      await vi.waitFor(() => expect(postQueue).toHaveLength(1));
+
+      // Edit stock while Refresh is in flight, then Refresh returns the ASIN in hiddenAsins.
+      prodCell().click();
+      const input = document.querySelector("[data-inv-input]");
+      input.value = "9";
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await vi.waitFor(() => expect(putQueue).toHaveLength(1));
+
+      // Also open the Edit modal before Refresh resolves so the modal remains mounted after the row disappears.
+      document.querySelector('[data-inv-edit="B0STOCK001"]').click();
+      const openModal = document.querySelector(".modal");
+      expect(openModal).not.toBeNull();
+      openModal.querySelector('[name="freight"]').value = "4";
+
+      postQueue[0].resolve(json({ rows: [], hiddenAsins: ["B0STOCK001"] }));
+      await vi.waitFor(() => expect(gridRows()).toHaveLength(0));
+
+      // Submitting the still-open modal and failing the in-flight PUT must neither recreate the row nor toast a resurrection.
+      openModal.querySelector("[data-ok]").click();
+      expect(putQueue).toHaveLength(1);
+      expect(gridRows()).toHaveLength(0);
+
+      putQueue[0].resolve(failed("Save failed."));
+      await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Save failed."));
+      expect(gridRows()).toHaveLength(0);
+    });
   });
 });

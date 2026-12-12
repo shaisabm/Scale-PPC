@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { GET as routeGet, POST as routePost } from "../../api/[route].js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
 import { getDb, migrate } from "../../server/db.js";
+import { refreshProducts } from "../../server/ads/products.js";
 import { ProductInputError, bulkSetProductHidden, handleProductsRoute, listProducts, updateProduct } from "../../server/products/details.js";
 import { saveProductCarton } from "../../server/products/package.js";
 import { createSpClient } from "../../server/spapi/client.js";
@@ -769,6 +770,25 @@ describe("Products settings and collector follow-ups", () => {
       });
       expect(hsRes.status).toBe(200);
       expect((await hsRes.json()).products.map(p => p.asin).sort()).toEqual(["B0HIDHYD01", "B0SDONLY01", "B0VISHYD01"]);
+    });
+
+    it("normalizes whitespace and case in Ads-known ASIN sources before excludeAsins filtering", async () => {
+      const db = await memDb();
+      await db.batch([
+        { sql: "INSERT INTO ads_product_ads (profile_id, ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at) VALUES (?, 'SP', 'ad-1', 'c1', 'ag1', ' b0hidnorm1 ', 'S1', 'enabled', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO ads_search_product_history (profile_id, ad_product, campaign_id, ad_group_id, asins, valid_from, valid_to, observed_at) VALUES (?, 'SB', 'c2', 'ag2', ' b0hidnorm1 , b0visnorm1 ', '2026-12-01', '2026-12-09', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO ads_sd_product_ads (profile_id, ad_id, campaign_id, ad_group_id, asin, state, synced_at) VALUES (?, 'sd-1', 'c3', 'ag3', ' b0visnorm2 ', 'enabled', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+      ], "write");
+
+      const adsSeen = [];
+      const ads = {
+        async request(_m, _p, { body }) {
+          adsSeen.push(...(body?.asins || []));
+          return { status: 200, data: { ProductMetadataList: [] } };
+        },
+      };
+      await refreshProducts(db, ads, PROFILE, "2026-12-10T02:00:00Z", { excludeAsins: ["B0HIDNORM1"] });
+      expect(adsSeen.sort()).toEqual(["B0VISNORM1", "B0VISNORM2"]);
     });
   });
 });

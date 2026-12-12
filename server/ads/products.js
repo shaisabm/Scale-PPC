@@ -62,10 +62,12 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
   const updatedByAsin = new Map(existingRows.rows.map(r => [String(r.asin), String(r.updated_at || "")]));
   const hasImageByAsin = new Set(existingRows.rows.filter(r => String(r.image_url || "").trim() !== "").map(r => String(r.asin)));
   const attemptedByAsin = new Map(attemptRows.rows.map(r => [String(r.asin), String(r.attempted_at || "")]));
-  const extra = (extraAsins || []).map(a => String(a || "").trim().toUpperCase()).filter(Boolean);
-  const excluded = new Set([...(excludeAsins || [])].map(a => String(a || "").trim().toUpperCase()).filter(Boolean));
-  const allAsins = [...new Set(extraOnly ? extra : [...known.rows.flatMap(r => String(r.asin).split(",")), ...extra])]
-    .filter(a => a && !excluded.has(a));
+  const normAsinList = list => list.map(a => String(a || "").trim().toUpperCase()).filter(Boolean);
+  const extra = normAsinList(extraAsins || []);
+  const excluded = new Set(normAsinList([...(excludeAsins || [])]));
+  const knownAsins = extraOnly ? [] : normAsinList(known.rows.flatMap(r => String(r.asin || "").split(",")));
+  const allAsins = [...new Set([...knownAsins, ...extra])]
+    .filter(a => !excluded.has(a));
   const isIso = ts => /^\d{4}-/.test(ts);
   const byOldestStamp = stampMap => (a, b) => {
     const ta = stampMap.get(a) || "", tb = stampMap.get(b) || "";

@@ -1301,6 +1301,19 @@
       const owners = new Map();
       const saveChains = new Map();
       const priceOverrides = new Map();
+      const hiddenAsins = new Set();
+      const syncHiddenAsins = payload => {
+        if (Array.isArray(payload?.hiddenAsins)) {
+          hiddenAsins.clear();
+          for (const asin of payload.hiddenAsins) if (asin) hiddenAsins.add(asin);
+        }
+        for (const row of payload?.rows || []) {
+          if (!row?.asin) continue;
+          if (row.hidden) hiddenAsins.add(row.asin);
+          else hiddenAsins.delete(row.asin);
+        }
+      };
+      syncHiddenAsins(data);
 
       // A row the server no longer returns, kept or recreated here for counts saved since: no stock but
       // those counts. A rollback that leaves it empty removes it.
@@ -1407,7 +1420,7 @@
                 }
               }
             }
-            if (!liveRow && restoredKeys.length) {
+            if (!liveRow && restoredKeys.length && !hiddenAsins.has(asin)) {
               const hasCommittedStock = INV_LOC_KEYS.some(key => (latestCommitted[key] || 0) > 0);
               const tpl = localTemplates.get(asin);
               if (hasCommittedStock && tpl) {
@@ -1418,6 +1431,10 @@
             }
             if (rolledBack && liveRow) {
               refreshGridKeepingDraft(() => {
+                if (hiddenAsins.has(asin)) {
+                  g.rows = g.rows.filter(r => r !== liveRow);
+                  return;
+                }
                 if (!g.rows.includes(liveRow)) g.rows.push(liveRow);
                 recalcInventoryRow(liveRow);
                 if (liveRow._local && liveRow.totalStock == null) g.rows = g.rows.filter(r => r !== liveRow);
@@ -1590,8 +1607,9 @@
             let liveRow = g.rows.find(x => x.asin === targetAsin);
             if (!liveRow) {
               // A refresh dropped this product (its counts were cleared elsewhere) while the modal was
-              // open: the changed counts still apply, to an empty row, as they would to the live one.
-              if (!INV_LOC_KEYS.some(key => patch[key] != null)) return;
+              // open: the changed counts still apply, to an empty row, as they would to the live one,
+              // unless the product has since been hidden.
+              if (hiddenAsins.has(targetAsin) || !INV_LOC_KEYS.some(key => patch[key] != null)) return;
               liveRow = localStockRow(row);
               g.rows.push(liveRow);
             }
@@ -1625,6 +1643,7 @@
             const prevRows = new Map(g.rows.map(r => [r.asin, r]));
             const res = await SP.api.post("/api/products?view=inventory-value", { action: "refresh" });
             if (!root.isConnected) return;
+            syncHiddenAsins(res);
             refreshGridKeepingDraft(() => {
               const currentRows = new Map([...prevRows, ...g.rows.map(r => [r.asin, r])]);
               const nextRows = (res.rows || []).filter(raw => !raw.hidden).map(raw => mergeRefreshedRow(raw, currentRows.get(raw.asin), refreshStartOp));
@@ -1640,6 +1659,7 @@
                   if ((conf[key] || 0) <= refreshStartOp) base[key] = null;
                 }
                 committed.set(asin, base);
+                if (hiddenAsins.has(asin)) continue;
                 const hasNewerStock = INV_LOC_KEYS.some(key =>
                   ((own[key] || 0) > refreshStartOp && (prevRow[key] || 0) > 0) ||
                   ((conf[key] || 0) > refreshStartOp && (base[key] || 0) > 0)

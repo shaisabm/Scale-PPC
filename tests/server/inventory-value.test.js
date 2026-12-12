@@ -1134,6 +1134,7 @@ describe("/api/products route and product-image fallback", () => {
     };
     const before = await getInventoryValue(db, { profileId, today: "2026-12-07", ads, hasSpCreds: true });
     expect(before.rows.map(r => r.asin)).toEqual(["B0SHOWINV1"]);
+    expect(before.hiddenAsins).toEqual(["B0HIDEINV1", "B0HIDEMAN1"]);
     expect(before.totals).toMatchObject({ prod: null, avail: 10, totalStock: 10, incomingValue: null, inAmazonValue: 120, totalValue: 120 });
     expect(adsSeen).toEqual(["B0SHOWINV1"]);
 
@@ -1158,10 +1159,12 @@ describe("/api/products route and product-image fallback", () => {
       at: new Date(Date.now() + 20 * 60_000).toISOString(),
     });
     expect(refreshed.rows.map(r => r.asin)).toEqual(["B0SHOWINV1"]);
+    expect(refreshed.hiddenAsins).toEqual(["B0HIDEINV1", "B0HIDEMAN1"]);
     expect(spSeen).toEqual(["B0SHOWINV1"]);
     expect(adsSeen).toEqual(["B0SHOWINV1"]);
 
     const other = await getInventoryValue(db, { profileId: "999", today: "2026-12-07" });
     expect(other.rows.map(r => r.asin)).toEqual(["B0HIDEINV1"]);
+    expect(other.hiddenAsins).toEqual([]);
   });
 });

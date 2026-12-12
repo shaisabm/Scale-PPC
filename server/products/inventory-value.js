@@ -253,7 +253,7 @@ async function readInventoryState(db, { profileId, today }) {
   const allAsins = [...new Set([...catalog.keys(), ...invByAsin.keys(), ...locByAsin.keys()])]
     .filter(asin => !hiddenAsins.has(asin))
     .sort();
-  return { snapshotDate, syncedAt, allAsins, catalog, invByAsin, aspByAsin, adsProd, locByAsin };
+  return { snapshotDate, syncedAt, allAsins, hiddenAsins, catalog, invByAsin, aspByAsin, adsProd, locByAsin };
 }
 
 function buildRows(state) {
@@ -329,6 +329,7 @@ export async function getInventoryValue(db, { profileId, today = todayIn("Americ
     syncedAt: state.syncedAt,
     hasSpCreds,
     rows,
+    hiddenAsins: [...state.hiddenAsins].sort(),
     totals: summarizeInventoryRows(rows),
   };
 }

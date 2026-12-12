@@ -2297,4 +2297,137 @@ describe("ROI retry bookkeeping, fee amounts, prices and freshness", () => {
     await db.execute({ sql: "UPDATE product_settings SET hidden = 0 WHERE profile_id = ? AND asin = 'B0HIDEROI1'", args: [profileId] });
     expect((await listRoiProducts(db, { profileId, now: NOW })).products.map(p => p.asin).sort()).toEqual(["B0HIDEROI1", "B0SHOWROI1"]);
   });
+
+  it("prunes hidden ASINs from persisted partial todo and retry checkpoints so refresh completes", async () => {
+    const profileId = stubEnv();
+    const db = await migrate(getDb());
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0AAASHOW1', 'SKU-A', 'Visible A', 25, 3.75, 5.10, 0, 25, '2026-12-10T10:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0ZZZHIDE1', 'SKU-Z', 'Hidden Z', 25, 3.75, 5.10, 0, 25, '2026-12-10T10:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0ZZZHIDE1', 1, '2026-12-11T11:00:00Z')",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO ads_daily (profile_id, date, ad_product, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, '2026-12-10', 'SP', 'c1', 'ag1', 'B0AAASHOW1', 10, 1, 1, 0, 0, 0)",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO ads_daily (profile_id, date, ad_product, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, '2026-12-10', 'SP', 'c1', 'ag1', 'B0ZZZHIDE1', 10, 1, 1, 0, 0, 0)",
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO product_roi_refresh (profile_id, kind, status, generation, last_asin, started_rev, target_asins, rev, updated_at)
+              VALUES (?, 'refresh', 'partial', 1, 'B0AAASHOW1', 0, ?, 1, '2026-12-11T10:00:00Z')`,
+        args: [profileId, JSON.stringify({
+          all: ["B0AAASHOW1", "B0ZZZHIDE1"],
+          todo: ["B0AAASHOW1", "B0ZZZHIDE1"],
+          retry: ["B0ZZZHIDE1"],
+          cutoffs: { B0ZZZHIDE1: 0 },
+        })],
+      },
+      {
+        sql: `INSERT INTO product_roi_refresh (profile_id, kind, status, generation, last_asin, started_rev, target_asins, rev, updated_at)
+              VALUES (?, 'fee', 'partial', 1, 'B0AAASHOW1', 0, ?, 1, '2026-12-11T10:00:00Z')`,
+        args: [profileId, JSON.stringify({
+          all: ["B0AAASHOW1", "B0ZZZHIDE1"],
+          todo: ["B0AAASHOW1", "B0ZZZHIDE1"],
+          retry: ["B0ZZZHIDE1"],
+        })],
+      },
+    ], "write");
+
+    const spSeen = [];
+    const sp = {
+      marketplaceId: MARKETPLACE,
+      async request(_m, path) {
+        if (path.startsWith("/fba/inventory")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path.startsWith("/catalog/")) spSeen.push(path.split("/").pop().split("?")[0]);
+        throw new Error("should not call SP-API catalog/pricing/fees when only hidden targets remain");
+      },
+    };
+    const adsSeen = [];
+    const ads = {
+      async request(_m, _path, { body }) {
+        adsSeen.push(...(body?.asins || []));
+        return { status: 200, data: { ProductMetadataList: [] } };
+      },
+    };
+
+    const resFee = await updateExpectedFulfillmentFees(db, { profileId, sp, now: () => NOW });
+    expect(resFee.complete).toBe(true);
+    expect(spSeen).toEqual([]);
+    const feeRow = (await db.execute({ sql: "SELECT status, target_asins FROM product_roi_refresh WHERE profile_id = ? AND kind = 'fee'", args: [profileId] })).rows[0];
+    expect(feeRow.status).toBe("idle");
+    expect(feeRow.target_asins).toBe("");
+
+    const resRoi = await refreshRoiProducts(db, { profileId, sp, ads, now: () => NOW });
+    expect(resRoi.complete).toBe(true);
+    expect(spSeen).toEqual([]);
+    expect(adsSeen).toEqual(["B0AAASHOW1"]);
+    const refreshRow = (await db.execute({ sql: "SELECT status, target_asins FROM product_roi_refresh WHERE profile_id = ? AND kind = 'refresh'", args: [profileId] })).rows[0];
+    expect(refreshRow.status).toBe("idle");
+    expect(refreshRow.target_asins).toBe("");
+  });
+
+  it("ignores an ASIN hidden mid-run when finalizing or resuming a partial ROI checkpoint", async () => {
+    const profileId = stubEnv();
+    const db = await migrate(getDb());
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0SHOWMID1', 'SKU-M1', 'Visible Mid', 25, 3.75, 5.10, 0, 25, '2026-12-10T10:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0HIDEMID2', 'SKU-M2', 'Hidden Mid', 25, 3.75, 5.10, 0, 25, '2026-12-10T10:00:00Z')`,
+        args: [profileId],
+      },
+    ], "write");
+
+    let failHidden = true;
+    const spSeen = [];
+    const sp = {
+      marketplaceId: MARKETPLACE,
+      async request(_m, path) {
+        if (path.startsWith("/fba/inventory")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path.startsWith("/catalog/")) {
+          const asin = path.split("/").pop().split("?")[0];
+          spSeen.push(asin);
+          if (asin === "B0HIDEMID2" && failHidden) throw new Error("transient failure");
+          return { status: 200, data: { summaries: [{ itemName: `Item ${asin}` }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+        }
+        if (path.startsWith("/products/pricing")) return offer(25, "SKU");
+        return feeEstimate(5.1);
+      },
+    };
+    const ads = {
+      async request() {
+        return { status: 200, data: { ProductMetadataList: [] } };
+      },
+    };
+
+    const first = await refreshRoiProducts(db, { profileId, sp, ads, now: () => NOW });
+    expect(first.complete).toBe(false);
+    await db.execute({ sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0HIDEMID2', 1, '2026-12-11T12:00:00Z')", args: [profileId] });
+
+    spSeen.length = 0;
+    failHidden = false;
+    const resumed = await refreshRoiProducts(db, { profileId, sp, ads, now: () => NOW });
+    expect(resumed.complete).toBe(true);
+    expect(resumed.products.map(p => p.asin)).toEqual(["B0SHOWMID1"]);
+    expect(spSeen).toEqual([]);
+    const stateRow = (await db.execute({ sql: "SELECT status, target_asins FROM product_roi_refresh WHERE profile_id = ? AND kind = 'refresh'", args: [profileId] })).rows[0];
+    expect(stateRow.status).toBe("idle");
+    expect(stateRow.target_asins).toBe("");
+  });
 });

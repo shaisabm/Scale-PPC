@@ -10,7 +10,6 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 // api/ functions at the paths Vercel gives them, vercel.json's rewrites, and the scheduled jobs in
 // crons.json. The jobs live outside vercel.json so that Vercel never schedules them: this server is
 // the only one that runs the hourly sync. `node server/standalone.js` starts it on PORT (3000).
-// Standalone runtime entrypoint for self-hosted Coolify deployments.
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];

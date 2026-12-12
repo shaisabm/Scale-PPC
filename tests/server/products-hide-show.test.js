@@ -586,6 +586,10 @@ describe("Products settings and collector follow-ups", () => {
       vi.stubEnv("SESSION_SECRET", "test-secret");
       vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
       vi.stubEnv("AMAZON_ADS_PROFILE_ID", PROFILE);
+      for (const k of [
+        "SP_API_PROD_CLIENT_ID", "SP_API_PROD_CLIENT_SECRET", "SP_API_PROD_REFRESH_TOKEN",
+        "AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN",
+      ]) vi.stubEnv(k, "");
 
       const db = await migrate(getDb());
       await db.batch([
@@ -1027,6 +1031,121 @@ describe("Products settings and collector follow-ups", () => {
       expect(adsSkippedSeen).toEqual(["B0ADSOK001"]);
       const doneRows = (await visDb.execute({ sql: "SELECT asin FROM ads_product_image_attempts WHERE profile_id = ? AND status = 'done' ORDER BY asin", args: [PROFILE] })).rows;
       expect(doneRows.map(r => r.asin)).toEqual(["B0ADSOK001"]);
+    });
+
+    it("scopes ?asin= reads while keeping profile snapshot date, enforces shouldSkip during SP GET hydration, fetches unhid-after-SP Ads candidates, and releases skipped retry attempts", async () => {
+      vi.stubEnv("SESSION_SECRET", "test-secret");
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", PROFILE);
+      const auth = { cookie: `${SESSION_COOKIE}=${createSessionToken("test-secret")}` };
+
+      // Scoped ?asin= GET still compares against the profile's latest inventory date (from another ASIN) to resolve status.
+      const dbSingle = await memDb();
+      await dbSingle.batch([
+        { sql: "INSERT INTO sp_inventory (profile_id, date, sku, asin, product_name, fulfillable, total, synced_at) VALUES (?, '2026-12-10', 'S-OTH', 'B0OTHER999', 'Other', 5, 5, '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO sp_inventory (profile_id, date, sku, asin, product_name, fulfillable, total, synced_at) VALUES (?, '2026-12-09', 'S-TGT', 'B0TARGET01', 'Target', 5, 5, '2026-12-09T01:00:00Z')", args: [PROFILE] },
+      ], "write");
+      const singleRes = await handleProductsRoute(new Request("https://app.test/api/products?view=hide-show&asin=B0TARGET01", { headers: auth }), { db: async () => dbSingle });
+      expect((await singleRes.json()).product).toMatchObject({ asin: "B0TARGET01", status: "Inactive" });
+
+      // GET hydration skips B0GETHYD02 if hidden during B0GETHYD01 SP lookup, requests Ads for B0UNHIDSP1 unhidden during SP,
+      // and releases B0ADSRL001 skipped before Ads dispatch without burning attempt 3.
+      const dbHyd = await memDb();
+      await dbHyd.batch([
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0GETHYD01', 'S-1', 'First', 10, 'Active', '2026-12-10T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0GETHYD02', 'S-2', 'Second', 10, 'Active', '2026-12-10T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0UNHIDSP1', 'S-3', 'Unhid During SP', 10, 'Active', '2026-12-10T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0UNHIDSP1', 1, '2026-12-10T00:00:00Z')", args: [PROFILE] },
+      ], "write");
+      const spSeen = [];
+      const adsSeen = [];
+      const res1 = await handleProductsRoute(new Request("https://app.test/api/products", { headers: auth }), {
+        db: async () => dbHyd,
+        now: () => Date.UTC(2026, 11, 12, 12),
+        createSp: () => ({
+          marketplaceId: "ATVPDKIKX0DER",
+          async request(_m, path) {
+            if (path.startsWith("/catalog/")) {
+              const asin = path.split("/").pop().split("?")[0];
+              spSeen.push(asin);
+              if (asin === "B0GETHYD01") {
+                await dbHyd.batch([
+                  { sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0GETHYD02', 1, '2026-12-12T00:00:00Z')", args: [PROFILE] },
+                  { sql: "UPDATE product_settings SET hidden = 0, updated_at = '2026-12-12T00:00:00Z' WHERE profile_id = ? AND asin = 'B0UNHIDSP1'", args: [PROFILE] },
+                ], "write");
+              }
+              return { status: 200, data: { summaries: [{ itemName: "Item" }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+            }
+            return { status: 200, data: { payload: [] } };
+          },
+        }),
+        createAds: () => ({
+          async request(_m, _p, { body }) {
+            adsSeen.push(...body.asins);
+            return { status: 200, data: { ProductMetadataList: [] } };
+          },
+        }),
+      });
+      expect(res1.status).toBe(200);
+      expect(spSeen).toEqual(["B0GETHYD01"]);
+      expect(adsSeen).toContain("B0UNHIDSP1");
+
+      // Releasing a skipped Ads reservation on attempt 3 preserves attempts = 2 so unhiding later that day still retries.
+      const dbRel = await memDb();
+      await dbRel.batch([
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0ADSOK999', 'S-OK', 'Visible', 10, 'Active', '2026-12-10T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0ADSRL001', 'S-RL', 'Release Skip', 10, 'Active', '2026-12-10T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, synced_at) VALUES (?, '2026-12-12', 'B0ADSOK999', 'done', '2026-12-12T00:00:00Z'), (?, '2026-12-12', 'B0ADSRL001', 'done', '2026-12-12T00:00:00Z')", args: [PROFILE, PROFILE] },
+        { sql: "INSERT INTO ads_product_image_attempts (profile_id, date, asin, status, attempts, updated_at) VALUES (?, '2026-12-12', 'B0ADSRL001', 'failed', 2, '2026-12-12T01:00:00Z')", args: [PROFILE] },
+      ], "write");
+      const origRelExec = dbRel.execute.bind(dbRel);
+      let hidOnAds = false;
+      vi.spyOn(dbRel, "execute").mockImplementation(async stmt => {
+        const sql = String(stmt?.sql ?? stmt);
+        if (!hidOnAds && sql === "SELECT asin FROM product_settings WHERE profile_id = ? AND hidden = 1") {
+          // Second query (inside refreshProducts page 1) hides B0ADSRL001 after reserveAdsImageAttempts bumped attempts -> 3.
+          if (adsSeenRel.length === 0) {
+            const countRes = await origRelExec(stmt);
+            const cur = await origRelExec({ sql: "SELECT status, attempts FROM ads_product_image_attempts WHERE profile_id = ? AND date = '2026-12-12' AND asin = 'B0ADSRL001'", args: [PROFILE] });
+            if (cur.rows[0]?.status === "pending") {
+              hidOnAds = true;
+              await origRelExec({ sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0ADSRL001', 1, '2026-12-12T12:00:01Z')", args: [PROFILE] });
+              return origRelExec(stmt);
+            }
+            return countRes;
+          }
+        }
+        return origRelExec(stmt);
+      });
+      const adsSeenRel = [];
+      await handleProductsRoute(new Request("https://app.test/api/products", { headers: auth }), {
+        db: async () => dbRel,
+        now: () => Date.UTC(2026, 11, 12, 12),
+        createAds: () => ({
+          async request(_m, _p, { body }) {
+            adsSeenRel.push(...body.asins);
+            return { status: 200, data: { ProductMetadataList: [] } };
+          },
+        }),
+      });
+      vi.restoreAllMocks();
+      expect(adsSeenRel).toEqual(["B0ADSOK999"]);
+      const afterRel = (await dbRel.execute({ sql: "SELECT status, attempts FROM ads_product_image_attempts WHERE profile_id = ? AND date = '2026-12-12' AND asin = 'B0ADSRL001'", args: [PROFILE] })).rows[0];
+      expect(afterRel).toEqual({ status: "failed", attempts: 2 });
+
+      // Unhide B0ADSRL001 the same day: it must still have 1 remaining attempt and fetch Ads metadata.
+      await dbRel.execute({ sql: "UPDATE product_settings SET hidden = 0 WHERE profile_id = ? AND asin = 'B0ADSRL001'", args: [PROFILE] });
+      adsSeenRel.length = 0;
+      await handleProductsRoute(new Request("https://app.test/api/products", { headers: auth }), {
+        db: async () => dbRel,
+        now: () => Date.UTC(2026, 11, 12, 12, 5),
+        createAds: () => ({
+          async request(_m, _p, { body }) {
+            adsSeenRel.push(...body.asins);
+            return { status: 200, data: { ProductMetadataList: [] } };
+          },
+        }),
+      });
+      expect(adsSeenRel).toEqual(["B0ADSRL001"]);
     });
   });
 });

@@ -807,6 +807,10 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
         if (!stateRow || stateRow.status !== "partial" || Number(stateRow.generation) !== claim.generation) {
           return { status: "rejected", feeSaved: false };
         }
+        if (await isAsinHidden(tx, profileId, fetched.meta.asin)) {
+          await recordRetry(tx, fetched.meta.asin, true);
+          return { status: "skipped", feeSaved: false };
+        }
         const res = await applyCatalogWrite(tx, { profileId, date: today, at, fetched });
         if (res.status === "rejected") return { status: "rejected", feeSaved: false };
         await recordRetry(tx, fetched.meta.asin, needsRetry(fetched.meta, res));
@@ -825,7 +829,7 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
         }
         return { status: res.status, feeSaved };
       });
-      if (saved.status !== "rejected") acceptedOutcomes.add(fetched.meta.asin);
+      if (saved.status !== "rejected" && saved.status !== "skipped") acceptedOutcomes.add(fetched.meta.asin);
       if (saved.feeSaved) updatedCount++;
       return { status: saved.status };
     },

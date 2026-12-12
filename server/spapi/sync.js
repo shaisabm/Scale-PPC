@@ -834,9 +834,11 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
     if (onProgress) {
       // Checkpoint errors must stay separate so a committed catalog snapshot isn't marked failed.
       try {
-        const progressKind = writeResult.status === "preserved" || writeResult.status === "covered"
-          ? "preserved"
-          : fetched.kind;
+        const progressKind = writeResult.status === "skipped"
+          ? "skipped"
+          : writeResult.status === "preserved" || writeResult.status === "covered"
+            ? "preserved"
+            : fetched.kind;
         await onProgress(asin, progressKind, fetched.meta, writeResult);
       } catch (err) {
         errors.push(`Checkpoint ${asin}: ${err.message}`);

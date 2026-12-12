@@ -47,7 +47,7 @@ const beforeCutoff = (ts, cutoff, cutoffMs) => {
  * `staleBefore` (an ISO time), ASINs stored or tried since then are skipped, so a pass cut off by
  * its time limit carries on where it stopped.
  */
-export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, missingImageOnly = false, staleBefore = "", extraAsins = [], extraOnly = false, excludeAsins = null, onSkip = null, onStored } = {}) {
+export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, missingImageOnly = false, staleBefore = "", extraAsins = [], extraOnly = false, excludeAsins = null, onSkip = null, onPageDone = null, onStored } = {}) {
   await migrate(db);
   const deadline = signal ?? AbortSignal.timeout(timeoutMs);
   // History rows list an ad group's ASINs comma-separated; a group advertising several needs them all.
@@ -169,6 +169,7 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
     // A page where Amazon returned nothing only records attempts, which the ROI list doesn't read.
     if (returnedCount) pageStmts.push(roiRevisionStmt(profileId, at));
     if (pageStmts.length) await db.batch(pageStmts, "write");
+    onPageDone?.(pageAsins);
     updated += returnedCount;
     // Reported per committed page, so a caller still learns about earlier pages when a later one fails.
     if (returnedCount) onStored?.(returnedCount);

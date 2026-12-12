@@ -257,6 +257,10 @@
     .filter(c => c.startDate && c.startDate <= todayIso && (!c.endDate || c.endDate >= todayIso))
     .sort((a, b) => b.startDate.localeCompare(a.startDate))[0] || null;
 
+  const sampleLeadTimeDays = p => (p && (p.productionTime != null || p.freightTime != null)
+    ? Number(p.productionTime || 0) + Number(p.freightTime || 0)
+    : null);
+
   const sampleRoiRows = () => sampleProducts.filter(p => !isSampleHidden(p.asin)).map((sp, i) => {
     const ref = P.find(x => x.asin === sp.asin) || P[i] || sp;
     const effCost = effectiveDatedCost(sp.landingCosts, SP.iso(SP.today));
@@ -276,7 +280,7 @@
       feesPrice: sp.price,
       referralRate: 0.15,
       otherFees: 0,
-      leadTimeDays: null,
+      leadTimeDays: sampleLeadTimeDays(sp),
     }, { ...ref, sku: sp.sku });
   });
 
@@ -534,8 +538,10 @@
           if (freightCost !== (p.freightCost ?? null)) payload.freightCost = freightCost;
         }
         const productionTime = readOptNumber(form, "productionTime", "Production time", { integer: true });
+        if (productionTime !== null && productionTime > 3650) throw new Error("Production time must be a whole number between 0 and 3650 days.");
         if (productionTime !== (p.productionTime ?? null)) payload.productionTime = productionTime;
         const freightTime = readOptNumber(form, "freightTime", "Freight time", { integer: true });
+        if (freightTime !== null && freightTime > 3650) throw new Error("Freight time must be a whole number between 0 and 3650 days.");
         if (freightTime !== (p.freightTime ?? null)) payload.freightTime = freightTime;
 
         const changedStocks = {};
@@ -1534,7 +1540,7 @@
     const p = raw.p || {};
     const row = {
       _k: raw.asin,
-      p: { asin: raw.asin, sku: raw.sku ?? p.sku ?? "", title: raw.title ?? p.title ?? "", image: raw.image ?? p.image ?? null, hue: raw.hue ?? p.hue ?? invHue(raw.asin) },
+      p: { asin: raw.asin, sku: raw.sku ?? p.sku ?? "", defaultSku: raw.defaultSku ?? p.defaultSku ?? "", title: raw.title ?? p.title ?? "", image: raw.image ?? p.image ?? null, hue: raw.hue ?? p.hue ?? invHue(raw.asin) },
       _fees: {
         referralRate: fees.referralRate == null ? null : Number(fees.referralRate),
         fbaFee: fees.fbaFee == null ? null : Number(fees.fbaFee),
@@ -1574,6 +1580,7 @@
       return {
         asin: sp.asin,
         sku: sp.sku,
+        defaultSku: sp.defaultSku || sp.sku,
         title: sp.title,
         hue: sp.hue,
         price: sp.price,
@@ -1760,7 +1767,7 @@
       let lastSnapshotDate = data?.snapshotDate || null;
       let lastSyncedAt = data?.syncedAt || null;
       let hiddenInventoryCount = Number(data?.hiddenInventoryCount || 0);
-      const sessionHiddenInv = new Set();
+      const sessionHiddenInv = new Map();
       g.cols = invCols(() => editing);
       SP.refreshGrid("inv");
 
@@ -1768,12 +1775,17 @@
       const metaEl = $(".meta", root);
       const hiddenAsins = new Set();
       const confirmedVisOp = new Map();
-      const paintStatus = payload => {
+      const paintStatus = (payload, { sinceOp = Infinity } = {}) => {
         if (payload && "snapshotDate" in payload) lastSnapshotDate = payload.snapshotDate || null;
         if (payload && "syncedAt" in payload) lastSyncedAt = payload.syncedAt || null;
         if (payload && "hiddenInventoryCount" in payload) {
           hiddenInventoryCount = Number(payload.hiddenInventoryCount || 0);
-          sessionHiddenInv.clear();
+          const serverHidden = Array.isArray(payload.hiddenAsins) ? new Set(payload.hiddenAsins) : null;
+          for (const [asin, opId] of [...sessionHiddenInv.entries()]) {
+            if (opId <= sinceOp || !hiddenAsins.has(asin) || (serverHidden && serverHidden.has(asin))) {
+              sessionHiddenInv.delete(asin);
+            }
+          }
         }
         if (!statusEl) return;
         if (payload?.warning) {
@@ -1783,9 +1795,7 @@
         } else if (SP.usesRealData() && !g.rows.length) {
           statusEl.hidden = false;
           statusEl.className = "zero-status";
-          const hiddenCount = payload && "hiddenInventoryCount" in payload
-            ? Number(payload.hiddenInventoryCount || 0)
-            : hiddenInventoryCount + sessionHiddenInv.size;
+          const hiddenCount = hiddenInventoryCount + sessionHiddenInv.size;
           statusEl.innerHTML = invEmptyStatusHtml(
             { ...payload, snapshotDate: payload?.snapshotDate ?? lastSnapshotDate },
             hiddenCount > 0,
@@ -2178,6 +2188,11 @@
               const prod = await fetchSingleProductForModal(targetAsin);
               if (!prod) return null;
               const live = g.rows.find(x => x.asin === targetAsin);
+              if (live?.p && !live.p.defaultSku && !prod.preferredSkuSetting && live.p.sku) {
+                live.p.defaultSku = live.p.sku;
+                const cachedTpl = localTemplates.get(targetAsin);
+                if (cachedTpl?.p && !cachedTpl.p.defaultSku) cachedTpl.p.defaultSku = live.p.sku;
+              }
               const own = owners.get(targetAsin) || {};
               const conf = confirmedOp.get(targetAsin) || {};
               const mergedStocks = { ...emptyStocks(), ...(prod.stocks || {}) };
@@ -2200,7 +2215,7 @@
                 for (const [key, , , , invKey] of MODAL_STOCK_STAGES) {
                   live[invKey] = zeroNull(updated.stocks?.[key]);
                 }
-                if (updated.sku) live.p.sku = updated.sku;
+                if (Object.hasOwn(payload, "preferredSku") && live.p) live.p.sku = updated.sku || "";
                 recalcInventoryRow(live);
               });
               SP.toast(`Saved ${targetAsin}.`);
@@ -2230,9 +2245,10 @@
             },
             onSaved: ({ res, opId }, payload, current) => {
               if (payload.hidden || res?.product?.hidden || (res && "product" in res && !res.product && !res.refreshFailed)) {
-                confirmedVisOp.set(targetAsin, { hidden: true, opId: ++nextOpId });
+                const visOp = ++nextOpId;
+                confirmedVisOp.set(targetAsin, { hidden: true, opId: visOp });
                 hiddenAsins.add(targetAsin);
-                sessionHiddenInv.add(targetAsin);
+                sessionHiddenInv.set(targetAsin, visOp);
                 invEditCache.delete(targetAsin);
                 refreshGridKeepingDraft(() => {
                   g.rows = g.rows.filter(r => r.asin !== targetAsin);
@@ -2273,9 +2289,12 @@
                 for (const [key, , , , invKey] of MODAL_STOCK_STAGES) {
                   if ((own[invKey] || 0) <= opId) liveRow[invKey] = zeroNull(savedProd.stocks?.[key]);
                 }
-                if (Object.hasOwn(payload, "preferredSku") || savedProd.sku) {
-                  liveRow.p.sku = savedProd.sku || "";
-                  tpl.p.sku = savedProd.sku || "";
+                if (Object.hasOwn(payload, "preferredSku")) {
+                  const nextSku = payload.preferredSku
+                    ? (res?.product?.preferredSkuSetting || res?.product?.preferredSku || payload.preferredSku)
+                    : (liveRow.p.defaultSku || tpl.p.defaultSku || "");
+                  liveRow.p.sku = nextSku;
+                  tpl.p.sku = nextSku;
                 }
                 recalcInventoryRow(liveRow);
                 if (liveRow._local && liveRow.totalStock == null) g.rows = g.rows.filter(r => r !== liveRow);
@@ -2353,7 +2372,7 @@
               }
               g.rows = nextRows;
             });
-            paintStatus(res);
+            paintStatus(res, { sinceOp: refreshStartOp });
             SP.toast(res.warning ? res.warning : "Products refreshed.");
           })().catch(err => {
             if (root.isConnected) SP.toast(err.message);
@@ -2859,6 +2878,7 @@
                   row.costStartDate = "";
                 }
                 if ("preferredSku" in payload && updated) row.sku = updated.sku;
+                if (("productionTime" in payload || "freightTime" in payload) && updated) row.leadTimeDays = sampleLeadTimeDays(updated);
               });
             }
             SP.refreshGrid("roi");
@@ -3038,7 +3058,13 @@
             loadingMsg: "Updating expected fulfillment fees…",
             preserveSim: true,
             onSample: () => {
-              g.rows.forEach(r => { if (r.fee != null) { r.expFee = r.fee; recomputeRoiRow(r); } });
+              appliedLocalSeq = ++nextLocalSeq;
+              g.rows.forEach(r => {
+                if (r.fee == null) return;
+                r.expFee = r.fee;
+                applySampleProductUpdate(r.asin, { expFee: r.fee });
+                recomputeRoiRow(r);
+              });
               SP.refreshGrid("roi");
               SP.toast("Expected fulfillment fees updated.");
             },

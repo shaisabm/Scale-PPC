@@ -603,6 +603,7 @@ describe("/Products/Package", () => {
     realData.dispatchEvent(new Event("change"));
     await vi.waitFor(() => expect(typeof resolveDelayedListGet).toBe("function"));
 
+    document.querySelector("#toast").textContent = "";
     deferredHide();
     await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toBe("Saved B0PKGRTY01."));
     resolveDelayedListGet();

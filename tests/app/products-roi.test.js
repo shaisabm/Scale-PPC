@@ -1299,4 +1299,38 @@ describe("/Products/ROI", () => {
     expect(rowByAsin("B0DATED001").children[5].textContent).toBe("$8.00");
     expect(rowByAsin("B0DATED001").children[6].textContent).toBe("Add cost");
   });
+
+  it("enforces the 3650-day lead time max in the shared modal and persists sample Days to double and bulk expected fees across reloads", async () => {
+    stubNavigation();
+    stubFetch({});
+    openApp("/Products/ROI", { env: "preview", realData: false });
+    await vi.waitFor(() => expect(rows()).toHaveLength(3));
+
+    rowByAsin("DEMO1001AA").querySelector('[data-edit-product="DEMO1001AA"]').click();
+    const modal = document.querySelector(".prod-edit-modal");
+    modal.querySelector('[name="productionTime"]').value = "3651";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(modal.querySelector("[data-prod-edit-err]").textContent).toContain("3650"));
+
+    modal.querySelector('[name="productionTime"]').value = "20";
+    modal.querySelector('[name="freightTime"]').value = "15";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+    // ROI is 52.59%, total lead time = 35d -> Math.round(35 * 100 / 52.59) = 67.
+    expect(rowByAsin("DEMO1001AA").children[15].textContent).toBe("67");
+
+    document.querySelector('[data-act="fee"]').click();
+    expect(rowByAsin("DEMO1001AA").children[7].textContent).toBe("$8.27");
+
+    const sw = document.querySelector(".data-switch input");
+    history.pushState(null, "", "/Products/Package");
+    sw.checked = false;
+    sw.dispatchEvent(new Event("change"));
+    history.pushState(null, "", "/Products/ROI");
+    sw.checked = false;
+    sw.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => expect(rows()).toHaveLength(3));
+    expect(rowByAsin("DEMO1001AA").children[7].textContent).toBe("$8.27");
+    expect(rowByAsin("DEMO1001AA").children[15].textContent).toBe("67");
+  });
 });

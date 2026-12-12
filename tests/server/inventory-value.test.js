@@ -1386,5 +1386,23 @@ describe("/api/products route and product-image fallback", () => {
     await refreshInventoryValue(db, { sp: spRefresh, ads: adsRefresh, profileId, adsProfileId: "other-ads-profile", today: "2026-12-10" });
     expect(adsPages).toHaveLength(1);
     expect(adsPages[0]).not.toContain(targetHide);
+
+    // Hidden products with legacy product_settings-only stock count toward hiddenInventoryCount, and visible rows expose defaultSku.
+    const legDb = await migrate(createClient({ url: ":memory:" }));
+    await legDb.batch([
+      { sql: "INSERT INTO sp_inventory_snapshots (profile_id, date, row_count, synced_at) VALUES (?, '2026-12-10', 0, '2026-12-10T12:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO product_settings (profile_id, asin, hidden, stock_production, updated_at) VALUES (?, 'B0LEGSTK01', 1, 5, '2026-12-10T12:00:00Z')", args: [profileId] },
+    ], "write");
+    const legRes = await getInventoryValue(legDb, { profileId, today: "2026-12-10" });
+    expect(legRes.rows).toEqual([]);
+    expect(legRes.hiddenInventoryCount).toBe(1);
+
+    await legDb.batch([
+      { sql: "INSERT INTO sp_inventory (profile_id, date, sku, asin, product_name, fulfillable, total, synced_at) VALUES (?, '2026-12-10', 'INV-CUR', 'B0CURSKU01', 'Cur Item', 4, 4, '2026-12-10T12:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0CURSKU01', 'RET-CAT', 'Retired Offer', 20, '2026-12-10T01:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO product_settings (profile_id, asin, preferred_sku, updated_at) VALUES (?, 'B0CURSKU01', 'OVR-SKU', '2026-12-10T12:00:00Z')", args: [profileId] },
+    ], "write");
+    const skuRes = await getInventoryValue(legDb, { profileId, today: "2026-12-10" });
+    expect(skuRes.rows.find(r => r.asin === "B0CURSKU01")).toMatchObject({ sku: "OVR-SKU", defaultSku: "INV-CUR" });
   });
 });

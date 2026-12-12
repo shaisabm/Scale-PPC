@@ -1034,7 +1034,7 @@ describe("/Products/InventoryValue", () => {
       let currentVer = 8;
       let currentSku = "SKU-OLD";
       const updatePosts = [];
-      let resolveStaleRefresh;
+      const refreshResolvers = [];
       vi.stubGlobal("fetch", vi.fn((url, init = {}) => {
         const m = init.method || "GET";
         if (m === "GET" && String(url).includes("asin=B0UNHIDINV")) {
@@ -1055,7 +1055,9 @@ describe("/Products/InventoryValue", () => {
         if (m === "GET") return Promise.resolve(json({ snapshotDate: "2026-12-07", syncedAt: "2026-12-07T14:00:00Z", rows: [row], hiddenAsins: [], hiddenInventoryCount: 0 }));
         const body = JSON.parse(init.body);
         if (body.action === "refresh") {
-          return new Promise(resolve => { resolveStaleRefresh = () => resolve(json({ rows: [{ ...row, hidden: true }], hiddenAsins: ["B0UNHIDINV"], hiddenInventoryCount: 1 })); });
+          return new Promise(resolve => {
+            refreshResolvers.push(() => resolve(json({ rows: [{ ...row, hidden: true }], hiddenAsins: ["B0UNHIDINV"], hiddenInventoryCount: 1 })));
+          });
         }
         updatePosts.push(body);
         if (body.expectedVersion !== `${currentVer}:2026-12-11`) {
@@ -1105,7 +1107,7 @@ describe("/Products/InventoryValue", () => {
       // Another tab hides B0UNHIDINV and starts an Inventory refresh before this tab reloads; opening modal2 sees ver 9, hidden:true.
       currentHidden = true;
       document.querySelector('[data-act="refresh"]').click();
-      await vi.waitFor(() => expect(typeof resolveStaleRefresh).toBe("function"));
+      await vi.waitFor(() => expect(refreshResolvers).toHaveLength(1));
 
       document.querySelector('[data-inv-edit="B0UNHIDINV"]').click();
       const modal2 = document.querySelector(".prod-edit-modal");
@@ -1121,13 +1123,13 @@ describe("/Products/InventoryValue", () => {
       });
       await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
 
-      resolveStaleRefresh();
+      refreshResolvers.shift()();
       await vi.waitFor(() => expect(document.querySelector('[data-act="refresh"]').disabled).toBe(false));
       expect(gridRows().map(r => r.dataset.k)).toEqual(["B0UNHIDINV"]);
 
       // An ordinary preferredSku-only save (hidden already false, ver 10 -> 11) must NOT record an unhide op that blocks another session's hide on refresh.
       document.querySelector('[data-act="refresh"]').click();
-      await vi.waitFor(() => expect(typeof resolveStaleRefresh).toBe("function"));
+      await vi.waitFor(() => expect(refreshResolvers).toHaveLength(1));
       document.querySelector('[data-inv-edit="B0UNHIDINV"]').click();
       const modal3 = document.querySelector(".prod-edit-modal");
       await vi.waitFor(() => expect(modal3.querySelector('[name="preferredSku"]').value).toBe("SKU-NEW"));
@@ -1140,8 +1142,120 @@ describe("/Products/InventoryValue", () => {
         expectedVersion: "10:2026-12-11",
         preferredSku: "SKU-THIRD",
       });
-      resolveStaleRefresh();
+      refreshResolvers.shift()();
       await vi.waitFor(() => expect(gridRows()).toHaveLength(0));
+    });
+
+    it("preserves Inventory SKU across non-SKU saves, falls back to Inventory defaultSku on clear, and keeps Hide/show empty status across stale refresh hides", async () => {
+      const invRow = {
+        asin: "B0INVSKU01", sku: "INV-CUR", defaultSku: "INV-CUR", title: "Inventory SKU Item",
+        price: 20, referralRate: 0.15, fbaFee: 5, otherFees: 0, hasFees: true,
+        prod: 4, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0, inbound: 0, avail: 2, transfer: 0,
+      };
+      let currentPref = "";
+      let resolveRefresh;
+      const csvClicks = [];
+      const origCreateElement = document.createElement.bind(document);
+      vi.spyOn(URL, "createObjectURL").mockImplementation(blob => { csvClicks.push(blob); return "blob:inv-csv"; });
+      vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+      vi.spyOn(document, "createElement").mockImplementation((tag, opts) => {
+        const el = origCreateElement(tag, opts);
+        if (String(tag).toLowerCase() === "a") el.click = () => {};
+        return el;
+      });
+      vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+        const m = init.method || "GET";
+        if (m === "GET" && String(url).includes("asin=B0INVSKU01")) {
+          // Simulate /api/products?view=hide-show returning a retired catalog fallback SKU ("RET-CAT") when no override is saved.
+          return json({
+            product: {
+              asin: "B0INVSKU01",
+              title: "Inventory SKU Item",
+              preferredSku: currentPref || "RET-CAT",
+              preferredSkuSetting: currentPref,
+              defaultSku: "RET-CAT",
+              skus: currentPref ? [currentPref, "RET-CAT", "INV-CUR"] : ["RET-CAT", "INV-CUR"],
+              stocks: { production: 4, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+              hidden: false,
+              settingsVersion: "1:2026-12-11",
+            },
+          });
+        }
+        if (m === "GET") return json({ snapshotDate: "2026-12-10", syncedAt: "2026-12-10T10:00:00Z", rows: [invRow], hiddenAsins: [], hiddenInventoryCount: 0 });
+        const body = JSON.parse(init.body);
+        if (body.action === "refresh") {
+          return await new Promise(resolve => {
+            resolveRefresh = () => resolve(json({ snapshotDate: "2026-12-10", rows: [invRow], hiddenAsins: [], hiddenInventoryCount: 0 }));
+          });
+        }
+        if ("preferredSku" in body) currentPref = body.preferredSku || "";
+        return json({
+          saved: true,
+          product: {
+            asin: "B0INVSKU01",
+            preferredSku: currentPref || "RET-CAT",
+            preferredSkuSetting: currentPref,
+            defaultSku: "RET-CAT",
+            skus: currentPref ? [currentPref, "RET-CAT", "INV-CUR"] : ["RET-CAT", "INV-CUR"],
+            stocks: { production: 4, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+            hidden: Boolean(body.hidden),
+            settingsVersion: "2:2026-12-11",
+          },
+        });
+      }));
+      stubNavigation();
+      const sp = openApp("/Products/InventoryValue", { env: "production" });
+      await vi.waitFor(() => expect(gridRows()).toHaveLength(1));
+
+      // Carton-only save must NOT replace INV-CUR with Products' RET-CAT fallback (row state or CSV).
+      document.querySelector('[data-inv-edit="B0INVSKU01"]').click();
+      const cartonModal = document.querySelector(".prod-edit-modal");
+      await vi.waitFor(() => expect(cartonModal.querySelector('[name="cartonLength"]')).not.toBeNull());
+      cartonModal.querySelector('[name="cartonLength"]').value = "18";
+      cartonModal.querySelector("[data-ok]").click();
+      await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+      expect(sp._grids.inv.rows[0].p.sku).toBe("INV-CUR");
+      document.querySelector('[data-act="invcsv"]').click();
+      const cartonCsv = await csvClicks[0].text();
+      expect(cartonCsv).toContain("INV-CUR");
+      expect(cartonCsv).not.toContain("RET-CAT");
+
+      // Set an override then clear it: clearing falls back to Inventory's INV-CUR, not Products' RET-CAT.
+      document.querySelector('[data-inv-edit="B0INVSKU01"]').click();
+      const setModal = document.querySelector(".prod-edit-modal");
+      await vi.waitFor(() => expect(setModal.querySelector('[name="preferredSku"]')).not.toBeNull());
+      setModal.querySelector('[name="preferredSku"]').value = "OVR-SKU";
+      setModal.querySelector("[data-ok]").click();
+      await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+      expect(sp._grids.inv.rows[0].p.sku).toBe("OVR-SKU");
+
+      document.querySelector('[data-inv-edit="B0INVSKU01"]').click();
+      const clrModal = document.querySelector(".prod-edit-modal");
+      await vi.waitFor(() => expect(clrModal.querySelector('[name="preferredSku"]').value).toBe("OVR-SKU"));
+      clrModal.querySelector('[name="preferredSku"]').value = "";
+      clrModal.querySelector("[data-ok]").click();
+      await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+      expect(sp._grids.inv.rows[0].p.sku).toBe("INV-CUR");
+      document.querySelector('[data-act="invcsv"]').click();
+      const csvText = await csvClicks[1].text();
+      expect(csvText).toContain("INV-CUR");
+      expect(csvText).not.toContain("RET-CAT");
+
+      // Starting refresh while B0INVSKU01 is visible, then hiding it before refresh resolves, keeps Hide/show empty status.
+      document.querySelector('[data-act="refresh"]').click();
+      await vi.waitFor(() => expect(typeof resolveRefresh).toBe("function"));
+      document.querySelector('[data-inv-edit="B0INVSKU01"]').click();
+      const hideModal = document.querySelector(".prod-edit-modal");
+      await vi.waitFor(() => expect(hideModal.querySelector('[name="hidden"]')).not.toBeNull());
+      hideModal.querySelector('[name="hidden"]').checked = true;
+      hideModal.querySelector("[data-ok]").click();
+      await vi.waitFor(() => expect(gridRows()).toHaveLength(0));
+
+      resolveRefresh();
+      await vi.waitFor(() => expect(document.querySelector('[data-act="refresh"]').disabled).toBe(false));
+      const statusHtml = document.querySelector("[data-inv-status]").innerHTML;
+      expect(statusHtml).toContain("/Products/HideShow");
+      expect(statusHtml).not.toContain("No products or inventory snapshots stored yet");
     });
   });
 });

@@ -2718,4 +2718,116 @@ describe("ROI retry bookkeeping, fee amounts, prices and freshness", () => {
     expect(resTimed.complete).toBe(false);
     expect(timedOutCalls).toEqual([]);
   });
+
+  it("skips catalog and snapshot writes inside commitWrite if hidden mid-request while keeping remaining ASINs moving and preserving checkpoints across a transient shouldSkip error", async () => {
+    const profileId = stubEnv();
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0CMTSKP01', 'S-1', 'Hide In Flight', 20, 3.00, 4.00, 0, 20, '2026-12-10T10:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0CMTVIS02', 'S-2', 'Stays Visible', 30, 4.50, 5.50, 0, 30, '2026-12-10T10:00:00Z')`,
+        args: [profileId],
+      },
+    ], "write");
+
+    const spSeen = [];
+    let currentCatalogAsin = "";
+    let hidOnce = false;
+    const sp = {
+      marketplaceId: MARKETPLACE,
+      async request(_m, path) {
+        if (path.startsWith("/fba/inventory")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path.startsWith("/catalog/")) {
+          const asin = path.split("/").pop().split("?")[0];
+          currentCatalogAsin = asin;
+          spSeen.push(asin);
+          if (asin === "B0CMTVIS02") {
+            // While B0CMTSKP01 was hidden in flight, commitWrite must have written nothing for it and left B0CMTVIS02 active.
+            const hiddenProd = (await db.execute({ sql: "SELECT price, fba_fee FROM sp_products WHERE profile_id = ? AND asin = 'B0CMTSKP01'", args: [profileId] })).rows[0];
+            expect(hiddenProd).toEqual({ price: 20, fba_fee: 4 });
+            const hiddenSnap = (await db.execute({ sql: "SELECT status FROM sp_catalog_snapshots WHERE profile_id = ? AND asin = 'B0CMTSKP01'", args: [profileId] })).rows;
+            expect(hiddenSnap).toEqual([]);
+            const hiddenFee = (await db.execute({ sql: "SELECT expected_fulfillment_fee FROM product_roi_settings WHERE profile_id = ? AND asin = 'B0CMTSKP01'", args: [profileId] })).rows;
+            expect(hiddenFee).toEqual([]);
+            // Unhide B0CMTSKP01 before run1 finishes: retry tracking must keep the generation open so run2 refreshes B0CMTSKP01.
+            await db.execute({ sql: "UPDATE product_settings SET hidden = 0, updated_at = '2026-12-11T12:00:00Z' WHERE profile_id = ? AND asin = 'B0CMTSKP01'", args: [profileId] });
+          }
+          return { status: 200, data: { summaries: [{ itemName: `Updated ${asin}` }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+        }
+        if (path.startsWith("/products/pricing")) return offer(99, "S-NEW");
+        if (!hidOnce && currentCatalogAsin === "B0CMTSKP01") {
+          hidOnce = true;
+          await db.execute({ sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0CMTSKP01', 1, '2026-12-11T10:00:00Z')", args: [profileId] });
+        }
+        return feeEstimate(8.88);
+      },
+    };
+
+    const run1 = await updateExpectedFulfillmentFees(db, { profileId, sp, now: () => NOW });
+    expect(spSeen).toEqual(["B0CMTSKP01", "B0CMTVIS02"]);
+    expect(run1.complete).toBe(false);
+    expect(run1.updatedCount).toBe(1);
+    const visibleFee = (await db.execute({ sql: "SELECT expected_fulfillment_fee FROM product_roi_settings WHERE profile_id = ? AND asin = 'B0CMTVIS02'", args: [profileId] })).rows[0];
+    expect(visibleFee.expected_fulfillment_fee).toBe(8.88);
+
+    spSeen.length = 0;
+    const run2 = await updateExpectedFulfillmentFees(db, { profileId, sp, now: () => NOW + 1000 });
+    expect(run2.complete).toBe(true);
+    expect(spSeen).toEqual(["B0CMTSKP01"]);
+    const unhiddenFee = (await db.execute({ sql: "SELECT expected_fulfillment_fee FROM product_roi_settings WHERE profile_id = ? AND asin = 'B0CMTSKP01'", args: [profileId] })).rows[0];
+    expect(unhiddenFee.expected_fulfillment_fee).toBe(8.88);
+
+    // One-time shouldSkip failure on second ASIN preserves first saved fee + checkpoint and resumes only the second ASIN.
+    const dbChk = await migrate(createClient({ url: ":memory:" }));
+    await dbChk.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0CHKA0001', 'S-1', 'First', 25, 3.75, 5.10, 0, 25, '2026-12-10T10:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0CHKB0002', 'S-2', 'Second', 25, 3.75, 5.10, 0, 25, '2026-12-10T10:00:00Z')`,
+        args: [profileId],
+      },
+    ], "write");
+    const origChkExec = dbChk.execute.bind(dbChk);
+    let failedSecond = false;
+    const spyChk = vi.spyOn(dbChk, "execute").mockImplementation(stmt => {
+      const sql = String(stmt?.sql ?? stmt);
+      if (!failedSecond && sql.includes("UPPER(TRIM(asin))") && stmt?.args?.[1] === "B0CHKB0002") {
+        failedSecond = true;
+        return Promise.reject(new Error("visibility lookup failed"));
+      }
+      return origChkExec(stmt);
+    });
+    const chkSeen = [];
+    const spChk = {
+      marketplaceId: MARKETPLACE,
+      async request(_m, path) {
+        if (path.startsWith("/fba/inventory")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path.startsWith("/catalog/")) { chkSeen.push(path.split("/").pop().split("?")[0]); return { status: 200, data: { summaries: [{ itemName: "Item" }], images: [], salesRanks: [], relationships: [], attributes: {} } }; }
+        if (path.startsWith("/products/pricing")) return offer(25, "S-1");
+        return feeEstimate(7.25);
+      },
+    };
+    const part = await updateExpectedFulfillmentFees(dbChk, { profileId, sp: spChk, now: () => NOW });
+    spyChk.mockRestore();
+    expect(part.complete).toBe(false);
+    expect(chkSeen).toEqual(["B0CHKA0001"]);
+    const fee1 = (await dbChk.execute({ sql: "SELECT expected_fulfillment_fee FROM product_roi_settings WHERE profile_id = ? AND asin = 'B0CHKA0001'", args: [profileId] })).rows[0];
+    expect(fee1.expected_fulfillment_fee).toBe(7.25);
+    const ckpt = (await dbChk.execute({ sql: "SELECT status, last_asin FROM product_roi_refresh WHERE profile_id = ? AND kind = 'fee'", args: [profileId] })).rows[0];
+    expect(ckpt).toEqual({ status: "partial", last_asin: "B0CHKA0001" });
+
+    chkSeen.length = 0;
+    const done = await updateExpectedFulfillmentFees(dbChk, { profileId, sp: spChk, now: () => NOW + 1000 });
+    expect(done.complete).toBe(true);
+    expect(chkSeen).toEqual(["B0CHKB0002"]);
+  });
 });

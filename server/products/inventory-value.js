@@ -262,7 +262,7 @@ async function readInventoryState(db, { profileId, today }) {
     if (!ASIN_RE.test(asin)) continue;
     settingsByAsin.set(asin, r);
     if (r.hidden) hiddenRows.push({ asin });
-    else if (hasNonZeroSettingStocks(r)) settingStockAsins.push(asin);
+    if (hasNonZeroSettingStocks(r)) settingStockAsins.push(asin);
   }
 
   const hiddenAsins = toHiddenAsinSet(hiddenRows);
@@ -282,7 +282,8 @@ function buildRows(state) {
 
     const title = String(cat?.title || ads?.title || inv?.title || "");
     const prefSku = String(state.settingsByAsin?.get(asin)?.preferred_sku || "").trim();
-    const sku = prefSku || String(cat?.sku || inv?.sku || "");
+    const defaultSku = String(cat?.sku || inv?.sku || "");
+    const sku = prefSku || defaultSku;
     const price = cat?.price != null ? Number(cat.price) : state.aspByAsin.get(asin) ?? null;
     const referralRate = cat?.fees_price && cat?.referral_fee != null
       ? Number(cat.referral_fee) / Number(cat.fees_price)
@@ -294,6 +295,7 @@ function buildRows(state) {
     return computeInventoryRow({
       asin,
       sku,
+      defaultSku,
       title,
       image: hasImage ? `/api/ads/product-image?asin=${encodeURIComponent(asin)}` : null,
       price,

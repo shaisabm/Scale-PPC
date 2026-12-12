@@ -185,20 +185,23 @@ async function parentAsinFor(db, profileId, asin) {
  * Lists all known products for a seller profile with status, SKUs, parent ASIN, images,
  * user-managed product settings, default costs, and dated landing cost schedules.
  */
-export async function listProducts(db, profileId, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), includeHidden = true } = {}) {
+export async function listProducts(db, profileId, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), includeHidden = true, asin = null } = {}) {
   await migrate(db);
-  const [spRows, invRows, invSnapRows, salesRows, adsProdRows, productAdRows, adsDailyRows, costRows, settingRows, parentRows, spStatusRows, cartonRows, locRows] = await db.batch([
+  const targetAsin = asin != null ? normalizeAsin(asin) : null;
+  const asinClause = targetAsin ? "asin = ?" : "asin <> ''";
+  const asinArgs = targetAsin ? [profileId, targetAsin] : [profileId];
+  const [spRows, invRows, invSnapRows, salesRows, adsProdRows, productAdRows, adsDailyRows, costRows, settingRows, parentRows, spStatusRows, cartonRows, locRows, invLatestRows] = await db.batch([
     {
       sql: `SELECT asin, sku, parent_asin, title, price, image_url, status, status_updated_at, package, updated_at
-            FROM sp_products WHERE profile_id = ? AND asin <> ''
+            FROM sp_products WHERE profile_id = ? AND ${asinClause}
             ORDER BY updated_at DESC, CASE WHEN sku = '' THEN 1 ELSE 0 END, sku ASC`,
-      args: [profileId],
+      args: asinArgs,
     },
     {
       sql: `SELECT asin, sku, product_name, date, total, synced_at
-            FROM sp_inventory WHERE profile_id = ? AND asin <> ''
+            FROM sp_inventory WHERE profile_id = ? AND ${asinClause}
             ORDER BY date DESC, total DESC, sku ASC`,
-      args: [profileId],
+      args: asinArgs,
     },
     {
       sql: "SELECT date FROM sp_inventory_snapshots WHERE profile_id = ? ORDER BY date DESC LIMIT 1",
@@ -206,51 +209,64 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     },
     {
       sql: `SELECT asin, sku, parent_asin, MAX(start_date) AS latest_date
-            FROM sp_sales_traffic WHERE profile_id = ? AND asin <> ''
+            FROM sp_sales_traffic WHERE profile_id = ? AND ${asinClause}
             GROUP BY asin, sku, parent_asin
             ORDER BY latest_date DESC`,
-      args: [profileId],
+      args: asinArgs,
     },
     {
-      sql: "SELECT asin, title, image_url, updated_at FROM ads_products WHERE profile_id = ? AND asin <> ''",
-      args: [profileId],
+      sql: `SELECT asin, title, image_url, updated_at FROM ads_products WHERE profile_id = ? AND ${asinClause}`,
+      args: asinArgs,
     },
     {
       sql: `SELECT asin, sku, state, synced_at
-            FROM ads_product_ads WHERE profile_id = ? AND asin <> ''
+            FROM ads_product_ads WHERE profile_id = ? AND ${asinClause}
             ORDER BY CASE state WHEN 'enabled' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, synced_at DESC`,
-      args: [profileId],
+      args: asinArgs,
     },
     {
-      sql: "SELECT DISTINCT asin FROM ads_daily WHERE profile_id = ? AND ad_product = 'SP' AND asin <> ''",
-      args: [profileId],
+      sql: `SELECT DISTINCT asin FROM ads_daily WHERE profile_id = ? AND ad_product = 'SP' AND ${asinClause}`,
+      args: asinArgs,
     },
     {
       sql: `SELECT asin, start_date, end_date, production_cost, freight_cost, updated_at
-            FROM product_costs WHERE profile_id = ? AND asin <> ''
+            FROM product_costs WHERE profile_id = ? AND ${asinClause}
             ORDER BY asin ASC, start_date DESC`,
-      args: [profileId],
+      args: asinArgs,
     },
     {
-      sql: "SELECT * FROM product_settings WHERE profile_id = ? AND asin <> ''",
-      args: [profileId],
+      sql: `SELECT * FROM product_settings WHERE profile_id = ? AND ${asinClause}`,
+      args: asinArgs,
+    },
+    targetAsin
+      ? {
+        sql: `SELECT parent_asin, short_name, updated_at FROM parent_product_settings
+              WHERE profile_id = ? AND parent_asin IN (
+                SELECT DISTINCT UPPER(TRIM(parent_asin)) FROM sp_products WHERE profile_id = ? AND asin = ? AND parent_asin <> ''
+                UNION SELECT DISTINCT UPPER(TRIM(parent_asin)) FROM sp_sales_traffic WHERE profile_id = ? AND asin = ? AND parent_asin <> ''
+              )`,
+        args: [profileId, profileId, targetAsin, profileId, targetAsin],
+      }
+      : {
+        sql: "SELECT parent_asin, short_name, updated_at FROM parent_product_settings WHERE profile_id = ? AND parent_asin <> ''",
+        args: [profileId],
+      },
+    {
+      sql: `SELECT asin, status, updated_at FROM sp_product_statuses WHERE profile_id = ? AND ${asinClause} AND status <> ''`,
+      args: asinArgs,
     },
     {
-      sql: "SELECT parent_asin, short_name, updated_at FROM parent_product_settings WHERE profile_id = ? AND parent_asin <> ''",
-      args: [profileId],
+      sql: `SELECT asin, length_in, width_in, height_in, weight_lb, units_per_carton, updated_at FROM product_cartons WHERE profile_id = ? AND ${asinClause}`,
+      args: asinArgs,
     },
     {
-      sql: "SELECT asin, status, updated_at FROM sp_product_statuses WHERE profile_id = ? AND asin <> '' AND status <> ''",
-      args: [profileId],
+      sql: `SELECT asin, production, freight, to_3pl, to_awd, tpl, tpl_to_fba, updated_at FROM product_stock_locations WHERE profile_id = ? AND ${asinClause}`,
+      args: asinArgs,
     },
-    {
-      sql: "SELECT asin, length_in, width_in, height_in, weight_lb, units_per_carton, updated_at FROM product_cartons WHERE profile_id = ? AND asin <> ''",
+    ...(targetAsin ? [{
+      sql: "SELECT COALESCE(MAX(date), '') AS date FROM sp_inventory WHERE profile_id = ? AND asin <> ''",
       args: [profileId],
-    },
-    {
-      sql: "SELECT asin, production, freight, to_3pl, to_awd, tpl, tpl_to_fba, updated_at FROM product_stock_locations WHERE profile_id = ? AND asin <> ''",
-      args: [profileId],
-    },
+    }] : []),
   ], "read");
 
   const productsByAsin = new Map();
@@ -316,7 +332,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     if (String(r.sku || "").trim() && r.price != null) e.hasOffer = true;
     bumpUpdated(e, r.updated_at);
   }
-  const latestRowDate = String(invRows.rows[0]?.date || "");
+  const latestRowDate = targetAsin ? String(invLatestRows?.rows[0]?.date || "") : String(invRows.rows[0]?.date || "");
   const latestSnapDate = String(invSnapRows.rows[0]?.date || "");
   const latestInvDate = latestSnapDate > latestRowDate ? latestSnapDate : latestRowDate;
   for (const r of invRows.rows) {
@@ -903,15 +919,35 @@ async function reserveAdsImageAttempts(db, profileId, today, candidates, at) {
   return results.slice(1).flatMap(r => r.rows.map(row => String(row.asin)));
 }
 
-async function finalizeAdsImageAttempts(db, profileId, today, asins, status, at) {
+async function finalizeAdsImageAttempts(db, profileId, today, asins, status, at, reservedAt = null) {
   if (!asins.length) return;
   await db.batch(
     asins.map(asin => ({
       sql: `UPDATE ads_product_image_attempts
             SET status = ?, updated_at = ?
-            WHERE profile_id = ? AND date = ? AND asin = ? AND status = 'pending'`,
-      args: [status, at, profileId, today, asin],
+            WHERE profile_id = ? AND date = ? AND asin = ? AND status = 'pending'${reservedAt ? " AND updated_at = ?" : ""}`,
+      args: reservedAt ? [status, at, profileId, today, asin, reservedAt] : [status, at, profileId, today, asin],
     })),
+    "write",
+  );
+}
+
+async function releaseSkippedAdsImageAttempts(db, profileId, today, asins, reservedAt) {
+  if (!asins.length) return;
+  await db.batch(
+    asins.flatMap(asin => [
+      {
+        sql: `DELETE FROM ads_product_image_attempts
+              WHERE profile_id = ? AND date = ? AND asin = ? AND status = 'pending' AND updated_at = ? AND attempts <= 1`,
+        args: [profileId, today, asin, reservedAt],
+      },
+      {
+        sql: `UPDATE ads_product_image_attempts
+              SET status = 'failed', attempts = attempts - 1
+              WHERE profile_id = ? AND date = ? AND asin = ? AND status = 'pending' AND updated_at = ? AND attempts > 1`,
+        args: [profileId, today, asin, reservedAt],
+      },
+    ]),
     "write",
   );
 }
@@ -1061,7 +1097,10 @@ async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZ
   const at = new Date(nowMs).toISOString();
   if (sp && spCandidates.length) {
     try {
-      await refreshCatalog(db, sp, profileId, today, spCandidates, at, { timeUp: () => now() + 1500 >= deadline });
+      await refreshCatalog(db, sp, profileId, today, spCandidates, at, {
+        timeUp: () => now() + 1500 >= deadline,
+        shouldSkip: includeHidden ? null : asin => isAsinHidden(db, profileId, asin),
+      });
     } catch {
       // Best-effort auto-hydration on GET; Refresh products surfaces upstream warnings.
     }
@@ -1079,21 +1118,29 @@ async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZ
     const reserved = await reserveAdsImageAttempts(db, profileId, today, adsCandidates, atAds);
     if (!reserved.length) return afterSp;
     const skippedAuto = new Set();
+    const requestedAuto = new Set();
     try {
       await refreshProducts(db, ads, profileId, atAds, {
         timeoutMs: Math.min(5000, Math.max(0, deadline - now())),
         extraAsins: reserved,
         extraOnly: true,
-        excludeAsins: includeHidden ? null : hiddenAsins,
+        excludeAsins: includeHidden ? null : new Set(),
         onSkip: asin => skippedAuto.add(asin),
+        onPageDone: pageAsins => pageAsins.forEach(a => requestedAuto.add(a)),
       });
-      const processed = skippedAuto.size ? reserved.filter(a => !skippedAuto.has(a)) : reserved;
-      await finalizeAdsImageAttempts(db, profileId, today, processed, "done", new Date(now()).toISOString());
-      if (skippedAuto.size) {
-        await finalizeAdsImageAttempts(db, profileId, today, [...skippedAuto], "failed", new Date(now()).toISOString()).catch(() => {});
-      }
+      const finishAt = new Date(now()).toISOString();
+      const processed = reserved.filter(a => requestedAuto.has(a) && !skippedAuto.has(a));
+      const unprocessed = reserved.filter(a => !requestedAuto.has(a) && !skippedAuto.has(a));
+      await finalizeAdsImageAttempts(db, profileId, today, processed, "done", finishAt, atAds);
+      await finalizeAdsImageAttempts(db, profileId, today, unprocessed, "failed", finishAt, atAds).catch(() => {});
+      await releaseSkippedAdsImageAttempts(db, profileId, today, [...skippedAuto], atAds).catch(() => {});
     } catch {
-      await finalizeAdsImageAttempts(db, profileId, today, reserved, "failed", new Date(now()).toISOString()).catch(() => {});
+      const failAt = new Date(now()).toISOString();
+      const processed = reserved.filter(a => requestedAuto.has(a) && !skippedAuto.has(a));
+      const unrequested = reserved.filter(a => !requestedAuto.has(a) && !skippedAuto.has(a));
+      await finalizeAdsImageAttempts(db, profileId, today, processed, "done", failAt, atAds).catch(() => {});
+      await finalizeAdsImageAttempts(db, profileId, today, unrequested, "failed", failAt, atAds).catch(() => {});
+      await releaseSkippedAdsImageAttempts(db, profileId, today, [...skippedAuto], atAds).catch(() => {});
     }
     return listProducts(db, profileId, { today, includeHidden });
   }
@@ -1119,8 +1166,8 @@ export async function handleProductsRoute(request, { db: getDatabase = () => mig
     if (asinParam !== null) {
       try {
         const asin = normalizeAsin(asinParam);
-        const state = await listProducts(db, profileId, { today, includeHidden });
-        return json({ product: state.products.find(p => p.asin === asin) || null, updatedAt: state.updatedAt });
+        const state = await listProducts(db, profileId, { today, includeHidden, asin });
+        return json({ product: state.products[0] || null, updatedAt: state.updatedAt });
       } catch (err) {
         const status = err instanceof ProductInputError ? err.status : 500;
         return json({ error: err.message }, status);

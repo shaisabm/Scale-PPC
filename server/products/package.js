@@ -1,6 +1,7 @@
 import { refreshProducts, imageSource } from "../ads/products.js";
 import { migrate } from "../db.js";
 import { todayIn } from "../http.js";
+import { HIDDEN_ASINS_SQL, isAsinHidden, toHiddenAsinSet } from "./hidden.js";
 import { round } from "../mcp/lib/metrics.js";
 import { knownAsins, refreshCatalog } from "../spapi/sync.js";
 
@@ -116,7 +117,7 @@ const hasAnyPackageValue = pkg => pkg.length != null || pkg.width != null || pkg
  */
 export async function listProductPackages(db, { profileId }) {
   await migrate(db);
-  const [spRows, salesParents, invRows, adsProdRows, adsDailyRows, cartonRows] = await db.batch([
+  const [spRows, salesParents, invRows, adsProdRows, adsDailyRows, cartonRows, hiddenRows] = await db.batch([
     {
       sql: `SELECT asin, sku, parent_asin, title, package, image_url, updated_at
             FROM sp_products
@@ -164,7 +165,12 @@ export async function listProductPackages(db, { profileId }) {
             WHERE profile_id = ?`,
       args: [profileId],
     },
+    {
+      sql: HIDDEN_ASINS_SQL,
+      args: [profileId],
+    },
   ], "read");
+  const hiddenAsins = toHiddenAsinSet(hiddenRows.rows);
 
   const byAsin = new Map();
 
@@ -241,6 +247,7 @@ export async function listProductPackages(db, { profileId }) {
 
   let updatedAt = "";
   const products = [...byAsin.values()]
+    .filter(item => !hiddenAsins.has(item.asin))
     .sort((a, b) => a.asin.localeCompare(b.asin))
     .map(item => {
       updatedAt = laterStamp(updatedAt, item.updatedAt);
@@ -374,7 +381,7 @@ export async function saveProductCarton(db, { profileId, asin, carton, now = () 
  */
 export async function refreshProductPackages(db, { profileId, sp, ads = null, timeZone = "America/Los_Angeles", deadline = Date.now() + REFRESH_DEADLINE_MS, now = Date.now }) {
   await migrate(db);
-  const [known, stored, stateRows] = await Promise.all([
+  const [known, stored, stateRows, hiddenRows] = await Promise.all([
     knownAsins(db, profileId),
     db.batch([
       { sql: "SELECT DISTINCT asin FROM sp_products WHERE profile_id = ? AND asin <> ''", args: [profileId] },
@@ -382,11 +389,13 @@ export async function refreshProductPackages(db, { profileId, sp, ads = null, ti
       { sql: "SELECT DISTINCT asin FROM product_cartons WHERE profile_id = ? AND asin <> ''", args: [profileId] },
     ], "read"),
     db.execute({ sql: "SELECT next_asin, updated_at FROM sp_catalog_refresh_state WHERE profile_id = ?", args: [profileId] }),
+    db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] }),
   ]);
+  const hiddenAsins = toHiddenAsinSet(hiddenRows.rows);
   const allAsins = [...new Set([
     ...known,
     ...stored.flatMap(r => r.rows.map(x => cleanAsin(x.asin))),
-  ])].filter(a => ASIN_RE.test(a)).sort();
+  ])].filter(a => ASIN_RE.test(a) && !hiddenAsins.has(a)).sort();
 
   const nowMs = now();
   const at = new Date(nowMs).toISOString();
@@ -407,7 +416,11 @@ export async function refreshProductPackages(db, { profileId, sp, ads = null, ti
 
   if (catalogQueue.length) {
     let stoppedAt = null;
-    const result = await refreshCatalog(db, sp, profileId, today, catalogQueue, at, { timeUp, onIncomplete: asin => { stoppedAt = asin; } });
+    const result = await refreshCatalog(db, sp, profileId, today, catalogQueue, at, {
+      timeUp,
+      shouldSkip: asin => isAsinHidden(db, profileId, asin),
+      onIncomplete: asin => { stoppedAt = asin; },
+    });
     errors = result.errors;
     complete = result.complete;
     if (!complete) nextAsin = stoppedAt || catalogQueue[0];
@@ -430,7 +443,7 @@ export async function refreshProductPackages(db, { profileId, sp, ads = null, ti
   if (ads && !timeUp()) {
     const remaining = Math.max(1000, Math.min(5000, deadline - now() - REFRESH_RESERVE_MS));
     try {
-      await refreshProducts(db, ads, profileId, at, { timeoutMs: remaining, missingOnly: true });
+      await refreshProducts(db, ads, profileId, at, { timeoutMs: remaining, missingOnly: true, excludeAsins: hiddenAsins });
     } catch (err) {
       errors.push(`Ads metadata: ${err.message}`);
     }

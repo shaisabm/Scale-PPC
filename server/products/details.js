@@ -5,9 +5,11 @@ import { adsConfig } from "../config.js";
 import { getDb, migrate } from "../db.js";
 import { addDays, isoDate, json, todayIn } from "../http.js";
 import { costOn } from "../mcp/lib/products.js";
+import { HIDDEN_ASINS_SQL, isAsinHidden, toHiddenAsinSet } from "./hidden.js";
 import { parseCartonFields, parsePackageDimensions } from "./package.js";
+import { STOCK_STAGE_MAP, cmpTsDesc, nextStockSyncState, resolveSyncedStocks, writeStockLocationsTx } from "./stock-sync.js";
 import { createSpClient, hasSpCredentials, spConfig } from "../spapi/client.js";
-import { catalogAsins, refreshCatalog, refreshInventory } from "../spapi/sync.js";
+import { catalogAsins, refreshCatalog, refreshInventory, roiRevisionStmt } from "../spapi/sync.js";
 
 const ASIN_RE = /^[A-Z0-9]{10}$/;
 const MAX_ADS_IMAGE_HYDRATION_ATTEMPTS = 3;
@@ -63,15 +65,8 @@ const parseLeadTime = (raw, label) => {
   return n;
 };
 
-// Units at each stage before Amazon's FBA stock, edited on Products > Hide/show: [payload key, column].
-const STOCK_FIELDS = [
-  ["production", "stock_production", "Production"],
-  ["inbound", "stock_inbound", "Inbound"],
-  ["inboundTo3pl", "stock_inbound_3pl", "Inbound to 3PL"],
-  ["inboundToAwd", "stock_inbound_awd", "Inbound to AWD"],
-  ["tpl", "stock_3pl", "3PL"],
-  ["tplToFba", "stock_3pl_fba", "3PL to FBA"],
-];
+// Units at each stage before Amazon's FBA stock: [payload key, column, label].
+const STOCK_FIELDS = STOCK_STAGE_MAP.map(s => [s.key, s.settingsCol, s.label]);
 
 /** A partial stock edit: whole numbers of 0 or more for the stages it names (blank is 0). */
 const parseStocks = raw => {
@@ -133,21 +128,13 @@ const validDate = (raw, label, { required = false } = {}) => {
   return s;
 };
 
-async function refreshAfterMutation(db, profileId, asin, today) {
+async function refreshAfterMutation(db, profileId, asin, today, { includeHidden = true } = {}) {
   try {
-    const state = await listProducts(db, profileId, { today });
+    const state = await listProducts(db, profileId, { today, includeHidden });
     return { saved: true, ...state, product: state.products.find(p => p.asin === asin) || null };
   } catch (err) {
     return { saved: true, refreshFailed: true, refreshError: err.message };
   }
-}
-
-function cmpTsDesc(a, b) {
-  const sa = String(a || ""), sb = String(b || "");
-  if (sa === sb) return 0;
-  const ta = Date.parse(sa), tb = Date.parse(sb);
-  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
-  return sb.localeCompare(sa);
 }
 
 function resolveParentAsin(asin, spRows = [], salesRows = []) {
@@ -198,20 +185,23 @@ async function parentAsinFor(db, profileId, asin) {
  * Lists all known products for a seller profile with status, SKUs, parent ASIN, images,
  * user-managed product settings, default costs, and dated landing cost schedules.
  */
-export async function listProducts(db, profileId, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles") } = {}) {
+export async function listProducts(db, profileId, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), includeHidden = true, asin = null } = {}) {
   await migrate(db);
-  const [spRows, invRows, invSnapRows, salesRows, adsProdRows, productAdRows, adsDailyRows, costRows, settingRows, parentRows, spStatusRows, cartonRows] = await db.batch([
+  const targetAsin = asin != null ? normalizeAsin(asin) : null;
+  const asinClause = targetAsin ? "asin = ?" : "asin <> ''";
+  const asinArgs = targetAsin ? [profileId, targetAsin] : [profileId];
+  const [spRows, invRows, invSnapRows, salesRows, adsProdRows, productAdRows, adsDailyRows, costRows, settingRows, parentRows, spStatusRows, cartonRows, locRows, invLatestRows] = await db.batch([
     {
       sql: `SELECT asin, sku, parent_asin, title, price, image_url, status, status_updated_at, package, updated_at
-            FROM sp_products WHERE profile_id = ? AND asin <> ''
+            FROM sp_products WHERE profile_id = ? AND ${asinClause}
             ORDER BY updated_at DESC, CASE WHEN sku = '' THEN 1 ELSE 0 END, sku ASC`,
-      args: [profileId],
+      args: asinArgs,
     },
     {
       sql: `SELECT asin, sku, product_name, date, total, synced_at
-            FROM sp_inventory WHERE profile_id = ? AND asin <> ''
+            FROM sp_inventory WHERE profile_id = ? AND ${asinClause}
             ORDER BY date DESC, total DESC, sku ASC`,
-      args: [profileId],
+      args: asinArgs,
     },
     {
       sql: "SELECT date FROM sp_inventory_snapshots WHERE profile_id = ? ORDER BY date DESC LIMIT 1",
@@ -219,47 +209,64 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     },
     {
       sql: `SELECT asin, sku, parent_asin, MAX(start_date) AS latest_date
-            FROM sp_sales_traffic WHERE profile_id = ? AND asin <> ''
+            FROM sp_sales_traffic WHERE profile_id = ? AND ${asinClause}
             GROUP BY asin, sku, parent_asin
             ORDER BY latest_date DESC`,
-      args: [profileId],
+      args: asinArgs,
     },
     {
-      sql: "SELECT asin, title, image_url, updated_at FROM ads_products WHERE profile_id = ? AND asin <> ''",
-      args: [profileId],
+      sql: `SELECT asin, title, image_url, updated_at FROM ads_products WHERE profile_id = ? AND ${asinClause}`,
+      args: asinArgs,
     },
     {
       sql: `SELECT asin, sku, state, synced_at
-            FROM ads_product_ads WHERE profile_id = ? AND asin <> ''
+            FROM ads_product_ads WHERE profile_id = ? AND ${asinClause}
             ORDER BY CASE state WHEN 'enabled' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, synced_at DESC`,
-      args: [profileId],
+      args: asinArgs,
     },
     {
-      sql: "SELECT DISTINCT asin FROM ads_daily WHERE profile_id = ? AND ad_product = 'SP' AND asin <> ''",
-      args: [profileId],
+      sql: `SELECT DISTINCT asin FROM ads_daily WHERE profile_id = ? AND ad_product = 'SP' AND ${asinClause}`,
+      args: asinArgs,
     },
     {
       sql: `SELECT asin, start_date, end_date, production_cost, freight_cost, updated_at
-            FROM product_costs WHERE profile_id = ? AND asin <> ''
+            FROM product_costs WHERE profile_id = ? AND ${asinClause}
             ORDER BY asin ASC, start_date DESC`,
-      args: [profileId],
+      args: asinArgs,
     },
     {
-      sql: "SELECT * FROM product_settings WHERE profile_id = ? AND asin <> ''",
-      args: [profileId],
+      sql: `SELECT * FROM product_settings WHERE profile_id = ? AND ${asinClause}`,
+      args: asinArgs,
+    },
+    targetAsin
+      ? {
+        sql: `SELECT parent_asin, short_name, updated_at FROM parent_product_settings
+              WHERE profile_id = ? AND parent_asin IN (
+                SELECT DISTINCT UPPER(TRIM(parent_asin)) FROM sp_products WHERE profile_id = ? AND asin = ? AND parent_asin <> ''
+                UNION SELECT DISTINCT UPPER(TRIM(parent_asin)) FROM sp_sales_traffic WHERE profile_id = ? AND asin = ? AND parent_asin <> ''
+              )`,
+        args: [profileId, profileId, targetAsin, profileId, targetAsin],
+      }
+      : {
+        sql: "SELECT parent_asin, short_name, updated_at FROM parent_product_settings WHERE profile_id = ? AND parent_asin <> ''",
+        args: [profileId],
+      },
+    {
+      sql: `SELECT asin, status, updated_at FROM sp_product_statuses WHERE profile_id = ? AND ${asinClause} AND status <> ''`,
+      args: asinArgs,
     },
     {
-      sql: "SELECT parent_asin, short_name, updated_at FROM parent_product_settings WHERE profile_id = ? AND parent_asin <> ''",
-      args: [profileId],
+      sql: `SELECT asin, length_in, width_in, height_in, weight_lb, units_per_carton, updated_at FROM product_cartons WHERE profile_id = ? AND ${asinClause}`,
+      args: asinArgs,
     },
     {
-      sql: "SELECT asin, status, updated_at FROM sp_product_statuses WHERE profile_id = ? AND asin <> '' AND status <> ''",
-      args: [profileId],
+      sql: `SELECT asin, production, freight, to_3pl, to_awd, tpl, tpl_to_fba, updated_at FROM product_stock_locations WHERE profile_id = ? AND ${asinClause}`,
+      args: asinArgs,
     },
-    {
-      sql: "SELECT asin, length_in, width_in, height_in, weight_lb, units_per_carton, updated_at FROM product_cartons WHERE profile_id = ? AND asin <> ''",
+    ...(targetAsin ? [{
+      sql: "SELECT COALESCE(MAX(date), '') AS date FROM sp_inventory WHERE profile_id = ? AND asin <> ''",
       args: [profileId],
-    },
+    }] : []),
   ], "read");
 
   const productsByAsin = new Map();
@@ -325,7 +332,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     if (String(r.sku || "").trim() && r.price != null) e.hasOffer = true;
     bumpUpdated(e, r.updated_at);
   }
-  const latestRowDate = String(invRows.rows[0]?.date || "");
+  const latestRowDate = targetAsin ? String(invLatestRows?.rows[0]?.date || "") : String(invRows.rows[0]?.date || "");
   const latestSnapDate = String(invSnapRows.rows[0]?.date || "");
   const latestInvDate = latestSnapDate > latestRowDate ? latestSnapDate : latestRowDate;
   for (const r of invRows.rows) {
@@ -379,6 +386,13 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     cartonMap.set(e.asin, r);
     bumpUpdated(e, r.updated_at);
   }
+  const locMap = new Map();
+  for (const r of locRows.rows) {
+    const e = ensure(r.asin);
+    if (!e) continue;
+    locMap.set(e.asin, r);
+    bumpUpdated(e, r.updated_at);
+  }
   const numOrNull = v => (v != null ? Number(v) : null);
   for (const r of costRows.rows) {
     const e = ensure(r.asin);
@@ -391,12 +405,14 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
   const products = [];
   for (const e of productsByAsin.values()) {
     const s = settingsMap.get(e.asin);
+    const hidden = Boolean(s?.hidden);
     const parentAsin = resolveParentAsin(e.asin, e._catalogRows, e._salesRows);
     const parentSetting = parentAsin ? parentMap.get(parentAsin) : null;
     if (parentSetting?.updated_at && cmpTsDesc(parentSetting.updated_at, e.updatedAt) < 0) {
       e.updatedAt = String(parentSetting.updated_at);
     }
     if (e.updatedAt && cmpTsDesc(e.updatedAt, latestUpdate) < 0) latestUpdate = e.updatedAt;
+    if (!includeHidden && hidden) continue;
 
     const defCost = e.costs.find(c => !c.start_date) || null;
     const datedRaw = e.costs.filter(c => Boolean(c.start_date)).sort((a, b) => b.start_date.localeCompare(a.start_date));
@@ -429,14 +445,14 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
       productionLeadTime: s?.production_lead_time != null ? Number(s.production_lead_time) : null,
       freightLeadTime: s?.freight_lead_time != null ? Number(s.freight_lead_time) : null,
       note: String(s?.note || ""),
-      hidden: Boolean(s?.hidden),
+      hidden,
       // When this product's settings, default cost or carton last changed; an editor sends it back as
       // expectedVersion so a save made from an older view is refused.
       settingsVersion: formatSettingsVersion(
         s?.settings_version,
-        [s?.updated_at, defCost?.updated_at, cartonMap.get(e.asin)?.updated_at].map(v => String(v || "")).reduce((a, b) => (b > a ? b : a), ""),
+        [s?.updated_at, defCost?.updated_at, cartonMap.get(e.asin)?.updated_at, locMap.get(e.asin)?.updated_at].map(v => String(v || "")).reduce((a, b) => (b > a ? b : a), ""),
       ),
-      stocks: Object.fromEntries(STOCK_FIELDS.map(([key, col]) => [key, Number(s?.[col] ?? 0)])),
+      stocks: resolveSyncedStocks(s, locMap.get(e.asin)),
       carton: {
         length: numOrNull(cartonMap.get(e.asin)?.length_in),
         width: numOrNull(cartonMap.get(e.asin)?.width_in),
@@ -472,7 +488,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
  * Clearing both default production and freight costs deletes the default row from product_costs
  * so MCP unit-economics tools keep treating unset costs as unknown.
  */
-export async function updateProduct(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), at = new Date().toISOString() } = {}) {
+export async function updateProduct(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), at = new Date().toISOString(), includeHidden = true } = {}) {
   await migrate(db);
   if (!input || typeof input !== "object") throw new ProductInputError("Invalid update payload.");
   const asin = normalizeAsin(input.asin);
@@ -502,6 +518,7 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
   const expectedParentAsin = hasExpectedParent ? String(input.expectedParentAsin || "").trim().toUpperCase() : "";
 
   let parentAsin = "";
+  let committedRev = null;
   const tx = await db.transaction("write");
   try {
     if (expectedVersion !== undefined) {
@@ -510,8 +527,9 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
                      COALESCE(MAX(v), '') AS ts FROM (
                 SELECT updated_at AS v FROM product_settings WHERE profile_id = ? AND asin = ?
                 UNION ALL SELECT updated_at FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ''
-                UNION ALL SELECT updated_at FROM product_cartons WHERE profile_id = ? AND asin = ?)`,
-        args: [profileId, asin, profileId, asin, profileId, asin, profileId, asin],
+                UNION ALL SELECT updated_at FROM product_cartons WHERE profile_id = ? AND asin = ?
+                UNION ALL SELECT updated_at FROM product_stock_locations WHERE profile_id = ? AND asin = ?)`,
+        args: [profileId, asin, profileId, asin, profileId, asin, profileId, asin, profileId, asin],
       });
       if (formatSettingsVersion(current?.rev, current?.ts) !== expectedVersion) {
         throw new ProductInputError("This product changed since the page loaded. Reload and try again.", 409);
@@ -532,11 +550,25 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
       if (JSON.stringify(oldValue) !== JSON.stringify(newValue)) logs.push(changeLogStmt(profileId, asin, field, oldValue, newValue, at));
     };
     const touchesSettings = [obsolete, hidden, preferredSku, shortName, productionLeadTime, freightLeadTime, note, stocks].some(v => v !== undefined);
+    const touchesCostOrCarton = productionCost !== undefined || freightCost !== undefined || Boolean(carton && Object.keys(carton).length);
+    let existing = null;
+    let existingLoc = null;
+    if (touchesSettings || touchesCostOrCarton) {
+      const [existingRes, existingLocRes] = await Promise.all([
+        tx.execute({
+          sql: "SELECT * FROM product_settings WHERE profile_id = ? AND asin = ?",
+          args: [profileId, asin],
+        }),
+        tx.execute({
+          sql: "SELECT production, freight, to_3pl, to_awd, tpl, tpl_to_fba, updated_at FROM product_stock_locations WHERE profile_id = ? AND asin = ?",
+          args: [profileId, asin],
+        }),
+      ]);
+      existing = existingRes.rows[0] || null;
+      existingLoc = existingLocRes.rows[0] || null;
+    }
     if (touchesSettings) {
-      const existing = (await tx.execute({
-        sql: "SELECT * FROM product_settings WHERE profile_id = ? AND asin = ?",
-        args: [profileId, asin],
-      })).rows[0];
+      const { currentStocks, nextStocks, stocksUpdatedAt } = nextStockSyncState(existing, existingLoc, { stocks, at });
       const next = {
         obsolete: obsolete !== undefined ? (obsolete ? 1 : 0) : Number(existing?.obsolete || 0),
         hidden: hidden !== undefined ? (hidden ? 1 : 0) : Number(existing?.hidden || 0),
@@ -545,9 +577,9 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
         productionLeadTime: productionLeadTime !== undefined ? productionLeadTime : (existing?.production_lead_time ?? null),
         freightLeadTime: freightLeadTime !== undefined ? freightLeadTime : (existing?.freight_lead_time ?? null),
         note: note !== undefined ? note : String(existing?.note || ""),
-        stocks: Object.fromEntries(STOCK_FIELDS.map(([key, col]) => [key, stocks && has(stocks, key) ? stocks[key] : Number(existing?.[col] ?? 0)])),
+        stocks: nextStocks,
       };
-      const prevStocks = Object.fromEntries(STOCK_FIELDS.map(([key, col]) => [key, Number(existing?.[col] ?? 0)]));
+      const prevStocks = currentStocks;
       logIfChanged("hidden", Boolean(existing?.hidden), Boolean(next.hidden));
       logIfChanged("obsolete", Boolean(existing?.obsolete), Boolean(next.obsolete));
       logIfChanged("preferred_sku", String(existing?.preferred_sku || "") || null, next.preferredSku || null);
@@ -559,8 +591,8 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
       logIfChanged("stocks", prevStocks, next.stocks);
       await tx.execute({
         sql: `INSERT INTO product_settings (profile_id, asin, obsolete, hidden, preferred_sku, short_name, production_lead_time, freight_lead_time, note,
-                stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba, settings_version, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba, stocks_updated_at, settings_version, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
               ON CONFLICT (profile_id, asin) DO UPDATE SET
                 obsolete = excluded.obsolete,
                 hidden = excluded.hidden,
@@ -570,6 +602,7 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
                 stock_inbound_awd = excluded.stock_inbound_awd,
                 stock_3pl = excluded.stock_3pl,
                 stock_3pl_fba = excluded.stock_3pl_fba,
+                stocks_updated_at = excluded.stocks_updated_at,
                 preferred_sku = excluded.preferred_sku,
                 short_name = excluded.short_name,
                 production_lead_time = excluded.production_lead_time,
@@ -578,8 +611,11 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
                 settings_version = product_settings.settings_version + 1,
                 updated_at = excluded.updated_at`,
         args: [profileId, asin, next.obsolete, next.hidden, next.preferredSku, next.shortName, next.productionLeadTime, next.freightLeadTime, next.note,
-          ...STOCK_FIELDS.map(([key]) => next.stocks[key]), at],
+          ...STOCK_FIELDS.map(([key]) => next.stocks[key]), stocksUpdatedAt, at],
       });
+      if (stocks !== undefined) {
+        await writeStockLocationsTx(tx, { profileId, asin, stocks: next.stocks, at });
+      }
     }
 
     if (parentShortName !== undefined) {
@@ -598,7 +634,6 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
       });
     }
 
-    const touchesCostOrCarton = productionCost !== undefined || freightCost !== undefined || Boolean(carton && Object.keys(carton).length);
     if (productionCost !== undefined || freightCost !== undefined) {
       const def = (await tx.execute({
         sql: "SELECT production_cost, freight_cost FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ''",
@@ -652,13 +687,34 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
         });
       }
     }
-    // Advance monotonic settings_version even when cost/carton edits leave timestamps equal or delete rows.
+    // Advance monotonic settings_version even when cost/carton edits leave timestamps equal or delete rows,
+    // while reconciling legacy stock rows without advancing stock freshness ahead of location stock.
     if (!touchesSettings && touchesCostOrCarton) {
+      const { nextStocks, stocksUpdatedAt } = nextStockSyncState(existing, existingLoc);
       await tx.execute({
-        sql: `INSERT INTO product_settings (profile_id, asin, settings_version, updated_at) VALUES (?, ?, 1, ?)
-              ON CONFLICT (profile_id, asin) DO UPDATE SET settings_version = product_settings.settings_version + 1, updated_at = excluded.updated_at`,
-        args: [profileId, asin, at],
+        sql: `INSERT INTO product_settings (profile_id, asin,
+                stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba,
+                stocks_updated_at, settings_version, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+              ON CONFLICT (profile_id, asin) DO UPDATE SET
+                stock_production = excluded.stock_production,
+                stock_inbound = excluded.stock_inbound,
+                stock_inbound_3pl = excluded.stock_inbound_3pl,
+                stock_inbound_awd = excluded.stock_inbound_awd,
+                stock_3pl = excluded.stock_3pl,
+                stock_3pl_fba = excluded.stock_3pl_fba,
+                stocks_updated_at = excluded.stocks_updated_at,
+                settings_version = product_settings.settings_version + 1,
+                updated_at = excluded.updated_at`,
+        args: [profileId, asin, ...STOCK_FIELDS.map(([key]) => nextStocks[key]), stocksUpdatedAt, at],
       });
+    }
+    if (touchesSettings || touchesCostOrCarton) {
+      await tx.execute(roiRevisionStmt(profileId, at, "manual"));
+      committedRev = Number((await tx.execute({
+        sql: "SELECT COALESCE(SUM(rev), 0) AS rev FROM product_roi_refresh WHERE profile_id = ?",
+        args: [profileId],
+      })).rows[0]?.rev || 0);
     }
     if (logs.length) await tx.batch(logs);
     await tx.commit();
@@ -666,11 +722,12 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
     tx.close();
   }
 
-  return refreshAfterMutation(db, profileId, asin, today);
+  const out = await refreshAfterMutation(db, profileId, asin, today, { includeHidden });
+  return committedRev != null ? { ...out, rev: committedRev } : out;
 }
 
 /** Sets the Hide/show flag for one or more ASINs, logging each change. */
-export async function bulkSetProductHidden(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), at = new Date().toISOString() } = {}) {
+export async function bulkSetProductHidden(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), at = new Date().toISOString(), includeHidden = true } = {}) {
   await migrate(db);
   const { asins, hidden } = input || {};
   if (!Array.isArray(asins) || !asins.length) throw new ProductInputError("Select at least one product.");
@@ -680,35 +737,64 @@ export async function bulkSetProductHidden(db, profileId, input, { today = today
   try {
     // Read in batches, so a large selection stays within SQLite's limit on bound values.
     const prevByAsin = new Map();
+    const settingByAsin = new Map();
+    const locByAsin = new Map();
     for (let i = 0; i < normalized.length; i += 500) {
       const part = normalized.slice(i, i + 500);
-      const existing = await tx.execute({
-        sql: `SELECT asin, hidden FROM product_settings WHERE profile_id = ? AND asin IN (${part.map(() => "?").join(", ")})`,
-        args: [profileId, ...part],
-      });
-      for (const r of existing.rows) prevByAsin.set(String(r.asin), Boolean(r.hidden));
+      const placeholders = part.map(() => "?").join(", ");
+      const [existing, existingLocs] = await Promise.all([
+        tx.execute({
+          sql: `SELECT * FROM product_settings WHERE profile_id = ? AND asin IN (${placeholders})`,
+          args: [profileId, ...part],
+        }),
+        tx.execute({
+          sql: `SELECT asin, production, freight, to_3pl, to_awd, tpl, tpl_to_fba, updated_at FROM product_stock_locations WHERE profile_id = ? AND asin IN (${placeholders})`,
+          args: [profileId, ...part],
+        }),
+      ]);
+      for (const r of existing.rows) {
+        const key = String(r.asin);
+        prevByAsin.set(key, Boolean(r.hidden));
+        settingByAsin.set(key, r);
+      }
+      for (const r of existingLocs.rows) locByAsin.set(String(r.asin), r);
     }
     const stmts = [];
     for (const asin of normalized) {
+      const { nextStocks, stocksUpdatedAt } = nextStockSyncState(settingByAsin.get(asin), locByAsin.get(asin));
       stmts.push({
-        sql: `INSERT INTO product_settings (profile_id, asin, hidden, settings_version, updated_at) VALUES (?, ?, ?, 1, ?)
-              ON CONFLICT (profile_id, asin) DO UPDATE SET hidden = excluded.hidden, settings_version = product_settings.settings_version + 1, updated_at = excluded.updated_at`,
-        args: [profileId, asin, hidden ? 1 : 0, at],
+        sql: `INSERT INTO product_settings (profile_id, asin, hidden,
+                stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba,
+                stocks_updated_at, settings_version, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+              ON CONFLICT (profile_id, asin) DO UPDATE SET
+                hidden = excluded.hidden,
+                stock_production = excluded.stock_production,
+                stock_inbound = excluded.stock_inbound,
+                stock_inbound_3pl = excluded.stock_inbound_3pl,
+                stock_inbound_awd = excluded.stock_inbound_awd,
+                stock_3pl = excluded.stock_3pl,
+                stock_3pl_fba = excluded.stock_3pl_fba,
+                stocks_updated_at = excluded.stocks_updated_at,
+                settings_version = product_settings.settings_version + 1,
+                updated_at = excluded.updated_at`,
+        args: [profileId, asin, hidden ? 1 : 0, ...STOCK_FIELDS.map(([key]) => nextStocks[key]), stocksUpdatedAt, at],
       });
       const prev = prevByAsin.get(asin) ?? false;
       if (prev !== hidden) stmts.push(changeLogStmt(profileId, asin, "hidden", prev, hidden, at));
     }
+    stmts.push(roiRevisionStmt(profileId, at, "manual"));
     await tx.batch(stmts);
     await tx.commit();
   } finally {
     tx.close();
   }
-  const state = await refreshAfterMutation(db, profileId, null, today);
+  const state = await refreshAfterMutation(db, profileId, null, today, { includeHidden });
   return { ...state, updated: normalized.length };
 }
 
 /** Creates or updates a dated landing cost row in product_costs. */
-export async function saveLandingCost(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), at = new Date().toISOString() } = {}) {
+export async function saveLandingCost(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), at = new Date().toISOString(), includeHidden = true } = {}) {
   await migrate(db);
   if (!input || typeof input !== "object") throw new ProductInputError("Invalid landing cost payload.");
   const asin = normalizeAsin(input.asin);
@@ -766,25 +852,29 @@ export async function saveLandingCost(db, profileId, input, { today = todayIn(pr
         args: [profileId, asin, startDate, endDate, nextProd, nextFreight, at],
       });
     }
+    await tx.execute(roiRevisionStmt(profileId, at, "manual"));
     await tx.commit();
   } finally {
     tx.close();
   }
 
-  return refreshAfterMutation(db, profileId, asin, today);
+  return refreshAfterMutation(db, profileId, asin, today, { includeHidden });
 }
 
 /** Deletes a dated landing cost row from product_costs. */
-export async function deleteLandingCost(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles") } = {}) {
+export async function deleteLandingCost(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), at = new Date().toISOString(), includeHidden = true } = {}) {
   await migrate(db);
   if (!input || typeof input !== "object") throw new ProductInputError("Invalid delete payload.");
   const asin = normalizeAsin(input.asin);
   const startDate = validDate(input.startDate, "Start date", { required: true });
-  await db.execute({
-    sql: "DELETE FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ?",
-    args: [profileId, asin, startDate],
-  });
-  return refreshAfterMutation(db, profileId, asin, today);
+  await db.batch([
+    {
+      sql: "DELETE FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ?",
+      args: [profileId, asin, startDate],
+    },
+    roiRevisionStmt(profileId, at, "manual"),
+  ], "write");
+  return refreshAfterMutation(db, profileId, asin, today, { includeHidden });
 }
 
 async function markAdsImageDone(db, profileId, today, asins, at) {
@@ -829,15 +919,35 @@ async function reserveAdsImageAttempts(db, profileId, today, candidates, at) {
   return results.slice(1).flatMap(r => r.rows.map(row => String(row.asin)));
 }
 
-async function finalizeAdsImageAttempts(db, profileId, today, asins, status, at) {
+async function finalizeAdsImageAttempts(db, profileId, today, asins, status, at, reservedAt = null) {
   if (!asins.length) return;
   await db.batch(
     asins.map(asin => ({
       sql: `UPDATE ads_product_image_attempts
             SET status = ?, updated_at = ?
-            WHERE profile_id = ? AND date = ? AND asin = ? AND status = 'pending'`,
-      args: [status, at, profileId, today, asin],
+            WHERE profile_id = ? AND date = ? AND asin = ? AND status = 'pending'${reservedAt ? " AND updated_at = ?" : ""}`,
+      args: reservedAt ? [status, at, profileId, today, asin, reservedAt] : [status, at, profileId, today, asin],
     })),
+    "write",
+  );
+}
+
+async function releaseSkippedAdsImageAttempts(db, profileId, today, asins, reservedAt) {
+  if (!asins.length) return;
+  await db.batch(
+    asins.flatMap(asin => [
+      {
+        sql: `DELETE FROM ads_product_image_attempts
+              WHERE profile_id = ? AND date = ? AND asin = ? AND status = 'pending' AND updated_at = ? AND attempts <= 1`,
+        args: [profileId, today, asin, reservedAt],
+      },
+      {
+        sql: `UPDATE ads_product_image_attempts
+              SET status = 'failed', attempts = attempts - 1
+              WHERE profile_id = ? AND date = ? AND asin = ? AND status = 'pending' AND updated_at = ? AND attempts > 1`,
+        args: [profileId, today, asin, reservedAt],
+      },
+    ]),
     "write",
   );
 }
@@ -846,13 +956,23 @@ async function finalizeAdsImageAttempts(db, profileId, today, asins, status, at)
  * Refreshes product inventory, catalog details (price, parent ASIN, status, image), and Ads
  * product metadata through read-only API clients, returning updated product details.
  */
-export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone = "America/Los_Angeles", now = Date.now, deadline = now() + 25_000, cursor = "", reset = false } = {}) {
+export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone = "America/Los_Angeles", now = Date.now, deadline = now() + 25_000, cursor = "", reset = false, includeHidden = true } = {}) {
   await migrate(db);
   const today = todayIn(timeZone, now());
   const at = new Date(now()).toISOString();
   const warnings = [];
   const summary = { inventoryCount: 0, catalogErrors: 0, metadataUpdated: 0, nextCursor: null };
   const startFrom = reset ? "" : String(cursor || "").trim().toUpperCase();
+  let hiddenAsins = includeHidden
+    ? new Set()
+    : toHiddenAsinSet((await db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] })).rows);
+  const visibleCatalogAsins = async (refreshHidden = false) => {
+    if (refreshHidden && !includeHidden) {
+      hiddenAsins = toHiddenAsinSet((await db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] })).rows);
+    }
+    const all = await catalogAsins(db, profileId, profileId);
+    return hiddenAsins.size ? all.filter(a => !hiddenAsins.has(a)) : all;
+  };
 
   if (sp) {
     if (!startFrom) {
@@ -862,7 +982,7 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
         warnings.push(`Inventory refresh: ${err.message}`);
       }
     }
-    const allAsins = await catalogAsins(db, profileId, profileId);
+    const allAsins = await visibleCatalogAsins();
     const { rows: notFoundRows } = await db.execute({
       sql: "SELECT asin FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND status = 'failed' AND error LIKE '%HTTP 404%'",
       args: [profileId, today],
@@ -878,6 +998,7 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
         let stoppedAt = null;
         const cat = await refreshCatalog(db, sp, profileId, today, asins, at, {
           timeUp: () => now() + 2000 >= deadline,
+          shouldSkip: includeHidden ? null : asin => isAsinHidden(db, profileId, asin),
           onIncomplete: a => { stoppedAt = a; },
         });
         const realErrors = cat.errors.filter(e => !e.includes("catalog HTTP 404"));
@@ -897,24 +1018,31 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
       warnings.push("Ads metadata refresh skipped at the time limit.");
     } else {
       try {
-        const asins = await catalogAsins(db, profileId, profileId);
-        summary.metadataUpdated = await refreshProducts(db, ads, profileId, at, { timeoutMs: Math.min(8000, remainingMs), extraAsins: asins });
-        await markAdsImageDone(db, profileId, today, asins, at);
+        const asins = await visibleCatalogAsins(true);
+        const skippedAds = new Set();
+        summary.metadataUpdated = await refreshProducts(db, ads, profileId, at, {
+          timeoutMs: Math.min(8000, remainingMs),
+          extraAsins: asins,
+          excludeAsins: includeHidden ? null : hiddenAsins,
+          onSkip: asin => skippedAds.add(asin),
+        });
+        const hydratedAsins = skippedAds.size ? asins.filter(a => !skippedAds.has(a)) : asins;
+        await markAdsImageDone(db, profileId, today, hydratedAsins, at);
       } catch (err) {
         warnings.push(`Ads metadata refresh: ${err.message}`);
       }
     }
   }
 
-  const state = await listProducts(db, profileId, { today });
+  const state = await listProducts(db, profileId, { today, includeHidden });
   return { ...state, summary, warnings };
 }
 
-async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZone = "America/Los_Angeles", now = Date.now } = {}) {
+async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZone = "America/Los_Angeles", now = Date.now, includeHidden = true } = {}) {
   const nowMs = now();
   const today = todayIn(timeZone, nowMs);
-  const state = await listProducts(db, profileId, { today });
-  const [unhydratedRes, snapRes, missing404Res, adsAttemptRes] = await db.batch([
+  const state = await listProducts(db, profileId, { today, includeHidden });
+  const batchRes = await db.batch([
     {
       sql: "SELECT DISTINCT asin FROM sp_products WHERE profile_id = ? AND asin <> '' AND status = ''",
       args: [profileId],
@@ -931,8 +1059,13 @@ async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZ
       sql: "SELECT asin, status, attempts, updated_at FROM ads_product_image_attempts WHERE profile_id = ? AND date = ?",
       args: [profileId, today],
     },
+    ...(includeHidden ? [] : [{ sql: HIDDEN_ASINS_SQL, args: [profileId] }]),
   ], "read");
-  const missingStatus = new Set(unhydratedRes.rows.map(r => String(r.asin)));
+  const [unhydratedRes, snapRes, missing404Res, adsAttemptRes, hiddenRes] = batchRes;
+  const hiddenAsins = hiddenRes ? toHiddenAsinSet(hiddenRes.rows) : new Set();
+  const missingStatus = new Set(
+    unhydratedRes.rows.map(r => String(r.asin).trim().toUpperCase()).filter(a => !hiddenAsins.has(a)),
+  );
   const spCheckedToday = new Set(snapRes.rows.map(r => String(r.asin)));
   const missing404 = new Set(missing404Res.rows.map(r => String(r.asin)));
   const staleBefore = nowMs - ADS_HYDRATION_LEASE_MS;
@@ -964,12 +1097,15 @@ async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZ
   const at = new Date(nowMs).toISOString();
   if (sp && spCandidates.length) {
     try {
-      await refreshCatalog(db, sp, profileId, today, spCandidates, at, { timeUp: () => now() + 1500 >= deadline });
+      await refreshCatalog(db, sp, profileId, today, spCandidates, at, {
+        timeUp: () => now() + 1500 >= deadline,
+        shouldSkip: includeHidden ? null : asin => isAsinHidden(db, profileId, asin),
+      });
     } catch {
       // Best-effort auto-hydration on GET; Refresh products surfaces upstream warnings.
     }
   }
-  const afterSp = sp && spCandidates.length ? await listProducts(db, profileId, { today }) : state;
+  const afterSp = sp && spCandidates.length ? await listProducts(db, profileId, { today, includeHidden }) : state;
   const adsCandidates = afterSp.products
     .filter(p => p.status === "Active" && !p.image && !adsBlockedToday.has(p.asin))
     .map(p => p.asin);
@@ -981,16 +1117,32 @@ async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZ
     const atAds = new Date(now()).toISOString();
     const reserved = await reserveAdsImageAttempts(db, profileId, today, adsCandidates, atAds);
     if (!reserved.length) return afterSp;
+    const skippedAuto = new Set();
+    const requestedAuto = new Set();
     try {
       await refreshProducts(db, ads, profileId, atAds, {
         timeoutMs: Math.min(5000, Math.max(0, deadline - now())),
         extraAsins: reserved,
+        extraOnly: true,
+        excludeAsins: includeHidden ? null : new Set(),
+        onSkip: asin => skippedAuto.add(asin),
+        onPageDone: pageAsins => pageAsins.forEach(a => requestedAuto.add(a)),
       });
-      await finalizeAdsImageAttempts(db, profileId, today, reserved, "done", new Date(now()).toISOString());
+      const finishAt = new Date(now()).toISOString();
+      const processed = reserved.filter(a => requestedAuto.has(a) && !skippedAuto.has(a));
+      const unprocessed = reserved.filter(a => !requestedAuto.has(a) && !skippedAuto.has(a));
+      await finalizeAdsImageAttempts(db, profileId, today, processed, "done", finishAt, atAds);
+      await finalizeAdsImageAttempts(db, profileId, today, unprocessed, "failed", finishAt, atAds).catch(() => {});
+      await releaseSkippedAdsImageAttempts(db, profileId, today, [...skippedAuto], atAds).catch(() => {});
     } catch {
-      await finalizeAdsImageAttempts(db, profileId, today, reserved, "failed", new Date(now()).toISOString()).catch(() => {});
+      const failAt = new Date(now()).toISOString();
+      const processed = reserved.filter(a => requestedAuto.has(a) && !skippedAuto.has(a));
+      const unrequested = reserved.filter(a => !requestedAuto.has(a) && !skippedAuto.has(a));
+      await finalizeAdsImageAttempts(db, profileId, today, processed, "done", failAt, atAds).catch(() => {});
+      await finalizeAdsImageAttempts(db, profileId, today, unrequested, "failed", failAt, atAds).catch(() => {});
+      await releaseSkippedAdsImageAttempts(db, profileId, today, [...skippedAuto], atAds).catch(() => {});
     }
-    return listProducts(db, profileId, { today });
+    return listProducts(db, profileId, { today, includeHidden });
   }
   return afterSp;
 }
@@ -1003,17 +1155,31 @@ export async function handleProductsRoute(request, { db: getDatabase = () => mig
   if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
   const timeZone = process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles";
   const today = todayIn(timeZone, now());
+  const reqUrl = new URL(request.url);
+  const view = reqUrl.searchParams.get("view");
+  const includeHiddenParam = reqUrl.searchParams.get("includeHidden");
+  const includeHidden = includeHiddenParam === "1" || (includeHiddenParam !== "0" && view === "hide-show");
 
   if (request.method === "GET") {
     const db = await getDatabase();
-    return json(await hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZone, now }));
+    const asinParam = reqUrl.searchParams.get("asin");
+    if (asinParam !== null) {
+      try {
+        const asin = normalizeAsin(asinParam);
+        const state = await listProducts(db, profileId, { today, includeHidden, asin });
+        return json({ product: state.products[0] || null, updatedAt: state.updatedAt });
+      } catch (err) {
+        const status = err instanceof ProductInputError ? err.status : 500;
+        return json({ error: err.message }, status);
+      }
+    }
+    return json(await hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZone, now, includeHidden }));
   }
 
   if (request.method !== "POST") {
     return json({ error: "Method not allowed." }, 405, { Allow: "GET, POST" });
   }
 
-  const reqUrl = new URL(request.url);
   const origin = request.headers.get("origin");
   const fetchSite = request.headers.get("sec-fetch-site");
   if ((origin && origin !== reqUrl.origin) || (!origin && fetchSite && fetchSite !== "same-origin" && fetchSite !== "none")) {
@@ -1025,16 +1191,16 @@ export async function handleProductsRoute(request, { db: getDatabase = () => mig
   const db = await getDatabase();
 
   try {
-    if (body.action === "update") return json(await updateProduct(db, profileId, body, { today, at: new Date(now()).toISOString() }));
-    if (body.action === "bulkHide") return json(await bulkSetProductHidden(db, profileId, body, { today, at: new Date(now()).toISOString() }));
-    if (body.action === "save-cost") return json(await saveLandingCost(db, profileId, body, { today, at: new Date(now()).toISOString() }));
-    if (body.action === "delete-cost") return json(await deleteLandingCost(db, profileId, body, { today }));
+    if (body.action === "update") return json(await updateProduct(db, profileId, body, { today, at: new Date(now()).toISOString(), includeHidden }));
+    if (body.action === "bulkHide") return json(await bulkSetProductHidden(db, profileId, body, { today, at: new Date(now()).toISOString(), includeHidden: includeHiddenParam !== "0" }));
+    if (body.action === "save-cost") return json(await saveLandingCost(db, profileId, body, { today, at: new Date(now()).toISOString(), includeHidden }));
+    if (body.action === "delete-cost") return json(await deleteLandingCost(db, profileId, body, { today, includeHidden }));
     if (body.action === "refresh") {
       const deadline = now() + 25_000;
       const sp = createSp ? createSp({ deadline }) : (hasSpCredentials() ? createSpClient(spConfig(), { deadline }) : null);
       const ads = createAds ? createAds() : (hasAdsCreds() ? createAdsClient(adsConfig()) : null);
       if (!sp && !ads) return json({ error: "Amazon API credentials are not configured." }, 500);
-      return json(await refreshProductCatalog(db, { profileId, sp, ads, timeZone, now, deadline, cursor: body.cursor, reset: Boolean(body.reset) }));
+      return json(await refreshProductCatalog(db, { profileId, sp, ads, timeZone, now, deadline, cursor: body.cursor, reset: Boolean(body.reset), includeHidden }));
     }
     return json({ error: "Unsupported product action." }, 400);
   } catch (err) {

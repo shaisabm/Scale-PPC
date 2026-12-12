@@ -552,7 +552,7 @@ const mainImageOf = (data, marketplaceId) => {
  * reaches `timeUp` (or is throttled) keeps what it did and the next run carries on from there.
  * Returns the errors and whether every ASIN was covered.
  */
-export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeUp = () => false, stepTimeUp = null, onProgress, commitWrite, onIncomplete } = {}) {
+export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeUp = () => false, stepTimeUp = null, shouldSkip = null, onSkip = null, onProgress, commitWrite, onIncomplete } = {}) {
   const errors = [];
   await db.execute({ sql: "DELETE FROM sp_catalog_snapshots WHERE profile_id = ? AND date < ?", args: [profileId, addDays(date, -7)] });
   let incomplete = false;
@@ -560,6 +560,22 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
     if (timeUp()) {
       onIncomplete?.(asin);
       return { errors, complete: false };
+    }
+    if (shouldSkip) {
+      let skip;
+      try {
+        skip = Boolean(await shouldSkip(asin));
+        if (skip) await onSkip?.(asin);
+      } catch (err) {
+        errors.push(`${asin}: ${err.message}`);
+        onIncomplete?.(asin);
+        return { errors, complete: false };
+      }
+      if (skip) continue;
+      if (timeUp()) {
+        onIncomplete?.(asin);
+        return { errors, complete: false };
+      }
     }
     const rankStmts = [{ sql: "DELETE FROM sp_bsr WHERE profile_id = ? AND date = ? AND asin = ?", args: [profileId, date, asin] }];
     let fetched;
@@ -818,9 +834,11 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
     if (onProgress) {
       // Checkpoint errors must stay separate so a committed catalog snapshot isn't marked failed.
       try {
-        const progressKind = writeResult.status === "preserved" || writeResult.status === "covered"
-          ? "preserved"
-          : fetched.kind;
+        const progressKind = writeResult.status === "skipped"
+          ? "skipped"
+          : writeResult.status === "preserved" || writeResult.status === "covered"
+            ? "preserved"
+            : fetched.kind;
         await onProgress(asin, progressKind, fetched.meta, writeResult);
       } catch (err) {
         errors.push(`Checkpoint ${asin}: ${err.message}`);

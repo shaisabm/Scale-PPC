@@ -5,6 +5,8 @@ import { GET as productImage } from "../../api/ads/product-image.js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
 import { migrate } from "../../server/db.js";
 import { getInventoryValue, refreshInventoryValue, saveProductStockLocations } from "../../server/products/inventory-value.js";
+import { listProducts, updateProduct } from "../../server/products/details.js";
+import { nextStockSyncState, resolveSyncedStocks } from "../../server/products/stock-sync.js";
 import { refreshProducts } from "../../server/ads/products.js";
 import { refreshCatalog } from "../../server/spapi/sync.js";
 
@@ -1080,5 +1082,327 @@ describe("/api/products route and product-image fallback", () => {
       "https://m.media-amazon.com/images/I/broken._SL160_.jpg",
       "https://m.media-amazon.com/images/I/blk._SL160_.jpg",
     ]);
+  });
+
+  it("excludes hidden ASINs from rows, totals, and refresh lookups per profile", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0HIDEINV1', 'SKU-H1', 'Hidden Catalog', 20.00, 3.00, 5.00, 0, 20.00, '2026-12-07T01:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0SHOWINV1', 'SKU-S1', 'Visible Catalog', 20.00, 3.00, 5.00, 0, 20.00, '2026-12-07T01:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, total, synced_at)
+              VALUES (?, '2026-12-07', 'SKU-H1', 'B0HIDEINV1', 100, 100, '2026-12-07T14:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, total, synced_at)
+              VALUES (?, '2026-12-07', 'SKU-S1', 'B0SHOWINV1', 10, 10, '2026-12-07T14:00:00Z')`,
+        args: [profileId],
+      },
+      // Manual stock-only hidden ASIN must be excluded as well.
+      {
+        sql: "INSERT INTO product_stock_locations (profile_id, asin, production, updated_at) VALUES (?, 'B0HIDEMAN1', 50, 't')",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0HIDEINV1', 1, 't')",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0HIDEMAN1', 1, 't')",
+        args: [profileId],
+      },
+      // Same ASIN hidden in 111 remains visible in 999.
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES ('999', 'B0HIDEINV1', 'SKU-999', 'Other Profile Item', 20.00, 3.00, 5.00, 0, 20.00, '2026-12-07T01:00:00Z')`,
+      },
+    ], "write");
+
+    const adsSeen = [];
+    const ads = {
+      async request(_m, _p, { body }) {
+        adsSeen.push(...(body?.asins || []));
+        return { status: 200, data: { ProductMetadataList: [] } };
+      },
+    };
+    const before = await getInventoryValue(db, { profileId, today: "2026-12-07", ads, hasSpCreds: true });
+    expect(before.rows.map(r => r.asin)).toEqual(["B0SHOWINV1"]);
+    expect(before.hiddenAsins).toEqual(["B0HIDEINV1", "B0HIDEMAN1"]);
+    expect(before.totals).toMatchObject({ prod: null, avail: 10, totalStock: 10, incomingValue: null, inAmazonValue: 120, totalValue: 120 });
+    expect(adsSeen).toEqual(["B0SHOWINV1"]);
+
+    const spSeen = [];
+    adsSeen.length = 0;
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(_m, path) {
+        if (path.startsWith("/fba/inventory/")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path.startsWith("/catalog/")) {
+          spSeen.push(path.split("/").pop().split("?")[0]);
+          return { status: 200, data: { summaries: [{ itemName: "Item" }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+        }
+        return { status: 200, data: { payload: [] } };
+      },
+    };
+    const refreshed = await refreshInventoryValue(db, {
+      sp,
+      ads,
+      profileId,
+      today: "2026-12-07",
+      at: new Date(Date.now() + 20 * 60_000).toISOString(),
+    });
+    expect(refreshed.rows.map(r => r.asin)).toEqual(["B0SHOWINV1"]);
+    expect(refreshed.hiddenAsins).toEqual(["B0HIDEINV1", "B0HIDEMAN1"]);
+    expect(spSeen).toEqual(["B0SHOWINV1"]);
+    expect(adsSeen).toEqual(["B0SHOWINV1"]);
+
+    const other = await getInventoryValue(db, { profileId: "999", today: "2026-12-07" });
+    expect(other.rows.map(r => r.asin)).toEqual(["B0HIDEINV1"]);
+    expect(other.hiddenAsins).toEqual([]);
+  });
+
+  it("syncs manual stocks two-way between InventoryValue (product_stock_locations) and Products modal (product_settings)", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.execute({
+      sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0SYNCSTK1', 'S-1', 'Sync Item', 20, '2026-12-10T01:00:00Z')",
+      args: [profileId],
+    });
+
+    // Save via InventoryValue inline PUT -> mirrors to product_settings and listProducts.
+    await saveProductStockLocations(db, {
+      profileId,
+      asin: "B0SYNCSTK1",
+      locations: { prod: 14, freight: 6, to3pl: 3 },
+      at: "2026-12-10T02:00:00Z",
+    });
+    const prodAfterPut = (await listProducts(db, profileId)).products.find(p => p.asin === "B0SYNCSTK1");
+    expect(prodAfterPut.stocks).toEqual({
+      production: 14, inbound: 6, inboundTo3pl: 3, inboundToAwd: 0, tpl: 0, tplToFba: 0,
+    });
+    expect(prodAfterPut.settingsVersion).toContain("1:");
+
+    // Update via unified modal (updateProduct) -> mirrors back to product_stock_locations and InventoryValue.
+    await updateProduct(db, profileId, {
+      asin: "B0SYNCSTK1",
+      expectedVersion: prodAfterPut.settingsVersion,
+      stocks: { production: 22, tpl: 9 },
+    }, { at: "2026-12-10T03:00:00Z" });
+    const invAfterUpdate = await getInventoryValue(db, { profileId, today: "2026-12-10" });
+    expect(invAfterUpdate.rows.find(r => r.asin === "B0SYNCSTK1")).toMatchObject({
+      prod: 22, freight: 6, to3pl: 3, toawd: 0, tpl: 9, tplfba: 0,
+    });
+
+    // Zeroing all 6 stocks via updateProduct deletes product_stock_locations and keeps legacy stock fallback working.
+    await updateProduct(db, profileId, {
+      asin: "B0SYNCSTK1",
+      stocks: { production: 0, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+    }, { at: "2026-12-10T04:00:00Z" });
+    expect((await db.execute({ sql: "SELECT * FROM product_stock_locations WHERE profile_id = ? AND asin = 'B0SYNCSTK1'", args: [profileId] })).rows).toEqual([]);
+
+    // Pre-sync legacy product_settings stock-only ASIN appears in getInventoryValue and merges partial PUT updates.
+    await db.execute({
+      sql: "INSERT INTO product_settings (profile_id, asin, stock_inbound, updated_at) VALUES (?, 'B0LEGSTK02', 12, '2026-12-10T05:00:00Z')",
+      args: [profileId],
+    });
+    const invLegacy = await getInventoryValue(db, { profileId, today: "2026-12-10" });
+    expect(invLegacy.rows.find(r => r.asin === "B0LEGSTK02")).toMatchObject({ freight: 12, prod: 0 });
+    const mergedLegacy = await saveProductStockLocations(db, {
+      profileId,
+      asin: "B0LEGSTK02",
+      locations: { prod: 5 },
+      at: "2026-12-10T06:00:00Z",
+    });
+    expect(mergedLegacy).toMatchObject({ prod: 5, freight: 12 });
+  });
+
+  it("keeps hidden ASINs excluded from Ads fallback when catalog discovery fails and skips Ads when visibility fails", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO product_stock_locations (profile_id, asin, production, updated_at) VALUES (?, 'B0HIDEFAIL', 7, 't')", args: [profileId] },
+      { sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0HIDEFAIL', 1, 't')", args: [profileId] },
+      { sql: "INSERT INTO product_stock_locations (profile_id, asin, production, updated_at) VALUES (?, 'B0SHOWOK01', 3, 't')", args: [profileId] },
+    ], "write");
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(m, path) {
+        if (path === "/fba/inventory/v1/summaries") return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        return { status: 404, data: {} };
+      },
+    };
+    const origExecute = db.execute.bind(db);
+
+    // Case 1: knownAsins fails, visibility succeeds -> B0HIDEFAIL stays out of Ads fallback.
+    const adsSeen = [];
+    const ads1 = {
+      request: vi.fn(async (_m, _p, { body }) => {
+        adsSeen.push(...(body?.asins || []));
+        return { status: 200, data: { ProductMetadataList: [] } };
+      }),
+    };
+    const spy = vi.spyOn(db, "execute").mockImplementation(stmt => {
+      if (String(stmt?.sql ?? stmt).includes("FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND")) {
+        return Promise.reject(new Error("known lookup failed"));
+      }
+      return origExecute(stmt);
+    });
+    const out1 = await refreshInventoryValue(db, { sp, ads: ads1, profileId, today: "2026-12-07" });
+    expect(adsSeen).toEqual(["B0SHOWOK01"]);
+    expect(out1.warning).toContain("known lookup failed");
+    spy.mockRestore();
+
+    // Case 2: HIDDEN_ASINS_SQL fails -> Ads lookup is skipped completely while stored inventory returns.
+    const ads2 = { request: vi.fn(async () => ({ status: 200, data: { ProductMetadataList: [] } })) };
+    const visSpy = vi.spyOn(db, "execute").mockImplementation(stmt => {
+      const sql = String(stmt?.sql ?? stmt);
+      if (sql.includes("hidden = 1")) return Promise.reject(new Error("visibility lookup failed"));
+      return origExecute(stmt);
+    });
+    const out2 = await refreshInventoryValue(db, { sp, ads: ads2, profileId, today: "2026-12-07" });
+    expect(ads2.request).not.toHaveBeenCalled();
+    expect(out2.warning).toContain("visibility lookup failed");
+    visSpy.mockRestore();
+    expect(out2.rows.map(r => r.asin)).toEqual(["B0SHOWOK01"]);
+  });
+
+  it("uses stocks_updated_at consistently in readInventoryState and preserves explicit zero clears over stale locations", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0TSDIFF01', 'S-1', 'Stock TS Item', 20, '2026-12-10T01:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO product_stock_locations (profile_id, asin, production, updated_at) VALUES (?, 'B0TSDIFF01', 20, '2026-12-10T11:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO product_settings (profile_id, asin, stock_production, stocks_updated_at, updated_at) VALUES (?, 'B0TSDIFF01', 10, '2026-12-10T10:00:00Z', '2026-12-10T12:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0CLRSTK02', 'S-2', 'Cleared Stock Item', 20, '2026-12-10T01:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO product_stock_locations (profile_id, asin, production, updated_at) VALUES (?, 'B0CLRSTK02', 20, '2026-12-10T11:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO product_settings (profile_id, asin, stock_production, stocks_updated_at, updated_at) VALUES (?, 'B0CLRSTK02', 0, '2026-12-10T13:00:00Z', '2026-12-10T13:00:00Z')", args: [profileId] },
+    ], "write");
+
+    const inv = await getInventoryValue(db, { profileId, today: "2026-12-10" });
+    const prods = await listProducts(db, profileId, { today: "2026-12-10" });
+    expect(inv.rows.find(r => r.asin === "B0TSDIFF01").prod).toBe(20);
+    expect(prods.products.find(p => p.asin === "B0TSDIFF01").stocks.production).toBe(20);
+
+    // Explicit clear (all zeros with stocks_updated_at newer than product_stock_locations) must not revert to 20.
+    expect(inv.rows.find(r => r.asin === "B0CLRSTK02").prod).toBe(0);
+    expect(prods.products.find(p => p.asin === "B0CLRSTK02").stocks.production).toBe(0);
+    await updateProduct(db, profileId, { asin: "B0CLRSTK02", note: "Unrelated note" }, { at: "2026-12-10T14:00:00Z" });
+    expect((await listProducts(db, profileId, { today: "2026-12-10" })).products.find(p => p.asin === "B0CLRSTK02").stocks.production).toBe(0);
+  });
+
+  it("displays preferred_sku consistently in Inventory Value and lets explicit stocks_updated_at beat empty location updated_at", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at) VALUES (?, 'B0PREFINV1', 'CAT-SKU', 'Pref Inv Item', 20, 3, 5, 0, 20, '2026-12-10T01:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO product_stock_locations (profile_id, asin, production, updated_at) VALUES (?, 'B0PREFINV1', 5, '')", args: [profileId] },
+      { sql: "INSERT INTO product_settings (profile_id, asin, preferred_sku, stock_production, stocks_updated_at, updated_at) VALUES (?, 'B0PREFINV1', 'PREF-SKU', 9, '2026-12-10T10:00:00Z', '2026-12-10T10:00:00Z')", args: [profileId] },
+    ], "write");
+
+    const inv = await getInventoryValue(db, { profileId, today: "2026-12-10" });
+    const row = inv.rows.find(r => r.asin === "B0PREFINV1");
+    expect(row.sku).toBe("PREF-SKU");
+    expect(row.payout).toBe(12);
+    expect(row.prod).toBe(9);
+
+    expect(resolveSyncedStocks(
+      { stock_production: 9, stocks_updated_at: "2026-12-10T10:00:00Z" },
+      { production: 5, updated_at: "" },
+    ).production).toBe(9);
+    expect(nextStockSyncState(
+      { stock_production: 9, stocks_updated_at: "2026-12-10T10:00:00Z" },
+      { production: 5, updated_at: "" },
+    )).toMatchObject({
+      nextStocks: { production: 9 },
+      stocksUpdatedAt: "2026-12-10T10:00:00Z",
+    });
+    await updateProduct(db, profileId, { asin: "B0PREFINV1", note: "Keep 9" }, { at: "2026-12-10T11:00:00Z" });
+    expect((await getInventoryValue(db, { profileId, today: "2026-12-10" })).rows.find(r => r.asin === "B0PREFINV1").prod).toBe(9);
+  });
+
+  it("reports hiddenInventoryCount separately from hidden Ads-only rows and rechecks visibility during Inventory Ads hydration", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO sp_inventory_snapshots (profile_id, date, row_count, synced_at) VALUES (?, '2026-12-10', 0, '2026-12-10T12:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0ADSHID01', 1, '2026-12-10T12:00:00Z')", args: [profileId] },
+    ], "write");
+
+    const emptyInv = await getInventoryValue(db, { profileId, today: "2026-12-10" });
+    expect(emptyInv.hiddenAsins).toEqual(["B0ADSHID01"]);
+    expect(emptyInv.hiddenInventoryCount).toBe(0);
+
+    // Adding 302 valid 10-char Inventory candidates: hiding B0INVI0301 during page 1 keeps it out of page 2 on both GET and refresh.
+    await db.batch([
+      ...Array.from({ length: 302 }, (_, i) => ({
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, ?, ?, 'Inv Item', 20, '2026-12-10T01:00:00Z')",
+        args: [profileId, `B0INVI${String(i).padStart(4, "0")}`, `S-${i}`],
+      })),
+    ], "write");
+    const targetHide = "B0INVI0301";
+    const adsPages = [];
+    const ads = {
+      async request(_m, _p, { body }) {
+        adsPages.push([...body.asins]);
+        if (adsPages.length === 1) {
+          await db.execute({ sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, ?, 1, '2026-12-10T13:00:00Z')", args: [profileId, targetHide] });
+          return { status: 200, data: { ProductMetadataList: [{ asin: "B0INVI0000", title: "Inv Item", imageUrl: "https://m.media-amazon.com/images/I/0.jpg" }] } };
+        }
+        return { status: 200, data: { ProductMetadataList: [] } };
+      },
+    };
+    const res = await getInventoryValue(db, { profileId, today: "2026-12-10", ads });
+    expect(adsPages).toHaveLength(2);
+    expect(adsPages[1]).toEqual(["B0INVI0300"]);
+    expect(adsPages.flat()).not.toContain(targetHide);
+    expect(res.hiddenInventoryCount).toBe(1);
+
+    // refreshInventoryValue also rechecks product_settings visibility (profileId, not adsProfileId) during paginated Ads hydration.
+    await db.batch([
+      { sql: "DELETE FROM ads_product_metadata_attempts WHERE profile_id = ?", args: [profileId] },
+      { sql: "UPDATE product_settings SET hidden = 0 WHERE profile_id = ? AND asin = ?", args: [profileId, targetHide] },
+      { sql: "INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) SELECT ?, '2026-12-10', asin, 'failed', 'catalog HTTP 404', '2026-12-10T01:00:00Z' FROM sp_products WHERE profile_id = ?", args: [profileId, profileId] },
+    ], "write");
+    adsPages.length = 0;
+    const spRefresh = {
+      async request(_m, path) {
+        if (path.startsWith("/fba/inventory")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        return { status: 404, data: {} };
+      },
+    };
+    const adsRefresh = {
+      async request(_m, _p, { body }) {
+        adsPages.push([...body.asins]);
+        if (adsPages.length === 1) {
+          await db.execute({ sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, ?, 1, '2026-12-10T14:00:00Z')", args: [profileId, targetHide] });
+        }
+        return { status: 200, data: { ProductMetadataList: [] } };
+      },
+    };
+    await refreshInventoryValue(db, { sp: spRefresh, ads: adsRefresh, profileId, adsProfileId: "other-ads-profile", today: "2026-12-10" });
+    expect(adsPages).toHaveLength(1);
+    expect(adsPages[0]).not.toContain(targetHide);
+
+    // Hidden products with legacy product_settings-only stock count toward hiddenInventoryCount, and visible rows expose defaultSku.
+    const legDb = await migrate(createClient({ url: ":memory:" }));
+    await legDb.batch([
+      { sql: "INSERT INTO sp_inventory_snapshots (profile_id, date, row_count, synced_at) VALUES (?, '2026-12-10', 0, '2026-12-10T12:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO product_settings (profile_id, asin, hidden, stock_production, updated_at) VALUES (?, 'B0LEGSTK01', 1, 5, '2026-12-10T12:00:00Z')", args: [profileId] },
+    ], "write");
+    const legRes = await getInventoryValue(legDb, { profileId, today: "2026-12-10" });
+    expect(legRes.rows).toEqual([]);
+    expect(legRes.hiddenInventoryCount).toBe(1);
+
+    await legDb.batch([
+      { sql: "INSERT INTO sp_inventory (profile_id, date, sku, asin, product_name, fulfillable, total, synced_at) VALUES (?, '2026-12-10', 'INV-CUR', 'B0CURSKU01', 'Cur Item', 4, 4, '2026-12-10T12:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0CURSKU01', 'RET-CAT', 'Retired Offer', 20, '2026-12-10T01:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO product_settings (profile_id, asin, preferred_sku, updated_at) VALUES (?, 'B0CURSKU01', 'OVR-SKU', '2026-12-10T12:00:00Z')", args: [profileId] },
+    ], "write");
+    const skuRes = await getInventoryValue(legDb, { profileId, today: "2026-12-10" });
+    expect(skuRes.rows.find(r => r.asin === "B0CURSKU01")).toMatchObject({ sku: "OVR-SKU", defaultSku: "INV-CUR" });
   });
 });

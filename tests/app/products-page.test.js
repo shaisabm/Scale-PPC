@@ -130,16 +130,28 @@ describe("/Products (Product details) page", () => {
     await flush();
     expect(document.querySelector(`[data-pd-edit="shortName"][data-asin="${firstAsin}"]`).textContent).toContain("Black Battle Rope");
 
-    // Edit product modal updates fields
+    // Edit product modal opens the full unified editor and updates fields
     document.querySelector(`[data-pd-modal="${firstAsin}"]`).click();
-    const modal = document.querySelector(".pd-edit-modal");
+    const modal = document.querySelector(".prod-edit-modal");
     expect(modal).not.toBeNull();
+    expect(modal.querySelector(".modal-head h3").textContent).toBe(`Edit product ${firstAsin}`);
     modal.querySelector('[name="freightCost"]').value = "1.45";
-    modal.querySelector('[name="note"]').value = "Modal saved";
+    modal.querySelector('[name="productionTime"]').value = "14";
+    modal.querySelector('[name="cartonUnits"]')?.value; // verify Carton details card exists
+    expect(modal.querySelector('[name="stockProduction"]')).not.toBeNull();
+    expect(modal.querySelector('[name="unitsPerCarton"]')).not.toBeNull();
     modal.querySelector('[data-ok]').click();
     await flush();
     expect(document.querySelector(`[data-pd-edit="freightCost"][data-asin="${firstAsin}"]`).textContent).toContain("$1.45");
-    expect(document.querySelector(`[data-pd-edit="note"][data-asin="${firstAsin}"]`).textContent).toContain("Modal saved");
+    expect(document.querySelector(`[data-pd-edit="productionLeadTime"][data-asin="${firstAsin}"]`).textContent).toContain("14");
+
+    // Inline Obsolete toggle works without the modal
+    document.querySelector(`[data-pd-toggle-obsolete="${firstAsin}"]`).click();
+    await flush();
+    expect(document.querySelector(`[data-pd-toggle-obsolete="${firstAsin}"]`).textContent).toBe("True");
+    document.querySelector(`[data-pd-toggle-obsolete="${firstAsin}"]`).click();
+    await flush();
+    expect(document.querySelector(`[data-pd-toggle-obsolete="${firstAsin}"]`).textContent).toBe("False");
 
     // Add dated landing cost for today -> shows custom value in ($X.XX) and renders nested sub-grid
     const todayIso = SP.iso(SP.today);
@@ -293,15 +305,21 @@ describe("/Products (Product details) page", () => {
     await flush();
     expect(document.querySelector('[data-pd-edit="shortName"][data-asin="B0GWFSPMYQ"]').textContent).toContain("Live Black");
 
-    // Edit modal leaves disabled parentShortName out when product has no parentAsin
+    // Unified Edit product modal saves lead times and carton details for standalone products
     document.querySelector('[data-pd-modal="B0SOLO0002"]').click();
-    const soloModal = document.querySelector(".pd-edit-modal");
-    expect(soloModal.querySelector('[name="parentShortName"]').disabled).toBe(true);
-    soloModal.querySelector('[name="note"]').value = "Solo note";
+    const soloModal = document.querySelector(".prod-edit-modal");
+    expect(soloModal).not.toBeNull();
+    soloModal.querySelector('[name="productionTime"]').value = "22";
+    soloModal.querySelector('[name="cartonLength"]').value = "16";
     soloModal.querySelector('[data-ok]').click();
     await flush();
     const soloPost = posts.find(p => p.asin === "B0SOLO0002");
-    expect("parentShortName" in soloPost).toBe(false);
+    expect(soloPost).toEqual({ action: "update", asin: "B0SOLO0002", productionLeadTime: 22, carton: { length: 16 } });
+
+    // Inline Obsolete toggle sends { obsolete } update cleanly
+    document.querySelector('[data-pd-toggle-obsolete="B0SOLO0002"]').click();
+    await flush();
+    expect(posts.at(-1)).toEqual({ action: "update", asin: "B0SOLO0002", obsolete: false });
 
     // Inline landing cost edit sends only changed field (omits freightCost when editing productionCost)
     document.querySelector('[data-gdet="B0GWFSPMYQ"]').click();
@@ -409,14 +427,14 @@ describe("/Products (Product details) page", () => {
     await flush();
     expect(posts).toHaveLength(postsBeforeBlur);
 
-    // 2. Edit modal sends ONLY modified fields so completed background edits are never overwritten
+    // 2. Unified Edit modal sends ONLY modified fields so completed background edits are never overwritten
     document.querySelector('[data-pd-modal="B0GWFSPMYQ"]').click();
-    const modal = document.querySelector(".pd-edit-modal");
-    modal.querySelector('[name="note"]').value = "Modal note only";
+    const modal = document.querySelector(".prod-edit-modal");
+    modal.querySelector('[name="freightCost"]').value = "2.25";
     modal.querySelector('[data-ok]').click();
     await flush();
     const modalPost = posts[posts.length - 1];
-    expect(modalPost).toEqual({ action: "update", asin: "B0GWFSPMYQ", note: "Modal note only" });
+    expect(modalPost).toEqual({ action: "update", asin: "B0GWFSPMYQ", freightCost: 2.25 });
     expect("productionCost" in modalPost).toBe(false);
 
     // 3. Out-of-order older mutation response must not overwrite newer committed UI snapshot
@@ -436,5 +454,30 @@ describe("/Products (Product details) page", () => {
     resolveFirstEdit();
     await flush();
     expect(document.querySelector('[data-pd-edit="freightCost"][data-asin="B0GWFSPMYQ"]').textContent).toContain("$3.45");
+  });
+
+  it("persists sample parentShortName across sibling products after navigating away and back", async () => {
+    stubFetch({});
+    await openApp("/Products", { env: "preview", realData: false });
+    await waitForSelector('[data-grid="pd"]');
+
+    document.querySelector('[data-pd-edit="parentShortName"][data-asin="DEMO1001AA"]').click();
+    const input = document.querySelector(".pd-inline-in");
+    input.value = "Weighted Rope Series";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await flush();
+    expect(document.querySelector('[data-pd-edit="parentShortName"][data-asin="DEMO1002BB"]').textContent).toBe("Weighted Rope Series");
+
+    history.pushState(null, "", "/Products/ROI");
+    const sw = document.querySelector(".data-switch input");
+    sw.checked = false;
+    sw.dispatchEvent(new Event("change"));
+    await waitForSelector('[data-grid="roi"]');
+    expect(document.querySelector('[data-grid="roi"]')).not.toBeNull();
+    history.pushState(null, "", "/Products");
+    sw.dispatchEvent(new Event("change"));
+    await waitForSelector('[data-grid="pd"]');
+    expect(document.querySelector('[data-pd-edit="parentShortName"][data-asin="DEMO1001AA"]').textContent).toBe("Weighted Rope Series");
+    expect(document.querySelector('[data-pd-edit="parentShortName"][data-asin="DEMO1002BB"]').textContent).toBe("Weighted Rope Series");
   });
 });

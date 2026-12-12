@@ -1,6 +1,7 @@
 import { ADS_KNOWN_ASINS_SQL, adsKnownAsinArgs, imageSource, refreshProducts } from "../ads/products.js";
 import { migrate } from "../db.js";
 import { addDays, todayIn } from "../http.js";
+import { HIDDEN_ASINS_SQL, isAsinHidden, toHiddenAsinSet } from "./hidden.js";
 import { costOn } from "../mcp/lib/products.js";
 import { DeadlineReached, applyCatalogWrite, inventorySyncedOn, isNewerTimestamp, knownAsins, refreshCatalog, refreshInventory, roiRevisionStmt } from "../spapi/sync.js";
 
@@ -301,15 +302,17 @@ export async function listRoiProducts(db, { profileId, timeZone = DEFAULT_TIME_Z
       { sql: "SELECT * FROM product_costs WHERE profile_id = ?", args: [profileId] },
       { sql: "SELECT asin, expected_fulfillment_fee, updated_at FROM product_roi_settings WHERE profile_id = ?", args: [profileId] },
       { sql: "SELECT COALESCE(SUM(rev), 0) AS rev FROM product_roi_refresh WHERE profile_id = ?", args: [profileId] },
+      { sql: HIDDEN_ASINS_SQL, args: [profileId] },
     ], "read"));
     if (typeof now !== "function" || todayIn(timeZone, getNow()) === asOf) break;
   }
-  const [catalog, inventory, parents, aspSales, adsProducts, productAds, knownExtra, costs, settings, revRow] = batch;
+  const [catalog, inventory, parents, aspSales, adsProducts, productAds, knownExtra, costs, settings, revRow, hiddenRes] = batch;
+  const hiddenAsins = toHiddenAsinSet(hiddenRes.rows);
 
   const byAsin = new Map();
   const ensure = asin => {
     const clean = String(asin || "").trim().toUpperCase();
-    if (!ASIN_RE.test(clean)) return null;
+    if (!ASIN_RE.test(clean) || hiddenAsins.has(clean)) return null;
     let entry = byAsin.get(clean);
     if (!entry) {
       entry = {
@@ -580,6 +583,25 @@ function parseTargetState(raw) {
   return null;
 }
 
+function pruneTargetState(state, hiddenSet) {
+  if (!state) return { state: null, changed: false };
+  const isVisible = a => !hiddenSet.has(a);
+  const all = state.all.filter(isVisible);
+  const todo = state.todo.filter(isVisible);
+  const retry = state.retry.filter(isVisible);
+  const cutoffs = {};
+  let cutoffsChanged = false;
+  for (const [a, rev] of Object.entries(state.cutoffs || {})) {
+    if (isVisible(a)) cutoffs[a] = rev;
+    else cutoffsChanged = true;
+  }
+  const changed = cutoffsChanged
+    || all.length !== state.all.length
+    || todo.length !== state.todo.length
+    || retry.length !== state.retry.length;
+  return { state: { all, todo, cutoffs, retry }, changed };
+}
+
 const serializeTargetState = ({ all, todo, cutoffs, retry }) => JSON.stringify({
   all,
   todo,
@@ -622,7 +644,10 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
       return { mode: "ads", generation: Number(existing.generation || 1), startedRev: Number(existing.started_rev || 0), targetAsins: [] };
     }
 
-    if (!asins.length) {
+    const hiddenSet = toHiddenAsinSet((await tx.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] })).rows);
+    const visibleAsins = asins.filter(a => !hiddenSet.has(a));
+
+    if (!visibleAsins.length) {
       await tx.execute({
         sql: `INSERT INTO product_roi_refresh (profile_id, kind, status, generation, last_asin, started_rev, target_asins, rev, updated_at)
               VALUES (?, ?, 'idle', 0, '', 0, '', 0, ?)
@@ -634,14 +659,16 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
 
     const resuming = existing?.status === "partial";
     const lastAsin = resuming ? String(existing.last_asin || "") : "";
-    const prevState = resuming ? parseTargetState(existing?.target_asins) : null;
+    const { state: prevState, changed: prevChanged } = resuming
+      ? pruneTargetState(parseTargetState(existing?.target_asins), hiddenSet)
+      : { state: null, changed: false };
     const prevAll = new Set(prevState?.all || []);
     const prevTodo = prevState?.todo || [];
     const remainingPrev = [...new Set([
       ...(lastAsin ? prevTodo.filter(a => a > lastAsin) : prevTodo),
       ...(prevState?.retry || []),
     ])].sort();
-    const hasNewTargets = resuming && asins.some(a => !prevAll.has(a));
+    const hasNewTargets = resuming && visibleAsins.some(a => !prevAll.has(a));
     if (resuming && prevState && !hasNewTargets && !remainingPrev.length) {
       const nextStatus = adsPending ? "ads" : "idle";
       const generation = Number(existing.generation || 1);
@@ -653,10 +680,10 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
     }
     const pendingSet = new Set(remainingPrev);
     const targetAsins = !resuming
-      ? asins
+      ? visibleAsins
       : hasNewTargets
-        ? asins.filter(a => !prevAll.has(a) || pendingSet.has(a))
-        : (remainingPrev.length ? remainingPrev : asins);
+        ? visibleAsins.filter(a => !prevAll.has(a) || pendingSet.has(a))
+        : (remainingPrev.length ? remainingPrev : visibleAsins);
     const startFresh = !resuming || hasNewTargets || !remainingPrev.length;
     const existingStartedRev = Number(existing?.started_rev || 0);
     const prevCutoffs = prevState?.cutoffs || {};
@@ -673,7 +700,7 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
 
     if (startFresh) {
       const generation = Number(existing?.generation || 0) + 1;
-      const meta = Object.keys(cutoffs).length ? { all: asins, todo: targetAsins, cutoffs } : { all: asins, todo: targetAsins };
+      const meta = Object.keys(cutoffs).length ? { all: visibleAsins, todo: targetAsins, cutoffs } : { all: visibleAsins, todo: targetAsins };
       await tx.execute({
         sql: `INSERT INTO product_roi_refresh (profile_id, kind, status, generation, last_asin, started_rev, target_asins, rev, updated_at)
               VALUES (?, ?, 'partial', ?, '', ?, ?, 0, ?)
@@ -687,6 +714,13 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
         args: [profileId, kind, generation, totalRev, JSON.stringify(meta), at],
       });
       return { mode: "catalog", generation, startedRev: totalRev, cutoffs, targetAsins };
+    }
+
+    if (prevChanged && prevState) {
+      await tx.execute({
+        sql: "UPDATE product_roi_refresh SET target_asins = ?, updated_at = ? WHERE profile_id = ? AND kind = ? AND generation = ? AND status = 'partial'",
+        args: [serializeTargetState(prevState), at, profileId, kind, Number(existing.generation || 1)],
+      });
     }
 
     return { mode: "catalog", generation: Number(existing.generation || 1), startedRev: existingStartedRev, cutoffs: prevCutoffs, targetAsins };
@@ -708,10 +742,15 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
   const saveExpectedFeeIfAllowed = async (tx, asin, rawFee) => {
     const feeVal = round2(Number(rawFee));
     if (feeVal == null || !Number.isFinite(feeVal)) return false;
-    const existingSetting = (await tx.execute({
-      sql: "SELECT manual_rev FROM product_roi_settings WHERE profile_id = ? AND asin = ?",
-      args: [profileId, asin],
-    })).rows[0];
+    const [settingRes, hidden] = await Promise.all([
+      tx.execute({
+        sql: "SELECT manual_rev FROM product_roi_settings WHERE profile_id = ? AND asin = ?",
+        args: [profileId, asin],
+      }),
+      isAsinHidden(tx, profileId, asin),
+    ]);
+    if (hidden) return false;
+    const existingSetting = settingRes.rows[0];
     const cutoffRev = claim.cutoffs && Object.hasOwn(claim.cutoffs, asin) ? claim.cutoffs[asin] : claim.startedRev;
     if (Number(existingSetting?.manual_rev || 0) > cutoffRev) return false;
     const feeAt = new Date(now()).toISOString();
@@ -751,9 +790,12 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
       args: [serializeTargetState({ ...state, retry: [...retrySet].sort() }), profileId, kind, claim.generation],
     });
   };
+  const acceptedOutcomes = new Set();
   const cat = await refreshCatalog(db, sp, profileId, today, claim.targetAsins, at, {
     timeUp,
     stepTimeUp: timeUp,
+    shouldSkip: asin => isAsinHidden(db, profileId, asin),
+    onSkip: asin => withWriteTx(db, tx => recordRetry(tx, asin, true)),
     async commitWrite(_db, _stmts, _meta, fetched) {
       // Verify generation ownership and scoped freshness inside one write transaction, commit
       // catalog rows (and confirmed expected fee when requested), and bump rev together.
@@ -764,6 +806,10 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
         })).rows[0];
         if (!stateRow || stateRow.status !== "partial" || Number(stateRow.generation) !== claim.generation) {
           return { status: "rejected", feeSaved: false };
+        }
+        if (await isAsinHidden(tx, profileId, fetched.meta.asin)) {
+          await recordRetry(tx, fetched.meta.asin, true);
+          return { status: "skipped", feeSaved: false };
         }
         const res = await applyCatalogWrite(tx, { profileId, date: today, at, fetched });
         if (res.status === "rejected") return { status: "rejected", feeSaved: false };
@@ -783,6 +829,7 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
         }
         return { status: res.status, feeSaved };
       });
+      if (saved.status !== "rejected" && saved.status !== "skipped") acceptedOutcomes.add(fetched.meta.asin);
       if (saved.feeSaved) updatedCount++;
       return { status: saved.status };
     },
@@ -808,15 +855,28 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
       })).rows[0];
       if (!row) return false;
       if (row.status !== "partial") return true;
-      const state = parseTargetState(row.target_asins);
+      const hiddenSet = toHiddenAsinSet((await tx.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] })).rows);
+      const { state, changed: stateChanged } = pruneTargetState(parseTargetState(row.target_asins), hiddenSet);
       const persisted = state?.todo;
-      const coveredSet = new Set(claim.targetAsins);
+      const coveredSet = acceptedOutcomes;
+      const allSet = new Set(state?.all || []);
+      const newlyVisible = state ? asins.filter(a => !hiddenSet.has(a) && !allSet.has(a) && !coveredSet.has(a)) : [];
+      if (newlyVisible.length) {
+        state.all = [...new Set([...state.all, ...newlyVisible])].sort();
+        state.todo = [...new Set([...state.todo, ...newlyVisible])].sort();
+        state.retry = [...new Set([...state.retry, ...newlyVisible])].sort();
+      }
       const lastDone = String(row.last_asin || "");
-      if (!persisted || persisted.some(t => !coveredSet.has(t) && t > lastDone)) {
+      // Failed fetches or ASINs unhidden mid-run keep the generation open for the next run to try again.
+      if (!persisted || newlyVisible.length || persisted.some(t => !coveredSet.has(t) && t > lastDone) || state.retry.length) {
+        if (state && (stateChanged || newlyVisible.length)) {
+          await tx.execute({
+            sql: "UPDATE product_roi_refresh SET target_asins = ? WHERE profile_id = ? AND kind = ? AND generation = ? AND status = 'partial'",
+            args: [serializeTargetState(state), profileId, kind, claim.generation],
+          });
+        }
         return false;
       }
-      // Failed fetches keep the generation open for the next run to try again.
-      if (state.retry.length) return false;
       await tx.execute({
         sql: `UPDATE product_roi_refresh
               SET status = ?, last_asin = '', target_asins = '', updated_at = ?
@@ -915,8 +975,14 @@ export async function refreshRoiProducts(db, {
           });
           return start;
         });
+        const hiddenRes = await db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] });
+        const hiddenAsins = toHiddenAsinSet(hiddenRes.rows);
         const timeoutMs = Math.max(1, Math.min(8000, deadline - now()));
-        await refreshProducts(db, ads, profileId, new Date(now()).toISOString(), { timeoutMs, staleBefore: passStart });
+        await refreshProducts(db, ads, profileId, new Date(now()).toISOString(), {
+          timeoutMs,
+          staleBefore: passStart,
+          excludeAsins: hiddenAsins,
+        });
       } catch (err) {
         adsSkipped = true;
         if (err.name !== "AbortError" && err.name !== "TimeoutError" && !timeUp()) {
@@ -983,15 +1049,19 @@ export async function updateExpectedFulfillmentFees(db, {
   } else {
     const at = new Date(now()).toISOString();
     updatedCount = await withWriteTx(db, async tx => {
-      const { rows } = await tx.execute({
-        sql: "SELECT asin, sku, fba_fee, updated_at FROM sp_products WHERE profile_id = ?",
-        args: [profileId],
-      });
+      const [{ rows }, hiddenRes] = await Promise.all([
+        tx.execute({
+          sql: "SELECT asin, sku, fba_fee, updated_at FROM sp_products WHERE profile_id = ?",
+          args: [profileId],
+        }),
+        tx.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] }),
+      ]);
+      const hiddenAsins = toHiddenAsinSet(hiddenRes.rows);
       const seen = new Set();
       const feeByAsin = new Map();
       for (const r of sortCatalogRowsNewestFirst(rows)) {
         const asin = String(r.asin || "").trim().toUpperCase();
-        if (!ASIN_RE.test(asin) || seen.has(asin)) continue;
+        if (!ASIN_RE.test(asin) || hiddenAsins.has(asin) || seen.has(asin)) continue;
         seen.add(asin);
         if (r.fba_fee == null) continue;
         const val = round2(Number(r.fba_fee));

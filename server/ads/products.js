@@ -1,5 +1,6 @@
 import { migrate } from "../db.js";
 import { addDays, isoDate, todayIn } from "../http.js";
+import { HIDDEN_ASINS_SQL, toHiddenAsinSet } from "../products/hidden.js";
 import { roiRevisionStmt } from "../spapi/sync.js";
 import { normalizeProductSet, productList } from "./zero-sales.js";
 
@@ -46,7 +47,7 @@ const beforeCutoff = (ts, cutoff, cutoffMs) => {
  * `staleBefore` (an ISO time), ASINs stored or tried since then are skipped, so a pass cut off by
  * its time limit carries on where it stopped.
  */
-export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, missingImageOnly = false, staleBefore = "", extraAsins = [], extraOnly = false, onStored } = {}) {
+export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, missingImageOnly = false, staleBefore = "", extraAsins = [], extraOnly = false, excludeAsins = null, onSkip = null, onPageDone = null, onStored } = {}) {
   await migrate(db);
   const deadline = signal ?? AbortSignal.timeout(timeoutMs);
   // History rows list an ad group's ASINs comma-separated; a group advertising several needs them all.
@@ -62,8 +63,12 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
   const updatedByAsin = new Map(existingRows.rows.map(r => [String(r.asin), String(r.updated_at || "")]));
   const hasImageByAsin = new Set(existingRows.rows.filter(r => String(r.image_url || "").trim() !== "").map(r => String(r.asin)));
   const attemptedByAsin = new Map(attemptRows.rows.map(r => [String(r.asin), String(r.attempted_at || "")]));
-  const extra = (extraAsins || []).map(a => String(a || "").trim().toUpperCase()).filter(Boolean);
-  const allAsins = [...new Set(extraOnly ? extra : [...known.rows.flatMap(r => String(r.asin).split(",")), ...extra])].filter(Boolean);
+  const normAsinList = list => list.map(a => String(a || "").trim().toUpperCase()).filter(Boolean);
+  const extra = normAsinList(extraAsins || []);
+  const callerExcluded = new Set(normAsinList([...(excludeAsins || [])]));
+  const knownAsins = extraOnly ? [] : normAsinList(known.rows.flatMap(r => String(r.asin || "").split(",")));
+  const allAsins = [...new Set([...knownAsins, ...extra])]
+    .filter(a => !callerExcluded.has(a));
   const isIso = ts => /^\d{4}-/.test(ts);
   const byOldestStamp = stampMap => (a, b) => {
     const ta = stampMap.get(a) || "", tb = stampMap.get(b) || "";
@@ -93,9 +98,22 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
       ...existing.filter(a => notThisPass(updatedByAsin)(a) && notThisPass(attemptedByAsin)(a)),
     ];
   let updated = 0;
-  for (let i = 0; i < asins.length; i += PAGE) {
+  let liveHidden = new Set();
+  for (let idx = 0; idx < asins.length;) {
     deadline.throwIfAborted();
-    const pageAsins = asins.slice(i, i + PAGE);
+    if (excludeAsins != null) {
+      liveHidden = toHiddenAsinSet((await db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] })).rows);
+    }
+    const pageAsins = [];
+    while (idx < asins.length && pageAsins.length < PAGE) {
+      const candidate = asins[idx++];
+      if (callerExcluded.has(candidate) || liveHidden.has(candidate)) {
+        if (liveHidden.has(candidate)) onSkip?.(candidate);
+        continue;
+      }
+      pageAsins.push(candidate);
+    }
+    if (!pageAsins.length) break;
     const { status, data } = await ads.request("POST", "/product/metadata", {
       profileId,
       signal: deadline,
@@ -151,6 +169,7 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
     // A page where Amazon returned nothing only records attempts, which the ROI list doesn't read.
     if (returnedCount) pageStmts.push(roiRevisionStmt(profileId, at));
     if (pageStmts.length) await db.batch(pageStmts, "write");
+    onPageDone?.(pageAsins);
     updated += returnedCount;
     // Reported per committed page, so a caller still learns about earlier pages when a later one fails.
     if (returnedCount) onStored?.(returnedCount);

@@ -521,7 +521,7 @@ const SCHEMA = [
     stock_production INTEGER NOT NULL DEFAULT 0, stock_inbound INTEGER NOT NULL DEFAULT 0,
     stock_inbound_3pl INTEGER NOT NULL DEFAULT 0, stock_inbound_awd INTEGER NOT NULL DEFAULT 0,
     stock_3pl INTEGER NOT NULL DEFAULT 0, stock_3pl_fba INTEGER NOT NULL DEFAULT 0,
-    settings_version INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+    stocks_updated_at TEXT NOT NULL DEFAULT '', settings_version INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, asin)
   )`,
   // User-managed short names per parent ASIN, shared by its child ASINs.
@@ -759,7 +759,7 @@ export async function migrate(db) {
         "stock_production INTEGER NOT NULL DEFAULT 0", "stock_inbound INTEGER NOT NULL DEFAULT 0",
         "stock_inbound_3pl INTEGER NOT NULL DEFAULT 0", "stock_inbound_awd INTEGER NOT NULL DEFAULT 0",
         "stock_3pl INTEGER NOT NULL DEFAULT 0", "stock_3pl_fba INTEGER NOT NULL DEFAULT 0",
-        "settings_version INTEGER NOT NULL DEFAULT 0",
+        "stocks_updated_at TEXT NOT NULL DEFAULT ''", "settings_version INTEGER NOT NULL DEFAULT 0",
       ].filter(c => !settingCols.includes(c.split(" ")[0]));
       if (settingMissing.length) {
         await tx.batch(settingMissing.map(c => `ALTER TABLE product_settings ADD COLUMN ${c}`));

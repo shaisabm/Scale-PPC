@@ -5,6 +5,8 @@ import { requireUser } from "../auth.js";
 import { getDb, migrate } from "../db.js";
 import { addDays, json, todayIn } from "../http.js";
 import { round } from "../mcp/lib/metrics.js";
+import { HIDDEN_ASINS_SQL, isAsinHidden, toHiddenAsinSet } from "./hidden.js";
+import { STOCK_STAGE_MAP, hasNonZeroSettingStocks, resolveSyncedStocks, writeStockLocationsTx } from "./stock-sync.js";
 import { createSpClient, hasSpCredentials, spConfig } from "../spapi/client.js";
 import { catalogRemaining, knownAsins, refreshCatalog, refreshInventory } from "../spapi/sync.js";
 
@@ -138,7 +140,7 @@ const hasImageUrl = v => String(v || "").trim() !== "";
 
 async function readInventoryState(db, { profileId, today }) {
   const start = addDays(today, -30);
-  const [catalogRes, latestRes, snapRes, aspRes, adsProdRes, locRes] = await db.batch([
+  const [catalogRes, latestRes, snapRes, aspRes, adsProdRes, locRes, settingRes] = await db.batch([
     {
       sql: `SELECT asin, sku, parent_asin, title, price, referral_fee, fba_fee, other_fees, fees_price, image_url, updated_at
             FROM sp_products WHERE profile_id = ?`,
@@ -155,6 +157,11 @@ async function readInventoryState(db, { profileId, today }) {
     },
     { sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT * FROM product_stock_locations WHERE profile_id = ?", args: [profileId] },
+    {
+      sql: `SELECT asin, hidden, preferred_sku, stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba, stocks_updated_at, updated_at
+            FROM product_settings WHERE profile_id = ?`,
+      args: [profileId],
+    },
   ], "read");
 
   const invDate = latestRes.rows[0]?.d ? String(latestRes.rows[0].d) : null;
@@ -247,8 +254,22 @@ async function readInventoryState(db, { profileId, today }) {
     if (ASIN_RE.test(asin)) locByAsin.set(asin, r);
   }
 
-  const allAsins = [...new Set([...catalog.keys(), ...invByAsin.keys(), ...locByAsin.keys()])].sort();
-  return { snapshotDate, syncedAt, allAsins, catalog, invByAsin, aspByAsin, adsProd, locByAsin };
+  const settingsByAsin = new Map();
+  const hiddenRows = [];
+  const settingStockAsins = [];
+  for (const r of settingRes.rows) {
+    const asin = String(r.asin || "").trim().toUpperCase();
+    if (!ASIN_RE.test(asin)) continue;
+    settingsByAsin.set(asin, r);
+    if (r.hidden) hiddenRows.push({ asin });
+    if (hasNonZeroSettingStocks(r)) settingStockAsins.push(asin);
+  }
+
+  const hiddenAsins = toHiddenAsinSet(hiddenRows);
+  const candidateAsins = [...new Set([...catalog.keys(), ...invByAsin.keys(), ...locByAsin.keys(), ...settingStockAsins])];
+  const allAsins = candidateAsins.filter(asin => !hiddenAsins.has(asin)).sort();
+  const hiddenInventoryCount = candidateAsins.length - allAsins.length;
+  return { snapshotDate, syncedAt, allAsins, hiddenAsins, hiddenInventoryCount, catalog, invByAsin, aspByAsin, adsProd, locByAsin, settingsByAsin };
 }
 
 function buildRows(state) {
@@ -257,9 +278,12 @@ function buildRows(state) {
     const inv = state.invByAsin.get(asin);
     const ads = state.adsProd.get(asin);
     const loc = state.locByAsin.get(asin);
+    const stocks = resolveSyncedStocks(state.settingsByAsin?.get(asin), loc);
 
     const title = String(cat?.title || ads?.title || inv?.title || "");
-    const sku = String(cat?.sku || inv?.sku || "");
+    const prefSku = String(state.settingsByAsin?.get(asin)?.preferred_sku || "").trim();
+    const defaultSku = String(cat?.sku || inv?.sku || "");
+    const sku = prefSku || defaultSku;
     const price = cat?.price != null ? Number(cat.price) : state.aspByAsin.get(asin) ?? null;
     const referralRate = cat?.fees_price && cat?.referral_fee != null
       ? Number(cat.referral_fee) / Number(cat.fees_price)
@@ -271,18 +295,19 @@ function buildRows(state) {
     return computeInventoryRow({
       asin,
       sku,
+      defaultSku,
       title,
       image: hasImage ? `/api/ads/product-image?asin=${encodeURIComponent(asin)}` : null,
       price,
       referralRate,
       fbaFee,
       otherFees,
-      prod: Number(loc?.production || 0),
-      freight: Number(loc?.freight || 0),
-      to3pl: Number(loc?.to_3pl || 0),
-      toawd: Number(loc?.to_awd || 0),
-      tpl: Number(loc?.tpl || 0),
-      tplfba: Number(loc?.tpl_to_fba || 0),
+      prod: stocks.production,
+      freight: stocks.inbound,
+      to3pl: stocks.inboundTo3pl,
+      toawd: stocks.inboundToAwd,
+      tpl: stocks.tpl,
+      tplfba: stocks.tplToFba,
       inbound: inv?.inbound || 0,
       avail: inv?.avail || 0,
       transfer: inv?.transfer || 0,
@@ -304,7 +329,7 @@ export async function getInventoryValue(db, { profileId, today = todayIn("Americ
     let stored = 0;
     try {
       await refreshProducts(db, ads, profileId, new Date().toISOString(), {
-        timeoutMs: 4000, missingImageOnly: true, extraOnly: true, extraAsins: missingImages, onStored: n => { stored += n; },
+        timeoutMs: 4000, missingImageOnly: true, extraOnly: true, extraAsins: missingImages, excludeAsins: state.hiddenAsins, onStored: n => { stored += n; },
       });
     } catch {
       // Missing thumbnails are non-fatal; any earlier pages stored in Turso are still read below.
@@ -324,11 +349,15 @@ export async function getInventoryValue(db, { profileId, today = todayIn("Americ
     syncedAt: state.syncedAt,
     hasSpCreds,
     rows,
+    hiddenAsins: [...state.hiddenAsins].sort(),
+    hiddenInventoryCount: state.hiddenInventoryCount,
     totals: summarizeInventoryRows(rows),
   };
 }
 
-const STOCK_LOCATION_ASINS_SQL = "SELECT asin FROM product_stock_locations WHERE profile_id = ?";
+const STOCK_LOCATION_ASINS_SQL = `SELECT asin FROM product_stock_locations WHERE profile_id = ?
+  UNION SELECT asin FROM product_settings WHERE profile_id = ?
+    AND (stock_production > 0 OR stock_inbound > 0 OR stock_inbound_3pl > 0 OR stock_inbound_awd > 0 OR stock_3pl > 0 OR stock_3pl_fba > 0)`;
 const CATALOG_CANDIDATE_ASINS_SQL = `${STOCK_LOCATION_ASINS_SQL}
   UNION SELECT DISTINCT asin FROM sp_products WHERE profile_id = ?`;
 const normAsin = v => String(v || "").trim().toUpperCase();
@@ -339,9 +368,9 @@ const mergeAsins = (...lists) => [...new Set(lists.flat().map(normAsin))].filter
  * manual stock counts (on the grid but in none of the synced tables), skipping any that already have
  * an Ads or catalog image, as the page load does.
  */
-async function missingImageAsins(db, profileId, knownList) {
+async function missingImageAsins(db, profileId, knownList, hiddenAsins = new Set()) {
   const [stockRes, imagedRes] = await db.batch([
-    { sql: STOCK_LOCATION_ASINS_SQL, args: [profileId] },
+    { sql: STOCK_LOCATION_ASINS_SQL, args: [profileId, profileId] },
     {
       sql: `SELECT asin, image_url FROM sp_products WHERE profile_id = ? AND image_url <> ''
             UNION ALL SELECT asin, image_url FROM ads_products WHERE profile_id = ? AND image_url <> ''`,
@@ -349,7 +378,7 @@ async function missingImageAsins(db, profileId, knownList) {
     },
   ], "read");
   const imaged = new Set(imagedRes.rows.filter(r => hasImageUrl(r.image_url)).map(r => normAsin(r.asin)));
-  return mergeAsins(knownList, stockRes.rows.map(r => r.asin)).filter(a => !imaged.has(a));
+  return mergeAsins(knownList, stockRes.rows.map(r => r.asin)).filter(a => !imaged.has(a) && !hiddenAsins.has(a));
 }
 
 /** Runs a read-only SP-API inventory & catalog refresh plus Ads image lookup, then returns updated rows. */
@@ -368,14 +397,26 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
     }
   }
   let asins = [];
-  try {
-    const [known, extraRes] = await Promise.all([
+  let hiddenAsins = null;
+  const [catalogRes, hiddenRes] = await Promise.allSettled([
+    Promise.all([
       knownAsins(db, profileId, adsProfileId),
-      db.execute({ sql: CATALOG_CANDIDATE_ASINS_SQL, args: [profileId, profileId] }),
-    ]);
-    asins = mergeAsins(known, extraRes.rows.map(r => r.asin));
-  } catch (err) {
-    errors.push(`Catalog: ${err.message}`);
+      db.execute({ sql: CATALOG_CANDIDATE_ASINS_SQL, args: [profileId, profileId, profileId] }),
+    ]),
+    db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] }),
+  ]);
+  if (hiddenRes.status === "fulfilled") {
+    hiddenAsins = toHiddenAsinSet(hiddenRes.value.rows);
+  } else {
+    errors.push(`Catalog: ${hiddenRes.reason.message}`);
+  }
+  if (catalogRes.status === "fulfilled") {
+    const [known, extraRes] = catalogRes.value;
+    if (hiddenAsins) {
+      asins = mergeAsins(known, extraRes.rows.map(r => r.asin)).filter(a => !hiddenAsins.has(a));
+    }
+  } else {
+    errors.push(`Catalog: ${catalogRes.reason.message}`);
   }
   if (asins.length) {
     if (timeUp()) {
@@ -385,7 +426,10 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
         const due = await catalogRemaining(db, profileId, today, asins);
         const dueSet = new Set(due);
         const orderedAsins = [...due, ...asins.filter(a => !dueSet.has(a))];
-        const { errors: catErrors, complete } = await refreshCatalog(db, sp, profileId, today, orderedAsins, at, { timeUp });
+        const { errors: catErrors, complete } = await refreshCatalog(db, sp, profileId, today, orderedAsins, at, {
+          timeUp,
+          shouldSkip: asin => isAsinHidden(db, profileId, asin),
+        });
         errors.push(...catErrors);
         if (!complete && timeUp()) errors.push("Catalog refresh reached the time limit; remaining products can be refreshed again.");
       } catch (err) {
@@ -394,9 +438,9 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
     }
   }
   const remainingAdsMs = () => (deadline === Infinity ? 5000 : Math.min(5000, Math.floor(deadline - Date.now() - 2000)));
-  if (ads && remainingAdsMs() >= 250) {
+  if (ads && hiddenAsins && remainingAdsMs() >= 250) {
     try {
-      const imageAsins = await missingImageAsins(db, profileId, asins);
+      const imageAsins = await missingImageAsins(db, profileId, asins, hiddenAsins);
       const adsBudgetMs = remainingAdsMs();
       if (imageAsins.length && adsBudgetMs >= 250) {
         await refreshProducts(db, ads, profileId, at, {
@@ -404,6 +448,7 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
           missingImageOnly: true,
           extraOnly: true,
           extraAsins: imageAsins,
+          excludeAsins: hiddenAsins,
         });
       }
     } catch {
@@ -434,41 +479,54 @@ export async function saveProductStockLocations(db, { profileId, asin, locations
     }
   }
   await migrate(db);
-  const selectStmt = {
-    sql: "SELECT production, freight, to_3pl, to_awd, tpl, tpl_to_fba FROM product_stock_locations WHERE profile_id = ? AND asin = ?",
+  const locStmt = {
+    sql: "SELECT production, freight, to_3pl, to_awd, tpl, tpl_to_fba, updated_at FROM product_stock_locations WHERE profile_id = ? AND asin = ?",
     args: [profileId, cleanAsin],
   };
-  let selectRes;
+  const setStmt = {
+    sql: "SELECT stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba, updated_at, stocks_updated_at FROM product_settings WHERE profile_id = ? AND asin = ?",
+    args: [profileId, cleanAsin],
+  };
+  let merged;
   if (!supplied.length) {
-    selectRes = await db.execute(selectStmt);
+    const [locRes, setRes] = await db.batch([locStmt, setStmt], "read");
+    merged = resolveSyncedStocks(setRes.rows[0], locRes.rows[0]);
   } else {
-    const updates = supplied.map(([, col]) => `${col} = excluded.${col}`).join(", ");
-    const results = await db.batch([
-      {
-        sql: `INSERT INTO product_stock_locations (profile_id, asin, production, freight, to_3pl, to_awd, tpl, tpl_to_fba, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-              ON CONFLICT (profile_id, asin) DO UPDATE SET ${updates}, updated_at = excluded.updated_at`,
-        args: [profileId, cleanAsin, values.prod, values.freight, values.to3pl, values.toawd, values.tpl, values.tplfba, at],
-      },
-      {
-        sql: `DELETE FROM product_stock_locations
-              WHERE profile_id = ? AND asin = ?
-                AND production = 0 AND freight = 0 AND to_3pl = 0 AND to_awd = 0 AND tpl = 0 AND tpl_to_fba = 0`,
-        args: [profileId, cleanAsin],
-      },
-      selectStmt,
-    ], "write");
-    selectRes = results[2];
+    const suppliedKeys = new Set(supplied.map(([k]) => k));
+    const tx = await db.transaction("write");
+    try {
+      const [locRes, setRes] = await Promise.all([tx.execute(locStmt), tx.execute(setStmt)]);
+      merged = resolveSyncedStocks(setRes.rows[0], locRes.rows[0]);
+      for (const stage of STOCK_STAGE_MAP) {
+        if (suppliedKeys.has(stage.invKey)) merged[stage.key] = values[stage.invKey];
+      }
+      await writeStockLocationsTx(tx, { profileId, asin: cleanAsin, stocks: merged, at });
+      await tx.execute({
+        sql: `INSERT INTO product_settings (profile_id, asin, stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba, stocks_updated_at, settings_version, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+              ON CONFLICT (profile_id, asin) DO UPDATE SET
+                stock_production = excluded.stock_production,
+                stock_inbound = excluded.stock_inbound,
+                stock_inbound_3pl = excluded.stock_inbound_3pl,
+                stock_inbound_awd = excluded.stock_inbound_awd,
+                stock_3pl = excluded.stock_3pl,
+                stock_3pl_fba = excluded.stock_3pl_fba,
+                stocks_updated_at = excluded.stocks_updated_at,
+                settings_version = product_settings.settings_version + 1,
+                updated_at = excluded.updated_at`,
+        args: [profileId, cleanAsin, ...STOCK_STAGE_MAP.map(s => merged[s.key]), at, at],
+      });
+      await tx.commit();
+    } catch (err) {
+      await tx.rollback().catch(() => {});
+      throw err;
+    } finally {
+      tx.close();
+    }
   }
-  const stored = selectRes.rows[0];
   return {
     asin: cleanAsin,
-    prod: Number(stored?.production || 0),
-    freight: Number(stored?.freight || 0),
-    to3pl: Number(stored?.to_3pl || 0),
-    toawd: Number(stored?.to_awd || 0),
-    tpl: Number(stored?.tpl || 0),
-    tplfba: Number(stored?.tpl_to_fba || 0),
+    ...Object.fromEntries(STOCK_STAGE_MAP.map(s => [s.invKey, Number(merged[s.key] || 0)])),
   };
 }
 

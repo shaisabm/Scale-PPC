@@ -1,9 +1,12 @@
 import { createClient } from "@libsql/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { GET as routeGet, POST as routePost } from "../../api/[route].js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
-import { migrate } from "../../server/db.js";
-import { ProductInputError, bulkSetProductHidden, handleProductsRoute, listProducts, updateProduct } from "../../server/products/details.js";
+import { getDb, migrate } from "../../server/db.js";
+import { refreshProducts } from "../../server/ads/products.js";
+import { ProductInputError, bulkSetProductHidden, handleProductsRoute, listProducts, refreshProductCatalog, updateProduct } from "../../server/products/details.js";
 import { saveProductCarton } from "../../server/products/package.js";
+import { cmpTsDesc, resolveSyncedStocks } from "../../server/products/stock-sync.js";
 import { createSpClient } from "../../server/spapi/client.js";
 import { SALES_TRAFFIC, storeSalesTraffic, syncSellingPartner } from "../../server/spapi/sync.js";
 
@@ -570,6 +573,579 @@ describe("Products settings and collector follow-ups", () => {
       asin: "B0CART0001",
       carton: { length: 12 },
       defaultSku: "",
+    });
+  });
+
+  describe("hiding listings across Products routes", () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    });
+
+    it("removes hidden listings from /Products, InventoryValue, ROI, and Package while keeping them on HideShow, and restores them when unhidden", async () => {
+      vi.stubEnv("SESSION_SECRET", "test-secret");
+      vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", PROFILE);
+      for (const k of [
+        "SP_API_PROD_CLIENT_ID", "SP_API_PROD_CLIENT_SECRET", "SP_API_PROD_REFRESH_TOKEN",
+        "AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN",
+      ]) vi.stubEnv(k, "");
+
+      const db = await migrate(getDb());
+      await db.batch([
+        {
+          sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, price, referral_fee, fba_fee, other_fees, fees_price, status, updated_at)
+                VALUES (?, 'B0HIDE0001', 'SKU-H1', 'B0PAR00001', 'Hidden One', 25.00, 3.75, 5.00, 0, 25.00, 'Active', '2026-12-10T01:00:00Z')`,
+          args: [PROFILE],
+        },
+        {
+          sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, price, referral_fee, fba_fee, other_fees, fees_price, status, updated_at)
+                VALUES (?, 'B0HIDE0002', 'SKU-H2', 'B0PAR00001', 'Hidden Two', 30.00, 4.50, 6.00, 0, 30.00, 'Active', '2026-12-10T01:00:00Z')`,
+          args: [PROFILE],
+        },
+        {
+          sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, price, referral_fee, fba_fee, other_fees, fees_price, status, updated_at)
+                VALUES (?, 'B0SHOW0003', 'SKU-S3', 'B0PAR00001', 'Visible Three', 20.00, 3.00, 4.00, 0, 20.00, 'Active', '2026-12-10T01:00:00Z')`,
+          args: [PROFILE],
+        },
+        // Same ASIN in another profile must stay isolated and unaffected.
+        {
+          sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, status, updated_at)
+                VALUES ('222', 'B0HIDE0001', 'OTHER-SKU', 'Other Store', 15.00, 2.25, 3.00, 0, 15.00, 'Active', '2026-12-10T01:00:00Z')`,
+        },
+        {
+          sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, product_name, fulfillable, total, synced_at)
+                VALUES (?, '2026-12-10', 'SKU-H1', 'B0HIDE0001', 'Hidden One', 10, 10, '2026-12-10T02:00:00Z')`,
+          args: [PROFILE],
+        },
+        {
+          sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, product_name, fulfillable, total, synced_at)
+                VALUES (?, '2026-12-10', 'SKU-S3', 'B0SHOW0003', 'Visible Three', 5, 5, '2026-12-10T02:00:00Z')`,
+          args: [PROFILE],
+        },
+        {
+          sql: "INSERT INTO product_cartons (profile_id, asin, length_in, units_per_carton, updated_at) VALUES (?, 'B0HIDE0001', 12, 6, '2026-12-10T02:00:00Z')",
+          args: [PROFILE],
+        },
+        {
+          sql: "INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at) VALUES (?, 'B0HIDE0001', '', '', 6, 1, '2026-12-10T02:00:00Z')",
+          args: [PROFILE],
+        },
+      ], "write");
+
+      const authHeaders = {
+        cookie: `${SESSION_COOKIE}=${createSessionToken("test-secret")}`,
+        origin: "https://app.test",
+        "content-type": "application/json",
+      };
+      const reqGet = url => routeGet(new Request(url, { headers: { cookie: authHeaders.cookie } }));
+      const reqPost = (url, body) => routePost(new Request(url, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify(body),
+      }));
+
+      // Bulk hide B0HIDE0001 and modal-hide B0HIDE0002 through the HideShow route.
+      const bulkRes = await reqPost("https://app.test/api/products?view=hide-show", {
+        action: "bulkHide",
+        asins: ["B0HIDE0001"],
+        hidden: true,
+      });
+      expect(bulkRes.status).toBe(200);
+      expect((await bulkRes.json()).products.map(p => p.asin).sort()).toEqual(["B0HIDE0001", "B0HIDE0002", "B0SHOW0003"]);
+
+      const modalRes = await reqPost("https://app.test/api/products?view=hide-show", {
+        action: "update",
+        asin: "B0HIDE0002",
+        hidden: true,
+      });
+      expect(modalRes.status).toBe(200);
+      expect((await modalRes.json()).products.find(p => p.asin === "B0HIDE0002")?.hidden).toBe(true);
+
+      // Hide/show page still receives all listings with accurate hidden flags.
+      const hsBody = await (await reqGet("https://app.test/api/products?view=hide-show")).json();
+      expect(hsBody.products.map(p => [p.asin, p.hidden]).sort()).toEqual([
+        ["B0HIDE0001", true],
+        ["B0HIDE0002", true],
+        ["B0SHOW0003", false],
+      ]);
+
+      // /Products, InventoryValue, ROI, and Package exclude hidden listings (and InventoryValue totals exclude their stock/value).
+      const detailsBody = await (await reqGet("https://app.test/api/products")).json();
+      expect(detailsBody.products.map(p => p.asin)).toEqual(["B0SHOW0003"]);
+
+      const invBody = await (await reqGet("https://app.test/api/products?view=inventory-value")).json();
+      expect(invBody.rows.map(r => r.asin)).toEqual(["B0SHOW0003"]);
+      expect(invBody.totals).toMatchObject({ avail: 5, totalStock: 5, inAmazonValue: 65, totalValue: 65 });
+
+      const roiBody = await (await reqGet("https://app.test/api/products?view=roi")).json();
+      expect(roiBody.products.map(p => p.asin)).toEqual(["B0SHOW0003"]);
+
+      const pkgBody = await (await reqGet("https://app.test/api/products?view=package")).json();
+      expect(pkgBody.products.map(p => p.asin)).toEqual(["B0SHOW0003"]);
+
+      // Profile 222 keeps B0HIDE0001 visible across all 4 endpoints.
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", "222");
+      expect((await (await reqGet("https://app.test/api/products")).json()).products.map(p => p.asin)).toEqual(["B0HIDE0001"]);
+      expect((await (await reqGet("https://app.test/api/products?view=inventory-value")).json()).rows.map(r => r.asin)).toEqual(["B0HIDE0001"]);
+      expect((await (await reqGet("https://app.test/api/products?view=roi")).json()).products.map(p => p.asin)).toEqual(["B0HIDE0001"]);
+      expect((await (await reqGet("https://app.test/api/products?view=package")).json()).products.map(p => p.asin)).toEqual(["B0HIDE0001"]);
+
+      // Unhiding B0HIDE0001 on HideShow restores it across all 4 endpoints.
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", PROFILE);
+      await reqPost("https://app.test/api/products?view=hide-show", { action: "bulkHide", asins: ["B0HIDE0001"], hidden: false });
+      expect((await (await reqGet("https://app.test/api/products")).json()).products.map(p => p.asin).sort()).toEqual(["B0HIDE0001", "B0SHOW0003"]);
+      const unhiddenInv = await (await reqGet("https://app.test/api/products?view=inventory-value")).json();
+      expect(unhiddenInv.rows.map(r => r.asin).sort()).toEqual(["B0HIDE0001", "B0SHOW0003"]);
+      expect(unhiddenInv.totals.totalStock).toBe(15);
+      expect((await (await reqGet("https://app.test/api/products?view=roi")).json()).products.map(p => p.asin).sort()).toEqual(["B0HIDE0001", "B0SHOW0003"]);
+      expect((await (await reqGet("https://app.test/api/products?view=package")).json()).products.map(p => p.asin).sort()).toEqual(["B0HIDE0001", "B0SHOW0003"]);
+    });
+
+    it("skips hidden listings during /Products hydration and refresh while including them on HideShow", async () => {
+      vi.stubEnv("SESSION_SECRET", "test-secret");
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", PROFILE);
+
+      const db = await memDb();
+      await db.batch([
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0HIDHYD01', 'S1', 'Hidden', 10, '', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0VISHYD01', 'S2', 'Visible', 10, 'Active', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO ads_daily (profile_id, date, ad_product, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, '2026-12-09', 'SP', 'c1', 'ag1', 'B0HIDHYD01', 10, 1, 1, 0, 0, 0)", args: [PROFILE] },
+        { sql: "INSERT INTO ads_product_ads (profile_id, ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at) VALUES (?, 'SP', 'ad-hid', 'c1', 'ag1', 'B0HIDHYD01', 'S1', 'enabled', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO ads_search_product_history (profile_id, ad_product, campaign_id, ad_group_id, asins, valid_from, valid_to, observed_at) VALUES (?, 'SB', 'c2', 'ag2', 'B0HIDHYD01,B0SBONLY01', '2026-12-01', '2026-12-09', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO ads_sd_product_ads (profile_id, ad_id, campaign_id, ad_group_id, asin, state, synced_at) VALUES (?, 'sd-1', 'c3', 'ag3', 'B0SDONLY01', 'enabled', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0HIDHYD01', 1, '2026-12-10T02:00:00Z')", args: [PROFILE] },
+      ], "write");
+
+      const spSeen = [];
+      const adsSeen = [];
+      const createSp = () => ({
+        marketplaceId: "ATVPDKIKX0DER",
+        async request(_m, path) {
+          if (path.startsWith("/fba/inventory/")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+          if (path.startsWith("/catalog/")) {
+            spSeen.push(path.split("/").pop().split("?")[0]);
+            return { status: 200, data: { summaries: [{ itemName: "Item" }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+          }
+          if (path.startsWith("/products/pricing")) return { status: 200, data: { payload: [] } };
+          return { status: 200, data: { payload: { FeesEstimateResult: { FeesEstimate: { FeeDetailList: [] } } } } };
+        },
+      });
+      const createAds = () => ({
+        async request(_m, _path, { body }) {
+          adsSeen.push(...(body?.asins || []));
+          const meta = [];
+          if ((body?.asins || []).includes("B0SDONLY01")) {
+            meta.push({ asin: "B0SDONLY01", title: "SD Only Listing", imageUrl: "https://m.media-amazon.com/images/I/sd.jpg" });
+          }
+          return { status: 200, data: { ProductMetadataList: meta } };
+        },
+      });
+      const auth = { cookie: `${SESSION_COOKIE}=${createSessionToken("test-secret")}`, origin: "https://app.test", "content-type": "application/json" };
+
+      // GET /api/products skips B0HIDHYD01 during hydration and omits it from response.
+      const getProductsRes = await handleProductsRoute(new Request("https://app.test/api/products", { headers: auth }), {
+        db: async () => db,
+        createSp,
+        createAds,
+      });
+      expect(getProductsRes.status).toBe(200);
+      expect((await getProductsRes.json()).products.map(p => p.asin)).toEqual(["B0VISHYD01"]);
+      expect(spSeen).toEqual(["B0VISHYD01"]);
+      expect(adsSeen).toEqual(["B0VISHYD01"]);
+
+      // POST /api/products refresh preserves Ads-only discovery (B0SDONLY01, B0SBONLY01) while excluding hidden B0HIDHYD01.
+      spSeen.length = 0;
+      adsSeen.length = 0;
+      const refreshRes = await handleProductsRoute(new Request("https://app.test/api/products", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ action: "refresh" }),
+      }), { db: async () => db, createSp, createAds });
+      expect(refreshRes.status).toBe(200);
+      expect((await refreshRes.json()).products.map(p => p.asin).sort()).toEqual(["B0SDONLY01", "B0VISHYD01"]);
+      expect(spSeen).toEqual(["B0VISHYD01"]);
+      expect(adsSeen.sort()).toEqual(["B0SBONLY01", "B0SDONLY01", "B0VISHYD01"]);
+
+      // GET /api/products?view=hide-show includes B0HIDHYD01 as well as newly discovered Ads-only listings.
+      const hsRes = await handleProductsRoute(new Request("https://app.test/api/products?view=hide-show", { headers: auth }), {
+        db: async () => db,
+        createSp,
+        createAds,
+      });
+      expect(hsRes.status).toBe(200);
+      expect((await hsRes.json()).products.map(p => p.asin).sort()).toEqual(["B0HIDHYD01", "B0SDONLY01", "B0VISHYD01"]);
+    });
+
+    it("normalizes whitespace and case in Ads-known ASIN sources before excludeAsins filtering", async () => {
+      const db = await memDb();
+      await db.batch([
+        { sql: "INSERT INTO ads_product_ads (profile_id, ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at) VALUES (?, 'SP', 'ad-1', 'c1', 'ag1', ' b0hidnorm1 ', 'S1', 'enabled', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO ads_search_product_history (profile_id, ad_product, campaign_id, ad_group_id, asins, valid_from, valid_to, observed_at) VALUES (?, 'SB', 'c2', 'ag2', ' b0hidnorm1 , b0visnorm1 ', '2026-12-01', '2026-12-09', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO ads_sd_product_ads (profile_id, ad_id, campaign_id, ad_group_id, asin, state, synced_at) VALUES (?, 'sd-1', 'c3', 'ag3', ' b0visnorm2 ', 'enabled', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+      ], "write");
+
+      const adsSeen = [];
+      const ads = {
+        async request(_m, _p, { body }) {
+          adsSeen.push(...(body?.asins || []));
+          return { status: 200, data: { ProductMetadataList: [] } };
+        },
+      };
+      await refreshProducts(db, ads, PROFILE, "2026-12-10T02:00:00Z", { excludeAsins: ["B0HIDNORM1"] });
+      expect(adsSeen.sort()).toEqual(["B0VISNORM1", "B0VISNORM2"]);
+    });
+
+    it("returns a single product via GET /api/products?view=hide-show&asin=... without hydrating and rejects invalid ASINs", async () => {
+      vi.stubEnv("SESSION_SECRET", "test-secret");
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", PROFILE);
+      const db = await memDb();
+      await db.batch([
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0SINGL001', 'S-1', 'Single Product', 19.99, '', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at) VALUES (?, 'B0SINGL001', '', '', 4.25, 1.10, '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_stock_locations (profile_id, asin, production, tpl, updated_at) VALUES (?, 'B0SINGL001', 9, 4, '2026-12-10T02:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_settings (profile_id, asin, hidden, settings_version, updated_at) VALUES (?, 'B0SINGL001', 1, 2, '2026-12-10T01:30:00Z')", args: [PROFILE] },
+      ], "write");
+
+      let spCalled = false;
+      const auth = { cookie: `${SESSION_COOKIE}=${createSessionToken("test-secret")}` };
+      const singleRes = await handleProductsRoute(new Request("https://app.test/api/products?view=hide-show&asin=b0singl001", { headers: auth }), {
+        db: async () => db,
+        createSp: () => { spCalled = true; return null; },
+      });
+      expect(singleRes.status).toBe(200);
+      expect(spCalled).toBe(false);
+      const { product } = await singleRes.json();
+      expect(product).toMatchObject({
+        asin: "B0SINGL001",
+        hidden: true,
+        productionCost: 4.25,
+        freightCost: 1.1,
+        stocks: { production: 9, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 4, tplToFba: 0 },
+      });
+
+      const hiddenOnMain = await handleProductsRoute(new Request("https://app.test/api/products?asin=B0SINGL001", { headers: auth }), {
+        db: async () => db,
+      });
+      expect((await hiddenOnMain.json()).product).toBeNull();
+
+      const badRes = await handleProductsRoute(new Request("https://app.test/api/products?view=hide-show&asin=bad", { headers: auth }), {
+        db: async () => db,
+      });
+      expect(badRes.status).toBe(400);
+    });
+
+    it("advances listProducts updatedAt when hiding the newest listing and compares equivalent ISO instants cleanly", async () => {
+      const db = await memDb();
+      await db.batch([
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0OLDLST01', 'S-OLD', 'Old Product', 10, 'Active', '2026-12-09T10:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0NEWLST01', 'S-NEW', 'New Product', 20, 'Active', '2026-12-10T10:00:00Z')", args: [PROFILE] },
+      ], "write");
+
+      expect((await listProducts(db, PROFILE, { today: "2026-12-10", includeHidden: false })).updatedAt).toBe("2026-12-10T10:00:00Z");
+
+      const afterHide = await updateProduct(db, PROFILE, { asin: "B0NEWLST01", hidden: true }, { today: "2026-12-10", at: "2026-12-11T10:00:00Z", includeHidden: false });
+      expect(afterHide.products.map(p => p.asin)).toEqual(["B0OLDLST01"]);
+      expect(afterHide.updatedAt).toBe("2026-12-11T10:00:00Z");
+
+      expect(cmpTsDesc("2026-12-10T03:00:00+01:00", "2026-12-10T02:00:00Z")).toBe(0);
+      expect(resolveSyncedStocks(
+        { stock_inbound: 4, updated_at: "2026-12-10T03:00:00+01:00" },
+        { freight: 23, updated_at: "2026-12-10T02:00:00Z" },
+      )).toEqual({ production: 0, inbound: 23, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 });
+    });
+
+    it("preserves newer location stocks across unrelated edits and merges partial stock patches without losing sibling stages", async () => {
+      const db = await memDb();
+      await db.batch([
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0LOCMRG01', 'S-1', 'Conflict Stock', 10, 'Active', '2026-12-01T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_settings (profile_id, asin, stock_inbound, settings_version, updated_at) VALUES (?, 'B0LOCMRG01', 4, 1, '2026-12-01T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_stock_locations (profile_id, asin, freight, updated_at) VALUES (?, 'B0LOCMRG01', 23, '2026-12-10T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0LOCMRG02', 'S-2', 'Location Only', 15, 'Active', '2026-12-01T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_stock_locations (profile_id, asin, freight, updated_at) VALUES (?, 'B0LOCMRG02', 23, '2026-12-10T00:00:00Z')", args: [PROFILE] },
+      ], "write");
+
+      await save(db, { asin: "B0LOCMRG01", note: "Keep freight 23" }, "2026-12-11T00:00:00Z");
+      expect((await productOf(db, "B0LOCMRG01")).stocks).toEqual({
+        production: 0, inbound: 23, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0,
+      });
+      const locRow1 = (await db.execute({ sql: "SELECT freight FROM product_stock_locations WHERE profile_id = ? AND asin = 'B0LOCMRG01'", args: [PROFILE] })).rows[0];
+      expect(Number(locRow1.freight)).toBe(23);
+      expect((await changeLog(db)).filter(([id, f]) => id === "B0LOCMRG01" && f === "stocks")).toEqual([]);
+
+      await save(db, { asin: "B0LOCMRG02", stocks: { production: 5 } }, "2026-12-11T00:00:00Z");
+      expect((await productOf(db, "B0LOCMRG02")).stocks).toEqual({
+        production: 5, inbound: 23, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0,
+      });
+      const locRow2 = (await db.execute({ sql: "SELECT production, freight FROM product_stock_locations WHERE profile_id = ? AND asin = 'B0LOCMRG02'", args: [PROFILE] })).rows[0];
+      expect([Number(locRow2.production), Number(locRow2.freight)]).toEqual([5, 23]);
+    });
+
+    it("keeps newer location stocks authoritative across carton, cost, and bulk hide edits", async () => {
+      const db = await memDb();
+      await db.batch([
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0CARTLOC1', 'S-C1', 'Carton Stock Conflict', 20, 'Active', '2026-12-01T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_settings (profile_id, asin, stock_production, settings_version, updated_at) VALUES (?, 'B0CARTLOC1', 5, 1, '2026-12-01T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_stock_locations (profile_id, asin, production, updated_at) VALUES (?, 'B0CARTLOC1', 20, '2026-12-10T00:00:00Z')", args: [PROFILE] },
+      ], "write");
+
+      const afterCarton = await save(db, { asin: "B0CARTLOC1", carton: { unitsPerCarton: 12 } }, "2026-12-11T00:00:00Z");
+      expect(afterCarton.rev).toBeGreaterThanOrEqual(1);
+      expect(afterCarton.product.stocks.production).toBe(20);
+      const afterRow1 = (await db.execute({ sql: "SELECT stock_production, stocks_updated_at FROM product_settings WHERE profile_id = ? AND asin = 'B0CARTLOC1'", args: [PROFILE] })).rows[0];
+      expect(Number(afterRow1.stock_production)).toBe(20);
+      expect(afterRow1.stocks_updated_at).toBe("2026-12-10T00:00:00Z");
+
+      await bulkSetProductHidden(db, PROFILE, { asins: ["B0CARTLOC1"], hidden: true }, { today: "2026-12-10", at: "2026-12-12T00:00:00Z" });
+      await bulkSetProductHidden(db, PROFILE, { asins: ["B0CARTLOC1"], hidden: false }, { today: "2026-12-10", at: "2026-12-12T01:00:00Z" });
+      expect((await productOf(db, "B0CARTLOC1")).stocks.production).toBe(20);
+    });
+
+    it("excludes ASINs hidden between paginated Ads metadata requests", async () => {
+      const db = await memDb();
+      const extraAsins = Array.from({ length: 301 }, (_, i) => `B0PAG${String(i).padStart(5, "0")}`);
+      const targetHide = extraAsins[300];
+      const pages = [];
+      const ads = {
+        async request(_m, _p, { body }) {
+          pages.push([...body.asins]);
+          if (pages.length === 1) {
+            await db.execute({
+              sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, ?, 1, '2026-12-12T00:00:00Z')",
+              args: [PROFILE, targetHide],
+            });
+          }
+          return { status: 200, data: { ProductMetadataList: [] } };
+        },
+      };
+
+      await refreshProducts(db, ads, PROFILE, "2026-12-12T01:00:00Z", {
+        extraAsins,
+        extraOnly: true,
+        excludeAsins: [],
+      });
+      expect(pages).toHaveLength(1);
+      expect(pages[0]).not.toContain(targetHide);
+    });
+
+    it("keeps hidden ASINs eligible on later pages when includeHidden is true, and replaces temporary page hides dynamically", async () => {
+      const db = await memDb();
+      const extraAsins = Array.from({ length: 601 }, (_, i) => `B0TMP${String(i).padStart(5, "0")}`);
+      const lastAsin = extraAsins[600];
+      const pages = [];
+      const ads = {
+        async request(_m, _p, { body }) {
+          pages.push([...body.asins]);
+          if (pages.length === 1) {
+            await db.execute({
+              sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, ?, 1, '2026-12-12T00:00:00Z')",
+              args: [PROFILE, lastAsin],
+            });
+          } else if (pages.length === 2) {
+            await db.execute({
+              sql: "UPDATE product_settings SET hidden = 0, updated_at = '2026-12-12T00:05:00Z' WHERE profile_id = ? AND asin = ?",
+              args: [PROFILE, lastAsin],
+            });
+          }
+          return { status: 200, data: { ProductMetadataList: [] } };
+        },
+      };
+
+      // Temporary hide at page 2 must NOT keep blocking lastAsin once unhidden before page 3.
+      await refreshProducts(db, ads, PROFILE, "2026-12-12T01:00:00Z", {
+        extraAsins,
+        extraOnly: true,
+        excludeAsins: [],
+      });
+      expect(pages).toHaveLength(3);
+      expect(pages[2]).toEqual([lastAsin]);
+
+      // Hide/show refresh (includeHidden: true) must NOT filter hidden ASINs on page 2+.
+      const hsDb = await memDb();
+      const spRows = Array.from({ length: 301 }, (_, i) => ({
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, ?, ?, 'T', 10, 'Active', '2026-12-10T00:00:00Z')",
+        args: [PROFILE, `B0HS${String(i).padStart(6, "0")}`, `SKU-${i}`],
+      }));
+      await hsDb.batch([
+        ...spRows,
+        { sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0HS000300', 1, '2026-12-11T00:00:00Z')", args: [PROFILE] },
+      ], "write");
+      const hsPages = [];
+      const spHs = {
+        marketplaceId: "ATVPDKIKX0DER",
+        async request(_m, path) {
+          if (path.startsWith("/fba/inventory")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+          if (path.startsWith("/catalog/")) return { status: 200, data: { summaries: [{ itemName: "T" }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+          if (path.startsWith("/products/pricing")) return { status: 200, data: { payload: [] } };
+          return { status: 404, data: {} };
+        },
+      };
+      const adsHs = {
+        async request(_m, _p, { body }) {
+          hsPages.push([...body.asins]);
+          return { status: 200, data: { ProductMetadataList: [] } };
+        },
+      };
+      await hsDb.execute({
+        sql: "INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, synced_at) SELECT ?, '2026-12-12', asin, 'failed', '2026-12-12T00:00:00Z' FROM sp_products WHERE profile_id = ?",
+        args: [PROFILE, PROFILE],
+      });
+      await hsDb.execute({ sql: "UPDATE sp_catalog_snapshots SET error = 'catalog HTTP 404' WHERE profile_id = ?", args: [PROFILE] });
+      await refreshProductCatalog(hsDb, { profileId: PROFILE, sp: spHs, ads: adsHs, includeHidden: true, now: () => Date.UTC(2026, 11, 12, 12), deadline: Date.UTC(2026, 11, 12, 12) + 25_000 });
+      expect(hsPages).toHaveLength(2);
+      expect(hsPages[1]).toContain("B0HS000300");
+
+      // Page-1 hide before Ads metadata dispatch skips the newly hidden ASIN AND does not mark it done in ads_product_image_attempts.
+      const visDb = await memDb();
+      await visDb.batch([
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0ADSOK001', 'S-1', 'Visible', 10, 'Active', '2026-12-10T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0ADSSKP02', 'S-2', 'Hidden Mid Refresh', 10, 'Active', '2026-12-10T00:00:00Z')", args: [PROFILE] },
+      ], "write");
+      const origVisExec = visDb.execute.bind(visDb);
+      let hiddenReadCount = 0;
+      vi.spyOn(visDb, "execute").mockImplementation(async stmt => {
+        const sql = String(stmt?.sql ?? stmt);
+        if (sql === "SELECT asin FROM product_settings WHERE profile_id = ? AND hidden = 1") {
+          hiddenReadCount += 1;
+          // Call #1 (init) & #2 (visibleCatalogAsins(true)) see both visible; hide B0ADSSKP02 right as refreshProducts page 1 reads liveHidden (#3).
+          if (hiddenReadCount === 3) {
+            await origVisExec({ sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0ADSSKP02', 1, '2026-12-12T00:00:00Z')", args: [PROFILE] });
+          }
+        }
+        return origVisExec(stmt);
+      });
+      const adsSkippedSeen = [];
+      await refreshProductCatalog(visDb, {
+        profileId: PROFILE,
+        includeHidden: false,
+        ads: {
+          async request(_m, _p, { body }) {
+            adsSkippedSeen.push(...body.asins);
+            return { status: 200, data: { ProductMetadataList: [] } };
+          },
+        },
+        now: () => Date.UTC(2026, 11, 12, 12),
+        deadline: Date.UTC(2026, 11, 12, 12) + 25_000,
+      });
+      vi.restoreAllMocks();
+      expect(adsSkippedSeen).toEqual(["B0ADSOK001"]);
+      const doneRows = (await visDb.execute({ sql: "SELECT asin FROM ads_product_image_attempts WHERE profile_id = ? AND status = 'done' ORDER BY asin", args: [PROFILE] })).rows;
+      expect(doneRows.map(r => r.asin)).toEqual(["B0ADSOK001"]);
+    });
+
+    it("scopes ?asin= reads while keeping profile snapshot date, enforces shouldSkip during SP GET hydration, fetches unhid-after-SP Ads candidates, and releases skipped retry attempts", async () => {
+      vi.stubEnv("SESSION_SECRET", "test-secret");
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", PROFILE);
+      const auth = { cookie: `${SESSION_COOKIE}=${createSessionToken("test-secret")}` };
+
+      // Scoped ?asin= GET still compares against the profile's latest inventory date (from another ASIN) to resolve status.
+      const dbSingle = await memDb();
+      await dbSingle.batch([
+        { sql: "INSERT INTO sp_inventory (profile_id, date, sku, asin, product_name, fulfillable, total, synced_at) VALUES (?, '2026-12-10', 'S-OTH', 'B0OTHER999', 'Other', 5, 5, '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO sp_inventory (profile_id, date, sku, asin, product_name, fulfillable, total, synced_at) VALUES (?, '2026-12-09', 'S-TGT', 'B0TARGET01', 'Target', 5, 5, '2026-12-09T01:00:00Z')", args: [PROFILE] },
+      ], "write");
+      const singleRes = await handleProductsRoute(new Request("https://app.test/api/products?view=hide-show&asin=B0TARGET01", { headers: auth }), { db: async () => dbSingle });
+      expect((await singleRes.json()).product).toMatchObject({ asin: "B0TARGET01", status: "Inactive" });
+
+      // GET hydration skips B0GETHYD02 if hidden during B0GETHYD01 SP lookup, requests Ads for B0UNHIDSP1 unhidden during SP,
+      // and releases B0ADSRL001 skipped before Ads dispatch without burning attempt 3.
+      const dbHyd = await memDb();
+      await dbHyd.batch([
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0GETHYD01', 'S-1', 'First', 10, 'Active', '2026-12-10T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0GETHYD02', 'S-2', 'Second', 10, 'Active', '2026-12-10T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0UNHIDSP1', 'S-3', 'Unhid During SP', 10, 'Active', '2026-12-10T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0UNHIDSP1', 1, '2026-12-10T00:00:00Z')", args: [PROFILE] },
+      ], "write");
+      const spSeen = [];
+      const adsSeen = [];
+      const res1 = await handleProductsRoute(new Request("https://app.test/api/products", { headers: auth }), {
+        db: async () => dbHyd,
+        now: () => Date.UTC(2026, 11, 12, 12),
+        createSp: () => ({
+          marketplaceId: "ATVPDKIKX0DER",
+          async request(_m, path) {
+            if (path.startsWith("/catalog/")) {
+              const asin = path.split("/").pop().split("?")[0];
+              spSeen.push(asin);
+              if (asin === "B0GETHYD01") {
+                await dbHyd.batch([
+                  { sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0GETHYD02', 1, '2026-12-12T00:00:00Z')", args: [PROFILE] },
+                  { sql: "UPDATE product_settings SET hidden = 0, updated_at = '2026-12-12T00:00:00Z' WHERE profile_id = ? AND asin = 'B0UNHIDSP1'", args: [PROFILE] },
+                ], "write");
+              }
+              return { status: 200, data: { summaries: [{ itemName: "Item" }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+            }
+            return { status: 200, data: { payload: [] } };
+          },
+        }),
+        createAds: () => ({
+          async request(_m, _p, { body }) {
+            adsSeen.push(...body.asins);
+            return { status: 200, data: { ProductMetadataList: [] } };
+          },
+        }),
+      });
+      expect(res1.status).toBe(200);
+      expect(spSeen).toEqual(["B0GETHYD01"]);
+      expect(adsSeen).toContain("B0UNHIDSP1");
+
+      // Releasing a skipped Ads reservation on attempt 3 preserves attempts = 2 so unhiding later that day still retries.
+      const dbRel = await memDb();
+      await dbRel.batch([
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0ADSOK999', 'S-OK', 'Visible', 10, 'Active', '2026-12-10T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0ADSRL001', 'S-RL', 'Release Skip', 10, 'Active', '2026-12-10T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, synced_at) VALUES (?, '2026-12-12', 'B0ADSOK999', 'done', '2026-12-12T00:00:00Z'), (?, '2026-12-12', 'B0ADSRL001', 'done', '2026-12-12T00:00:00Z')", args: [PROFILE, PROFILE] },
+        { sql: "INSERT INTO ads_product_image_attempts (profile_id, date, asin, status, attempts, updated_at) VALUES (?, '2026-12-12', 'B0ADSRL001', 'failed', 2, '2026-12-12T01:00:00Z')", args: [PROFILE] },
+      ], "write");
+      const origRelExec = dbRel.execute.bind(dbRel);
+      let hidOnAds = false;
+      vi.spyOn(dbRel, "execute").mockImplementation(async stmt => {
+        const sql = String(stmt?.sql ?? stmt);
+        if (!hidOnAds && sql === "SELECT asin FROM product_settings WHERE profile_id = ? AND hidden = 1") {
+          // Second query (inside refreshProducts page 1) hides B0ADSRL001 after reserveAdsImageAttempts bumped attempts -> 3.
+          if (adsSeenRel.length === 0) {
+            const countRes = await origRelExec(stmt);
+            const cur = await origRelExec({ sql: "SELECT status, attempts FROM ads_product_image_attempts WHERE profile_id = ? AND date = '2026-12-12' AND asin = 'B0ADSRL001'", args: [PROFILE] });
+            if (cur.rows[0]?.status === "pending") {
+              hidOnAds = true;
+              await origRelExec({ sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0ADSRL001', 1, '2026-12-12T12:00:01Z')", args: [PROFILE] });
+              return origRelExec(stmt);
+            }
+            return countRes;
+          }
+        }
+        return origRelExec(stmt);
+      });
+      const adsSeenRel = [];
+      await handleProductsRoute(new Request("https://app.test/api/products", { headers: auth }), {
+        db: async () => dbRel,
+        now: () => Date.UTC(2026, 11, 12, 12),
+        createAds: () => ({
+          async request(_m, _p, { body }) {
+            adsSeenRel.push(...body.asins);
+            return { status: 200, data: { ProductMetadataList: [] } };
+          },
+        }),
+      });
+      vi.restoreAllMocks();
+      expect(adsSeenRel).toEqual(["B0ADSOK999"]);
+      const afterRel = (await dbRel.execute({ sql: "SELECT status, attempts FROM ads_product_image_attempts WHERE profile_id = ? AND date = '2026-12-12' AND asin = 'B0ADSRL001'", args: [PROFILE] })).rows[0];
+      expect(afterRel).toEqual({ status: "failed", attempts: 2 });
+
+      // Unhide B0ADSRL001 the same day: it must still have 1 remaining attempt and fetch Ads metadata.
+      await dbRel.execute({ sql: "UPDATE product_settings SET hidden = 0 WHERE profile_id = ? AND asin = 'B0ADSRL001'", args: [PROFILE] });
+      adsSeenRel.length = 0;
+      await handleProductsRoute(new Request("https://app.test/api/products", { headers: auth }), {
+        db: async () => dbRel,
+        now: () => Date.UTC(2026, 11, 12, 12, 5),
+        createAds: () => ({
+          async request(_m, _p, { body }) {
+            adsSeenRel.push(...body.asins);
+            return { status: 200, data: { ProductMetadataList: [] } };
+          },
+        }),
+      });
+      expect(adsSeenRel).toEqual(["B0ADSRL001"]);
     });
   });
 });

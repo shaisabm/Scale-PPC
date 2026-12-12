@@ -1,6 +1,13 @@
 // @vitest-environment happy-dom
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { openApp, stubFetch, stubNavigation } from "./load-app.js";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  localStorage.clear();
+  document.body.innerHTML = "";
+});
 
 const LIVE_PRODUCTS = [
   {
@@ -997,5 +1004,127 @@ describe("/Products/HideShow follow-ups", () => {
       saveUrl.mockRestore();
       anchorClick.mockRestore();
     }
+  });
+
+  it("removes listings hidden on /Products/HideShow from /Products, InventoryValue, ROI, and Package in sample mode and restores when unhidden", async () => {
+    stubFetch({});
+    openApp("/Products/HideShow", { env: "preview", realData: false });
+
+    // Bulk hide DEMO1001AA.
+    document.querySelector('[data-gchk="DEMO1001AA"]').click();
+    document.querySelector("[data-select]").click();
+    [...document.querySelectorAll(".popover button")].find(b => b.textContent === "Yes").click();
+    document.querySelector("[data-update]").click();
+    expect(document.querySelector('tr[data-k="DEMO1001AA"] td:nth-child(2)').textContent).toBe("Yes");
+
+    // Modal hide DEMO1002BB.
+    document.querySelector('[data-edit-product="DEMO1002BB"]').click();
+    const modal = document.querySelector(".prod-edit-modal");
+    modal.querySelector('[name="hidden"]').checked = true;
+    modal.querySelector("[data-ok]").click();
+    expect(document.querySelector('tr[data-k="DEMO1002BB"] td:nth-child(2)').textContent).toBe("Yes");
+
+    // Navigating back to /Products/HideShow still displays all 3 listings with Hide = Yes for hidden ones.
+    openApp("/Products/HideShow", { env: "preview", realData: false });
+    expect([...document.querySelectorAll('[data-grid="hs"] tbody tr[data-k]')].map(r => r.dataset.k)).toEqual([
+      "DEMO1001AA", "DEMO1002BB", "DEMO1003CC",
+    ]);
+    expect(document.querySelector('tr[data-k="DEMO1001AA"] td:nth-child(2)').textContent).toBe("Yes");
+    expect(document.querySelector('tr[data-k="DEMO1002BB"] td:nth-child(2)').textContent).toBe("Yes");
+
+    // /Products removes hidden listings.
+    openApp("/Products", { env: "preview", realData: false });
+    await vi.waitFor(() => expect(document.querySelector('[data-grid="pd"]')).not.toBeNull());
+    expect([...document.querySelectorAll('[data-grid="pd"] tbody tr[data-k]')].map(r => r.dataset.k)).toEqual(["DEMO1003CC"]);
+
+    // /Products/InventoryValue removes hidden listings and excludes them from Total row.
+    openApp("/Products/InventoryValue", { env: "preview", realData: false });
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="inv"] tbody tr[data-k]')).toHaveLength(1));
+    expect([...document.querySelectorAll('[data-grid="inv"] tbody tr[data-k]')].map(r => r.dataset.k)).toEqual(["DEMO1003CC"]);
+    expect(document.querySelector('[data-grid="inv"] tbody tr.sumrow').children[15].textContent).toBe("");
+
+    // /Products/ROI removes hidden listings.
+    openApp("/Products/ROI", { env: "preview", realData: false });
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="roi"] > tbody > tr[data-k]')).toHaveLength(1));
+    expect([...document.querySelectorAll('[data-grid="roi"] > tbody > tr[data-k]')].map(r => r.dataset.k)).toEqual(["DEMO1003CC"]);
+
+    // /Products/Package removes hidden listings.
+    openApp("/Products/Package", { env: "preview", realData: false });
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="pkg"] > tbody > tr[data-k]')).toHaveLength(1));
+    expect([...document.querySelectorAll('[data-grid="pkg"] > tbody > tr[data-k]')].map(r => r.dataset.k)).toEqual(["DEMO1003CC"]);
+
+    // Unhiding DEMO1001AA on /Products/HideShow restores it to all 4 pages.
+    openApp("/Products/HideShow", { env: "preview", realData: false });
+    document.querySelector('[data-gchk="DEMO1001AA"]').click();
+    document.querySelector("[data-select]").click();
+    [...document.querySelectorAll(".popover button")].find(b => b.textContent === "No").click();
+    document.querySelector("[data-update]").click();
+
+    openApp("/Products", { env: "preview", realData: false });
+    await vi.waitFor(() => expect(document.querySelector('[data-grid="pd"]')).not.toBeNull());
+    expect([...document.querySelectorAll('[data-grid="pd"] tbody tr[data-k]')].map(r => r.dataset.k)).toEqual(["DEMO1001AA", "DEMO1003CC"]);
+
+    openApp("/Products/InventoryValue", { env: "preview", realData: false });
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="inv"] tbody tr[data-k]')).toHaveLength(2));
+    expect(document.querySelector('[data-grid="inv"] tbody tr.sumrow').children[15].textContent).toBe("162");
+
+    openApp("/Products/ROI", { env: "preview", realData: false });
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="roi"] > tbody > tr[data-k]')).toHaveLength(2));
+
+    openApp("/Products/Package", { env: "preview", realData: false });
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="pkg"] > tbody > tr[data-k]')).toHaveLength(2));
+  });
+
+  it("handles blocked localStorage gracefully in sample mode and sends view=hide-show in live mode", async () => {
+    const fetchSpy = stubFetch({
+      "GET /api/products": () => ({
+        products: LIVE_PRODUCTS,
+        rows: LIVE_PRODUCTS.map(p => ({ ...p, prod: 0, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0, inbound: 0, avail: 5, transfer: 0, awdToFba: 0, awd: 0 })),
+      }),
+      "POST /api/products": async init => {
+        const body = JSON.parse(init.body);
+        return { saved: true, products: LIVE_PRODUCTS.map(p => (body.asins?.includes(p.asin) ? { ...p, hidden: body.hidden } : p)) };
+      },
+    });
+    stubNavigation();
+
+    openApp("/Products/HideShow", { env: "production" });
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="hs"] tbody tr[data-k]')).toHaveLength(3));
+    expect(fetchSpy.mock.calls[0][0]).toBe("/api/products?view=hide-show");
+    document.querySelector('[data-gchk="B0GWFSPMYQ"]').click();
+    document.querySelector("[data-select]").click();
+    [...document.querySelectorAll(".popover button")].find(b => b.textContent === "Yes").click();
+    document.querySelector("[data-update]").click();
+    await vi.waitFor(() => expect(fetchSpy.mock.calls.some(([url, init]) => url === "/api/products?view=hide-show" && init?.method === "POST")).toBe(true));
+
+    // Defensive client filtering excludes any item with hidden: true on all 4 pages.
+    openApp("/Products", { env: "production" });
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="pd"] tbody tr[data-k]')).toHaveLength(2));
+    expect(document.querySelector('[data-grid="pd"] tr[data-k="B0HMPR79CZ"]')).toBeNull();
+
+    openApp("/Products/InventoryValue", { env: "production" });
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="inv"] tbody tr[data-k]')).toHaveLength(2));
+    expect(document.querySelector('[data-grid="inv"] tr[data-k="B0HMPR79CZ"]')).toBeNull();
+
+    openApp("/Products/ROI", { env: "production" });
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="roi"] > tbody > tr[data-k]')).toHaveLength(2));
+    expect(document.querySelector('[data-grid="roi"] tr[data-k="B0HMPR79CZ"]')).toBeNull();
+
+    openApp("/Products/Package", { env: "production" });
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-grid="pkg"] > tbody > tr[data-k]')).toHaveLength(2));
+    expect(document.querySelector('[data-grid="pkg"] tr[data-k="B0HMPR79CZ"]')).toBeNull();
+
+    // Blocked localStorage in sample mode falls back to in-memory state without throwing.
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("blocked"); });
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => { throw new Error("blocked"); });
+    const sp = openApp("/Products/HideShow", { env: "preview", realData: false });
+    document.querySelector('[data-gchk="DEMO1001AA"]').click();
+    document.querySelector("[data-select]").click();
+    [...document.querySelectorAll(".popover button")].find(b => b.textContent === "Yes").click();
+    document.querySelector("[data-update]").click();
+    expect(document.querySelector('tr[data-k="DEMO1001AA"] td:nth-child(2)').textContent).toBe("Yes");
+    const productsHtml = sp.pages["/Products"].render(await sp.pages["/Products"].load());
+    expect(productsHtml).not.toContain("DEMO1001AA");
+    expect(productsHtml).toContain("DEMO1002BB");
   });
 });

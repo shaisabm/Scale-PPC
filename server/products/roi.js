@@ -794,6 +794,7 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
     timeUp,
     stepTimeUp: timeUp,
     shouldSkip: asin => isAsinHidden(db, profileId, asin),
+    onSkip: asin => withWriteTx(db, tx => recordRetry(tx, asin, true)),
     async commitWrite(_db, _stmts, _meta, fetched) {
       // Verify generation ownership and scoped freshness inside one write transaction, commit
       // catalog rows (and confirmed expected fee when requested), and bump rev together.

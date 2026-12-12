@@ -487,20 +487,37 @@ describe("/Products/ROI", () => {
       },
     ];
     stubNavigation();
-    stubFetch({
-      "GET /api/products": () => ({ rev: 1, hasSpCredentials: true, products: state }),
-      "POST /api/products": init => {
-        const body = JSON.parse(init.body);
-        posts.push(body);
-        state = state.map(r => (r.asin === body.asin ? {
-          ...r,
-          ...("productionCost" in body ? { cost: body.productionCost } : {}),
-          ...("freightCost" in body ? { freight: body.freightCost } : {}),
-          ...("expectedFee" in body ? { expFee: body.expectedFee } : {}),
-        } : r));
-        return { ok: true, rev: 1 + posts.length, products: state };
-      },
-    });
+    vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+      const m = init.method || "GET";
+      if (m === "GET" && String(url).includes("asin=B0EDT00001")) {
+        const cur = state.find(r => r.asin === "B0EDT00001");
+        return new Response(JSON.stringify({
+          product: {
+            asin: "B0EDT00001",
+            title: cur.title,
+            preferredSku: cur.sku,
+            preferredSkuSetting: "",
+            skus: [cur.sku],
+            productionCost: cur.cost,
+            freightCost: cur.freight,
+            stocks: { production: 0, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+            hidden: false,
+          },
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (m === "GET") {
+        return new Response(JSON.stringify({ rev: 1, hasSpCredentials: true, products: state }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      const body = JSON.parse(init.body);
+      posts.push(body);
+      state = state.map(r => (r.asin === body.asin ? {
+        ...r,
+        ...("productionCost" in body ? { cost: body.productionCost } : {}),
+        ...("freightCost" in body ? { freight: body.freightCost } : {}),
+        ...("expectedFee" in body ? { expFee: body.expectedFee } : {}),
+      } : r));
+      return new Response(JSON.stringify({ ok: true, rev: 1 + posts.length, products: state }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
 
     openApp("/Products/ROI", { env: "production", realData: true });
     await vi.waitFor(() => expect(rows()).toHaveLength(2));
@@ -653,15 +670,20 @@ describe("/Products/ROI", () => {
       price: 20, cost: 4, freight: 1, expFee: null, fee: 5, referral: 3, feesPrice: 20, referralRate: 0.15, otherFees: 0, daysToDouble: null,
     };
     let saveReply = null;
+    // Ensure product detail endpoint mock is present for modal edit as well.
     stubNavigation();
-    stubFetch({
-      "GET /api/products": () => ({ rev: 5, asOf: "2026-12-11", products: [row] }),
-      "POST /api/products": init => {
-        const body = JSON.parse(init.body);
-        if (body.action === "save") return new Promise(resolve => { saveReply = resolve; });
-        return { ok: true, rev: 6, asOf: "2026-12-11", updatedCount: 1, errors: [], products: [{ ...row, expFee: 5 }] };
-      },
-    });
+    vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+      const m = init.method || "GET";
+      if (m === "GET" && String(url).includes("asin=B0RELOAD01")) {
+        return new Response(JSON.stringify({
+          product: { asin: "B0RELOAD01", title: "Reload Row", preferredSku: "<b>SKU&1</b>", skus: ["<b>SKU&1</b>"], productionCost: 4, freightCost: 1, hidden: false },
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (m === "GET") return new Response(JSON.stringify({ rev: 5, asOf: "2026-12-11", products: [row] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      const body = JSON.parse(init.body);
+      if (body.action === "save") return await new Promise(resolve => { saveReply = p => resolve(new Response(JSON.stringify(p), { status: 200, headers: { "Content-Type": "application/json" } })); });
+      return new Response(JSON.stringify({ ok: true, rev: 6, asOf: "2026-12-11", updatedCount: 1, errors: [], products: [{ ...row, expFee: 5 }] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
     openApp("/Products/ROI", { env: "production", realData: true });
     await vi.waitFor(() => expect(rows()).toHaveLength(1));
 
@@ -1176,7 +1198,7 @@ describe("/Products/ROI", () => {
     expect(rowByAsin("B0ROICST01").children[6].textContent).toBe("Add cost");
   });
 
-  it("uses active dated landing costs saved on sample Products when opening sample ROI", async () => {
+  it("uses active dated landing costs saved on sample Products and keeps them effective after default-cost edits", async () => {
     stubNavigation();
     stubFetch({});
     openApp("/Products", { env: "preview", realData: false });
@@ -1198,5 +1220,59 @@ describe("/Products/ROI", () => {
     await vi.waitFor(() => expect(rows()).toHaveLength(3));
     expect(rowByAsin("DEMO1001AA").children[5].textContent).toBe("$8.00");
     expect(rowByAsin("DEMO1001AA").children[6].textContent).toBe("Add cost");
+
+    // Sample Edit Product modal initializes with sample defaults ("8.50") instead of blank and keeps active dated $8.00 effective after saving default $5.00.
+    rowByAsin("DEMO1001AA").querySelector('[data-edit-product="DEMO1001AA"]').click();
+    const roiModal = document.querySelector(".prod-edit-modal");
+    expect(roiModal.querySelector('[name="productionCost"]').value).toBe("8.50");
+    roiModal.querySelector('[name="productionCost"]').value = "5.00";
+    roiModal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+    expect(rowByAsin("DEMO1001AA").children[5].textContent).toBe("$8.00");
+    expect(rowByAsin("DEMO1001AA").children[6].textContent).toBe("Add cost");
+  });
+
+  it("keeps active dated ROI costs when modal save returns refreshFailed and reconcile GET fails", async () => {
+    const datedRow = {
+      asin: "B0DATED001", sku: "SKU-DT", parent: "", title: "Dated Active Row", image: null,
+      price: 30, cost: 8, freight: null, costStartDate: "2026-12-01", expFee: null, fee: 6, referral: 4.5, feesPrice: 30, referralRate: 0.15, otherFees: 0, daysToDouble: null,
+    };
+    let getCount = 0;
+    stubNavigation();
+    vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+      const m = init.method || "GET";
+      if (m === "GET" && String(url).includes("asin=B0DATED001")) {
+        return new Response(JSON.stringify({
+          product: {
+            asin: "B0DATED001", title: "Dated Active Row", preferredSku: "SKU-DT", skus: ["SKU-DT"],
+            productionCost: 4, freightCost: null, customProductionCost: 8, customFreightCost: null,
+            landingCosts: [{ startDate: "2026-12-01", endDate: "", productionCost: 8, freightCost: null }],
+            hidden: false, settingsVersion: "1:2026-12-10",
+          },
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (m === "GET") {
+        getCount += 1;
+        if (getCount === 1) {
+          return new Response(JSON.stringify({ rev: 10, asOf: "2026-12-11", products: [datedRow] }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return new Response(JSON.stringify({ error: "reconcile failed" }), { status: 500, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ saved: true, rev: 11, refreshFailed: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+
+    openApp("/Products/ROI", { env: "production", realData: true });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+
+    rowByAsin("B0DATED001").querySelector('[data-edit-product="B0DATED001"]').click();
+    const modal = document.querySelector(".prod-edit-modal");
+    await vi.waitFor(() => expect(modal.querySelector('[name="productionCost"]').value).toBe("4.00"));
+    modal.querySelector('[name="productionCost"]').value = "5.00";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+    await vi.waitFor(() => expect(getCount).toBe(2));
+
+    expect(rowByAsin("B0DATED001").children[5].textContent).toBe("$8.00");
+    expect(rowByAsin("B0DATED001").children[6].textContent).toBe("Add cost");
   });
 });

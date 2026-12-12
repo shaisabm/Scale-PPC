@@ -138,28 +138,32 @@ describe("/Products/Package", () => {
     };
     let rejectSave = true;
     let refreshes = 0;
-    const fetch = stubFetch({
-      "GET /api/products": initial,
-      "POST /api/products": init => {
-        const body = JSON.parse(init.body);
-        if (body.action === "update") {
-          if (rejectSave) return { status: 400, json: { error: "Carton length (inch) must be greater than 0." } };
-          return { saved: true, product: { ...initial.products[0], carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null, ...body.carton } } };
-        }
-        return {
-          products: [
-            {
-              ...initial.products[0],
-              package: { length: 3, width: 8.2, height: 18, weight: 4.4 },
-              carton: { length: 20, width: 14, height: 12, weight: 30, unitsPerCarton: 12 },
-            },
-            initial.products[1],
-          ],
-          refreshed: true,
-          ...(++refreshes > 1 ? { complete: false, nextAsin: "B0GWFSPMYQ", warning: "Catalog refresh paused before finishing all products. Click Refresh products again to resume." } : {}),
-        };
-      },
+    const resJson = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+    const fetch = vi.fn(async (url, init = {}) => {
+      const m = init.method || "GET";
+      if (m === "GET" && String(url).includes("asin=B0GWFSPMYQ")) {
+        return resJson({ product: { ...initial.products[0], hidden: false } });
+      }
+      if (m === "GET") return resJson(initial);
+      const body = JSON.parse(init.body);
+      if (body.action === "update") {
+        if (rejectSave) return resJson({ error: "Carton length (inch) must be greater than 0." }, 400);
+        return resJson({ saved: true, product: { ...initial.products[0], carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null, ...body.carton } } });
+      }
+      return resJson({
+        products: [
+          {
+            ...initial.products[0],
+            package: { length: 3, width: 8.2, height: 18, weight: 4.4 },
+            carton: { length: 20, width: 14, height: 12, weight: 30, unitsPerCarton: 12 },
+          },
+          initial.products[1],
+        ],
+        refreshed: true,
+        ...(++refreshes > 1 ? { complete: false, nextAsin: "B0GWFSPMYQ", warning: "Catalog refresh paused before finishing all products. Click Refresh products again to resume." } : {}),
+      });
     });
+    vi.stubGlobal("fetch", fetch);
 
     openApp("/Products/Package", { env: "production" });
     await vi.waitFor(() => expect(rows()).toHaveLength(2));
@@ -222,16 +226,20 @@ describe("/Products/Package", () => {
       ],
     };
     let resolveRefresh;
-    stubFetch({
-      "GET /api/products": initial,
-      "POST /api/products": init => {
-        const body = JSON.parse(init.body);
-        if (body.action === "update") {
-          return { saved: true, product: { ...initial.products[0], carton: body.carton } };
-        }
-        return new Promise(resolve => { resolveRefresh = resolve; });
-      },
-    });
+    vi.stubGlobal("fetch", vi.fn((url, init = {}) => {
+      const m = init.method || "GET";
+      if (m === "GET" && String(url).includes("asin=B0GWFSPMYQ")) {
+        return Promise.resolve(new Response(JSON.stringify({ product: { ...initial.products[0], hidden: false } }), { status: 200, headers: { "Content-Type": "application/json" } }));
+      }
+      if (m === "GET") return Promise.resolve(new Response(JSON.stringify(initial), { status: 200, headers: { "Content-Type": "application/json" } }));
+      const body = JSON.parse(init.body);
+      if (body.action === "update") {
+        return Promise.resolve(new Response(JSON.stringify({ saved: true, product: { ...initial.products[0], carton: body.carton } }), { status: 200, headers: { "Content-Type": "application/json" } }));
+      }
+      return new Promise(resolve => {
+        resolveRefresh = payload => resolve(new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } }));
+      });
+    }));
 
     openApp("/Products/Package", { env: "production" });
     await vi.waitFor(() => expect(rows()).toHaveLength(1));
@@ -283,10 +291,17 @@ describe("/Products/Package", () => {
     };
     let serverCarton = { ...initial.products[0].carton };
     const posts = [];
-    stubFetch({
-      "GET /api/products": initial,
-      "POST /api/products": init => new Promise(resolve => posts.push({ body: JSON.parse(init.body), resolve })),
-    });
+    vi.stubGlobal("fetch", vi.fn((url, init = {}) => {
+      const m = init.method || "GET";
+      if (m === "GET" && String(url).includes("asin=B0GWFSPMYQ")) {
+        return Promise.resolve(new Response(JSON.stringify({ product: { ...initial.products[0], carton: serverCarton, hidden: false } }), { status: 200, headers: { "Content-Type": "application/json" } }));
+      }
+      if (m === "GET") return Promise.resolve(new Response(JSON.stringify(initial), { status: 200, headers: { "Content-Type": "application/json" } }));
+      return new Promise(resolve => posts.push({
+        body: JSON.parse(init.body),
+        resolve: payload => resolve(new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } })),
+      }));
+    }));
     const reply = post => {
       serverCarton = { ...serverCarton, ...post.body.carton };
       post.resolve({ saved: true, product: { ...initial.products[0], carton: serverCarton } });
@@ -365,10 +380,24 @@ describe("/Products/Package", () => {
     let gets = 0;
     let resolveGet;
     let post;
-    stubFetch({
-      "GET /api/products": () => (++gets <= 2 ? { products: [product] } : new Promise(resolve => { resolveGet = resolve; })),
-      "POST /api/products": init => new Promise(resolve => { post = { body: JSON.parse(init.body), resolve }; }),
-    });
+    vi.stubGlobal("fetch", vi.fn((url, init = {}) => {
+      const m = init.method || "GET";
+      if (m === "GET" && String(url).includes("asin=B0GWFSPMYQ")) {
+        return Promise.resolve(new Response(JSON.stringify({ product: { ...product, hidden: false } }), { status: 200, headers: { "Content-Type": "application/json" } }));
+      }
+      if (m === "GET") {
+        if (++gets <= 1) return Promise.resolve(new Response(JSON.stringify({ products: [product] }), { status: 200, headers: { "Content-Type": "application/json" } }));
+        return new Promise(resolve => {
+          resolveGet = payload => resolve(new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } }));
+        });
+      }
+      return new Promise(resolve => {
+        post = {
+          body: JSON.parse(init.body),
+          resolve: payload => resolve(new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } })),
+        };
+      });
+    }));
     const cartonLength = () => rows()[0].querySelectorAll("td")[7].textContent;
 
     openApp("/Products/Package", { env: "preview", realData: true });
@@ -580,7 +609,7 @@ describe("/Products/Package", () => {
     await vi.waitFor(() => expect(rows().map(r => r.dataset.k)).toEqual(["B0PKGSHW02"]));
   });
 
-  it("preserves multi-SKU Package comma list across carton-only modal saves", async () => {
+  it("preserves multi-SKU Package comma list across carton-only and preferredSku modal saves", async () => {
     stubNavigation();
     const multiSku = {
       asin: "B0MULTISKU",
@@ -591,30 +620,47 @@ describe("/Products/Package", () => {
       package: { length: 3, width: 6, height: 12, weight: 2 },
       carton: { length: 10, width: 8, height: 6, weight: 12, unitsPerCarton: 4 },
     };
-    stubFetch({
-      "GET /api/products": { products: [multiSku] },
-      "POST /api/products": init => {
-        const body = JSON.parse(init.body);
-        return {
-          saved: true,
+    let currentPref = "";
+    let currentCarton = { ...multiSku.carton };
+    vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+      const m = init.method || "GET";
+      if (m === "GET" && String(url).includes("asin=B0MULTISKU")) {
+        return new Response(JSON.stringify({
           product: {
             asin: "B0MULTISKU",
-            preferredSku: "SKU-A",
-            preferredSkuSetting: "",
-            skus: ["SKU-A", "SKU-B"],
-            carton: { ...multiSku.carton, ...body.carton },
+            preferredSku: currentPref || "SKU-A",
+            preferredSkuSetting: currentPref,
+            skus: currentPref ? [currentPref, "SKU-A", "SKU-B"] : ["SKU-A", "SKU-B"],
+            carton: currentCarton,
             hidden: false,
             settingsVersion: "2:2026-12-10",
           },
-        };
-      },
-    });
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (m === "GET") return new Response(JSON.stringify({ products: [multiSku] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      const body = JSON.parse(init.body);
+      if (Object.hasOwn(body, "preferredSku")) currentPref = body.preferredSku;
+      if (body.carton) currentCarton = { ...currentCarton, ...body.carton };
+      return new Response(JSON.stringify({
+        saved: true,
+        product: {
+          asin: "B0MULTISKU",
+          preferredSku: currentPref || "SKU-A",
+          preferredSkuSetting: currentPref,
+          skus: currentPref ? [currentPref, "SKU-A", "SKU-B"] : ["SKU-A", "SKU-B"],
+          carton: currentCarton,
+          hidden: false,
+          settingsVersion: "3:2026-12-10",
+        },
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
     openApp("/Products/Package", { env: "production" });
     await vi.waitFor(() => expect(rows()).toHaveLength(1));
 
     document.querySelector('[data-pkg-edit="B0MULTISKU"]').click();
     const modal = document.querySelector(".prod-edit-modal");
     modal.querySelector('[name="cartonLength"]').value = "16";
+    modal.querySelector('[name="preferredSku"]').value = "SKU-Z";
     modal.querySelector("[data-ok]").click();
     await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
 
@@ -627,6 +673,7 @@ describe("/Products/Package", () => {
     try {
       document.querySelector('[data-act="pkgcsv"]').click();
       const text = await blob.text();
+      // CSV keeps the catalog/inventory SKU list returned by listProductPackages even after saving preferredSku.
       expect(text.split("\n")[1]).toBe(',B0MULTISKU,"SKU-A, SKU-B",Multi SKU Item,3,6,12,2,16,8,6,12,4');
     } finally {
       URL.createObjectURL = origCreateObjectURL;

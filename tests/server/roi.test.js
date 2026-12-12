@@ -2561,4 +2561,83 @@ describe("ROI retry bookkeeping, fee amounts, prices and freshness", () => {
     expect(spSeen).toEqual(["B0AAA11111", "B0CCC33333"]);
     expect(second.products.map(p => p.asin)).toEqual(["B0AAA11111", "B0CCC33333"]);
   });
+
+  it("keeps visibility-skipped ASINs pending when unhidden before completion, and returns partial progress if shouldSkip rejects", async () => {
+    const profileId = stubEnv();
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0SKIPR001', 'S-1', 'Skipped Then Unhidden', 25, 3.75, 5.10, 0, 25, '2026-12-10T10:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0SKIPR002', 'S-2', 'Second Item', 25, 3.75, 5.10, 0, 25, '2026-12-10T10:00:00Z')`,
+        args: [profileId],
+      },
+    ], "write");
+
+    const origExec = db.execute.bind(db);
+    let hidFirst = false;
+    const execSpy = vi.spyOn(db, "execute").mockImplementation(async stmt => {
+      const sql = String(stmt?.sql ?? stmt);
+      // Right when B0SKIPR001's visibility is checked at shouldSkip, simulate it being hidden mid-run.
+      if (!hidFirst && sql.includes("UPPER(TRIM(asin))") && stmt?.args?.[1] === "B0SKIPR001") {
+        hidFirst = true;
+        await origExec({ sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0SKIPR001', 1, '2026-12-11T10:00:00Z')", args: [profileId] });
+      }
+      return origExec(stmt);
+    });
+
+    const spSeen = [];
+    const sp = {
+      marketplaceId: MARKETPLACE,
+      async request(_m, path) {
+        if (path.startsWith("/fba/inventory")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path.startsWith("/catalog/")) {
+          const asin = path.split("/").pop().split("?")[0];
+          spSeen.push(asin);
+          // While B0SKIPR002 is fetched, B0SKIPR001 becomes visible again.
+          if (asin === "B0SKIPR002") {
+            await origExec({ sql: "UPDATE product_settings SET hidden = 0, updated_at = '2026-12-11T11:00:00Z' WHERE profile_id = ? AND asin = 'B0SKIPR001'", args: [profileId] });
+          }
+          return { status: 200, data: { summaries: [{ itemName: `Item ${asin}` }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+        }
+        if (path.startsWith("/products/pricing")) return offer(25, "SKU");
+        return feeEstimate(6.3);
+      },
+    };
+
+    const run1 = await updateExpectedFulfillmentFees(db, { profileId, sp, now: () => NOW });
+    execSpy.mockRestore();
+    expect(spSeen).toEqual(["B0SKIPR002"]);
+    expect(run1.complete).toBe(false);
+
+    spSeen.length = 0;
+    const run2 = await updateExpectedFulfillmentFees(db, { profileId, sp, now: () => NOW + 1000 });
+    expect(run2.complete).toBe(true);
+    expect(spSeen).toEqual(["B0SKIPR001"]);
+
+    // Transient shouldSkip rejection after first ASIN commits must return partial progress instead of throwing.
+    const catDone = [];
+    const sp2 = {
+      marketplaceId: MARKETPLACE,
+      async request(_m, path) {
+        if (path.startsWith("/catalog/")) return { status: 200, data: { summaries: [{ itemName: "A" }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+        if (path.startsWith("/products/pricing")) return offer(25, "SKU");
+        return feeEstimate(5.0);
+      },
+    };
+    const partial = await refreshCatalog(db, sp2, profileId, "2026-12-12", ["B0SKIPR001", "B0SKIPR002"], "2026-12-12T00:00:00Z", {
+      shouldSkip: async asin => {
+        if (asin === "B0SKIPR002") throw new Error("visibility lookup failed");
+        return false;
+      },
+      onIncomplete: a => catDone.push(a),
+    });
+    expect(partial.complete).toBe(false);
+    expect(partial.errors).toEqual(["B0SKIPR002: visibility lookup failed"]);
+    expect(catDone).toEqual(["B0SKIPR002"]);
+  });
 });

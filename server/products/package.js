@@ -1,7 +1,7 @@
 import { refreshProducts, imageSource } from "../ads/products.js";
 import { migrate } from "../db.js";
 import { todayIn } from "../http.js";
-import { HIDDEN_ASINS_SQL, toHiddenAsinSet } from "./hidden.js";
+import { HIDDEN_ASINS_SQL, isAsinHidden, toHiddenAsinSet } from "./hidden.js";
 import { round } from "../mcp/lib/metrics.js";
 import { knownAsins, refreshCatalog } from "../spapi/sync.js";
 
@@ -416,7 +416,11 @@ export async function refreshProductPackages(db, { profileId, sp, ads = null, ti
 
   if (catalogQueue.length) {
     let stoppedAt = null;
-    const result = await refreshCatalog(db, sp, profileId, today, catalogQueue, at, { timeUp, onIncomplete: asin => { stoppedAt = asin; } });
+    const result = await refreshCatalog(db, sp, profileId, today, catalogQueue, at, {
+      timeUp,
+      shouldSkip: asin => isAsinHidden(db, profileId, asin),
+      onIncomplete: asin => { stoppedAt = asin; },
+    });
     errors = result.errors;
     complete = result.complete;
     if (!complete) nextAsin = stoppedAt || catalogQueue[0];

@@ -97,26 +97,42 @@ describe("/Products/InventoryValue", () => {
         },
       ],
     };
-    const fetch = stubFetch({
-      "GET /api/products": livePayload,
-      "PUT /api/products": init => JSON.parse(init.body),
-      "POST /api/products": init => {
-        const body = JSON.parse(init.body);
-        if (body.action === "update") {
-          return {
-            saved: true,
-            product: {
-              asin: body.asin,
-              stocks: { production: 0, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0, ...body.stocks },
-            },
-          };
-        }
-        return {
-          ...livePayload,
-          rows: livePayload.rows.map(r => (r.asin === "B0GWFSPMYQ" ? { ...r, avail: 140 } : r)),
-        };
-      },
+    const fetch = vi.fn(async (url, init = {}) => {
+      const m = init.method || "GET";
+      if (m === "GET" && String(url).includes("asin=B0GV9B5Z8H")) {
+        return new Response(JSON.stringify({
+          product: {
+            asin: "B0GV9B5Z8H",
+            title: "Pink Jump Rope",
+            preferredSku: "SLX-PNK-01",
+            skus: ["SLX-PNK-01"],
+            stocks: { production: 0, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+            hidden: false,
+          },
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (m === "GET") {
+        return new Response(JSON.stringify(livePayload), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      const body = init.body ? JSON.parse(init.body) : {};
+      if (m === "PUT") {
+        return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (m === "POST" && body.action === "update") {
+        return new Response(JSON.stringify({
+          saved: true,
+          product: {
+            asin: body.asin,
+            stocks: { production: 0, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0, ...body.stocks },
+          },
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({
+        ...livePayload,
+        rows: livePayload.rows.map(r => (r.asin === "B0GWFSPMYQ" ? { ...r, avail: 140 } : r)),
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
     });
+    vi.stubGlobal("fetch", fetch);
     stubNavigation();
 
     openApp("/Products/InventoryValue", { env: "production" });
@@ -294,6 +310,16 @@ describe("/Products/InventoryValue", () => {
     const postQueue = [];
     const fetch = vi.fn((url, init = {}) => {
       const method = init.method || "GET";
+      if (method === "GET" && String(url).includes("asin=B0GWFSPMYQ")) {
+        return Promise.resolve(new Response(JSON.stringify({
+          product: {
+            asin: "B0GWFSPMYQ",
+            title: "Black Rope",
+            stocks: { production: 15, inbound: 25, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+            hidden: false,
+          },
+        }), { status: 200, headers: { "Content-Type": "application/json" } }));
+      }
       if (method === "GET") {
         return Promise.resolve(new Response(JSON.stringify({ rows: [baseRow] }), {
           status: 200,
@@ -584,6 +610,15 @@ describe("/Products/InventoryValue", () => {
       const updateQueue = [];
       vi.stubGlobal("fetch", vi.fn((url, init = {}) => {
         const m = init.method || "GET";
+        if (m === "GET" && String(url).includes("asin=B0STOCK001")) {
+          return Promise.resolve(json({
+            product: {
+              asin: "B0STOCK001",
+              stocks: { production: 5, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+              hidden: false,
+            },
+          }));
+        }
         if (m === "GET") return Promise.resolve(json({ rows: [stockOnly] }));
         const d = deferred();
         const body = init.body ? JSON.parse(init.body) : null;
@@ -875,7 +910,29 @@ describe("/Products/InventoryValue", () => {
             },
           }));
         }
-        if (m === "GET") return Promise.resolve(json({ rows: [visibleRow, keptRow], hiddenAsins: [] }));
+        if (m === "GET" && String(url).includes("asin=B0INVSHW02")) {
+          detailGets.push(String(url));
+          return Promise.resolve(json({
+            product: {
+              asin: "B0INVSHW02",
+              title: "Visible Inventory Row",
+              preferredSku: "SKU-K",
+              preferredSkuSetting: "",
+              skus: ["SKU-K"],
+              stocks: { production: 0, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+              hidden: false,
+              settingsVersion: "2:2026-12-11",
+            },
+          }));
+        }
+        if (m === "GET") {
+          return Promise.resolve(json({
+            snapshotDate: "2026-12-07",
+            syncedAt: "2026-12-07T14:00:00Z",
+            rows: [visibleRow, keptRow],
+            hiddenAsins: [],
+          }));
+        }
         const body = init.body ? JSON.parse(init.body) : {};
         const d = dfr();
         if (m === "PUT") putQueue.push({ body, ...d });
@@ -938,7 +995,9 @@ describe("/Products/InventoryValue", () => {
       expect(gridRows().map(r => r.dataset.k)).toEqual(["B0INVSHW02"]);
       expect(sumRow().children[15].textContent).toBe("10");
 
-      // Hiding the last remaining row with a stored snapshot shows the Hide/show guidance instead of missing snapshots.
+      // Hiding the last remaining row with a stored snapshot keeps the existing syncedAt timestamp in .meta
+      // and shows the Hide/show guidance instead of missing snapshots.
+      expect(document.querySelector(".meta").textContent).toContain("Updated");
       document.querySelector('[data-inv-edit="B0INVSHW02"]').click();
       const hideLast = document.querySelector(".prod-edit-modal");
       hideLast.querySelector('[name="hidden"]').checked = true;
@@ -946,6 +1005,7 @@ describe("/Products/InventoryValue", () => {
       await vi.waitFor(() => expect(updatePosts).toHaveLength(3));
       updatePosts[2].resolve(json({ saved: true, products: [], product: null }));
       await vi.waitFor(() => expect(gridRows()).toHaveLength(0));
+      expect(document.querySelector(".meta").textContent).toContain("Updated");
 
       // Re-open on a store where all stored inventory is already hidden on initial GET.
       vi.stubGlobal("fetch", vi.fn(async () => json({ snapshotDate: "2026-12-07", rows: [], hiddenAsins: ["B0INVHID01"] })));
@@ -954,6 +1014,98 @@ describe("/Products/InventoryValue", () => {
       const statusHtml = document.querySelector("[data-inv-status]").innerHTML;
       expect(statusHtml).toContain("/Products/HideShow");
       expect(statusHtml).not.toContain("No products or inventory snapshots stored yet");
+    });
+
+    it("blocks modal Save when detail GET returns { product: null } until a retry succeeds, and preserves confirmed unhide + preferredSku across stale refresh", async () => {
+      const row = {
+        asin: "B0UNHIDINV", sku: "SKU-OLD", title: "Unhide Inventory Item",
+        price: 20, referralRate: 0.15, fbaFee: 5, otherFees: 0, hasFees: true,
+        prod: 3, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0, inbound: 0, avail: 4, transfer: 0,
+      };
+      let returnNullDetail = true;
+      const updatePosts = [];
+      let resolveStaleRefresh;
+      vi.stubGlobal("fetch", vi.fn((url, init = {}) => {
+        const m = init.method || "GET";
+        if (m === "GET" && String(url).includes("asin=B0UNHIDINV")) {
+          if (returnNullDetail) return Promise.resolve(json({ product: null, updatedAt: null }));
+          return Promise.resolve(json({
+            product: {
+              asin: "B0UNHIDINV",
+              title: "Unhide Inventory Item",
+              preferredSku: "SKU-OLD",
+              preferredSkuSetting: "",
+              skus: ["SKU-OLD"],
+              stocks: { production: 3, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+              hidden: true,
+              settingsVersion: "8:2026-12-11",
+            },
+          }));
+        }
+        if (m === "GET") return Promise.resolve(json({ snapshotDate: "2026-12-07", syncedAt: "2026-12-07T14:00:00Z", rows: [row], hiddenAsins: [] }));
+        const body = JSON.parse(init.body);
+        if (body.action === "refresh") {
+          return new Promise(resolve => { resolveStaleRefresh = () => resolve(json({ rows: [{ ...row, hidden: true }], hiddenAsins: ["B0UNHIDINV"] })); });
+        }
+        updatePosts.push(body);
+        return Promise.resolve(json({
+          saved: true,
+          product: {
+            asin: "B0UNHIDINV",
+            preferredSku: "SKU-NEW",
+            preferredSkuSetting: "SKU-NEW",
+            skus: ["SKU-NEW", "SKU-OLD"],
+            stocks: { production: 3, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+            hidden: false,
+            settingsVersion: "9:2026-12-11",
+          },
+        }));
+      }));
+      stubNavigation();
+      openApp("/Products/InventoryValue", { env: "production" });
+      await vi.waitFor(() => expect(gridRows()).toHaveLength(1));
+
+      // Missing product ({ product: null }) blocks unversioned POST until retry recovers.
+      document.querySelector('[data-inv-edit="B0UNHIDINV"]').click();
+      const modal = document.querySelector(".prod-edit-modal");
+      await vi.waitFor(() => expect(modal.querySelector("[data-prod-edit-err]").textContent).toContain("Couldn't load current product details."));
+      modal.querySelector('[name="preferredSku"]').value = "SKU-NEW";
+      modal.querySelector("[data-ok]").click();
+      await vi.waitFor(() => expect(modal.querySelector("[data-ok]").disabled).toBe(false));
+      expect(updatePosts).toHaveLength(0);
+
+      // Recover detail GET -> modal loads hidden:true; start stale refresh while unhiding and saving preferredSku.
+      returnNullDetail = false;
+      document.querySelector('[data-act="refresh"]').click();
+      await vi.waitFor(() => expect(typeof resolveStaleRefresh).toBe("function"));
+
+      // Submit again to trigger retry load; once hidden loads as true, uncheck hidden so unhide is sent cleanly.
+      modal.querySelector("[data-ok]").click();
+      await vi.waitFor(() => expect(updatePosts).toHaveLength(1));
+      expect(updatePosts[0]).toEqual({
+        action: "update",
+        asin: "B0UNHIDINV",
+        expectedVersion: "8:2026-12-11",
+        preferredSku: "SKU-NEW",
+      });
+
+      // Reopen modal (now loaded hidden:true), uncheck hidden while another stale refresh is in flight, and save.
+      document.querySelector('[data-inv-edit="B0UNHIDINV"]').click();
+      const modal2 = document.querySelector(".prod-edit-modal");
+      await vi.waitFor(() => expect(modal2.querySelector('[name="hidden"]').checked).toBe(true));
+      modal2.querySelector('[name="hidden"]').checked = false;
+      modal2.querySelector("[data-ok]").click();
+      await vi.waitFor(() => expect(updatePosts).toHaveLength(2));
+      expect(updatePosts[1]).toEqual({
+        action: "update",
+        asin: "B0UNHIDINV",
+        expectedVersion: "8:2026-12-11",
+        hidden: false,
+      });
+
+      resolveStaleRefresh();
+      await vi.waitFor(() => expect(document.querySelector('[data-act="refresh"]').disabled).toBe(false));
+      expect(gridRows().map(r => r.dataset.k)).toEqual(["B0UNHIDINV"]);
     });
   });
 });

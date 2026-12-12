@@ -158,7 +158,7 @@ async function readInventoryState(db, { profileId, today }) {
     { sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT * FROM product_stock_locations WHERE profile_id = ?", args: [profileId] },
     {
-      sql: `SELECT asin, hidden, stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba, stocks_updated_at, updated_at
+      sql: `SELECT asin, hidden, preferred_sku, stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba, stocks_updated_at, updated_at
             FROM product_settings WHERE profile_id = ?`,
       args: [profileId],
     },
@@ -281,7 +281,8 @@ function buildRows(state) {
     const stocks = resolveSyncedStocks(state.settingsByAsin?.get(asin), loc);
 
     const title = String(cat?.title || ads?.title || inv?.title || "");
-    const sku = String(cat?.sku || inv?.sku || "");
+    const prefSku = String(state.settingsByAsin?.get(asin)?.preferred_sku || "").trim();
+    const sku = prefSku || String(cat?.sku || inv?.sku || "");
     const price = cat?.price != null ? Number(cat.price) : state.aspByAsin.get(asin) ?? null;
     const referralRate = cat?.fees_price && cat?.referral_fee != null
       ? Number(cat.referral_fee) / Number(cat.fees_price)

@@ -65,10 +65,10 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
   const attemptedByAsin = new Map(attemptRows.rows.map(r => [String(r.asin), String(r.attempted_at || "")]));
   const normAsinList = list => list.map(a => String(a || "").trim().toUpperCase()).filter(Boolean);
   const extra = normAsinList(extraAsins || []);
-  const excluded = new Set(normAsinList([...(excludeAsins || [])]));
+  const callerExcluded = new Set(normAsinList([...(excludeAsins || [])]));
   const knownAsins = extraOnly ? [] : normAsinList(known.rows.flatMap(r => String(r.asin || "").split(",")));
   const allAsins = [...new Set([...knownAsins, ...extra])]
-    .filter(a => !excluded.has(a));
+    .filter(a => !callerExcluded.has(a));
   const isIso = ts => /^\d{4}-/.test(ts);
   const byOldestStamp = stampMap => (a, b) => {
     const ta = stampMap.get(a) || "", tb = stampMap.get(b) || "";
@@ -98,16 +98,16 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
       ...existing.filter(a => notThisPass(updatedByAsin)(a) && notThisPass(attemptedByAsin)(a)),
     ];
   let updated = 0;
+  let liveHidden = new Set();
   for (let idx = 0; idx < asins.length;) {
     deadline.throwIfAborted();
     if (idx > 0 && excludeAsins != null) {
-      const latestHidden = toHiddenAsinSet((await db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] })).rows);
-      for (const a of latestHidden) excluded.add(a);
+      liveHidden = toHiddenAsinSet((await db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] })).rows);
     }
     const pageAsins = [];
     while (idx < asins.length && pageAsins.length < PAGE) {
       const candidate = asins[idx++];
-      if (!excluded.has(candidate)) pageAsins.push(candidate);
+      if (!callerExcluded.has(candidate) && !liveHidden.has(candidate)) pageAsins.push(candidate);
     }
     if (!pageAsins.length) break;
     const { status, data } = await ads.request("POST", "/product/metadata", {

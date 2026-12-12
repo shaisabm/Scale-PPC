@@ -374,7 +374,8 @@
   };
   const fetchSingleProductForModal = async asin => {
     const res = await SP.api.get(`/api/products?view=hide-show&asin=${encodeURIComponent(asin)}`);
-    return res?.product || null;
+    if (!res?.product || typeof res.product !== "object") throw new Error("Couldn't load current product details.");
+    return res.product;
   };
 
   const modalThumb = p => (p?.image
@@ -735,6 +736,7 @@
       const run = Promise.resolve()
         .then(() => loadProduct())
         .then(fresh => {
+          if (!fresh || typeof fresh !== "object") throw new Error("Couldn't load current product details.");
           loadSettled = true;
           applyLoadedProduct(fresh);
         }, err => {
@@ -1756,15 +1758,17 @@
       let editing = null;
       let refreshing = false;
       let lastSnapshotDate = data?.snapshotDate || null;
+      let lastSyncedAt = data?.syncedAt || null;
       g.cols = invCols(() => editing);
       SP.refreshGrid("inv");
 
       const statusEl = $("[data-inv-status]", root);
       const metaEl = $(".meta", root);
       const hiddenAsins = new Set();
-      const confirmedHiddenOp = new Map();
+      const confirmedVisOp = new Map();
       const paintStatus = payload => {
         if (payload && "snapshotDate" in payload) lastSnapshotDate = payload.snapshotDate || null;
+        if (payload && "syncedAt" in payload) lastSyncedAt = payload.syncedAt || null;
         if (!statusEl) return;
         if (payload?.warning) {
           statusEl.hidden = false;
@@ -1781,7 +1785,13 @@
           statusEl.hidden = true;
           statusEl.textContent = "";
         }
-        if (metaEl) metaEl.textContent = invMetaText(payload);
+        if (metaEl) {
+          metaEl.textContent = invMetaText({
+            ...payload,
+            snapshotDate: payload?.snapshotDate ?? lastSnapshotDate,
+            syncedAt: payload?.syncedAt ?? lastSyncedAt,
+          });
+        }
       };
 
       const focusActiveInput = () => {
@@ -1825,26 +1835,29 @@
       const priceOverrides = new Map();
       const invEditCache = new Map();
       const syncHiddenAsins = (payload, opCutoff = Infinity) => {
+        const canApplyVis = asin => (confirmedVisOp.get(asin)?.opId || 0) <= opCutoff;
         const serverHidden = Array.isArray(payload?.hiddenAsins)
           ? new Set(payload.hiddenAsins.filter(Boolean))
           : null;
         if (serverHidden) {
           for (const asin of [...hiddenAsins]) {
-            if ((confirmedHiddenOp.get(asin) || 0) <= opCutoff && !serverHidden.has(asin)) {
+            if (canApplyVis(asin) && !serverHidden.has(asin)) {
               hiddenAsins.delete(asin);
-              confirmedHiddenOp.delete(asin);
+              confirmedVisOp.delete(asin);
             }
           }
-          for (const asin of serverHidden) hiddenAsins.add(asin);
+          for (const asin of serverHidden) {
+            if (canApplyVis(asin)) {
+              confirmedVisOp.delete(asin);
+              hiddenAsins.add(asin);
+            }
+          }
         }
         for (const row of payload?.rows || []) {
-          if (!row?.asin) continue;
-          if (row.hidden) {
-            hiddenAsins.add(row.asin);
-          } else if ((confirmedHiddenOp.get(row.asin) || 0) <= opCutoff) {
-            hiddenAsins.delete(row.asin);
-            confirmedHiddenOp.delete(row.asin);
-          }
+          if (!row?.asin || !canApplyVis(row.asin)) continue;
+          confirmedVisOp.delete(row.asin);
+          if (row.hidden) hiddenAsins.add(row.asin);
+          else hiddenAsins.delete(row.asin);
         }
       };
       syncHiddenAsins(data);
@@ -2208,20 +2221,20 @@
             },
             onSaved: ({ res, opId }, payload, current) => {
               if (payload.hidden || res?.product?.hidden || (res && "product" in res && !res.product && !res.refreshFailed)) {
-                const hideOp = ++nextOpId;
-                confirmedHiddenOp.set(targetAsin, hideOp);
+                confirmedVisOp.set(targetAsin, { hidden: true, opId: ++nextOpId });
                 hiddenAsins.add(targetAsin);
                 invEditCache.delete(targetAsin);
                 refreshGridKeepingDraft(() => {
                   g.rows = g.rows.filter(r => r.asin !== targetAsin);
                 });
-                paintStatus({ snapshotDate: lastSnapshotDate, hiddenAsins: [...hiddenAsins] });
+                paintStatus({ snapshotDate: lastSnapshotDate, syncedAt: lastSyncedAt, hiddenAsins: [...hiddenAsins] });
                 focusInvRow(targetAsin);
                 SP.toast(`Saved ${targetAsin}.`);
                 return;
               }
-              if (payload.hidden === false || res?.product?.hidden === false) {
-                confirmedHiddenOp.delete(targetAsin);
+              const unhid = payload.hidden === false || res?.product?.hidden === false;
+              if (unhid) {
+                confirmedVisOp.set(targetAsin, { hidden: false, opId: ++nextOpId });
                 hiddenAsins.delete(targetAsin);
               }
               const savedProd = res?.product ? fromProductsApi(res.product) : mergeProductUpdate(current, payload);
@@ -2249,13 +2262,14 @@
                 for (const [key, , , , invKey] of MODAL_STOCK_STAGES) {
                   if ((own[invKey] || 0) <= opId) liveRow[invKey] = zeroNull(savedProd.stocks?.[key]);
                 }
-                if (savedProd.sku) {
-                  liveRow.p.sku = savedProd.sku;
-                  tpl.p.sku = savedProd.sku;
+                if (Object.hasOwn(payload, "preferredSku") || savedProd.sku) {
+                  liveRow.p.sku = savedProd.sku || "";
+                  tpl.p.sku = savedProd.sku || "";
                 }
                 recalcInventoryRow(liveRow);
                 if (liveRow._local && liveRow.totalStock == null) g.rows = g.rows.filter(r => r !== liveRow);
               });
+              if (unhid) paintStatus({ snapshotDate: lastSnapshotDate, syncedAt: lastSyncedAt, hiddenAsins: [...hiddenAsins] });
               focusInvRow(targetAsin);
               SP.toast(`Saved ${targetAsin}.`);
             },
@@ -2293,7 +2307,7 @@
             refreshGridKeepingDraft(() => {
               const currentRows = new Map([...prevRows, ...g.rows.map(r => [r.asin, r])]);
               const nextRows = (res.rows || [])
-                .filter(raw => !raw.hidden && !hiddenAsins.has(raw.asin))
+                .filter(raw => !hiddenAsins.has(raw.asin))
                 .map(raw => mergeRefreshedRow(raw, currentRows.get(raw.asin), refreshStartOp));
               const seenAsins = new Set(nextRows.map(r => r.asin));
               for (const [asin, prevRow] of currentRows) {
@@ -2301,19 +2315,24 @@
                 const own = owners.get(asin) || {};
                 const conf = confirmedOp.get(asin) || {};
                 const base = committed.get(asin) || {};
+                const vis = confirmedVisOp.get(asin);
+                const unhiddenAfterStart = Boolean(vis && !vis.hidden && vis.opId > refreshStartOp);
                 // The server has no stock for it now, so that is the baseline a failed save rolls back to,
-                // except for counts confirmed since the refresh started. Pending counts stay on the row.
-                for (const key of INV_LOC_KEYS) {
-                  if ((conf[key] || 0) <= refreshStartOp) base[key] = null;
+                // except for counts confirmed since the refresh started (or rows newly unhidden since start).
+                if (!unhiddenAfterStart) {
+                  for (const key of INV_LOC_KEYS) {
+                    if ((conf[key] || 0) <= refreshStartOp) base[key] = null;
+                  }
+                  committed.set(asin, base);
                 }
-                committed.set(asin, base);
                 if (hiddenAsins.has(asin)) continue;
                 const hasNewerStock = INV_LOC_KEYS.some(key =>
                   ((own[key] || 0) > refreshStartOp && (prevRow[key] || 0) > 0) ||
                   ((conf[key] || 0) > refreshStartOp && (base[key] || 0) > 0)
                 );
-                if (!hasNewerStock) continue;
-                const kept = localStockRow(prevRow);
+                if (!hasNewerStock && !unhiddenAfterStart) continue;
+                const kept = unhiddenAfterStart ? inventoryRowFrom({ ...prevRow }) : localStockRow(prevRow);
+                if (unhiddenAfterStart && prevRow._local) kept._local = true;
                 for (const key of INV_LOC_KEYS) {
                   if ((own[key] || 0) > refreshStartOp) kept[key] = prevRow[key] ?? null;
                   else if ((conf[key] || 0) > refreshStartOp) kept[key] = base[key] ?? null;
@@ -2775,8 +2794,8 @@
           ...(cached ? { preferredSkuSetting: cached.preferredSku } : sampleItem ? { preferredSkuSetting: sampleItem.preferredSku } : {}),
           image: r.image ?? cached?.image ?? null,
           hue: r.p?.hue ?? cached?.hue ?? null,
-          productionCost: r.costStartDate ? (cached?.productionCost ?? null) : (r.cost ?? null),
-          freightCost: r.costStartDate ? (cached?.freightCost ?? null) : (r.freight ?? null),
+          productionCost: r.costStartDate ? ((cached || sampleItem)?.productionCost ?? null) : (r.cost ?? null),
+          freightCost: r.costStartDate ? ((cached || sampleItem)?.freightCost ?? null) : (r.freight ?? null),
         };
         const focusRoiBtn = asin => {
           if (!root.isConnected) return;
@@ -2794,8 +2813,16 @@
               g.rows = g.rows.filter(x => x.asin !== targetAsin);
             } else {
               applyLocalEdit(targetAsin, row => {
-                if ("productionCost" in payload) row.cost = updated?.productionCost ?? payload.productionCost;
-                if ("freightCost" in payload) row.freight = updated?.freightCost ?? payload.freightCost;
+                const effCost = effectiveDatedCost(updated?.landingCosts, SP.iso(SP.today));
+                if (effCost) {
+                  row.cost = effCost.productionCost ?? null;
+                  row.freight = effCost.freightCost ?? null;
+                  row.costStartDate = effCost.startDate || "";
+                } else {
+                  if ("productionCost" in payload) row.cost = updated?.productionCost ?? payload.productionCost;
+                  if ("freightCost" in payload) row.freight = updated?.freightCost ?? payload.freightCost;
+                  row.costStartDate = "";
+                }
                 if ("preferredSku" in payload && updated) row.sku = updated.sku;
               });
             }
@@ -2874,8 +2901,10 @@
                 if (res.product.preferredSku) row.sku = res.product.preferredSku;
                 else if ("preferredSku" in payload) row.sku = savedProd.sku || row.sku;
               } else {
-                if ("productionCost" in payload) row.cost = payload.productionCost;
-                if ("freightCost" in payload) row.freight = payload.freightCost;
+                if (!row.costStartDate) {
+                  if ("productionCost" in payload) row.cost = payload.productionCost;
+                  if ("freightCost" in payload) row.freight = payload.freightCost;
+                }
                 if ("preferredSku" in payload) row.sku = savedProd.sku || row.sku;
               }
               if ("productionCost" in payload || "freightCost" in payload || "preferredSku" in payload || hasRev || res?.product) {
@@ -3161,14 +3190,8 @@
         savedCartons.set(asin, { seq: cartonSaveSeq, carton: committed });
       }
       const target = SP._grids.pkg?.rows.find(r => r.asin === asin);
-      if (target) {
-        if (committed) applyCartonToRow(target, committed);
-        if (Object.hasOwn(body, "preferredSku") && target.p) {
-          const skuList = Array.isArray(savedProd.skus) && savedProd.skus.length
-            ? [...new Set(savedProd.skus.map(s => String(s || "").trim()).filter(Boolean))].sort().join(", ")
-            : savedProd.sku;
-          if (skuList) target.p.sku = skuList;
-        }
+      if (target && committed) {
+        applyCartonToRow(target, committed);
       }
       if (SP._grids.pkg) SP.refreshGrid("pkg");
       return { res, seq, hidden: false, savedProd };

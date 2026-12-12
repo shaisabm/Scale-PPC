@@ -986,7 +986,7 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
         summary.metadataUpdated = await refreshProducts(db, ads, profileId, at, {
           timeoutMs: Math.min(8000, remainingMs),
           extraAsins: asins,
-          excludeAsins: hiddenAsins,
+          excludeAsins: includeHidden ? null : hiddenAsins,
         });
         await markAdsImageDone(db, profileId, today, asins, at);
       } catch (err) {

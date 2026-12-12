@@ -41,8 +41,8 @@ export function resolveSyncedStocks(settingRow, locRow) {
   const hasExplicitStocksTs = Boolean(settingRow?.stocks_updated_at);
   const settingStocksAt = settingRow?.stocks_updated_at || settingRow?.updated_at;
   if ((hasExplicitStocksTs || hasNonZeroSettingStocks(settingRow))
-    && locRow.updated_at
-    && cmpTsDesc(settingStocksAt, locRow.updated_at) < 0) {
+    && settingStocksAt
+    && (!locRow.updated_at || cmpTsDesc(settingStocksAt, locRow.updated_at) < 0)) {
     return stocksFromSettings(settingRow);
   }
   return stocksFromLocations(locRow);

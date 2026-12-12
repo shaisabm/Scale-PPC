@@ -4,7 +4,7 @@ import { GET as routeGet, POST as routePost } from "../../api/[route].js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
 import { getDb, migrate } from "../../server/db.js";
 import { refreshProducts } from "../../server/ads/products.js";
-import { ProductInputError, bulkSetProductHidden, handleProductsRoute, listProducts, updateProduct } from "../../server/products/details.js";
+import { ProductInputError, bulkSetProductHidden, handleProductsRoute, listProducts, refreshProductCatalog, updateProduct } from "../../server/products/details.js";
 import { saveProductCarton } from "../../server/products/package.js";
 import { cmpTsDesc, resolveSyncedStocks } from "../../server/products/stock-sync.js";
 import { createSpClient } from "../../server/spapi/client.js";
@@ -922,6 +922,71 @@ describe("Products settings and collector follow-ups", () => {
       });
       expect(pages).toHaveLength(1);
       expect(pages[0]).not.toContain(targetHide);
+    });
+
+    it("keeps hidden ASINs eligible on later pages when includeHidden is true, and replaces temporary page hides dynamically", async () => {
+      const db = await memDb();
+      const extraAsins = Array.from({ length: 601 }, (_, i) => `B0TMP${String(i).padStart(5, "0")}`);
+      const lastAsin = extraAsins[600];
+      const pages = [];
+      const ads = {
+        async request(_m, _p, { body }) {
+          pages.push([...body.asins]);
+          if (pages.length === 1) {
+            await db.execute({
+              sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, ?, 1, '2026-12-12T00:00:00Z')",
+              args: [PROFILE, lastAsin],
+            });
+          } else if (pages.length === 2) {
+            await db.execute({
+              sql: "UPDATE product_settings SET hidden = 0, updated_at = '2026-12-12T00:05:00Z' WHERE profile_id = ? AND asin = ?",
+              args: [PROFILE, lastAsin],
+            });
+          }
+          return { status: 200, data: { ProductMetadataList: [] } };
+        },
+      };
+
+      // Temporary hide at page 2 must NOT keep blocking lastAsin once unhidden before page 3.
+      await refreshProducts(db, ads, PROFILE, "2026-12-12T01:00:00Z", {
+        extraAsins,
+        extraOnly: true,
+        excludeAsins: [],
+      });
+      expect(pages).toHaveLength(3);
+      expect(pages[2]).toEqual([lastAsin]);
+
+      // Hide/show refresh (includeHidden: true) must NOT filter hidden ASINs on page 2+.
+      const hsDb = await memDb();
+      const spRows = Array.from({ length: 301 }, (_, i) => ({
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, ?, ?, 'T', 10, 'Active', '2026-12-10T00:00:00Z')",
+        args: [PROFILE, `B0HS${String(i).padStart(6, "0")}`, `SKU-${i}`],
+      }));
+      await hsDb.batch([
+        ...spRows,
+        { sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0HS000300', 1, '2026-12-11T00:00:00Z')", args: [PROFILE] },
+      ], "write");
+      const hsPages = [];
+      const spHs = {
+        marketplaceId: "ATVPDKIKX0DER",
+        async request(_m, path) {
+          if (path.startsWith("/fba/inventory")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+          if (path.startsWith("/catalog/")) return { status: 200, data: { summaries: [{ itemName: "T" }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+          if (path.startsWith("/products/pricing")) return { status: 200, data: { payload: [] } };
+          return { status: 404, data: {} };
+        },
+      };
+      const adsHs = {
+        async request(_m, _p, { body }) {
+          hsPages.push([...body.asins]);
+          return { status: 200, data: { ProductMetadataList: [] } };
+        },
+      };
+      await hsDb.execute("INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, synced_at) SELECT ?, '2026-12-12', asin, 'failed', '2026-12-12T00:00:00Z' FROM sp_products WHERE profile_id = ?", [PROFILE]);
+      await hsDb.execute({ sql: "UPDATE sp_catalog_snapshots SET error = 'catalog HTTP 404' WHERE profile_id = ?", args: [PROFILE] });
+      await refreshProductCatalog(hsDb, { profileId: PROFILE, sp: spHs, ads: adsHs, includeHidden: true, now: () => Date.UTC(2026, 11, 12, 12), deadline: Date.UTC(2026, 11, 12, 12) + 25_000 });
+      expect(hsPages).toHaveLength(2);
+      expect(hsPages[1]).toContain("B0HS000300");
     });
   });
 });

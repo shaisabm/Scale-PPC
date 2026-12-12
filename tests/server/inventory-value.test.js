@@ -6,6 +6,7 @@ import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
 import { migrate } from "../../server/db.js";
 import { getInventoryValue, refreshInventoryValue, saveProductStockLocations } from "../../server/products/inventory-value.js";
 import { listProducts, updateProduct } from "../../server/products/details.js";
+import { nextStockSyncState, resolveSyncedStocks } from "../../server/products/stock-sync.js";
 import { refreshProducts } from "../../server/ads/products.js";
 import { refreshCatalog } from "../../server/spapi/sync.js";
 
@@ -1293,5 +1294,34 @@ describe("/api/products route and product-image fallback", () => {
     expect(prods.products.find(p => p.asin === "B0CLRSTK02").stocks.production).toBe(0);
     await updateProduct(db, profileId, { asin: "B0CLRSTK02", note: "Unrelated note" }, { at: "2026-12-10T14:00:00Z" });
     expect((await listProducts(db, profileId, { today: "2026-12-10" })).products.find(p => p.asin === "B0CLRSTK02").stocks.production).toBe(0);
+  });
+
+  it("displays preferred_sku consistently in Inventory Value and lets explicit stocks_updated_at beat empty location updated_at", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at) VALUES (?, 'B0PREFINV1', 'CAT-SKU', 'Pref Inv Item', 20, 3, 5, 0, 20, '2026-12-10T01:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO product_stock_locations (profile_id, asin, production, updated_at) VALUES (?, 'B0PREFINV1', 5, '')", args: [profileId] },
+      { sql: "INSERT INTO product_settings (profile_id, asin, preferred_sku, stock_production, stocks_updated_at, updated_at) VALUES (?, 'B0PREFINV1', 'PREF-SKU', 9, '2026-12-10T10:00:00Z', '2026-12-10T10:00:00Z')", args: [profileId] },
+    ], "write");
+
+    const inv = await getInventoryValue(db, { profileId, today: "2026-12-10" });
+    const row = inv.rows.find(r => r.asin === "B0PREFINV1");
+    expect(row.sku).toBe("PREF-SKU");
+    expect(row.payout).toBe(12);
+    expect(row.prod).toBe(9);
+
+    expect(resolveSyncedStocks(
+      { stock_production: 9, stocks_updated_at: "2026-12-10T10:00:00Z" },
+      { production: 5, updated_at: "" },
+    ).production).toBe(9);
+    expect(nextStockSyncState(
+      { stock_production: 9, stocks_updated_at: "2026-12-10T10:00:00Z" },
+      { production: 5, updated_at: "" },
+    )).toMatchObject({
+      nextStocks: { production: 9 },
+      stocksUpdatedAt: "2026-12-10T10:00:00Z",
+    });
+    await updateProduct(db, profileId, { asin: "B0PREFINV1", note: "Keep 9" }, { at: "2026-12-10T11:00:00Z" });
+    expect((await getInventoryValue(db, { profileId, today: "2026-12-10" })).rows.find(r => r.asin === "B0PREFINV1").prod).toBe(9);
   });
 });

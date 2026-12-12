@@ -22,25 +22,30 @@ it("does not expose Ads/LinkAdsWithAsin in the Ads menu or router", () => {
   expect(document.querySelector("#view").textContent).toContain("Page not found");
 });
 
-it("uses the shared searchable product picker to filter Dashboard rows", async () => {
+it("renders 5 period cards without removed Dashboard filters and supports search and CSV export", async () => {
   stubFetch({});
-  openApp("/");
-  const click = selector => document.querySelector(selector).click();
+  openApp("/", { env: "development", realData: false });
+  expect(document.querySelector("#date-btn")).toBeNull();
+  expect(document.querySelector("[data-products]")).toBeNull();
+  expect(document.querySelector("#apply")).toBeNull();
+  expect([...document.querySelectorAll(".sales-cards .dash-card h4")].map(h => h.textContent)).toEqual([
+    "Today",
+    "Yesterday",
+    "7 Days",
+    "14 Days",
+    "30 Days",
+  ]);
   const rows = () => [...document.querySelectorAll("#grid .title-cell")];
   expect(rows()).toHaveLength(2);
-  click("[data-products]");
-  const search = document.querySelector("[data-product-search]");
-  search.value = "DEMO-02";
+  const search = document.querySelector("#instant");
+  search.value = "SKU-B2";
   search.dispatchEvent(new Event("input", { bubbles: true }));
-  expect(document.querySelectorAll(".products-pop [data-asin]")).toHaveLength(1);
-  click('.products-pop [data-asin="SKU-B2"]');
-  click("#apply");
   expect(rows()).toHaveLength(1);
   expect(rows()[0].textContent).toContain("SKU-B2");
   const save = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:dashboard-export");
   const anchor = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
   try {
-    click("#download");
+    document.querySelector("#download").click();
     const reader = new FileReader();
     reader.readAsText(save.mock.calls[0][0]);
     await vi.waitFor(() => {

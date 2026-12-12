@@ -2,6 +2,7 @@ import { createAdsClient } from "../../server/amazon/ads.js";
 import { PLACEMENT_PRODUCTS, PRODUCT_AD_PRODUCTS, SEARCH_PRODUCTS, TARGETING_PRODUCTS, syncAds } from "../../server/ads/sync.js";
 import { requireUser, secretMatches } from "../../server/auth.js";
 import { adsConfig } from "../../server/config.js";
+import { refreshDashboardData } from "../../server/dashboard.js";
 import { getDb } from "../../server/db.js";
 import { json } from "../../server/http.js";
 import { createSpClient, hasSpCredentials, spConfig } from "../../server/spapi/client.js";
@@ -37,8 +38,16 @@ async function run(startedAt) {
   // at the deadline, and the next run carries on.
   if (hasSpCredentials()) {
     const deadline = startedAt + SP_DEADLINE_MS;
-    const work = Promise.resolve().then(() => syncSellingPartner({ db: getDb(), sp: createSpClient(spConfig(), { deadline }), profileId: cfg.profileId, timeZone: cfg.timeZone, budgetMs: 8_000, maxRequests: 4, deadline }))
-      .catch(err => ({ errors: [err.message] }));
+    const sp = createSpClient(spConfig(), { deadline });
+    const ads = createAdsClient(cfg);
+    const work = Promise.resolve().then(async () => {
+      const spResult = await syncSellingPartner({ db: getDb(), sp, profileId: cfg.profileId, timeZone: cfg.timeZone, budgetMs: 8_000, maxRequests: 4, deadline });
+      if (Date.now() + 1_000 < deadline) {
+        spResult.dashboard = await refreshDashboardData(getDb(), { sp, ads, profileId: cfg.profileId, timeZone: cfg.timeZone, deadline, todayAdsMs: Math.min(4_000, Math.max(0, deadline - Date.now())) })
+          .catch(err => ({ errors: [err.message] }));
+      }
+      return spResult;
+    }).catch(err => ({ errors: [err.message] }));
     summary.sellingPartner = await settleBy(work, startedAt + SP_ANSWER_MS, { stopped: "time_limit", errors: ["Seller Central work was still running at the time limit; the next run carries on."] });
   }
   return json(summary);

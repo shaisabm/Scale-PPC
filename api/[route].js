@@ -1,6 +1,7 @@
 import { createAdsClient } from "../server/amazon/ads.js";
 import { clearedSessionCookie, createSessionToken, isSignedIn, requireUser, secretMatches, sessionCookie } from "../server/auth.js";
 import { adsConfig } from "../server/config.js";
+import { getDashboardSummary, syncDashboard } from "../server/dashboard.js";
 import { getDb, migrate } from "../server/db.js";
 import { json } from "../server/http.js";
 import { createContext } from "../server/mcp/context.js";
@@ -176,10 +177,25 @@ async function products(request) {
   if (denied) return denied;
   return json({ error: "Invalid products view." }, 400);
 }
+async function dashboard(request) {
+  const denied = requireUser(request);
+  if (denied) return denied;
+  const profileId = process.env.AMAZON_ADS_PROFILE_ID;
+  if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
+  const timeZone = process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles";
+  if (request.method === "GET") return json(await getDashboardSummary(getDb(), { profileId, timeZone }));
+  const deadline = Date.now() + ROI_DEADLINE_MS;
+  const sp = hasSpCredentials() ? createSpClient(spConfig(), { deadline }) : null;
+  const ads = hasAdsCreds() ? createAdsClient(adsConfig()) : null;
+  if (!sp && !ads) return json({ error: "Amazon credentials are not configured." }, 500);
+  return json(await syncDashboard(getDb(), { sp, ads, profileId, timeZone, budgetMs: ROI_DEADLINE_MS }));
+}
+
 const ROUTES = {
   login: { POST: login },
   logout: { POST: () => json({ signedIn: false }, 200, { "Set-Cookie": clearedSessionCookie }) },
   session: { GET: request => json({ signedIn: Boolean(process.env.SESSION_SECRET) && isSignedIn(request, process.env.SESSION_SECRET) }) },
+  dashboard: { GET: dashboard, POST: dashboard },
   mcp: { POST: mcp, GET: mcp, DELETE: mcp, OPTIONS: mcp },
   authorize: { GET: request => authorize(request, process.env), POST: request => authorize(request, process.env) },
   token: { POST: issueToken },

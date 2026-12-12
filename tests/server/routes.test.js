@@ -3,9 +3,13 @@ import { GET as trend } from "../../api/ads/trend.js";
 import { GET as cronSync, POST as syncNow } from "../../api/sync/ads.js";
 import { storeWindow, syncAds } from "../../server/ads/sync.js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
+import { refreshDashboardData } from "../../server/dashboard.js";
 import { getDb, migrate } from "../../server/db.js";
+import { syncSellingPartner } from "../../server/spapi/sync.js";
 
 vi.mock("../../server/ads/sync.js", async importOriginal => ({ ...(await importOriginal()), syncAds: vi.fn(async () => ({ requested: 2, stored: 0, failed: 0, pending: 2, rows: 0 })) }));
+vi.mock("../../server/spapi/sync.js", async importOriginal => ({ ...(await importOriginal()), syncSellingPartner: vi.fn(async () => ({ reports: 3, errors: [] })) }));
+vi.mock("../../server/dashboard.js", async importOriginal => ({ ...(await importOriginal()), refreshDashboardData: vi.fn(async () => ({ errors: [] })) }));
 
 const SECRET = "session-secret";
 const signedIn = (url, init = {}) => new Request(url, { ...init, headers: { cookie: `${SESSION_COOKIE}=${createSessionToken(SECRET)}` } });
@@ -79,5 +83,23 @@ describe("/api/sync/ads", () => {
     stubEnv();
     vi.stubEnv("CRON_SECRET", "");
     expect((await cronSync(new Request("https://app.test/api/sync/ads", { headers: { authorization: "Bearer " } }))).status).toBe(401);
+  });
+
+  it("preserves the Selling Partner summary if refreshDashboardData throws", async () => {
+    stubEnv();
+    vi.stubEnv("SP_API_PROD_CLIENT_ID", "sp-id");
+    vi.stubEnv("SP_API_PROD_CLIENT_SECRET", "sp-secret");
+    vi.stubEnv("SP_API_PROD_REFRESH_TOKEN", "sp-refresh");
+    vi.mocked(syncSellingPartner).mockResolvedValueOnce({ reports: 3, errors: [] });
+    vi.mocked(refreshDashboardData).mockRejectedValueOnce(new Error("Dashboard Orders timed out"));
+
+    const res = await syncNow(signedIn("https://app.test/api/sync/ads", { method: "POST" }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.sellingPartner).toEqual({
+      reports: 3,
+      errors: [],
+      dashboard: { errors: ["Dashboard Orders timed out"] },
+    });
   });
 });

@@ -43,7 +43,8 @@ async function run(startedAt) {
     const work = Promise.resolve().then(async () => {
       const spResult = await syncSellingPartner({ db: getDb(), sp, profileId: cfg.profileId, timeZone: cfg.timeZone, budgetMs: 8_000, maxRequests: 4, deadline });
       if (Date.now() + 1_000 < deadline) {
-        spResult.dashboard = await refreshDashboardData(getDb(), { sp, ads, profileId: cfg.profileId, timeZone: cfg.timeZone, deadline, todayAdsMs: Math.min(4_000, Math.max(0, deadline - Date.now())) });
+        spResult.dashboard = await refreshDashboardData(getDb(), { sp, ads, profileId: cfg.profileId, timeZone: cfg.timeZone, deadline, todayAdsMs: Math.min(4_000, Math.max(0, deadline - Date.now())) })
+          .catch(err => ({ errors: [err.message] }));
       }
       return spResult;
     }).catch(err => ({ errors: [err.message] }));

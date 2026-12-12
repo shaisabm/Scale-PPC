@@ -600,10 +600,17 @@ const SCHEMA = [
     report_id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, date TEXT NOT NULL,
     status TEXT NOT NULL, requested_at TEXT NOT NULL, updated_at TEXT NOT NULL, error TEXT
   )`,
+  `CREATE TABLE IF NOT EXISTS sp_orders_cache (
+    profile_id TEXT NOT NULL, amazon_order_id TEXT NOT NULL,
+    local_date TEXT NOT NULL, order_status TEXT NOT NULL DEFAULT '',
+    items_json TEXT NOT NULL, synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, amazon_order_id)
+  )`,
   `CREATE TABLE IF NOT EXISTS sp_dashboard_sync (
     profile_id TEXT NOT NULL, kind TEXT NOT NULL,
     from_date TEXT NOT NULL DEFAULT '', to_date TEXT NOT NULL DEFAULT '',
-    synced_at TEXT NOT NULL, error TEXT,
+    synced_at TEXT NOT NULL, last_success_at TEXT, sync_gen INTEGER NOT NULL DEFAULT 0,
+    error TEXT, undated_fee_amount REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (profile_id, kind)
   )`,
   // Organic rank checks of tracked search terms, imported from a rank tracker (scripts/import-ranks.mjs).
@@ -815,6 +822,13 @@ export async function migrate(db) {
       const sets = await columns("mcp_change_sets");
       const setColumns = ["claimed_at TEXT", "approved_at TEXT", "approved_for TEXT", "claim_id TEXT"].filter(c => !sets.includes(c.split(" ")[0]));
       if (setColumns.length) await tx.batch(setColumns.map(c => `ALTER TABLE mcp_change_sets ADD COLUMN ${c}`));
+      const dashSyncCols = await columns("sp_dashboard_sync");
+      const dashSyncMissing = [
+        "last_success_at TEXT",
+        "sync_gen INTEGER NOT NULL DEFAULT 0",
+        "undated_fee_amount REAL NOT NULL DEFAULT 0",
+      ].filter(c => !dashSyncCols.includes(c.split(" ")[0]));
+      if (dashSyncMissing.length) await tx.batch(dashSyncMissing.map(c => `ALTER TABLE sp_dashboard_sync ADD COLUMN ${c}`));
       const portfolioColumns = (await tx.execute("PRAGMA table_info(ads_portfolios)")).rows;
       if (portfolioColumns.find(c => c.name === "in_budget")?.notnull === 1) {
         // Older tables forced in_budget NOT NULL DEFAULT 1; rebuild so omitted inBudget persists as NULL.

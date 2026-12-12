@@ -45,10 +45,16 @@ const localDateOf = (isoString, timeZone, fallbackDate) => {
   return Number.isFinite(ts) ? todayIn(timeZone, ts) : fallbackDate;
 };
 
+const ABORT_TX = Symbol("abort");
+
 const withWriteTx = async (db, fn) => {
   const tx = await db.transaction("write");
   try {
     const result = await fn(tx);
+    if (result === ABORT_TX) {
+      await tx.rollback();
+      return false;
+    }
     await tx.commit();
     return result;
   } catch (err) {
@@ -67,6 +73,19 @@ function sumRefundItem(item) {
   return charges + withheld + fees + promos;
 }
 
+function sumRefundEvent(event) {
+  let units = 0;
+  let amount = 0;
+  for (const item of event?.ShipmentItemAdjustmentList || []) {
+    units += num(item?.QuantityShipped);
+    amount += sumRefundItem(item);
+  }
+  amount += sumList(event?.OrderChargeAdjustmentList, c => moneyAmount(c?.ChargeAmount));
+  amount += sumList(event?.ShipmentFeeAdjustmentList, f => moneyAmount(f?.FeeAmount));
+  amount += sumList(event?.OrderFeeAdjustmentList, f => moneyAmount(f?.FeeAmount));
+  return { units, amount };
+}
+
 const ACCOUNT_FEE_EXTRACTORS = [
   ["ServiceFeeEventList", e => sumList(e?.FeeList, f => moneyAmount(f?.FeeAmount))],
   ["AdjustmentEventList", e => (/^Reserve/i.test(String(e?.AdjustmentType || "")) ? 0 : moneyAmount(e?.AdjustmentAmount))],
@@ -83,15 +102,16 @@ const ACCOUNT_FEE_EXTRACTORS = [
   ["AffordabilityExpenseReversalEventList", e => moneyAmount(e?.TotalExpense)],
 ];
 
-const eventDateOf = (event, timeZone, fallbackDate) =>
-  localDateOf(event?.PostedDate || event?.postedDate || event?.PaymentEventDate || event?.TransactionPostedDate || event?.CreatedDate, timeZone, fallbackDate);
+const eventDateOf = (event, timeZone) =>
+  localDateOf(event?.PostedDate || event?.postedDate || event?.PaymentEventDate || event?.TransactionPostedDate || event?.CreatedDate, timeZone, null);
 
 /**
- * Aggregates SP-API financial events pages by marketplace-local date into refund units,
- * refund payout impact, and net account-level fees/reimbursements.
+ * Extracts SP-API financial events into dated daily buckets plus total undated account fees
+ * (events without a posting timestamp are kept out of daily cards rather than shifting to Today).
  */
-export function parseFinancialEvents(pages, { fromDate, toDate, timeZone = "America/Los_Angeles", fallbackDate }) {
+export function extractFinancialEvents(pages, { fromDate, toDate, timeZone = "America/Los_Angeles" }) {
   const byDate = new Map();
+  let undatedAccountFees = 0;
   const bucket = d => {
     if (!d || d < fromDate || d > toDate) return null;
     if (!byDate.has(d)) byDate.set(d, { date: d, refundUnits: 0, refundAmount: 0, accountFees: 0 });
@@ -102,29 +122,45 @@ export function parseFinancialEvents(pages, { fromDate, toDate, timeZone = "Amer
     const events = page?.FinancialEvents || page?.payload?.FinancialEvents || page || {};
     for (const key of ["RefundEventList", "GuaranteeClaimEventList", "ChargebackEventList"]) {
       for (const e of events[key] || []) {
-        const day = bucket(eventDateOf(e, timeZone, fallbackDate));
+        const day = bucket(eventDateOf(e, timeZone));
         if (!day) continue;
-        for (const item of e.ShipmentItemAdjustmentList || []) {
-          day.refundUnits += num(item?.QuantityShipped);
-          day.refundAmount += sumRefundItem(item);
-        }
+        const refund = sumRefundEvent(e);
+        day.refundUnits += refund.units;
+        day.refundAmount += refund.amount;
       }
     }
     for (const [key, amountOf] of ACCOUNT_FEE_EXTRACTORS) {
       for (const e of events[key] || []) {
-        const day = bucket(eventDateOf(e, timeZone, fallbackDate));
+        const feeDate = eventDateOf(e, timeZone);
+        const amt = amountOf(e);
+        if (!feeDate) {
+          undatedAccountFees += amt;
+          continue;
+        }
+        const day = bucket(feeDate);
         if (!day) continue;
-        day.accountFees += amountOf(e);
+        day.accountFees += amt;
       }
     }
   }
 
-  return [...byDate.values()].map(d => ({
-    date: d.date,
-    refundUnits: d.refundUnits,
-    refundAmount: round2(d.refundAmount),
-    accountFees: round2(d.accountFees),
-  }));
+  return {
+    days: [...byDate.values()].map(d => ({
+      date: d.date,
+      refundUnits: d.refundUnits,
+      refundAmount: round2(d.refundAmount),
+      accountFees: round2(d.accountFees),
+    })),
+    undatedAccountFees: round2(undatedAccountFees),
+  };
+}
+
+/**
+ * Aggregates SP-API financial events pages by marketplace-local date into refund units,
+ * refund payout impact, and net account-level fees/reimbursements.
+ */
+export function parseFinancialEvents(pages, opts) {
+  return extractFinancialEvents(pages, opts).days;
 }
 
 async function fetchSpPaged({ sp, path, query, pickItems, pickToken = p => p?.NextToken, deadline, now = Date.now }) {
@@ -160,93 +196,154 @@ function buildCatalogPriceIndex(rows) {
   return (asin, sku) => byAsinSku.get(`${asin}|${sku}`) ?? byAsin.get(asin) ?? 0;
 }
 
+async function claimSyncGen(db, profileId, kind, stamp) {
+  return withWriteTx(db, async tx => {
+    await tx.execute({
+      sql: `INSERT INTO sp_dashboard_sync (profile_id, kind, from_date, to_date, synced_at, sync_gen, error)
+            VALUES (?, ?, '', '', ?, 1, NULL)
+            ON CONFLICT (profile_id, kind) DO UPDATE SET
+              sync_gen = sp_dashboard_sync.sync_gen + 1,
+              synced_at = excluded.synced_at`,
+      args: [profileId, kind, stamp],
+    });
+    const row = (await tx.execute({
+      sql: "SELECT sync_gen FROM sp_dashboard_sync WHERE profile_id = ? AND kind = ?",
+      args: [profileId, kind],
+    })).rows[0];
+    return Number(row?.sync_gen || 1);
+  });
+}
+
+const recordSyncError = (db, profileId, kind, gen, stamp, err) => db.execute({
+  sql: "UPDATE sp_dashboard_sync SET synced_at = ?, error = ? WHERE profile_id = ? AND kind = ? AND sync_gen = ?",
+  args: [stamp, String(err?.message || err), profileId, kind, gen],
+});
+
 /**
  * Fetches recent non-canceled SP-API orders and their items into `sp_orders_day_totals`
- * and `sp_orders_daily`, replacing stored rows across `[fromDate .. toDate]`.
+ * and `sp_orders_daily`, caching completed order items to resume cleanly across budgets.
  */
 export async function refreshOrders(db, { sp, profileId, timeZone = "America/Los_Angeles", fromDate, toDate, now = Date.now, deadline = Infinity }) {
   await migrate(db);
-  const stamp = new Date(now()).toISOString();
-  const createdAfter = `${addDays(fromDate, -1)}T00:00:00Z`;
-  const orders = await fetchSpPaged({
-    sp,
-    path: "/orders/v0/orders",
-    query: { MarketplaceIds: sp.marketplaceId, CreatedAfter: createdAfter, MaxResultsPerPage: 100 },
-    pickItems: p => p.Orders || [],
-    deadline,
-    now,
-  });
-
-  const catalog = await db.execute({ sql: "SELECT asin, sku, price, updated_at FROM sp_products WHERE profile_id = ?", args: [profileId] });
-  const priceOf = buildCatalogPriceIndex(catalog.rows);
-
-  const dayTotals = new Map();
-  const itemRows = new Map();
-  const matchedOrders = orders.filter(o => {
-    if (String(o.OrderStatus || "") === "Canceled") return false;
-    const date = localDateOf(o.PurchaseDate, timeZone, toDate);
-    o._localDate = date;
-    return date >= fromDate && date <= toDate;
-  });
-
-  for (const order of matchedOrders) {
-    const date = order._localDate;
-    const orderId = String(order.AmazonOrderId || "");
-    const orderItems = await fetchSpPaged({
+  const startStamp = new Date(now()).toISOString();
+  const gen = await claimSyncGen(db, profileId, "orders", startStamp);
+  try {
+    const createdAfter = `${addDays(fromDate, -1)}T00:00:00Z`;
+    const orders = await fetchSpPaged({
       sp,
-      path: `/orders/v0/orders/${encodeURIComponent(orderId)}/orderItems`,
-      query: {},
-      pickItems: p => p.OrderItems || [],
+      path: "/orders/v0/orders",
+      query: { MarketplaceIds: sp.marketplaceId, CreatedAfter: createdAfter, MaxResultsPerPage: 100 },
+      pickItems: p => p.Orders || [],
       deadline,
       now,
     });
 
-    if (!dayTotals.has(date)) dayTotals.set(date, { orders: new Set(), units: 0, sales: 0, promos: 0 });
-    const tot = dayTotals.get(date);
-    tot.orders.add(orderId);
+    const [catalog, cachedRes] = await db.batch([
+      { sql: "SELECT asin, sku, price, updated_at FROM sp_products WHERE profile_id = ?", args: [profileId] },
+      { sql: "SELECT amazon_order_id, order_status, items_json FROM sp_orders_cache WHERE profile_id = ?", args: [profileId] },
+    ], "read");
+    const priceOf = buildCatalogPriceIndex(catalog.rows);
+    const cacheById = new Map(cachedRes.rows.map(r => [String(r.amazon_order_id), r]));
 
-    for (const item of orderItems) {
-      const asin = String(item.ASIN || "").trim().toUpperCase();
-      const sku = String(item.SellerSKU || "").trim();
-      const qty = num(item.QuantityOrdered);
-      const itemPrice = optNum(item.ItemPrice?.Amount);
-      const sales = itemPrice != null ? itemPrice : qty * priceOf(asin, sku);
-      const promos = num(item.PromotionDiscount?.Amount);
-      tot.units += qty;
-      tot.sales += sales;
-      tot.promos += promos;
-
-      if (!asin && !sku) continue;
-      const key = `${date}|${asin}|${sku}`;
-      const row = itemRows.get(key) || { date, asin, sku, units: 0, sales: 0, promos: 0 };
-      row.units += qty;
-      row.sales += sales;
-      row.promos += promos;
-      itemRows.set(key, row);
+    const dayTotals = new Map();
+    for (let d = fromDate; d <= toDate; d = addDays(d, 1)) {
+      dayTotals.set(d, { orders: new Set(), units: 0, sales: 0, promos: 0 });
     }
+    const itemRows = new Map();
+    const canceledIds = [];
+    const matchedOrders = orders.filter(o => {
+      if (String(o.OrderStatus || "") === "Canceled") {
+        if (o.AmazonOrderId) canceledIds.push(String(o.AmazonOrderId));
+        return false;
+      }
+      const date = localDateOf(o.PurchaseDate, timeZone, null);
+      if (!date || date < fromDate || date > toDate) return false;
+      o._localDate = date;
+      return true;
+    });
+
+    for (const order of matchedOrders) {
+      const date = order._localDate;
+      const orderId = String(order.AmazonOrderId || "");
+      const status = String(order.OrderStatus || "");
+      const cached = cacheById.get(orderId);
+      let normalizedItems = null;
+      if (cached && cached.order_status !== "Pending" && cached.order_status === status) {
+        try { normalizedItems = JSON.parse(String(cached.items_json || "[]")); } catch { normalizedItems = null; }
+      }
+      if (!normalizedItems) {
+        const orderItems = await fetchSpPaged({
+          sp,
+          path: `/orders/v0/orders/${encodeURIComponent(orderId)}/orderItems`,
+          query: {},
+          pickItems: p => p.OrderItems || [],
+          deadline,
+          now,
+        });
+        normalizedItems = orderItems.map(item => ({
+          asin: String(item.ASIN || "").trim().toUpperCase(),
+          sku: String(item.SellerSKU || "").trim(),
+          qty: num(item.QuantityOrdered),
+          itemPrice: optNum(item.ItemPrice?.Amount),
+          promos: num(item.PromotionDiscount?.Amount),
+        }));
+        await db.execute({
+          sql: `INSERT OR REPLACE INTO sp_orders_cache (profile_id, amazon_order_id, local_date, order_status, items_json, synced_at)
+                VALUES (?, ?, ?, ?, ?, ?)`,
+          args: [profileId, orderId, date, status, JSON.stringify(normalizedItems), new Date(now()).toISOString()],
+        });
+      }
+
+      const tot = dayTotals.get(date);
+      tot.orders.add(orderId);
+
+      for (const item of normalizedItems) {
+        const sales = item.itemPrice != null ? item.itemPrice : item.qty * priceOf(item.asin, item.sku);
+        tot.units += item.qty;
+        tot.sales += sales;
+        tot.promos += item.promos;
+
+        if (!item.asin && !item.sku) continue;
+        const key = `${date}|${item.asin}|${item.sku}`;
+        const row = itemRows.get(key) || { date, asin: item.asin, sku: item.sku, units: 0, sales: 0, promos: 0 };
+        row.units += item.qty;
+        row.sales += sales;
+        row.promos += item.promos;
+        itemRows.set(key, row);
+      }
+    }
+
+    const doneStamp = new Date(now()).toISOString();
+    const committed = await withWriteTx(db, async tx => {
+      const claim = await tx.execute({
+        sql: `UPDATE sp_dashboard_sync
+              SET from_date = ?, to_date = ?, synced_at = ?, last_success_at = ?, error = NULL
+              WHERE profile_id = ? AND kind = 'orders' AND sync_gen = ?`,
+        args: [fromDate, toDate, doneStamp, doneStamp, profileId, gen],
+      });
+      if (!claim.rowsAffected) return ABORT_TX;
+      await tx.batch([
+        { sql: "DELETE FROM sp_orders_daily WHERE profile_id = ? AND date BETWEEN ? AND ?", args: [profileId, fromDate, toDate] },
+        { sql: "DELETE FROM sp_orders_day_totals WHERE profile_id = ? AND date BETWEEN ? AND ?", args: [profileId, fromDate, toDate] },
+        { sql: "DELETE FROM sp_orders_cache WHERE profile_id = ? AND local_date < ?", args: [profileId, fromDate] },
+        ...canceledIds.map(id => ({ sql: "DELETE FROM sp_orders_cache WHERE profile_id = ? AND amazon_order_id = ?", args: [profileId, id] })),
+        ...[...dayTotals.entries()].map(([date, t]) => ({
+          sql: "INSERT INTO sp_orders_day_totals (profile_id, date, orders, units, sales, promos, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          args: [profileId, date, t.orders.size, t.units, round2(t.sales), round2(t.promos), doneStamp],
+        })),
+        ...[...itemRows.values()].map(r => ({
+          sql: "INSERT INTO sp_orders_daily (profile_id, date, asin, sku, units, sales, promos, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+          args: [profileId, r.date, r.asin, r.sku, r.units, round2(r.sales), round2(r.promos), doneStamp],
+        })),
+      ]);
+      return true;
+    });
+
+    return { orders: matchedOrders.length, days: dayTotals.size, fromDate, toDate, superseded: !committed };
+  } catch (err) {
+    await recordSyncError(db, profileId, "orders", gen, new Date(now()).toISOString(), err).catch(() => {});
+    throw err;
   }
-
-  await withWriteTx(db, async tx => {
-    await tx.batch([
-      { sql: "DELETE FROM sp_orders_daily WHERE profile_id = ? AND date BETWEEN ? AND ?", args: [profileId, fromDate, toDate] },
-      { sql: "DELETE FROM sp_orders_day_totals WHERE profile_id = ? AND date BETWEEN ? AND ?", args: [profileId, fromDate, toDate] },
-      ...[...dayTotals.entries()].map(([date, t]) => ({
-        sql: "INSERT INTO sp_orders_day_totals (profile_id, date, orders, units, sales, promos, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        args: [profileId, date, t.orders.size, t.units, round2(t.sales), round2(t.promos), stamp],
-      })),
-      ...[...itemRows.values()].map(r => ({
-        sql: "INSERT INTO sp_orders_daily (profile_id, date, asin, sku, units, sales, promos, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        args: [profileId, r.date, r.asin, r.sku, r.units, round2(r.sales), round2(r.promos), stamp],
-      })),
-      {
-        sql: `INSERT INTO sp_dashboard_sync (profile_id, kind, from_date, to_date, synced_at, error) VALUES (?, 'orders', ?, ?, ?, NULL)
-              ON CONFLICT (profile_id, kind) DO UPDATE SET from_date = excluded.from_date, to_date = excluded.to_date, synced_at = excluded.synced_at, error = NULL`,
-        args: [profileId, fromDate, toDate, stamp],
-      },
-    ]);
-  });
-
-  return { orders: matchedOrders.length, days: dayTotals.size, fromDate, toDate };
 }
 
 /**
@@ -254,35 +351,45 @@ export async function refreshOrders(db, { sp, profileId, timeZone = "America/Los
  */
 export async function refreshFinances(db, { sp, profileId, timeZone = "America/Los_Angeles", fromDate, toDate, now = Date.now, deadline = Infinity }) {
   await migrate(db);
-  const stamp = new Date(now()).toISOString();
-  const postedAfter = `${addDays(fromDate, -1)}T00:00:00Z`;
-  const pages = await fetchSpPaged({
-    sp,
-    path: "/finances/v0/financialEvents",
-    query: { PostedAfter: postedAfter, MaxResultsPerPage: 100 },
-    pickItems: p => [p],
-    deadline,
-    now,
-  });
+  const startStamp = new Date(now()).toISOString();
+  const gen = await claimSyncGen(db, profileId, "finances", startStamp);
+  try {
+    const postedAfter = `${addDays(fromDate, -1)}T00:00:00Z`;
+    const pages = await fetchSpPaged({
+      sp,
+      path: "/finances/v0/financialEvents",
+      query: { PostedAfter: postedAfter, MaxResultsPerPage: 100 },
+      pickItems: p => [p],
+      deadline,
+      now,
+    });
 
-  const rows = parseFinancialEvents(pages, { fromDate, toDate, timeZone, fallbackDate: toDate });
+    const { days: rows, undatedAccountFees } = extractFinancialEvents(pages, { fromDate, toDate, timeZone });
+    const doneStamp = new Date(now()).toISOString();
 
-  await withWriteTx(db, async tx => {
-    await tx.batch([
-      { sql: "DELETE FROM sp_finances_daily WHERE profile_id = ? AND date BETWEEN ? AND ?", args: [profileId, fromDate, toDate] },
-      ...rows.map(r => ({
-        sql: "INSERT INTO sp_finances_daily (profile_id, date, refund_units, refund_amount, account_fees, synced_at) VALUES (?, ?, ?, ?, ?, ?)",
-        args: [profileId, r.date, r.refundUnits, r.refundAmount, r.accountFees, stamp],
-      })),
-      {
-        sql: `INSERT INTO sp_dashboard_sync (profile_id, kind, from_date, to_date, synced_at, error) VALUES (?, 'finances', ?, ?, ?, NULL)
-              ON CONFLICT (profile_id, kind) DO UPDATE SET from_date = excluded.from_date, to_date = excluded.to_date, synced_at = excluded.synced_at, error = NULL`,
-        args: [profileId, fromDate, toDate, stamp],
-      },
-    ]);
-  });
+    const committed = await withWriteTx(db, async tx => {
+      const claim = await tx.execute({
+        sql: `UPDATE sp_dashboard_sync
+              SET from_date = ?, to_date = ?, synced_at = ?, last_success_at = ?, error = NULL, undated_fee_amount = ?
+              WHERE profile_id = ? AND kind = 'finances' AND sync_gen = ?`,
+        args: [fromDate, toDate, doneStamp, doneStamp, undatedAccountFees, profileId, gen],
+      });
+      if (!claim.rowsAffected) return ABORT_TX;
+      await tx.batch([
+        { sql: "DELETE FROM sp_finances_daily WHERE profile_id = ? AND date BETWEEN ? AND ?", args: [profileId, fromDate, toDate] },
+        ...rows.map(r => ({
+          sql: "INSERT INTO sp_finances_daily (profile_id, date, refund_units, refund_amount, account_fees, synced_at) VALUES (?, ?, ?, ?, ?, ?)",
+          args: [profileId, r.date, r.refundUnits, r.refundAmount, r.accountFees, doneStamp],
+        })),
+      ]);
+      return true;
+    });
 
-  return { days: rows.length, refunds: rows.reduce((s, r) => s + r.refundUnits, 0), fromDate, toDate };
+    return { days: rows.length, refunds: rows.reduce((s, r) => s + r.refundUnits, 0), undatedAccountFees, fromDate, toDate, superseded: !committed };
+  } catch (err) {
+    await recordSyncError(db, profileId, "finances", gen, new Date(now()).toISOString(), err).catch(() => {});
+    throw err;
+  }
 }
 
 const normalizeTodayAdRow = (product, raw) => {
@@ -361,6 +468,7 @@ export async function refreshTodayAds(db, { ads, profileId, today, now = Date.no
         const rep = await ads.getReport(profileId, reportId);
         const ts = new Date(now()).toISOString();
         if (rep.status === "COMPLETED") {
+          if (now() >= deadline) break;
           const rawRows = await ads.downloadReport(rep.url);
           const totals = (Array.isArray(rawRows) ? rawRows : [])
             .map(r => normalizeTodayAdRow(product, r))
@@ -399,20 +507,25 @@ export async function refreshTodayAds(db, { ads, profileId, today, now = Date.no
   }
 
   summary.pending = activeByProduct.size;
+  const storedToday = (await db.execute({ sql: "SELECT ad_product FROM sp_dashboard_ads_today WHERE profile_id = ? AND date = ?", args: [profileId, today] })).rows.map(r => r.ad_product);
+  const storedSet = new Set(storedToday);
+  const supported = AD_PRODUCTS.filter(p => !unsupported.has(p));
+  const coveredAll = supported.every(p => storedSet.has(p));
+  const finishedStamp = new Date(now()).toISOString();
   const syncError = summary.errors.length ? summary.errors.join("; ") : null;
+  const succeeded = coveredAll && summary.failed === 0 && summary.pending === 0;
   await db.execute({
-    sql: `INSERT INTO sp_dashboard_sync (profile_id, kind, from_date, to_date, synced_at, error) VALUES (?, 'today_ads', ?, ?, ?, ?)
-          ON CONFLICT (profile_id, kind) DO UPDATE SET from_date = excluded.from_date, to_date = excluded.to_date, synced_at = excluded.synced_at, error = excluded.error`,
-    args: [profileId, today, today, new Date(now()).toISOString(), syncError],
+    sql: `INSERT INTO sp_dashboard_sync (profile_id, kind, from_date, to_date, synced_at, last_success_at, error) VALUES (?, 'today_ads', ?, ?, ?, ?, ?)
+          ON CONFLICT (profile_id, kind) DO UPDATE SET
+            from_date = excluded.from_date,
+            to_date = excluded.to_date,
+            synced_at = excluded.synced_at,
+            last_success_at = COALESCE(excluded.last_success_at, sp_dashboard_sync.last_success_at),
+            error = excluded.error`,
+    args: [profileId, today, today, finishedStamp, succeeded ? finishedStamp : null, syncError],
   });
   return summary;
 }
-
-const recordSyncError = (db, profileId, kind, fromDate, toDate, stamp, err) => db.execute({
-  sql: `INSERT INTO sp_dashboard_sync (profile_id, kind, from_date, to_date, synced_at, error) VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT (profile_id, kind) DO UPDATE SET synced_at = excluded.synced_at, error = excluded.error`,
-  args: [profileId, kind, fromDate, toDate, stamp, String(err?.message || err)],
-});
 
 /**
  * Runs a dashboard live refresh: SP-API Orders (recent days incl. Today), SP-API Finances
@@ -429,14 +542,12 @@ export async function refreshDashboardData(db, { sp = null, ads = null, profileI
     try {
       out.orders = await refreshOrders(db, { sp, profileId, timeZone, fromDate: ordersFrom, toDate: today, now, deadline });
     } catch (err) {
-      await recordSyncError(db, profileId, "orders", ordersFrom, today, new Date(now()).toISOString(), err).catch(() => {});
       out.errors.push(`Orders: ${err.message}`);
     }
     if (now() < deadline) {
       try {
         out.finances = await refreshFinances(db, { sp, profileId, timeZone, fromDate: financesFrom, toDate: today, now, deadline });
       } catch (err) {
-        await recordSyncError(db, profileId, "finances", financesFrom, today, new Date(now()).toISOString(), err).catch(() => {});
         out.errors.push(`Finances: ${err.message}`);
       }
     }
@@ -553,7 +664,7 @@ export async function getDashboardSummary(db, { profileId, timeZone = "America/L
     { sql: "SELECT asin, sku, price, referral_fee, fba_fee, other_fees, fees_price, updated_at FROM sp_products WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT asin, start_date, end_date, production_cost, freight_cost FROM product_costs WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT asin, expected_fulfillment_fee FROM product_roi_settings WHERE profile_id = ?", args: [profileId] },
-    { sql: "SELECT kind, from_date, to_date, synced_at, error FROM sp_dashboard_sync WHERE profile_id = ?", args: [profileId] },
+    { sql: "SELECT kind, from_date, to_date, synced_at, last_success_at, error, undated_fee_amount FROM sp_dashboard_sync WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT ad_product FROM sp_dashboard_ads_reports WHERE profile_id = ? AND date = ? AND status IN ('PENDING', 'PROCESSING')", args: [profileId, today] },
     { sql: "SELECT ad_product FROM ads_report_requests WHERE profile_id = ? AND status IN ('PENDING', 'PROCESSING')", args: [profileId] },
   ], "read");
@@ -616,6 +727,8 @@ export async function getDashboardSummary(db, { profileId, timeZone = "America/L
     const useSalesTraffic = d < today && (salesTotalsByDate.has(d) || syncedSalesSet.has(d));
     const ordersTot = ordersTotalsByDate.get(d);
     if (useSalesTraffic) {
+      // Sales & Traffic reports expose totalOrderItems rather than distinct order IDs; keep
+      // its order_items together with ordered_sales and units so figures stay from one cutoff.
       salesDays++;
       const tot = salesTotalsByDate.get(d);
       if (tot) {
@@ -740,9 +853,16 @@ export async function getDashboardSummary(db, { profileId, timeZone = "America/L
   const ordersSync = syncByKind.get("orders");
   const financesSync = syncByKind.get("finances");
   const todayAdsSync = syncByKind.get("today_ads");
+  const todayAdsProducts = new Set(adsTodayRes.rows.map(r => r.ad_product));
+  const todayAdsSynced = supportedAdProducts.length
+    ? supportedAdProducts.every(p => todayAdsProducts.has(p)) && !todayAdsSync?.error
+    : Boolean(todayAdsSync && todayAdsSync.to_date === today && !todayAdsSync.error && todayAdsSync.last_success_at);
 
   let lastSyncedAt = "";
-  for (const r of [...dashSyncRes.rows, ...syncedSalesRes.rows, ...adsSyncedDaysRes.rows, ...adsTodayRes.rows, ...ordersTotalsRes.rows, ...financesRes.rows]) {
+  for (const r of dashSyncRes.rows) {
+    if (r.last_success_at && isNewerTimestamp(r.last_success_at, lastSyncedAt)) lastSyncedAt = String(r.last_success_at);
+  }
+  for (const r of [...syncedSalesRes.rows, ...adsSyncedDaysRes.rows, ...adsTodayRes.rows, ...ordersTotalsRes.rows, ...financesRes.rows]) {
     if (r.synced_at && isNewerTimestamp(r.synced_at, lastSyncedAt)) lastSyncedAt = String(r.synced_at);
   }
 
@@ -755,15 +875,16 @@ export async function getDashboardSummary(db, { profileId, timeZone = "America/L
       adsDays,
       expectedAdsDays: 30,
       adsPending: histReportsRes.rows.length > 0,
-      todayAdsSynced: Boolean(todayAdsSync && todayAdsSync.to_date === today && !todayAdsSync.error),
+      todayAdsSynced,
       todayAdsPending: todayReportsRes.rows.length > 0,
       salesDays,
       expectedSalesDays: 30,
-      ordersSynced: Boolean(ordersSync && ordersSync.to_date === today && !ordersSync.error),
-      financesSynced: Boolean(financesSync && financesSync.to_date === today && !financesSync.error),
-      financesCovered: Boolean(financesSync && !financesSync.error && financesSync.from_date <= minDate && financesSync.to_date >= today),
+      ordersSynced: Boolean(ordersSync && ordersSync.to_date === today && !ordersSync.error && ordersSync.last_success_at),
+      financesSynced: Boolean(financesSync && financesSync.to_date === today && !financesSync.error && financesSync.last_success_at),
+      financesCovered: Boolean(financesSync && !financesSync.error && financesSync.last_success_at && financesSync.from_date <= minDate && financesSync.to_date >= today),
       missingCostsCount: missingCostsAsins.size,
       missingFeesCount: missingFeesAsins.size,
+      undatedFeeAmount: num(financesSync?.undated_fee_amount),
     },
     lastSyncedAt: lastSyncedAt || null,
   };

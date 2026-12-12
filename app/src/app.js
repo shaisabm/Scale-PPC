@@ -175,14 +175,16 @@
     const notes = [];
     if (c.missingCostsCount > 0) notes.push(`${c.missingCostsCount} sold ASIN${c.missingCostsCount === 1 ? " has" : "s have"} no product cost in ROI settings.`);
     if (c.missingFeesCount > 0) notes.push(`${c.missingFeesCount} sold ASIN${c.missingFeesCount === 1 ? " has" : "s have"} no Amazon fee estimate yet.`);
-    const incomplete = !c.ordersSynced || !c.financesCovered || c.salesDays < c.expectedSalesDays || c.adsDays < c.expectedAdsDays;
+    if (c.undatedFeeAmount) notes.push(`Amazon omitted posting dates on ${money(Math.abs(c.undatedFeeAmount))} of account fees, so they aren't placed in daily cards.`);
+    const incomplete = !c.ordersSynced || !c.financesCovered || !c.todayAdsSynced || c.salesDays < c.expectedSalesDays || c.adsDays < c.expectedAdsDays;
     if (!incomplete) {
       if (c.todayAdsPending) notes.unshift("Today's Amazon Ads reports are still being prepared.");
       return notes.length ? `<div class="zero-status" data-zero-status>${notes.join(" ")}</div>` : "";
     }
     const reason = (c.adsPending || c.todayAdsPending) ? "Amazon reports are still being prepared."
-      : (!c.ordersSynced && !c.financesCovered && !c.salesDays && !c.adsDays) ? "Dashboard metrics haven't synced yet."
+      : (!c.ordersSynced && !c.financesCovered && !c.todayAdsSynced && !c.salesDays && !c.adsDays) ? "Dashboard metrics haven't synced yet."
       : (!c.ordersSynced || !c.financesCovered) ? "Today's orders or recent financial events aren't synced yet."
+      : !c.todayAdsSynced ? "Today's Amazon Ads data hasn't synced yet."
       : "Sales or ad reports for the last 30 days are not fully synced.";
     return `<div class="zero-status" data-zero-status>${[reason, ...notes].join(" ")} <button type="button" class="link-btn" data-sync>Sync now</button></div>`;
   };
@@ -191,7 +193,9 @@
     if (!SP.usesRealData()) return "Sample data. Turn on Real data at the top to see your live Amazon numbers.";
     if (!data) return "Loading live Amazon data…";
     if (data.error) return "Live Amazon data couldn't load.";
-    return data.lastSyncedAt ? `Live Amazon data, last synced ${new Date(data.lastSyncedAt).toLocaleString("en-US")}.` : "Live Amazon data hasn't synced yet.";
+    return data.lastSyncedAt
+      ? `Live period cards, last synced ${new Date(data.lastSyncedAt).toLocaleString("en-US")}. Lower chart and product table show sample data.`
+      : "Live period cards haven't synced yet.";
   };
 
   const syncMessage = res => {
@@ -202,13 +206,16 @@
     ];
     const pending = (res?.refresh?.todayAds?.pending || 0) + (res?.ads?.pending || 0);
     if (problems.length) return `Sync finished with problems: ${problems.join("; ")}.${pending ? " Some reports are still being prepared." : ""}`;
-    return pending ? "Amazon is still preparing some reports. Check back in a few minutes." : "Dashboard data is up to date.";
+    if (pending) return "Amazon is still preparing some reports. Check back in a few minutes.";
+    if (res?.dashboard?.coverage?.todayAdsSynced === false) return "Sync finished, but Today's Amazon Ads data did not finish syncing yet.";
+    return "Dashboard data is up to date.";
   };
 
   function dashboardHTML() {
     const real = SP.usesRealData();
     const initialPeriods = real ? loadingPeriods() : SAMPLE_PERIODS;
     const syncButton = real ? `<button type="button" class="btn-outline add" data-sync>${svg(SP.ICON.refresh)}Sync now</button>` : "";
+    const sampleHint = real ? '<span class="hint" data-sample-hint>Sample preview</span>' : "";
     return `
       <div class="toolbar-row">
         <div class="dash-actions">${syncButton}</div>
@@ -230,7 +237,7 @@
           <button class="collapse" aria-label="Collapse Optimizer" aria-expanded="true"></button>
           <h2>Optimizer</h2>
           <a class="btn-outline linkbtn" href="/ScaleOptimizer">Customize</a>
-          <span class="hint">${svg('<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8v.2"/>')}Recommendations refresh daily.</span>
+          <span class="hint">${svg('<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8v.2"/>')}Recommendations refresh daily.</span>${sampleHint}
         </div>
         <div class="section-body"><div class="opt-cards">${RECS.map(recHTML).join("")}</div></div>
       </section>
@@ -238,7 +245,7 @@
       <section class="section" id="sec-perf">
         <div class="section-head">
           <button class="collapse" aria-label="Collapse Performance & activity" aria-expanded="true"></button>
-          <h2>Performance &amp; activity</h2>
+          <h2>Performance &amp; activity</h2>${sampleHint}
         </div>
         <div class="section-body">
           <div class="chart-controls pc-toolbar">
@@ -264,7 +271,7 @@
         <div class="grid-tools">
           <label class="instant">${svg('<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L20 20"/>')}<input id="instant" placeholder="Instant search" aria-label="Instant search"></label>
           <button class="plain-btn">${svg('<rect x="3" y="5" width="18" height="14" rx="1.5"/><path d="M9 5v14M15 5v14"/>')}Columns</button>
-          <button class="btn-dark" id="download">Download</button>
+          <button class="btn-dark" id="download">Download</button>${sampleHint}
         </div>
         <div class="table-scroll"><table id="grid"></table></div>
         <div class="grid-foot" id="grid-foot"></div>
@@ -562,6 +569,7 @@
     const statusEl = $("[data-dash-status]", root);
     const metaEl = $(".meta", root);
     let syncing = null;
+    let committedSyncRev = 0;
 
     const paintSyncButtons = () => {
       const label = syncing ? `Syncing with Amazon… ${Math.floor((Date.now() - syncing.started) / 1000)}s` : `${svg(SP.ICON.refresh)}Sync now`;
@@ -581,9 +589,10 @@
     };
 
     if (SP.usesRealData()) {
+      const baseRev = committedSyncRev;
       SP.api.get("/api/dashboard").then(
-        data => paintDashboard(data),
-        err => paintDashboard({ error: err.message }),
+        data => { if (baseRev === committedSyncRev) paintDashboard(data); },
+        err => { if (baseRev === committedSyncRev && !syncing) paintDashboard({ error: err.message }); },
       );
     }
 
@@ -594,7 +603,10 @@
       SP.toast("Syncing with Amazon…");
       try {
         const res = await SP.api.post("/api/dashboard");
-        if (res?.dashboard) paintDashboard(res.dashboard);
+        if (res?.dashboard) {
+          committedSyncRev++;
+          paintDashboard(res.dashboard);
+        }
         SP.toast(syncMessage(res));
       } catch (err) {
         SP.toast(err.message);
@@ -645,7 +657,9 @@
       const csv = [["Product", "Title", ...COLS.map(c => c[1])].join(","), ...rows.map(r => [r.id, `"${r.title}"`, ...COLS.map(([k]) => r[k])].join(","))].join("\n");
       const a = document.createElement("a");
       a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
-      a.download = `products-${state.tab}.csv`; a.click();
+      a.download = SP.usesRealData() ? `products-sample-${state.tab}.csv` : `products-${state.tab}.csv`;
+      a.click();
+      if (SP.usesRealData()) SP.toast("Downloaded sample product table CSV.");
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     });
 

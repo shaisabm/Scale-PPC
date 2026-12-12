@@ -231,6 +231,10 @@ td.profit { background: #f7f9fc; }
   .head-value { font-size: 1.125rem; }
   .dash-card-body .val { font-size: 1rem; }
 }
+@media (max-width: 1359.98px) {
+  .sales-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .dash-card { max-width: none; }
+}
 @media (max-width: 1199.98px) {
   .sales-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dash-card { max-width: none; }

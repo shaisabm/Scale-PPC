@@ -177,7 +177,9 @@ describe("Dashboard page", () => {
     expect(d14Fees.classList.contains("pos-sales")).toBe(true);
 
     expect(document.querySelector("[data-zero-status]")).toBeNull();
-    expect(document.querySelector(".meta").textContent).toContain("Live Amazon data, last synced");
+    expect(document.querySelector(".meta").textContent).toContain("Live period cards, last synced");
+    expect(document.querySelector(".meta").textContent).toContain("sample data");
+    expect(document.querySelectorAll("[data-sample-hint]")).toHaveLength(3);
   });
 
   it("shows the Ads-style status notice when incomplete and updates cards via Sync now", async () => {
@@ -188,6 +190,7 @@ describe("Dashboard page", () => {
         ...SAMPLE_LIVE.coverage,
         ordersSynced: false,
         financesCovered: false,
+        todayAdsSynced: false,
         adsDays: 0,
         salesDays: 0,
       },
@@ -230,5 +233,67 @@ describe("Dashboard page", () => {
       expect(document.querySelector('[data-period="yesterday"] .head-left.right .head-value').textContent).toBe("$139.95");
     });
     expect(document.querySelector("[data-zero-status]")).toBeNull();
+  });
+
+  it("warns when Today Ads is incomplete even with no errors and prevents stale initial GET from overwriting Sync now", async () => {
+    stubNavigation();
+    let resolveInitial;
+    const noTodayAds = {
+      ...SAMPLE_LIVE,
+      coverage: { ...SAMPLE_LIVE.coverage, todayAdsSynced: false },
+    };
+    const syncedLater = {
+      ...SAMPLE_LIVE,
+      periods: SAMPLE_LIVE.periods.map(p => (p.key === "today" ? { ...p, sales: 42.0 } : p)),
+    };
+    stubFetch({
+      "GET /api/dashboard": () => new Promise(resolve => (resolveInitial = resolve)),
+      "POST /api/dashboard": { ok: true, refresh: { errors: [], todayAds: { pending: 0 } }, dashboard: syncedLater },
+    });
+
+    openApp("/");
+    // Click Sync now while initial GET is still pending.
+    document.querySelector(".dash-actions [data-sync]").click();
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-period="today"] .head-left.right .head-value').textContent).toBe("$42.00");
+    });
+
+    // Now the slow initial GET arrives with incomplete older data; it must not overwrite the synced cards.
+    resolveInitial(noTodayAds);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(document.querySelector('[data-period="today"] .head-left.right .head-value').textContent).toBe("$42.00");
+
+    // Re-open with missing todayAdsSynced alone: status banner and toast must flag Today Ads.
+    stubFetch({
+      "GET /api/dashboard": noTodayAds,
+      "POST /api/dashboard": { ok: true, refresh: { errors: [], todayAds: { pending: 0 } }, dashboard: noTodayAds },
+    });
+    openApp("/");
+    await vi.waitFor(() => expect(document.querySelector("[data-zero-status]")).not.toBeNull());
+    expect(document.querySelector("[data-zero-status]").textContent).toContain("Today's Amazon Ads data hasn't synced yet.");
+
+    document.querySelector(".dash-actions [data-sync]").click();
+    await vi.waitFor(() => {
+      expect(document.querySelector("#toast").textContent).toBe("Sync finished, but Today's Amazon Ads data did not finish syncing yet.");
+    });
+  });
+
+  it("labels CSV exports as sample when Real data is enabled", () => {
+    stubNavigation();
+    stubFetch({ "GET /api/dashboard": SAMPLE_LIVE });
+    openApp("/");
+    const save = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:sample");
+    const clicks = [];
+    const anchor = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function () {
+      clicks.push(this.download);
+    });
+    try {
+      document.querySelector("#download").click();
+      expect(clicks).toEqual(["products-sample-today.csv"]);
+      expect(document.querySelector("#toast").textContent).toBe("Downloaded sample product table CSV.");
+    } finally {
+      save.mockRestore();
+      anchor.mockRestore();
+    }
   });
 });

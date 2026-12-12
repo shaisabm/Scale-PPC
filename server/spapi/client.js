@@ -102,7 +102,10 @@ export function createSpClient(cfg, { fetch: rawFetch = globalThis.fetch, sleep 
     }
   }
 
-  const fail = (what, { status, data }) => new Error(`${what} failed: HTTP ${status} ${JSON.stringify(data?.errors || data).slice(0, 300)}`);
+  const fail = (what, { status, data }) => Object.assign(
+    new Error(`${what} failed: HTTP ${status} ${JSON.stringify(data?.errors || data).slice(0, 300)}`),
+    { httpStatus: status },
+  );
 
   return {
     request,
@@ -112,7 +115,13 @@ export function createSpClient(cfg, { fetch: rawFetch = globalThis.fetch, sleep 
     /** Requests a report; resolves to its id. */
     async createReport({ reportType, start, end, options }) {
       const res = await request("POST", "/reports/2021-06-30/reports", {
-        body: { reportType, marketplaceIds: [cfg.marketplaceId], dataStartTime: start, dataEndTime: end, ...(options ? { reportOptions: options } : {}) },
+        body: {
+          reportType,
+          marketplaceIds: [cfg.marketplaceId],
+          ...(start ? { dataStartTime: start } : {}),
+          ...(end ? { dataEndTime: end } : {}),
+          ...(options ? { reportOptions: options } : {}),
+        },
       });
       if (res.status !== 202 || !res.data?.reportId) throw fail("Report request", res);
       return String(res.data.reportId);

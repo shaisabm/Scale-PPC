@@ -503,7 +503,8 @@ describe("/Products/ROI", () => {
     document.querySelector('.modal [name="cost"]').value = "5.50";
     document.querySelector('.modal [name="expFee"]').value = "";
     document.querySelector(".modal [data-ok]").click();
-    await vi.waitFor(() => expect(posts).toHaveLength(1));
+    await vi.waitFor(() => expect(document.querySelector(".modal")).toBeNull());
+    expect(posts).toHaveLength(1);
     expect(posts[0]).toEqual({ action: "save", asin: "B0EDT00001", productionCost: 5.5, expectedFee: null });
     expect("freightCost" in posts[0]).toBe(false);
 

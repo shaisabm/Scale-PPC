@@ -6,12 +6,12 @@ import { sortCatalogRowsNewestFirst } from "../../server/products/roi.js";
 
 // GET /api/ads/product-image?asin=B0... Fetches the product's image here and passes it on, so
 // the viewer's browser never contacts Amazon.
-export async function GET(request) {
+export async function GET(request, { db: getDatabase = () => migrate(getDb()) } = {}) {
   const denied = requireUser(request);
   if (denied) return denied;
   const asin = new URL(request.url).searchParams.get("asin") || "";
   if (!/^[A-Z0-9]{10}$/.test(asin) || !process.env.AMAZON_ADS_PROFILE_ID) return json({ error: "Unknown product." }, 404);
-  const db = await migrate(getDb());
+  const db = await getDatabase();
   const pid = process.env.AMAZON_ADS_PROFILE_ID;
   const [ads, catalog] = await db.batch([
     { sql: "SELECT image_url FROM ads_products WHERE profile_id = ? AND asin = ? AND image_url <> ''", args: [pid, asin] },

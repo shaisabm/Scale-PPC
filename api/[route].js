@@ -8,14 +8,17 @@ import { handleMcpRequest } from "../server/mcp/http.js";
 import { authorizationServerMetadata, authorize, codeStore, originOf, protectedResourceMetadata, refreshStore, register, token } from "../server/mcp/oauth.js";
 import { approvalPage, connectorsPage } from "../server/mcp/pages.js";
 import { buildServer } from "../server/mcp/server.js";
+import { handleProductsRoute } from "../server/products/details.js";
+import { listProductPackages, refreshProductPackages, saveProductCarton } from "../server/products/package.js";
 import { RoiInputError, listRoiProducts, refreshRoiProducts, saveRoiProduct, updateExpectedFulfillmentFees } from "../server/products/roi.js";
 import { createSpClient, hasSpCredentials, spConfig } from "../server/spapi/client.js";
 
 // One function for the single-segment routes, so the app stays within the Hobby plan's 12
 // functions: sign-in (/api/login, /api/logout, /api/session), the remote MCP server (/api/mcp)
 // and its OAuth endpoints (/api/authorize, /api/token, /api/register, and the
-// /.well-known documents, rewritten here as /api/well-known), and the pages a signed-in person uses
-// beside it: change-set approval (/api/approve) and connected apps (/api/connectors).
+// /.well-known documents, rewritten here as /api/well-known), the pages a signed-in person uses
+// beside it: change-set approval (/api/approve) and connected apps (/api/connectors), and
+// product views (/api/products).
 
 const routeOf = request => {
   const url = new URL(request.url);
@@ -56,14 +59,22 @@ async function issueToken(request) {
   return token(request, process.env, { codes: codeStore(lazy), refreshTokens: refreshStore(lazy) });
 }
 
-const hasAdsCreds = () => ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(name => process.env[name]);
+const hasAdsCreds = () => ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(k => process.env[k]);
 const ROI_DEADLINE_MS = 50_000;
 
-async function productsGet(request) {
+function sameOriginDenied(request) {
+  const reqUrl = new URL(request.url);
+  const origin = request.headers.get("origin");
+  const fetchSite = request.headers.get("sec-fetch-site");
+  if ((origin && origin !== reqUrl.origin) || (!origin && fetchSite && fetchSite !== "same-origin" && fetchSite !== "none")) {
+    return json({ error: "Cross-origin requests are forbidden." }, 403);
+  }
+  return null;
+}
+
+async function productsRoiGet(request) {
   const denied = requireUser(request);
   if (denied) return denied;
-  const view = new URL(request.url).searchParams.get("view") || "roi";
-  if (view !== "roi") return json({ error: "Unknown products view." }, 400);
   const profileId = process.env.AMAZON_ADS_PROFILE_ID;
   if (!profileId) return json({ error: "Amazon profile is not configured." }, 500);
   const timeZone = process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles";
@@ -71,9 +82,11 @@ async function productsGet(request) {
   return json({ ...data, hasSpCredentials: hasSpCredentials() });
 }
 
-async function productsPost(request) {
+async function productsRoiPost(request) {
   const denied = requireUser(request);
   if (denied) return denied;
+  const crossOrigin = sameOriginDenied(request);
+  if (crossOrigin) return crossOrigin;
   const profileId = process.env.AMAZON_ADS_PROFILE_ID;
   if (!profileId) return json({ error: "Amazon profile is not configured." }, 500);
   const body = await request.json().catch(() => null);
@@ -113,11 +126,58 @@ async function productsPost(request) {
   }
 }
 
+async function handleProductsPackage(request) {
+  const denied = requireUser(request);
+  if (denied) return denied;
+  const profileId = process.env.AMAZON_ADS_PROFILE_ID;
+  if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
+  if (request.method === "GET") return json(await listProductPackages(getDb(), { profileId }));
+  const crossOrigin = sameOriginDenied(request);
+  if (crossOrigin) return crossOrigin;
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "Invalid request body." }, 400);
+  if (request.method === "PUT" || body.action === "save-carton") {
+    try {
+      const carton = Object.hasOwn(body, "carton") ? body.carton : body;
+      return json(await saveProductCarton(getDb(), { profileId, asin: body.asin, carton }));
+    } catch (err) {
+      return json({ error: err.message }, 400);
+    }
+  }
+  if (request.method === "POST" && body.action === "refresh") {
+    if (!hasSpCredentials()) return json({ error: "Selling Partner API is not configured." }, 500);
+    const deadline = Date.now() + 45_000;
+    const ads = hasAdsCreds() ? createAdsClient(adsConfig()) : null;
+    const result = await refreshProductPackages(getDb(), {
+      profileId,
+      sp: createSpClient(spConfig(), { deadline }),
+      ads,
+      timeZone: process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles",
+      deadline,
+    });
+    return json(result);
+  }
+  return json({ error: "Unsupported products action." }, 400);
+}
+
+// /api/products serves the Products page, ?view=roi for ROI, and ?view=package for Package & carton.
+async function products(request) {
+  const view = new URL(request.url).searchParams.get("view");
+  if (view === null) return handleProductsRoute(request, { db: database });
+  if (view === "roi") {
+    if (request.method === "GET") return productsRoiGet(request);
+    if (request.method === "POST") return productsRoiPost(request);
+    return json({ error: "Method not allowed." }, 405, { Allow: "GET, POST" });
+  }
+  if (view === "package") return handleProductsPackage(request);
+  const denied = requireUser(request);
+  if (denied) return denied;
+  return json({ error: "Invalid products view." }, 400);
+}
 const ROUTES = {
   login: { POST: login },
   logout: { POST: () => json({ signedIn: false }, 200, { "Set-Cookie": clearedSessionCookie }) },
   session: { GET: request => json({ signedIn: Boolean(process.env.SESSION_SECRET) && isSignedIn(request, process.env.SESSION_SECRET) }) },
-  products: { GET: productsGet, POST: productsPost },
   mcp: { POST: mcp, GET: mcp, DELETE: mcp, OPTIONS: mcp },
   authorize: { GET: request => authorize(request, process.env), POST: request => authorize(request, process.env) },
   token: { POST: issueToken },
@@ -127,6 +187,7 @@ const ROUTES = {
     GET: request => connectorsPage(request, { grants: async () => refreshStore(await database()) }),
     POST: request => connectorsPage(request, { grants: async () => refreshStore(await database()) }),
   },
+  products: { GET: products, POST: products, PUT: products },
   "well-known": { GET: wellKnown },
 };
 
@@ -140,5 +201,6 @@ async function dispatch(request) {
 
 export const GET = dispatch;
 export const POST = dispatch;
+export const PUT = dispatch;
 export const DELETE = dispatch;
 export const OPTIONS = dispatch;

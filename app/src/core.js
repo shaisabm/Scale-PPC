@@ -51,19 +51,24 @@
   // ---------- Server API ----------
   // JSON calls to this site's /api routes. A 401 sends the person to sign in, then back here.
   SP.signInPath = "/Identity/Login";
-  const apiCall = async (method, path, body) => {
+  const apiCall = async (method, path, body, opts = {}) => {
     const res = await fetch(path, {
       method,
       credentials: "same-origin",
       headers: body === undefined ? {} : { "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
+      ...(opts.signal ? { signal: opts.signal } : {}),
     });
-    const data = await res.json().catch(() => ({}));
+    // An empty or non-JSON body reads as {}; a cancelled request still fails as cancelled.
+    const data = await res.json().catch(err => {
+      if (opts.signal?.aborted) throw err;
+      return {};
+    });
     if (res.status === 401 && path !== "/api/login") location.assign(`${SP.signInPath}?next=${encodeURIComponent(location.pathname)}`);
     if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (HTTP ${res.status})`), { status: res.status });
     return data;
   };
-  SP.api = { get: path => apiCall("GET", path), post: (path, body = {}) => apiCall("POST", path, body), put: (path, body = {}) => apiCall("PUT", path, body), delete: path => apiCall("DELETE", path) };
+  SP.api = { get: (path, opts) => apiCall("GET", path, undefined, opts), post: (path, body = {}, opts) => apiCall("POST", path, body, opts), put: (path, body = {}, opts) => apiCall("PUT", path, body, opts), delete: (path, opts) => apiCall("DELETE", path, undefined, opts) };
 
   // ---------- Data source ----------
   // Production always shows the real account. Preview deployments and local development start on
@@ -111,6 +116,7 @@
     percent: '<path d="M5 19L19 5"/><circle cx="7" cy="7" r="2"/><circle cx="17" cy="17" r="2"/>',
     tag: '<path d="M3 12V4h8l10 10-8 8z"/><circle cx="7.5" cy="8.5" r="1.4"/>',
     edit: '<path d="M4 20h4l11-11-4-4L4 16z"/><path d="M13 7l4 4"/><path d="M14 20h6"/>',
+    editSquare: '<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>',
     inventory: '<rect x="3" y="12" width="18" height="8" rx="1"/><path d="M3 12V5M21 12V5M7 16h2M11 16h2"/>',
     roi: '<circle cx="8" cy="15" r="3"/><circle cx="16" cy="15" r="3"/><path d="M4 9l4-4 3 3 5-5"/><path d="M13 3h3v3"/>',
     package: '<rect x="4" y="6" width="16" height="14" rx="2"/><path d="M4 10h16M10 6v6h4V6"/>',
@@ -279,19 +285,97 @@
     t.textContent = msg; t.classList.add("show");
     clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 2600);
   };
+  SP.csvCell = value => {
+    const text = String(value ?? "");
+    return /^[\s\u00a0]*[=+\-@]|^[\t\r]/.test(text) ? `'${text}` : text;
+  };
   SP.downloadCSV = (name, rows) => {
-    const csv = rows.map(r => r.map(c => (/[",\n]/.test(String(c)) ? `"${String(c).replace(/"/g, '""')}"` : c)).join(",")).join("\n");
+    const csv = rows.map(r => r.map(c => (/[",\r\n]/.test(String(c)) ? `"${String(c).replace(/"/g, '""')}"` : c)).join(",")).join("\n");
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
     a.download = name; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
+  // Open dialogs, oldest first. Each makes everything behind it inert (older dialogs too) and keeps the
+  // list; one that closes while a newer dialog is open hands its list on, so the page only comes back
+  // once the last dialog closes.
+  const openModals = [];
   SP.modal = (title, body, onOk, okLabel = "Save") => {
     const m = document.createElement("div");
     m.className = "modal-wrap";
-    m.innerHTML = `<div class="modal" role="dialog" aria-label="${SP.esc(title)}"><div class="modal-head"><h3>${title}</h3><button class="note-x" data-close aria-label="Close">✕</button></div><div class="modal-body">${body}</div><div class="modal-foot"><button class="btn-outline" data-close>Cancel</button>${onOk ? `<button class="btn-dark" data-ok>${okLabel}</button>` : ""}</div></div>`;
+    m.innerHTML = `<div class="modal" role="dialog" tabindex="-1" aria-label="${SP.esc(title)}"><div class="modal-head"><h3>${title}</h3><button class="note-x" data-close aria-label="Close">✕</button></div><div class="modal-body">${body}</div><div class="modal-foot"><button class="btn-outline" data-close>Cancel</button>${onOk ? `<button class="btn-dark" data-ok>${okLabel}</button>` : ""}</div></div>`;
+    // The control that opened the dialog, which making the page inert takes focus from.
+    const opener = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
+    const entry = { modal: m, inerted: [] };
+    for (const el of [...document.body.children]) {
+      if (el instanceof HTMLElement && el.id !== "toast" && !el.hasAttribute("inert")) {
+        el.setAttribute("inert", "");
+        if ("inert" in el) el.inert = true;
+        entry.inerted.push(el);
+      }
+    }
+    openModals.push(entry);
+    let obs = null;
+    const uninert = el => {
+      if ("inert" in el) el.inert = false;
+      el.removeAttribute("inert");
+    };
+    const restoreInert = () => {
+      obs?.disconnect();
+      const at = openModals.indexOf(entry);
+      if (at < 0) return;
+      openModals.splice(at, 1);
+      const remaining = openModals[openModals.length - 1];
+      if (remaining) {
+        for (const el of entry.inerted) {
+          if (el === remaining.modal) uninert(el);
+          else if (!remaining.inerted.includes(el)) remaining.inerted.push(el);
+        }
+        if (!remaining.modal.contains(document.activeElement)) {
+          if (opener?.isConnected && !opener.closest("[inert]")) opener.focus();
+          else if (remaining.modal.isConnected) {
+            const dlg = remaining.modal.querySelector('[role="dialog"]');
+            if (dlg instanceof HTMLElement) dlg.focus();
+          }
+        }
+        return;
+      }
+      for (const el of entry.inerted) uninert(el);
+      if (opener?.isConnected && !opener.closest("[inert]")) opener.focus();
+    };
+    if (typeof MutationObserver === "function") {
+      obs = new MutationObserver(records => {
+        if (!m.isConnected) {
+          restoreInert();
+          return;
+        }
+        // What the page adds behind the newest dialog becomes inert with the rest; pop-ups, other
+        // dialogs and the toast, which open from or above it, don't.
+        if (openModals[openModals.length - 1] !== entry) return;
+        for (const record of records) {
+          for (const el of record.addedNodes) {
+            if (!(el instanceof HTMLElement) || el.parentNode !== document.body || el.id === "toast" || el.hasAttribute("inert")) continue;
+            if (el.matches(".modal-wrap, .popover, .om-wrap")) continue;
+            el.setAttribute("inert", "");
+            if ("inert" in el) el.inert = true;
+            entry.inerted.push(el);
+          }
+        }
+      });
+      obs.observe(document.body, { childList: true });
+    }
+    const origRemove = m.remove.bind(m);
+    m.remove = () => {
+      origRemove();
+      restoreInert();
+    };
     document.body.appendChild(m);
+    const focusable = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    const initialFocus = m.querySelector(".modal-body")?.querySelector(focusable)
+      || m.querySelector('.modal-foot [data-close], .modal-foot [data-ok], [data-close], [role="dialog"]');
+    if (initialFocus instanceof HTMLElement) initialFocus.focus();
     m.addEventListener("click", e => {
+      if (m.dataset.saving === "1") return;
       if (e.target === m || e.target.closest("[data-close]")) m.remove();
       else if (e.target.closest("[data-ok]")) { if (onOk(m) !== false) m.remove(); }
     });
@@ -605,20 +689,61 @@
     const { allChecked } = gridSelectionState(g);
     return `<thead>${top}<tr>${g.check ? `<th class="c"><input type="checkbox" data-gall ${allChecked ? "checked" : ""} aria-label="Select all"></th>` : ""}${g.details ? `<th class="l muted">Details</th>` : ""}${cols.map(th).join("")}</tr></thead>`;
   }
+  const validOrder = order => (Array.isArray(order) && order.every(k => typeof k === "string") ? order : []);
+  SP.orderCols = (cols, order = []) => {
+    if (!order?.length) return cols;
+    const rank = c => (order.includes(c.key) ? order.indexOf(c.key) : order.length);
+    return cols.map((c, i) => ({ c, i })).sort((a, b) => rank(a.c) - rank(b.c) || a.i - b.i).map(x => x.c);
+  };
+  SP.mergeColumnOrder = (cols, hidden, visibleKeys) => {
+    let index = 0;
+    return cols.map(c => (hidden?.has(c.key) ? c.key : visibleKeys[index++])).filter(Boolean);
+  };
+  SP.columnOrderStore = storageKey => {
+    const memory = {};
+    const readStored = () => {
+      try {
+        const saved = JSON.parse(localStorage.getItem(storageKey) || "{}");
+        return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+      } catch {
+        return {};
+      }
+    };
+    const readAll = () => ({ ...readStored(), ...memory });
+    return {
+      get: key => validOrder(readAll()[key]),
+      save(key, order) {
+        const next = validOrder(order);
+        memory[key] = next;
+        try {
+          localStorage.setItem(storageKey, JSON.stringify({ ...readStored(), [key]: next }));
+          delete memory[key];
+        } catch {
+          SP.toast("Could not save the column order in this browser, so it won't be remembered after you leave or reload this page.");
+        }
+        return next;
+      },
+    };
+  };
   function gridRows(g) {
     let rows = g.rows.slice();
     if (g.q) {
       const q = g.q.trim().toLowerCase();
-      if (q) rows = rows.filter(r =>
-        Object.values(r).some(v => typeof v !== "object" && String(v).toLowerCase().includes(q))
-        || (r.p && `${r.p.title} ${r.p.asin} ${r.p.sku}`.toLowerCase().includes(q))
-        || (Array.isArray(r.products) && r.products.some(p => `${p.title || ""} ${p.asin || ""} ${p.sku || ""}`.toLowerCase().includes(q)))
-        || g.cols.some(c => {
-          if (!c.filterText || r[c.key] == null) return false;
-          const text = String(c.filterText(r[c.key], r));
-          return text !== "Unavailable" && text.toLowerCase().includes(q);
-        })
-      );
+      if (q) {
+        const fields = Array.isArray(g.searchFields) && g.searchFields.length ? g.searchFields : null;
+        rows = rows.filter(r =>
+          (fields
+            ? fields.some(k => r[k] != null && typeof r[k] !== "object" && String(r[k]).toLowerCase().includes(q))
+            : Object.values(r).some(v => typeof v !== "object" && String(v).toLowerCase().includes(q)))
+          || (r.p && `${r.p.title || ""} ${r.p.asin || ""} ${r.p.sku || ""}`.toLowerCase().includes(q))
+          || (Array.isArray(r.products) && r.products.some(p => `${p.title || ""} ${p.asin || ""} ${p.sku || ""}`.toLowerCase().includes(q)))
+          || g.cols.some(c => {
+            if (!c.filterText || r[c.key] == null) return false;
+            const text = String(c.filterText(r[c.key], r));
+            return text !== "Unavailable" && text.toLowerCase().includes(q);
+          })
+        );
+      }
     }
     if (g.columnFilters?.size) {
       const columns = g.cols.filter(column => g.columnFilters.has(column.key));
@@ -656,7 +781,7 @@
       const checkCell = g.check
         ? `<td class="c">${rowCheck ? `<input type="checkbox" data-gchk="${key}" ${g.checked.has(key) ? "checked" : ""} aria-label="Select row">` : '<input type="checkbox" disabled aria-label="Row cannot be edited">'}</td>`
         : "";
-      return `<tr data-k="${key}">${checkCell}${g.details ? `<td class="l"><button class="details-btn" data-gdet="${key}" aria-expanded="${open}">${open ? "Hide details" : "Details"} ${SP.svg(I.chevron, open ? "up" : "")}</button></td>` : ""}${cols.map(c => cell(c, r)).join("")}</tr>${open && g.details ? `<tr class="detrow"><td colspan="${span}">${g.details(r)}</td></tr>` : ""}`;
+      return `<tr data-k="${key}"${open ? ' class="open"' : ""}>${checkCell}${g.details ? `<td class="l"><button class="details-btn" data-gdet="${key}" aria-expanded="${open}">${open ? "Hide details" : "Details"} ${SP.svg(I.chevron, open ? "up" : "")}</button></td>` : ""}${cols.map(c => cell(c, r)).join("")}</tr>${open && g.details ? `<tr class="detrow"><td colspan="${span}">${g.details(r)}</td></tr>` : ""}`;
     }).join("");
     if (!g.sumTop) h += sumRow;
     // `below`: HTML for a full-width last row, such as a card's own pager under the totals.

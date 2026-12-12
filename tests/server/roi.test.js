@@ -652,25 +652,25 @@ describe("SP-API image sync and /api/ads/product-image fallback", () => {
   });
 });
 
-describe("/api/products route and bulk SP-API actions", () => {
+describe("/api/products?view=roi route and bulk SP-API actions", () => {
   it("requires sign-in and validates input", async () => {
     stubEnv();
     expect((await routeGet(new Request("https://app.test/api/products?view=roi"))).status).toBe(401);
-    expect((await routePost(new Request("https://app.test/api/products", { method: "POST", body: "{}" }))).status).toBe(401);
+    expect((await routePost(new Request("https://app.test/api/products?view=roi", { method: "POST", body: "{}" }))).status).toBe(401);
     expect((await routeGet(signedIn("https://app.test/api/products?view=unknown"))).status).toBe(400);
-    expect((await routePost(signedIn("https://app.test/api/products", { method: "POST", body: JSON.stringify({ action: "save", asin: { toString: null } }) }))).status).toBe(400);
-    expect((await routePost(signedIn("https://app.test/api/products", { method: "POST", body: JSON.stringify({ action: "save", asin: "bad" }) }))).status).toBe(400);
-    expect((await routePost(signedIn("https://app.test/api/products", { method: "POST", body: JSON.stringify({ action: "save", asin: "B0GWFSPMYQ", productionCost: -1 }) }))).status).toBe(400);
-    expect((await routePost(signedIn("https://app.test/api/products", { method: "POST", body: JSON.stringify({ action: "save", asin: "B0GWFSPMYQ", productionCost: 1e19 }) }))).status).toBe(400);
-    expect((await routePost(signedIn("https://app.test/api/products", { method: "POST", body: JSON.stringify({ action: "save", asin: "B0GWFSPMYQ", productionCost: [] }) }))).status).toBe(400);
-    expect((await routePost(signedIn("https://app.test/api/products", { method: "POST", body: JSON.stringify({ action: "save", asin: "B0GWFSPMYQ", productionCost: {} }) }))).status).toBe(400);
-    expect((await routePost(signedIn("https://app.test/api/products", { method: "POST", body: JSON.stringify({ action: "save", asin: "B0GWFSPMYQ", productionCost: "   " }) }))).status).toBe(400);
-    expect((await routePost(signedIn("https://app.test/api/products", { method: "POST", body: JSON.stringify({ action: "nope" }) }))).status).toBe(400);
+    expect((await routePost(signedIn("https://app.test/api/products?view=roi", { method: "POST", body: JSON.stringify({ action: "save", asin: { toString: null } }) }))).status).toBe(400);
+    expect((await routePost(signedIn("https://app.test/api/products?view=roi", { method: "POST", body: JSON.stringify({ action: "save", asin: "bad" }) }))).status).toBe(400);
+    expect((await routePost(signedIn("https://app.test/api/products?view=roi", { method: "POST", body: JSON.stringify({ action: "save", asin: "B0GWFSPMYQ", productionCost: -1 }) }))).status).toBe(400);
+    expect((await routePost(signedIn("https://app.test/api/products?view=roi", { method: "POST", body: JSON.stringify({ action: "save", asin: "B0GWFSPMYQ", productionCost: 1e19 }) }))).status).toBe(400);
+    expect((await routePost(signedIn("https://app.test/api/products?view=roi", { method: "POST", body: JSON.stringify({ action: "save", asin: "B0GWFSPMYQ", productionCost: [] }) }))).status).toBe(400);
+    expect((await routePost(signedIn("https://app.test/api/products?view=roi", { method: "POST", body: JSON.stringify({ action: "save", asin: "B0GWFSPMYQ", productionCost: {} }) }))).status).toBe(400);
+    expect((await routePost(signedIn("https://app.test/api/products?view=roi", { method: "POST", body: JSON.stringify({ action: "save", asin: "B0GWFSPMYQ", productionCost: "   " }) }))).status).toBe(400);
+    expect((await routePost(signedIn("https://app.test/api/products?view=roi", { method: "POST", body: JSON.stringify({ action: "nope" }) }))).status).toBe(400);
     expect(routeApi.default).toBeUndefined();
     expect("handler" in routeApi).toBe(false);
   });
 
-  it("saves ROI edits through POST /api/products and updates expected fulfillment fees", async () => {
+  it("saves ROI edits through POST /api/products?view=roi and updates expected fulfillment fees", async () => {
     const profileId = stubEnv();
     const db = await migrate(getDb());
     await db.execute({
@@ -683,7 +683,7 @@ describe("/api/products route and bulk SP-API actions", () => {
     expect(getRes.status).toBe(200);
     expect((await getRes.json()).products[0]).toMatchObject({ asin: "B0GWFSPMYQ", price: 26.99, fee: 8.27, cost: null });
 
-    const saveRes = await routePost(signedIn("https://app.test/api/products", {
+    const saveRes = await routePost(signedIn("https://app.test/api/products?view=roi", {
       method: "POST",
       body: JSON.stringify({ action: "save", asin: "B0GWFSPMYQ", productionCost: 8.5, freightCost: null, expectedFee: 8.27 }),
     }));
@@ -716,17 +716,22 @@ describe("/api/products route and bulk SP-API actions", () => {
     expect(refreshed.refreshed).toBe(1);
     expect(spCalls.some(c => c.startsWith("PUT ") || c.startsWith("PATCH ") || c.startsWith("DELETE "))).toBe(false);
 
-    // Both bulk actions through POST /api/products. Without Amazon credentials, the fee update
+    // Both bulk actions through POST /api/products?view=roi. Without Amazon credentials, the fee update
     // falls back to the stored estimates and a refresh is refused.
-    const feeRes = await routePost(signedIn("https://app.test/api/products", { method: "POST", body: JSON.stringify({ action: "updateExpectedFees" }) }));
+    const feeRes = await routePost(signedIn("https://app.test/api/products?view=roi", { method: "POST", body: JSON.stringify({ action: "updateExpectedFees" }) }));
     expect(feeRes.status).toBe(200);
     const updated = await feeRes.json();
     expect(updated).toMatchObject({ ok: true, updatedCount: 1, complete: true, hasSpCredentials: false });
     expect(updated.products[0]).toMatchObject({ fee: 8.6, expFee: 8.6 });
 
-    const refreshRes = await routePost(signedIn("https://app.test/api/products", { method: "POST", body: JSON.stringify({ action: "refresh" }) }));
+    const refreshRes = await routePost(signedIn("https://app.test/api/products?view=roi", { method: "POST", body: JSON.stringify({ action: "refresh" }) }));
     expect(refreshRes.status).toBe(400);
     expect(await refreshRes.json()).toEqual({ error: "Amazon Selling Partner or Ads credentials are not configured." });
+
+    // Without ?view=roi, POST /api/products dispatches to the Products details handler instead of ROI.
+    const detailsRefreshRes = await routePost(signedIn("https://app.test/api/products", { method: "POST", body: JSON.stringify({ action: "refresh" }) }));
+    expect(detailsRefreshRes.status).toBe(500);
+    expect(await detailsRefreshRes.json()).toEqual({ error: "Amazon API credentials are not configured." });
   });
 
   it("resumes partial catalog refreshes across deadline runs and resets to full refresh once complete", async () => {

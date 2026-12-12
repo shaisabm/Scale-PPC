@@ -1,0 +1,575 @@
+import { createClient } from "@libsql/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
+import { migrate } from "../../server/db.js";
+import { ProductInputError, bulkSetProductHidden, handleProductsRoute, listProducts, updateProduct } from "../../server/products/details.js";
+import { saveProductCarton } from "../../server/products/package.js";
+import { createSpClient } from "../../server/spapi/client.js";
+import { SALES_TRAFFIC, storeSalesTraffic, syncSellingPartner } from "../../server/spapi/sync.js";
+
+const PROFILE = "111";
+const ASIN = "B0GWFSPMYQ";
+const memDb = () => migrate(createClient({ url: ":memory:" }));
+const productOf = async (db, asin = ASIN) => (await listProducts(db, PROFILE, { today: "2026-12-10" })).products.find(p => p.asin === asin);
+const changeLog = async db => (await db.execute({ sql: "SELECT entity_id, field, old_value, new_value FROM mcp_change_log WHERE profile_id = ? ORDER BY id", args: [PROFILE] })).rows
+  .map(r => [r.entity_id, r.field, r.old_value == null ? null : JSON.parse(r.old_value), r.new_value == null ? null : JSON.parse(r.new_value)]);
+const save = (db, input, at = "2026-12-10T10:00:00Z") => updateProduct(db, PROFILE, { asin: ASIN, ...input }, { today: "2026-12-10", at });
+
+describe("Hide/show settings on the Products API", () => {
+  it("lists the hide flag, stock stages, carton and unit package with each product", async () => {
+    const db = await memDb();
+    await db.batch([
+      {
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, status_updated_at, package, updated_at) VALUES (?, ?, 'SKU-1', 'Ropes', 26.99, 'Active', 't', ?, 't')",
+        args: [PROFILE, ASIN, JSON.stringify({
+          dimensions: { length: { value: 45.4, unit: "centimeters" }, width: { value: 20.6, unit: "centimeters" }, height: { value: 7.3, unit: "centimeters" } },
+          weight: { value: 1.97036, unit: "kilograms" },
+        })],
+      },
+      { sql: "INSERT INTO product_settings (profile_id, asin, hidden, stock_inbound, stock_3pl, updated_at) VALUES (?, ?, 1, 50, 40, 't')", args: [PROFILE, ASIN] },
+      { sql: "INSERT INTO product_cartons (profile_id, asin, length_in, width_in, units_per_carton, updated_at) VALUES (?, ?, 20.5, 14.2, 12, 't')", args: [PROFILE, ASIN] },
+    ], "write");
+    expect(await productOf(db)).toMatchObject({
+      hidden: true,
+      stocks: { production: 0, inbound: 50, inboundTo3pl: 0, inboundToAwd: 0, tpl: 40, tplToFba: 0 },
+      carton: { length: 20.5, width: 14.2, height: null, weight: null, unitsPerCarton: 12 },
+      packageDimensions: { length: 17.874, width: 8.11, height: 2.874 },
+      unitWeight: 4.3439,
+    });
+  });
+
+  it("saves the hide flag, partial stock and carton edits, and logs each setting that changed", async () => {
+    const db = await memDb();
+    await save(db, { hidden: true, productionLeadTime: 14, stocks: { inbound: 50, tpl: "+015" }, carton: { length: 20, unitsPerCarton: 12 } });
+    // A later edit names only what changed: the other stock stages and carton fields stay.
+    const res = await save(db, { stocks: { tpl: 40 }, carton: { width: "10.5" }, productionCost: 8.5 }, "2026-12-10T10:05:00Z");
+    expect(res.product).toMatchObject({
+      hidden: true,
+      productionLeadTime: 14,
+      productionCost: 8.5,
+      stocks: { production: 0, inbound: 50, inboundTo3pl: 0, inboundToAwd: 0, tpl: 40, tplToFba: 0 },
+      carton: { length: 20, width: 10.5, height: null, weight: null, unitsPerCarton: 12 },
+    });
+    const zeroStocks = { production: 0, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 };
+    const noCarton = { length: null, width: null, height: null, weight: null, unitsPerCarton: null };
+    expect(await changeLog(db)).toEqual([
+      [ASIN, "hidden", false, true],
+      [ASIN, "lead_times", { production: null, freight: null }, { production: 14, freight: null }],
+      [ASIN, "stocks", zeroStocks, { ...zeroStocks, inbound: 50, tpl: 15 }],
+      [ASIN, "carton", noCarton, { ...noCarton, length: 20, unitsPerCarton: 12 }],
+      [ASIN, "stocks", { ...zeroStocks, inbound: 50, tpl: 15 }, { ...zeroStocks, inbound: 50, tpl: 40 }],
+      [ASIN, "unit_costs", { production_cost: null, freight_cost: null }, { production_cost: 8.5, freight_cost: null }],
+      [ASIN, "carton", { ...noCarton, length: 20, unitsPerCarton: 12 }, { ...noCarton, length: 20, width: 10.5, unitsPerCarton: 12 }],
+    ]);
+
+    // Saving the same values again changes nothing and logs nothing.
+    const logged = (await changeLog(db)).length;
+    await save(db, { hidden: true, productionLeadTime: 14, stocks: { tpl: 40 }, carton: { width: 10.5 }, productionCost: 8.5 }, "2026-12-10T10:10:00Z");
+    expect(await changeLog(db)).toHaveLength(logged);
+
+    // Clearing every carton field removes the carton.
+    await save(db, { carton: { length: "", width: null, unitsPerCarton: "" } }, "2026-12-10T10:15:00Z");
+    expect((await productOf(db)).carton).toEqual(noCarton);
+    expect((await db.execute({ sql: "SELECT COUNT(*) AS n FROM product_cartons WHERE profile_id = ?", args: [PROFILE] })).rows[0].n).toBe(0);
+  });
+
+  it("rejects a non-boolean hide flag, bad stock values and bad carton values", async () => {
+    const db = await memDb();
+    const bad = [
+      [{ hidden: "true" }, "Hide must be true or false."],
+      [{ stocks: [1] }, "Stock values must be an object."],
+      [{ stocks: { warehouse: 1 } }, "Unknown stock field: warehouse."],
+      [{ stocks: { inbound: "2.5" } }, "Inbound stock must be a whole number of 0 or more."],
+      [{ stocks: { inbound: "1.00000000000000001" } }, "Inbound stock must be a whole number of 0 or more."],
+      [{ stocks: { tpl: -1 } }, "3PL stock must be a whole number of 0 or more."],
+      [{ carton: { length: 0 } }, "Carton length (inch) must be greater than 0."],
+      [{ carton: { depth: 3 } }, "Unknown carton field: depth."],
+      [{ carton: { unitsPerCarton: 1.5 } }, "Units per carton must be a whole number of 1 or more."],
+    ];
+    for (const [input, message] of bad) {
+      const err = await save(db, input).catch(e => e);
+      expect(err).toBeInstanceOf(ProductInputError);
+      expect(err.message).toBe(message);
+    }
+    expect(await changeLog(db)).toEqual([]);
+  });
+
+  it("bulk hides and shows products, logging only the ones that changed", async () => {
+    const db = await memDb();
+    const other = "B0GV9B5Z8H";
+    await db.execute({ sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, ?, 1, 't')", args: [PROFILE, other] });
+    const res = await bulkSetProductHidden(db, PROFILE, { asins: [ASIN, other, ASIN.toLowerCase()], hidden: true }, { today: "2026-12-10", at: "2026-12-10T10:00:00Z" });
+    expect(res.updated).toBe(2);
+    expect(res.products.filter(p => p.hidden).map(p => p.asin).sort()).toEqual([other, ASIN].sort());
+    expect(await changeLog(db)).toEqual([[ASIN, "hidden", false, true]]);
+
+    await bulkSetProductHidden(db, PROFILE, { asins: [other], hidden: false }, { today: "2026-12-10", at: "2026-12-10T10:05:00Z" });
+    expect((await productOf(db, other)).hidden).toBe(false);
+
+    for (const [input, message] of [
+      [{ asins: [], hidden: true }, "Select at least one product."],
+      [{ asins: [ASIN], hidden: "yes" }, "Choose Yes or No first."],
+      [{ asins: ["nope"], hidden: true }, "Choose a valid 10-character ASIN."],
+    ]) {
+      await expect(bulkSetProductHidden(db, PROFILE, input)).rejects.toThrow(message);
+    }
+  });
+
+  describe("route", () => {
+    afterEach(() => vi.unstubAllEnvs());
+
+    it("serves bulkHide through POST /api/products", async () => {
+      vi.stubEnv("SESSION_SECRET", "test-secret");
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", PROFILE);
+      const db = await memDb();
+      const req = new Request("https://app.test/api/products", {
+        method: "POST",
+        headers: { cookie: `${SESSION_COOKIE}=${createSessionToken("test-secret")}`, origin: "https://app.test", "content-type": "application/json" },
+        body: JSON.stringify({ action: "bulkHide", asins: [ASIN], hidden: true }),
+      });
+      const res = await handleProductsRoute(req, { db: async () => db });
+      expect(res.status).toBe(200);
+      expect((await res.json()).products.find(p => p.asin === ASIN)).toMatchObject({ hidden: true });
+
+      const badReq = new Request("https://app.test/api/products", {
+        method: "POST",
+        headers: { cookie: `${SESSION_COOKIE}=${createSessionToken("test-secret")}`, origin: "https://app.test", "content-type": "application/json" },
+        body: JSON.stringify({ action: "bulkHide", asins: [ASIN], hidden: "yes" }),
+      });
+      const bad = await handleProductsRoute(badReq, { db: async () => db });
+      expect(bad.status).toBe(400);
+      expect((await bad.json()).error).toBe("Choose Yes or No first.");
+    });
+  });
+
+  it("brings a product_settings table from an earlier Hide/show build up to date", async () => {
+    const db = createClient({ url: ":memory:" });
+    await db.execute(`CREATE TABLE product_settings (
+      profile_id TEXT NOT NULL, asin TEXT NOT NULL, hidden INTEGER NOT NULL DEFAULT 0, preferred_sku TEXT NOT NULL DEFAULT '',
+      production_time INTEGER, freight_time INTEGER,
+      stock_production INTEGER NOT NULL DEFAULT 0, stock_inbound INTEGER NOT NULL DEFAULT 0,
+      stock_inbound_3pl INTEGER NOT NULL DEFAULT 0, stock_inbound_awd INTEGER NOT NULL DEFAULT 0,
+      stock_3pl INTEGER NOT NULL DEFAULT 0, stock_3pl_fba INTEGER NOT NULL DEFAULT 0,
+      carton_length REAL, carton_width REAL, carton_height REAL, carton_weight REAL, units_per_carton INTEGER, updated_at TEXT NOT NULL,
+      PRIMARY KEY (profile_id, asin))`);
+    await db.execute({
+      sql: `INSERT INTO product_settings (profile_id, asin, hidden, preferred_sku, production_time, freight_time, stock_inbound, carton_length, units_per_carton, updated_at)
+            VALUES (?, ?, 1, 'PREF', 14, 21, 5, 20.5, 12, 't')`,
+      args: [PROFILE, ASIN],
+    });
+    await migrate(db);
+    expect(await productOf(db)).toMatchObject({
+      hidden: true,
+      preferredSku: "PREF",
+      productionLeadTime: 14,
+      freightLeadTime: 21,
+      stocks: { inbound: 5 },
+      carton: { length: 20.5, unitsPerCarton: 12 },
+    });
+    // The Products page's own settings save on it too.
+    const res = await save(db, { shortName: "Ropes", obsolete: true });
+    expect(res.product).toMatchObject({ shortName: "Ropes", obsolete: true, hidden: true });
+  });
+});
+
+describe("SP-API collector and request fixes", () => {
+  const t0 = Date.parse("2026-12-10T12:00:00Z");
+  const salesDoc = JSON.stringify({ salesAndTrafficByAsin: [{ parentAsin: "B0P", childAsin: "B0C", sku: "S", salesByAsin: { orderedProductSales: { amount: 10 }, unitsOrdered: 1 }, trafficByAsin: { sessions: 5 } }] });
+  const openRequest = (id, start, requestedAt = new Date(t0 - 3600_000).toISOString()) => ({
+    sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES (?, ?, ?, 'DAY', ?, ?, '{}', 'IN_QUEUE', ?, ?)",
+    args: [id, PROFILE, SALES_TRAFFIC, start, start, requestedAt, requestedAt],
+  });
+  const collectOnly = { profileId: PROFILE, now: () => t0, budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0 };
+  const requestStatus = async (db, id) => (await db.execute({ sql: "SELECT status FROM sp_report_requests WHERE report_id = ?", args: [id] })).rows[0]?.status;
+
+  it("never closes a report request before its period is stored", async () => {
+    const raw = await memDb();
+    await raw.batch([openRequest("st-1", "2026-12-08")], "write");
+    // Between the collector's database calls (where an overlapping run could read), a request that has
+    // left the pending list must have its period stored; otherwise that run would request it again.
+    const exposed = [];
+    const check = async () => {
+      const { rows } = await raw.execute({
+        sql: `SELECT r.report_id FROM sp_report_requests r WHERE r.profile_id = ? AND r.report_type = ? AND r.status = 'DONE'
+              AND NOT EXISTS (SELECT 1 FROM sp_synced_periods s WHERE s.profile_id = r.profile_id AND s.report_type = r.report_type
+                AND s.period = r.period AND s.start_date = r.start_date AND s.status IN ('done', 'empty'))`,
+        args: [PROFILE, SALES_TRAFFIC],
+      });
+      exposed.push(...rows.map(r => r.report_id));
+    };
+    const db = new Proxy(raw, {
+      get(target, key) {
+        if (key === "execute" || key === "batch" || key === "transaction") return async (...args) => { await check(); return target[key](...args); };
+        const value = target[key];
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() { return { processingStatus: "DONE", reportDocumentId: "doc-1" }; },
+      async getDocument() { return salesDoc; },
+    };
+    const summary = await syncSellingPartner({ db, sp, ...collectOnly });
+    await check();
+    expect(exposed).toEqual([]);
+    expect(summary.stored).toBe(1);
+    expect(await requestStatus(raw, "st-1")).toBe("DONE");
+  });
+
+  it("stores a finished report only while its request is open, and leaves the request open if storing fails", async () => {
+    const db = await memDb();
+    await db.batch([openRequest("st-raced", "2026-12-08"), openRequest("st-bad", "2026-12-09")], "write");
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport(id) { return { processingStatus: "DONE", reportDocumentId: `doc:${id}` }; },
+      async getDocument(docId) {
+        if (docId === "doc:st-raced") {
+          // An overlapping run fails this request while the download is in flight.
+          await db.execute("UPDATE sp_report_requests SET status = 'FATAL', error = 'Amazon could not produce the report' WHERE report_id = 'st-raced'");
+          return salesDoc;
+        }
+        return "not json";
+      },
+    };
+    const summary = await syncSellingPartner({ db, sp, ...collectOnly });
+    expect(summary.stored).toBe(0);
+    expect((await db.execute({ sql: "SELECT COUNT(*) AS n FROM sp_sales_traffic WHERE profile_id = ?", args: [PROFILE] })).rows[0].n).toBe(0);
+    expect(await requestStatus(db, "st-raced")).toBe("FATAL");
+    expect(await requestStatus(db, "st-bad")).toBe("IN_QUEUE");
+  });
+
+  it("doesn't fail a request another run has already stored", async () => {
+    const db = await memDb();
+    await db.batch([openRequest("st-done", "2026-12-08", new Date(t0 - 25 * 3600_000).toISOString())], "write");
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() {
+        // Another run stores the report while this one, which sees it expired, is checking it.
+        await db.batch([
+          "UPDATE sp_report_requests SET status = 'DONE' WHERE report_id = 'st-done'",
+          { sql: "INSERT INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at) VALUES (?, ?, 'DAY', '2026-12-08', '2026-12-08', 'done', 't')", args: [PROFILE, SALES_TRAFFIC] },
+        ], "write");
+        return { processingStatus: "IN_PROGRESS" };
+      },
+    };
+    const summary = await syncSellingPartner({ db, sp, ...collectOnly });
+    expect(summary.failed).toBe(0);
+    expect(await requestStatus(db, "st-done")).toBe("DONE");
+    const synced = await db.execute({ sql: "SELECT status, attempts FROM sp_synced_periods WHERE profile_id = ?", args: [PROFILE] });
+    expect(synced.rows).toEqual([{ status: "done", attempts: 0 }]);
+  });
+
+  it("gives a request slot a blocked reservation can't use to the next due report", async () => {
+    const db = await memDb();
+    // Another run reserved yesterday's report a minute ago.
+    const recent = new Date(t0 - 60_000).toISOString();
+    await db.execute({
+      sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('reserved:other', ?, ?, 'DAY', '2026-12-09', '2026-12-09', ?, 'REQUESTING', ?, ?)",
+      args: [PROFILE, SALES_TRAFFIC, JSON.stringify({ dateGranularity: "DAY", asinGranularity: "CHILD" }), recent, recent],
+    });
+    const calls = [];
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async createReport(arg) { calls.push(arg.start); return `rep-${calls.length}`; },
+    };
+    const summary = await syncSellingPartner({ db, sp, profileId: PROFILE, now: () => t0, budgetMs: 0, maxRequests: 1, days: 3, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0 });
+    expect(calls).toEqual(["2026-12-08"]);
+    expect(summary.requested).toBe(1);
+  });
+
+  it("stops requesting on a numeric 429 even when the message has no HTTP status", async () => {
+    const db = await memDb();
+    const calls = [];
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async createReport(arg) {
+        calls.push(arg.start);
+        throw Object.assign(new Error("Quota exceeded"), { httpStatus: 429 });
+      },
+    };
+    await syncSellingPartner({ db, sp, profileId: PROFILE, now: () => t0, budgetMs: 0, maxRequests: 3, days: 3, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0 });
+    expect(calls).toHaveLength(1);
+  });
+});
+
+describe("SP-API client report requests", () => {
+  it("leaves out empty report dates and gives failed requests their HTTP status", async () => {
+    const bodies = [];
+    let status = 202;
+    const fetch = async (url, init) => {
+      if (String(url).includes("auth/o2/token")) return new Response(JSON.stringify({ access_token: "t", expires_in: 3600 }));
+      bodies.push(JSON.parse(init.body));
+      return new Response(JSON.stringify(status === 202 ? { reportId: "r1" } : { errors: [{ code: "InvalidInput" }] }), { status });
+    };
+    const sp = createSpClient({ sandbox: false, host: "https://sp.test", clientId: "c", clientSecret: "s", refreshToken: `r-${Math.random()}`, marketplaceId: "M" }, { fetch });
+    expect(await sp.createReport({ reportType: "GET_SOME_SNAPSHOT", start: "", end: "" })).toBe("r1");
+    expect(bodies[0]).toEqual({ reportType: "GET_SOME_SNAPSHOT", marketplaceIds: ["M"] });
+    status = 400;
+    const err = await sp.createReport({ reportType: SALES_TRAFFIC, start: "2026-12-08", end: "2026-12-08" }).catch(e => e);
+    expect(bodies[1]).toMatchObject({ dataStartTime: "2026-12-08", dataEndTime: "2026-12-08" });
+    expect(err.httpStatus).toBe(400);
+    expect(err.message).toMatch(/HTTP 400/);
+  });
+});
+
+describe("Products settings and collector follow-ups", () => {
+  const t0 = Date.parse("2026-12-10T12:00:00Z");
+  const openRequest = (id, start, requestedAt) => ({
+    sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES (?, ?, ?, 'DAY', ?, ?, '{}', 'IN_QUEUE', ?, ?)",
+    args: [id, PROFILE, SALES_TRAFFIC, start, start, requestedAt, requestedAt],
+  });
+  const collectOnly = { profileId: PROFILE, now: () => t0, budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0 };
+  const requestStatus = async (db, id) => (await db.execute({ sql: "SELECT status FROM sp_report_requests WHERE report_id = ?", args: [id] })).rows[0]?.status;
+
+  it("leaves a failed report's request open when its failure can't be recorded", async () => {
+    const db = await memDb();
+    await db.batch([openRequest("st-fatal", "2026-12-08", new Date(t0 - 3600_000).toISOString())], "write");
+    await db.execute("CREATE TRIGGER fail_synced_insert BEFORE INSERT ON sp_synced_periods BEGIN SELECT RAISE(ABORT, 'write failed'); END;");
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() { return { processingStatus: "FATAL" }; },
+    };
+    const summary = await syncSellingPartner({ db, sp, ...collectOnly });
+    expect(summary.failed).toBe(0);
+    expect(summary.errors.some(e => e.includes("write failed"))).toBe(true);
+    expect(await requestStatus(db, "st-fatal")).toBe("IN_QUEUE");
+  });
+
+  it("doesn't record a cancelled report as empty when another run already failed its request", async () => {
+    const db = await memDb();
+    await db.batch([openRequest("st-cancel", "2026-12-08", new Date(t0 - 3600_000).toISOString())], "write");
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() {
+        await db.execute("UPDATE sp_report_requests SET status = 'FATAL' WHERE report_id = 'st-cancel'");
+        return { processingStatus: "CANCELLED" };
+      },
+    };
+    const summary = await syncSellingPartner({ db, sp, ...collectOnly });
+    expect(summary.empty).toBe(0);
+    expect(await requestStatus(db, "st-cancel")).toBe("FATAL");
+    expect((await db.execute({ sql: "SELECT COUNT(*) AS n FROM sp_synced_periods WHERE profile_id = ?", args: [PROFILE] })).rows[0].n).toBe(0);
+  });
+
+  it("rejects carton values that aren't numbers or text, in both carton editors", async () => {
+    const db = await memDb();
+    await db.execute({ sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES (?, ?, 'SKU-1', 't')", args: [PROFILE, ASIN] });
+    for (const carton of [{ length: [12] }, { unitsPerCarton: true }, { weight: { value: 3 } }]) {
+      await expect(save(db, { carton })).rejects.toThrow(ProductInputError);
+      await expect(saveProductCarton(db, { profileId: PROFILE, asin: ASIN, carton })).rejects.toThrow(/greater than 0|whole number of 1 or more/);
+    }
+    // Numeric text and blanks still work.
+    expect((await save(db, { carton: { length: "12.5", unitsPerCarton: "6" } })).product.carton).toMatchObject({ length: 12.5, unitsPerCarton: 6 });
+    expect((await saveProductCarton(db, { profileId: PROFILE, asin: ASIN, carton: { length: "", unitsPerCarton: "" } })).carton).toMatchObject({ length: null, unitsPerCarton: null });
+  });
+
+  it("logs parent short-name changes against the parent ASIN", async () => {
+    const db = await memDb();
+    await db.execute({ sql: "INSERT INTO sp_products (profile_id, asin, sku, parent_asin, updated_at) VALUES (?, ?, 'SKU-1', 'B0PARENT01', '2026-12-09T00:00:00Z')", args: [PROFILE, ASIN] });
+    await save(db, { parentShortName: "Ropes" });
+    await save(db, { parentShortName: "Ropes" }, "2026-12-10T10:05:00Z");
+    await save(db, { parentShortName: "" }, "2026-12-10T10:10:00Z");
+    expect(await changeLog(db)).toEqual([
+      ["B0PARENT01", "short_name", null, "Ropes"],
+      ["B0PARENT01", "short_name", "Ropes", null],
+    ]);
+  });
+
+  it("lists the stored preferred SKU apart from the fallback the list shows", async () => {
+    const db = await memDb();
+    await db.execute({ sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES (?, ?, 'SKU-A', 't')", args: [PROFILE, ASIN] });
+    expect(await productOf(db)).toMatchObject({ preferredSku: "SKU-A", preferredSkuSetting: "" });
+    const res = await save(db, { preferredSku: "SKU-A" });
+    expect(res.product).toMatchObject({ preferredSku: "SKU-A", preferredSkuSetting: "SKU-A" });
+  });
+
+  it("bulk hides a selection of more than 1,000 products", async () => {
+    const db = await memDb();
+    const asins = Array.from({ length: 1001 }, (_, i) => `B0${String(i).padStart(8, "0")}`);
+    const res = await bulkSetProductHidden(db, PROFILE, { asins, hidden: true }, { today: "2026-12-10", at: "2026-12-10T10:00:00Z" });
+    expect(res.updated).toBe(1001);
+    expect((await db.execute({ sql: "SELECT COUNT(*) AS n FROM product_settings WHERE profile_id = ? AND hidden = 1", args: [PROFILE] })).rows[0].n).toBe(1001);
+  });
+
+  it("rejects units per carton given as text that isn't a whole number, in both carton editors", async () => {
+    const db = await memDb();
+    await db.execute({ sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES (?, ?, 'SKU-1', 't')", args: [PROFILE, ASIN] });
+    for (const unitsPerCarton of ["1.00000000000000001", "6.0", "1e1", "0x10"]) {
+      await expect(save(db, { carton: { unitsPerCarton } })).rejects.toThrow("Units per carton must be a whole number of 1 or more.");
+      await expect(saveProductCarton(db, { profileId: PROFILE, asin: ASIN, carton: { unitsPerCarton } })).rejects.toThrow("Units per carton must be a whole number of 1 or more.");
+    }
+    expect((await save(db, { carton: { unitsPerCarton: " +6 " } })).product.carton.unitsPerCarton).toBe(6);
+    expect((await saveProductCarton(db, { profileId: PROFILE, asin: ASIN, carton: { unitsPerCarton: "12" } })).carton.unitsPerCarton).toBe(12);
+  });
+
+  it("rechecks synced periods when reserving after an earlier blocked slot so concurrent stores aren't re-requested", async () => {
+    const db = await memDb();
+    const recent = new Date(t0 - 60_000).toISOString();
+    // 2026-12-09 is already reserved by another run.
+    await db.execute({
+      sql: "INSERT INTO sp_report_requests (report_id, profile_id, report_type, period, start_date, end_date, options, status, requested_at, updated_at) VALUES ('reserved:other', ?, ?, 'DAY', '2026-12-09', '2026-12-09', ?, 'REQUESTING', ?, ?)",
+      args: [PROFILE, SALES_TRAFFIC, JSON.stringify({ dateGranularity: "DAY", asinGranularity: "CHILD" }), recent, recent],
+    });
+    const calls = [];
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async createReport(arg) {
+        calls.push(arg.start);
+        if (arg.start === "2026-12-08") {
+          // Concurrent collector finishes 2026-12-07 while this run was requesting 2026-12-08.
+          await db.execute({
+            sql: "INSERT INTO sp_synced_periods (profile_id, report_type, period, start_date, end_date, status, synced_at, attempts) VALUES (?, ?, 'DAY', '2026-12-07', '2026-12-07', 'done', ?, 0)",
+            args: [PROFILE, SALES_TRAFFIC, new Date(t0).toISOString()],
+          });
+        }
+        return `rep-${calls.length}`;
+      },
+    };
+    const summary = await syncSellingPartner({ db, sp, profileId: PROFILE, now: () => t0, budgetMs: 0, maxRequests: 2, days: 5, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0 });
+    expect(calls).toEqual(["2026-12-08", "2026-12-06"]);
+    expect(summary.requested).toBe(2);
+  });
+
+  it("stores a finished report whose request only expired locally, without double-storing on repeat collection", async () => {
+    const db = await memDb();
+    await db.batch([openRequest("st-exp", "2026-12-08", new Date(t0 - 25 * 3600_000).toISOString())], "write");
+    const salesDoc = JSON.stringify({ salesAndTrafficByAsin: [{ parentAsin: "B0P", childAsin: "B0C", sku: "S", salesByAsin: { orderedProductSales: { amount: 10 }, unitsOrdered: 1 }, trafficByAsin: { sessions: 5 } }] });
+    const expireSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() { return { processingStatus: "IN_PROGRESS" }; },
+    };
+    const racingSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() { return { processingStatus: "DONE", reportDocumentId: "doc-exp" }; },
+      async getDocument() {
+        // Overlapping run expires the open request locally while this collector is downloading it.
+        const expired = await syncSellingPartner({ db, sp: expireSp, ...collectOnly });
+        expect(expired.failed).toBe(1);
+        expect(await requestStatus(db, "st-exp")).toBe("FATAL");
+        return salesDoc;
+      },
+    };
+    const res = await syncSellingPartner({ db, sp: racingSp, ...collectOnly });
+    expect(res.stored).toBe(1);
+    expect(await requestStatus(db, "st-exp")).toBe("DONE");
+    const synced = await db.execute({ sql: "SELECT status, attempts, error FROM sp_synced_periods WHERE profile_id = ?", args: [PROFILE] });
+    expect(synced.rows).toEqual([{ status: "done", attempts: 0, error: null }]);
+    // Second late collector attempting the same reportId sees DONE and does not double-store.
+    expect(await storeSalesTraffic(db, {
+      profileId: PROFILE,
+      period: "DAY",
+      start: "2026-12-08",
+      end: "2026-12-08",
+      text: salesDoc,
+      at: new Date(t0).toISOString(),
+      reportId: "st-exp",
+    })).toBeNull();
+  });
+
+  it("fences late stale updates with 409 Conflict even across deleted default costs or cartons", async () => {
+    vi.stubEnv("SESSION_SECRET", "test-secret");
+    vi.stubEnv("AMAZON_ADS_PROFILE_ID", PROFILE);
+    const db = await memDb();
+    try {
+      const s1 = await save(db, { productionCost: 8.5, carton: { length: 20 } }, "2026-12-10T10:00:00Z");
+      const v1 = s1.product.settingsVersion;
+      const s2 = await save(db, { productionCost: "", freightCost: "", carton: { length: "" }, expectedVersion: v1 }, "2026-12-10T10:05:00Z");
+      expect(s2.product.settingsVersion).toBe("2:2026-12-10T10:05:00Z");
+      expect(s2.product.productionCost).toBeNull();
+      expect(s2.product.carton.length).toBeNull();
+
+      // Even empty expectedVersion (from before any edit) or stale v1 is rejected with 409 after deletion.
+      await expect(save(db, { productionCost: 99, expectedVersion: "" }, "2026-12-10T10:06:00Z")).rejects.toMatchObject({ status: 409 });
+      const staleReq = new Request("https://app.test/api/products", {
+        method: "POST",
+        headers: { cookie: `${SESSION_COOKIE}=${createSessionToken("test-secret")}`, origin: "https://app.test", "content-type": "application/json" },
+        body: JSON.stringify({ action: "update", asin: ASIN, expectedVersion: v1, productionCost: 99 }),
+      });
+      const res = await handleProductsRoute(staleReq, { db: async () => db });
+      expect(res.status).toBe(409);
+      expect((await productOf(db)).productionCost).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("advances settingsVersion monotonically across equal-timestamp bulkHide and carton deletion", async () => {
+    const db = await memDb();
+    await db.execute({ sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES (?, ?, 'SKU-1', 't')", args: [PROFILE, ASIN] });
+    const s1 = await save(db, { productionCost: 8.5, expectedVersion: "" }, "2026-12-10T10:00:00Z");
+    const v1 = s1.product.settingsVersion;
+    expect(v1).toBe("1:2026-12-10T10:00:00Z");
+
+    // Same timestamp bulkHide bumps the monotonic revision so v1 becomes stale.
+    await bulkSetProductHidden(db, PROFILE, { asins: [ASIN], hidden: true }, { today: "2026-12-10", at: "2026-12-10T10:00:00Z" });
+    const v2 = (await productOf(db)).settingsVersion;
+    expect(v2).toBe("2:2026-12-10T10:00:00Z");
+    await expect(save(db, { productionCost: 12, expectedVersion: v1 }, "2026-12-10T10:00:00Z")).rejects.toMatchObject({ status: 409 });
+
+    // Saving then clearing the only carton field via saveProductCarton advances the revision even when the carton row is deleted.
+    await save(db, { carton: { length: 20 }, expectedVersion: v2 }, "2026-12-10T10:05:00Z");
+    const v3 = (await productOf(db)).settingsVersion;
+    await saveProductCarton(db, { profileId: PROFILE, asin: ASIN, carton: { length: "" }, at: "2026-12-10T10:05:00Z" });
+    const v4 = (await productOf(db)).settingsVersion;
+    expect(v4).not.toBe(v3);
+    await expect(save(db, { productionCost: 15, expectedVersion: v3 }, "2026-12-10T10:06:00Z")).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("records a cancelled report as empty even if another run only expired its request locally", async () => {
+    const db = await memDb();
+    await db.batch([openRequest("st-exp-cancel", "2026-12-08", new Date(t0 - 25 * 3600_000).toISOString())], "write");
+    const expireSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() { return { processingStatus: "IN_PROGRESS" }; },
+    };
+    const racingSp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request() { return { status: 404, data: {} }; },
+      async getReport() {
+        const expired = await syncSellingPartner({ db, sp: expireSp, ...collectOnly });
+        expect(expired.failed).toBe(1);
+        expect(await requestStatus(db, "st-exp-cancel")).toBe("FATAL");
+        return { processingStatus: "CANCELLED" };
+      },
+    };
+    const res = await syncSellingPartner({ db, sp: racingSp, ...collectOnly });
+    expect(res.empty).toBe(1);
+    expect(await requestStatus(db, "st-exp-cancel")).toBe("CANCELLED");
+    const synced = await db.execute({ sql: "SELECT status, attempts, error FROM sp_synced_periods WHERE profile_id = ?", args: [PROFILE] });
+    expect(synced.rows).toEqual([{ status: "empty", attempts: 0, error: null }]);
+  });
+
+  it("includes carton timestamps in listProducts().updatedAt and returns defaultSku separately from preferred_sku", async () => {
+    const db = await memDb();
+    await db.batch([
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES (?, ?, 'CAT-SKU', '2026-12-01T00:00:00Z')", args: [PROFILE, ASIN] },
+      { sql: "INSERT INTO product_settings (profile_id, asin, preferred_sku, updated_at) VALUES (?, ?, 'OVR-SKU', '2026-12-02T00:00:00Z')", args: [PROFILE, ASIN] },
+      { sql: "INSERT INTO product_cartons (profile_id, asin, length_in, updated_at) VALUES (?, ?, 18.5, '2026-12-10T15:30:00Z')", args: [PROFILE, ASIN] },
+      { sql: "INSERT INTO product_cartons (profile_id, asin, length_in, updated_at) VALUES (?, 'B0CART0001', 12, '2026-12-10T16:00:00Z')", args: [PROFILE] },
+    ], "write");
+
+    const listed = await listProducts(db, PROFILE, { today: "2026-12-10" });
+    expect(listed.updatedAt).toBe("2026-12-10T16:00:00Z");
+    expect(listed.products.find(p => p.asin === ASIN)).toMatchObject({
+      preferredSku: "OVR-SKU",
+      preferredSkuSetting: "OVR-SKU",
+      defaultSku: "CAT-SKU",
+    });
+    expect(listed.products.find(p => p.asin === "B0CART0001")).toMatchObject({
+      asin: "B0CART0001",
+      carton: { length: 12 },
+      defaultSku: "",
+    });
+  });
+});

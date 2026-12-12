@@ -312,6 +312,16 @@ const SCHEMA = [
     attempted_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, asin)
   )`,
+  // Daily Ads image hydration attempt state per ASIN so failed Ads lookups retry without repeating SP lookups.
+  `CREATE TABLE IF NOT EXISTS ads_product_image_attempts (
+    profile_id TEXT NOT NULL,
+    date TEXT NOT NULL,
+    asin TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, date, asin)
+  )`,
   // When that history last finished updating (ready_at) and the last date it confirms
   // (ready_through), why the latest refresh failed, if it did, and where an unfinished ads list
   // carries on (next_token, from the list begun at scan_started_at). Search reports for the ad type
@@ -450,6 +460,12 @@ const SCHEMA = [
     profile_id TEXT NOT NULL, date TEXT NOT NULL, asin TEXT NOT NULL, status TEXT NOT NULL, error TEXT, synced_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, date, asin)
   )`,
+  // Cursor for resuming an interrupted on-demand catalog refresh before starting a new full cycle.
+  `CREATE TABLE IF NOT EXISTS sp_catalog_refresh_state (
+    profile_id TEXT PRIMARY KEY,
+    next_asin TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+  )`,
   // FBA (and AWD) stock per SKU as listed on a day.
   `CREATE TABLE IF NOT EXISTS sp_inventory (
     profile_id TEXT NOT NULL, date TEXT NOT NULL, sku TEXT NOT NULL, asin TEXT NOT NULL, fn_sku TEXT NOT NULL DEFAULT '',
@@ -459,6 +475,16 @@ const SCHEMA = [
     awd_on_hand INTEGER NOT NULL DEFAULT 0, awd_inbound INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
     synced_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, date, sku)
+  )`,
+  // Completed daily FBA inventory snapshots so zero-row snapshots supersede prior days.
+  `CREATE TABLE IF NOT EXISTS sp_inventory_snapshots (
+    profile_id TEXT NOT NULL, date TEXT NOT NULL, row_count INTEGER NOT NULL DEFAULT 0, synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, date)
+  )`,
+  // Latest confirmed ASIN-level active/inactive status from SP catalog & pricing (including 404s without sp_products rows).
+  `CREATE TABLE IF NOT EXISTS sp_product_statuses (
+    profile_id TEXT NOT NULL, asin TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, asin)
   )`,
   // Best Seller Rank per ASIN and category, one snapshot per day.
   `CREATE TABLE IF NOT EXISTS sp_bsr (
@@ -471,9 +497,40 @@ const SCHEMA = [
     profile_id TEXT NOT NULL, asin TEXT NOT NULL, sku TEXT NOT NULL DEFAULT '', parent_asin TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL DEFAULT '', brand TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
     price REAL, currency TEXT NOT NULL DEFAULT 'USD', referral_fee REAL, fba_fee REAL, other_fees REAL, fees_price REAL,
-    package TEXT, image_url TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+    package TEXT, image_url TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '',
+    status_updated_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
     catalog_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (profile_id, asin, sku)
+  )`,
+  // User-managed product metadata per child ASIN (short name, preferred SKU, lead times, note, flags).
+  // hidden is set on the Products > Hide/show page; the stock_* columns are units at each stage
+  // before Amazon's FBA stock (in production, inbound, at a 3PL and so on), entered there too.
+  `CREATE TABLE IF NOT EXISTS product_settings (
+    profile_id TEXT NOT NULL, asin TEXT NOT NULL, obsolete INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0,
+    preferred_sku TEXT NOT NULL DEFAULT '', short_name TEXT NOT NULL DEFAULT '',
+    production_lead_time INTEGER, freight_lead_time INTEGER, note TEXT NOT NULL DEFAULT '',
+    stock_production INTEGER NOT NULL DEFAULT 0, stock_inbound INTEGER NOT NULL DEFAULT 0,
+    stock_inbound_3pl INTEGER NOT NULL DEFAULT 0, stock_inbound_awd INTEGER NOT NULL DEFAULT 0,
+    stock_3pl INTEGER NOT NULL DEFAULT 0, stock_3pl_fba INTEGER NOT NULL DEFAULT 0,
+    settings_version INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, asin)
+  )`,
+  // User-managed short names per parent ASIN, shared by its child ASINs.
+  `CREATE TABLE IF NOT EXISTS parent_product_settings (
+    profile_id TEXT NOT NULL, parent_asin TEXT NOT NULL, short_name TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, parent_asin)
+  )`,
+  // Master carton dimensions and units per carton entered by the seller per ASIN.
+  `CREATE TABLE IF NOT EXISTS product_cartons (
+    profile_id TEXT NOT NULL,
+    asin TEXT NOT NULL,
+    length_in REAL,
+    width_in REAL,
+    height_in REAL,
+    weight_lb REAL,
+    units_per_carton INTEGER,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, asin)
   )`,
   // Unit costs people enter: start_date '' is the default cost, other rows apply from start_date
   // through end_date ('' for open-ended).
@@ -669,13 +726,14 @@ export async function migrate(db) {
       // When a stored period's refresh last failed, so it is tried again after a wait.
       if (!(await columns("sp_synced_periods")).includes("failed_at")) await tx.execute("ALTER TABLE sp_synced_periods ADD COLUMN failed_at TEXT");
       const spProductCols = await columns("sp_products");
-      if (!spProductCols.includes("image_url")) {
-        await tx.execute("ALTER TABLE sp_products ADD COLUMN image_url TEXT NOT NULL DEFAULT ''");
-      }
       // When the catalog details (title, parent, image…) were read, apart from the offer's updated_at.
-      if (!spProductCols.includes("catalog_at")) {
-        await tx.execute("ALTER TABLE sp_products ADD COLUMN catalog_at TEXT NOT NULL DEFAULT ''");
-      }
+      const spMissing = [
+        "image_url TEXT NOT NULL DEFAULT ''",
+        "status TEXT NOT NULL DEFAULT ''",
+        "status_updated_at TEXT NOT NULL DEFAULT ''",
+        "catalog_at TEXT NOT NULL DEFAULT ''",
+      ].filter(c => !spProductCols.includes(c.split(" ")[0]));
+      if (spMissing.length) await tx.batch(spMissing.map(c => `ALTER TABLE sp_products ADD COLUMN ${c}`));
       if (!(await columns("product_roi_settings")).includes("manual_rev")) {
         await tx.execute("ALTER TABLE product_roi_settings ADD COLUMN manual_rev INTEGER NOT NULL DEFAULT 0");
       }
@@ -683,6 +741,29 @@ export async function migrate(db) {
       const missingRoiRefresh = ["started_rev INTEGER NOT NULL DEFAULT 0", "target_asins TEXT NOT NULL DEFAULT ''"]
         .filter(c => !roiRefreshCols.includes(c.split(" ")[0]));
       if (missingRoiRefresh.length) await tx.batch(missingRoiRefresh.map(c => `ALTER TABLE product_roi_refresh ADD COLUMN ${c}`));
+      // product_settings may predate some columns, or come from an earlier Hide/show build that kept
+      // lead times as production_time/freight_time and cartons in carton_* columns: add what's
+      // missing and carry those values over once, when the lead-time columns are first added.
+      const settingCols = await columns("product_settings");
+      const settingMissing = [
+        "obsolete INTEGER NOT NULL DEFAULT 0", "short_name TEXT NOT NULL DEFAULT ''",
+        "production_lead_time INTEGER", "freight_lead_time INTEGER", "note TEXT NOT NULL DEFAULT ''",
+        "stock_production INTEGER NOT NULL DEFAULT 0", "stock_inbound INTEGER NOT NULL DEFAULT 0",
+        "stock_inbound_3pl INTEGER NOT NULL DEFAULT 0", "stock_inbound_awd INTEGER NOT NULL DEFAULT 0",
+        "stock_3pl INTEGER NOT NULL DEFAULT 0", "stock_3pl_fba INTEGER NOT NULL DEFAULT 0",
+        "settings_version INTEGER NOT NULL DEFAULT 0",
+      ].filter(c => !settingCols.includes(c.split(" ")[0]));
+      if (settingMissing.length) {
+        await tx.batch(settingMissing.map(c => `ALTER TABLE product_settings ADD COLUMN ${c}`));
+        if (settingMissing.some(c => c.startsWith("production_lead_time")) && settingCols.includes("production_time")) {
+          await tx.execute("UPDATE product_settings SET production_lead_time = production_time, freight_lead_time = freight_time");
+        }
+        if (settingMissing.some(c => c.startsWith("production_lead_time")) && settingCols.includes("carton_length")) {
+          await tx.execute(`INSERT OR IGNORE INTO product_cartons (profile_id, asin, length_in, width_in, height_in, weight_lb, units_per_carton, updated_at)
+            SELECT profile_id, asin, carton_length, carton_width, carton_height, carton_weight, units_per_carton, updated_at FROM product_settings
+            WHERE COALESCE(carton_length, carton_width, carton_height, carton_weight, units_per_carton) IS NOT NULL`);
+        }
+      }
       const sets = await columns("mcp_change_sets");
       const setColumns = ["claimed_at TEXT", "approved_at TEXT", "approved_for TEXT", "claim_id TEXT"].filter(c => !sets.includes(c.split(" ")[0]));
       if (setColumns.length) await tx.batch(setColumns.map(c => `ALTER TABLE mcp_change_sets ADD COLUMN ${c}`));

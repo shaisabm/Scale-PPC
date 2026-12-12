@@ -775,7 +775,7 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
           const fee = await resolveStoredFbaFee(tx, fetched.meta.asin);
           if (fee != null && Number.isFinite(Number(fee))) feeSaved = await saveExpectedFeeIfAllowed(tx, fetched.meta.asin, fee);
         }
-        if (res.status === "committed" || feeSaved) {
+        if (res.status === "committed" || res.productWritten || feeSaved) {
           await tx.execute({
             sql: "UPDATE product_roi_refresh SET rev = rev + 1, updated_at = ? WHERE profile_id = ? AND kind = ? AND generation = ?",
             args: [new Date(now()).toISOString(), profileId, kind, claim.generation],

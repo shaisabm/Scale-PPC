@@ -1,10 +1,38 @@
 /* Products section: details, inventory value, ROI, package, hide/show, custom COGS, bulk operations. */
 (() => {
   "use strict";
-  const SP = window.SP, { $, ICON: I, money, pct, ctl } = SP;
+  const SP = window.SP, { $, $$, svg, ICON: I, money, pct, int, ctl } = SP;
   const P = SP.PRODUCTS;
   const thumbCol = { key: "p", label: "Product", muted: true, fmt: p => SP.thumb(p) };
   const blank = "<span class='dim'>..</span>";
+  const ellipsis = "<span class='dim'>...</span>";
+
+  const SAMPLE_META = {
+    [P[0].asin]: { packageDimensions: { length: 17.874, width: 8.11, height: 2.874 }, unitWeight: 4.3439 },
+    [P[1].asin]: { packageDimensions: { length: 17.795, width: 8.07, height: 2.835 }, unitWeight: 4.5 },
+    [P[2].asin]: { packageDimensions: { length: 7.87, width: 4.72, height: 2.83 }, unitWeight: 1.2 },
+  };
+  const makeSampleProducts = () => P.map(p => ({
+    asin: p.asin,
+    sku: p.sku,
+    defaultSku: p.sku,
+    title: p.title,
+    price: p.price,
+    status: "Active",
+    hidden: false,
+    image: null,
+    hue: p.hue,
+    packageDimensions: SAMPLE_META[p.asin]?.packageDimensions || null,
+    unitWeight: SAMPLE_META[p.asin]?.unitWeight ?? null,
+    productionCost: p.cost || null,
+    freightCost: null,
+    productionTime: null,
+    freightTime: null,
+    stocks: { production: 0, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+    carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null },
+    preferredSku: "",
+  }));
+  let sampleProducts = makeSampleProducts();
 
   const DAYS_TO_DOUBLE_TIP = "Calculates how long it takes to double investment, assuming stock sells at the same rate as restock rate and factoring overall lead time. Lower number indicates better cashflow.\n\nExample: Product A has 100% ROI, 100 days lead time, doubling their investments every 100 days.\n\nProduct B has 50% ROI, 40 days lead time, doubling their investments every 80 days even with lower ROI.";
   const MARGIN_TIP = "Margin is the same as the product breakeven ACOS.";
@@ -214,30 +242,728 @@
   };
 
   // ---------- Product details ----------
+  const PRODUCT_ORDER_KEY = "products-details";
+  const productOrders = SP.columnOrderStore("sp-products-order");
+  const PRODUCT_SEARCH_FIELDS = ["status", "obsoleteDisplay", "asin", "parentAsin", "title", "preferredSku", "shortName", "parentShortName", "note"];
+  const hueOf = asin => [...String(asin || "")].reduce((n, c) => n + c.charCodeAt(0), 0) % 360;
+  const cents = value => {
+    const n = Number(value);
+    const rounded = Math.round(Number(`${n}e2`));
+    return Number.isFinite(rounded) ? Number(`${rounded}e-2`) : Math.round(n * 100) / 100;
+  };
+  const fmtDashDate = iso => (/^\d{4}-\d{2}-\d{2}$/.test(iso || "") ? SP.dash(new Date(`${iso}T12:00:00`)) : "");
+  const effectiveDatedCost = (landingCosts, todayIso) => (landingCosts || [])
+    .filter(c => c.startDate && c.startDate <= todayIso && (!c.endDate || c.endDate >= todayIso))
+    .sort((a, b) => b.startDate.localeCompare(a.startDate))[0] || null;
+
+  const sampleProductsData = () => ({
+    updatedAt: null,
+    products: P.map((p, i) => ({
+      asin: p.asin,
+      parentAsin: i < 2 ? "DEMO1000PP" : "",
+      status: "Active",
+      obsolete: false,
+      obsoleteDisplay: "False",
+      image: null,
+      price: p.price,
+      title: p.title,
+      preferredSku: p.sku,
+      skus: [p.sku],
+      shortName: "",
+      parentShortName: "",
+      productionCost: p.cost || null,
+      freightCost: null,
+      customProductionCost: null,
+      customFreightCost: null,
+      productionLeadTime: null,
+      freightLeadTime: null,
+      note: "",
+      landingCosts: [],
+    })),
+  });
+
+  const toGridRow = item => ({
+    ...item,
+    _k: item.asin,
+    p: { asin: item.asin, sku: item.preferredSku || "", title: item.title || "", image: item.image || null, hue: hueOf(item.asin) },
+  });
+
+  const renderProductThumb = (p, r) => {
+    if (p?.image) return `<img class="zero-thumb" src="${SP.esc(p.image)}" alt="${SP.esc(r.title || r.asin)}" title="${SP.esc(r.title || r.asin)}" loading="lazy">`;
+    if (!SP.usesRealData() && p) return SP.thumb(p, "sm");
+    return `<span class="zero-product" title="${SP.esc(r.asin)}" aria-label="Product image unavailable">▣</span>`;
+  };
+
+  const editTrigger = (row, field, display, empty, tip) =>
+    `<button type="button" class="pd-cell-edit dotu${empty ? " is-empty link" : ""}" data-pd-edit="${SP.esc(field)}" data-asin="${SP.esc(row.asin)}" title="${SP.esc(tip)}">${display}</button>`;
+
+  const lcTrigger = (asin, startDate, field, display, empty, tip, isDates = false) =>
+    `<button type="button" class="pd-cell-edit dotu${empty ? " is-empty link" : ""}" ${isDates ? `data-pd-lc-dates="${SP.esc(asin)}"` : `data-pd-lc-edit="${SP.esc(field)}" data-asin="${SP.esc(asin)}"`} data-start="${SP.esc(startDate)}" title="${SP.esc(tip)}">${display}</button>`;
+
+  const landingCostPanel = row => {
+    const list = row.landingCosts || [];
+    const table = list.length ? SP.grid({
+      id: `pd-lc-${row.asin}`,
+      search: false,
+      noFoot: true,
+      resize: false,
+      cls: "fit pd-lc-grid",
+      cols: [
+        { key: "startDate", label: "Start date", sort: false, fmt: (v, lc) => lcTrigger(row.asin, lc.startDate, "startDate", SP.esc(fmtDashDate(v)), false, "Click to edit start date.", true) },
+        { key: "endDate", label: "End date", sort: false, fmt: (v, lc) => lcTrigger(row.asin, lc.startDate, "endDate", v ? SP.esc(fmtDashDate(v)) : "Set", !v, "Click to edit end date. This is an optional field.", true) },
+        { key: "productionCost", label: "Production cost", align: "r", sort: false, fmt: (v, lc) => lcTrigger(row.asin, lc.startDate, "productionCost", v != null ? money(v) : "Set", v == null, "Click to edit production cost. This is an optional field.") },
+        { key: "freightCost", label: "Freight cost", align: "r", sort: false, fmt: (v, lc) => lcTrigger(row.asin, lc.startDate, "freightCost", v != null ? money(v) : "Set", v == null, "Click to edit freight cost. This is an optional field.") },
+        { key: "_del", label: "", sort: false, muted: true, fmt: (_, lc) => `<button type="button" class="pd-del-btn" data-pd-del-cost="${SP.esc(row.asin)}" data-start="${SP.esc(lc.startDate)}">Delete</button>` },
+      ],
+      rows: list.map(lc => ({ ...lc, _k: lc.startDate })),
+    }) : "";
+    return `<div class="detpanel pd-det">
+      <p class="pd-det-title">Customize <b>landing cost</b> based on <b>start date</b> and an optional <b>end date</b></p>
+      <div><button type="button" class="pd-add-btn" data-pd-add-cost="${SP.esc(row.asin)}">${svg(I.plus)}Add</button></div>
+      ${table}
+    </div>`;
+  };
+
+  const productCols = [
+    { key: "status", label: "Status", filterText: v => v || "Unavailable" },
+    { key: "obsoleteDisplay", label: "Obsolete", filterText: v => v || "False" },
+    { key: "p", label: "Product", muted: true, sort: false, filterable: false, fmt: renderProductThumb },
+    { key: "price", label: "Price", align: "r", numeric: true, fmt: v => (v == null ? "" : money(v)), filterText: v => (v == null ? "Unavailable" : money(v)) },
+    { key: "title", label: "Title", sort: false, w: 300, fmt: v => `<span class="clamp2 wide">${SP.esc(v || "")}</span>`, filterText: v => v || "Unavailable" },
+    { key: "asin", label: "ASIN", sort: false, fmt: (v, r) => `${SP.esc(v)}${r.parentAsin ? `<small class="pd-parent">Parent: ${SP.esc(r.parentAsin)}</small>` : ""}`, filterText: v => v || "Unavailable" },
+    { key: "preferredSku", label: "Preferred SKU", sort: false, fmt: v => SP.esc(v || ""), filterText: v => v || "Unavailable" },
+    {
+      key: "shortName",
+      label: `<span class="pd-hdr-info"><span class="i" title="If short name is set, it will be displayed instead of the product title.">${svg(I.info)}</span><span>Short name</span></span>`,
+      ariaLabel: "Short name",
+      muted: true,
+      sort: false,
+      filterable: false,
+      fmt: (v, r) => editTrigger(r, "shortName", v ? SP.esc(v) : "Set short name", !v, "Click to set a short name for product"),
+    },
+    {
+      key: "parentShortName",
+      label: `<span class="pd-hdr-info"><span class="i" title="Parent short name is shown and editable only when the parent ASIN is returned by the API.">${svg(I.info)}</span><span class="pd-hdr-clip" title="Parent short name">Parent short name</span></span>`,
+      ariaLabel: "Parent short name",
+      muted: true,
+      sort: false,
+      filterable: false,
+      fmt: (v, r) => (r.parentAsin ? editTrigger(r, "parentShortName", v ? SP.esc(v) : "Set parent short name", !v, "Click to set a parent short name for product") : ""),
+    },
+    {
+      key: "productionCost",
+      label: "Default<br>production cost<br>(custom value)",
+      ariaLabel: "Default production cost (custom value)",
+      align: "r",
+      muted: true,
+      sort: false,
+      filterable: false,
+      fmt: (v, r) => `${editTrigger(r, "productionCost", v != null ? money(v) : "Add cost", v == null, "Click to edit production cost")}${r.customProductionCost != null ? `<div class="pd-custom-cost">(${money(r.customProductionCost)})</div>` : ""}`,
+    },
+    {
+      key: "freightCost",
+      label: "Default<br>freight cost<br>(custom value)",
+      ariaLabel: "Default freight cost (custom value)",
+      align: "r",
+      muted: true,
+      sort: false,
+      filterable: false,
+      fmt: (v, r) => `${editTrigger(r, "freightCost", v != null ? money(v) : "Add cost", v == null, "Click to edit freight cost")}${r.customFreightCost != null ? `<div class="pd-custom-cost">(${money(r.customFreightCost)})</div>` : ""}`,
+    },
+    {
+      key: "productionLeadTime",
+      label: "Production<br>lead time",
+      ariaLabel: "Production lead time",
+      align: "r",
+      muted: true,
+      sort: false,
+      filterable: false,
+      fmt: (v, r) => editTrigger(r, "productionLeadTime", v != null ? int(v) : "Add lead time", v == null, "Click to edit production lead time"),
+    },
+    {
+      key: "freightLeadTime",
+      label: "Freight<br>lead time",
+      ariaLabel: "Freight lead time",
+      align: "r",
+      muted: true,
+      sort: false,
+      filterable: false,
+      fmt: (v, r) => editTrigger(r, "freightLeadTime", v != null ? int(v) : "Add lead time", v == null, "Click to edit freight lead time"),
+    },
+    {
+      key: "note",
+      label: "Note",
+      muted: true,
+      sort: false,
+      filterable: false,
+      w: 220,
+      fmt: (v, r) => editTrigger(r, "note", v ? SP.esc(v) : "Add note", !v, "Click to edit note for product"),
+    },
+    {
+      key: "_action",
+      label: "Action",
+      align: "c",
+      muted: true,
+      sort: false,
+      filterable: false,
+      fmt: (_, r) => `<button type="button" class="pd-action-btn" data-pd-modal="${SP.esc(r.asin)}" aria-label="Edit product ${SP.esc(r.asin)}" title="Edit product">${svg(I.editSquare)}</button>`,
+    },
+  ];
+
+  const csvHeader = col => col.ariaLabel || String(col.label || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() || col.key;
+  const csvValue = (col, row) => {
+    const v = row[col.key];
+    if (v == null) return "";
+    if (["price", "productionCost", "freightCost"].includes(col.key)) return Number(v).toFixed(2);
+    return SP.csvCell(v);
+  };
+
   SP.pages["/Products"] = {
     title: "Product details",
-    render() {
-      const rows = P.map(p => ({ _k: p.asin, p, status: "Active", obsolete: "False", price: p.price, title: p.title, asin: p.asin, sku: p.sku, pref: p.sku.replace("DEMO", "PREF") }));
-      return `${SP.actions([{ icon: "refresh", label: "Refresh products", act: "refresh" }, { icon: "download", label: "Download as CSV", act: "csv" }])}
-        ${SP.note("Tip: You can set a landed cost per ASIN for a start and end date by opening the arrow in the first column.")}
-        ${SP.grid({ id: "pd", details: r => detailsPanel(r.p), cols: [{ key: "status", label: "Status", filter: true }, { key: "obsolete", label: "Obsolete", filter: true }, thumbCol, { key: "price", label: "Price", align: "r", filter: true, fmt: money }, { key: "title", label: "Title", filter: true, sort: false, w: 300, fmt: v => `<span class="clamp2 wide">${SP.esc(v)}</span>` }, { key: "asin", label: "ASIN", filter: true, sort: false }, { key: "pref", label: "Preferred SKU", filter: true, sort: false }], rows })}`;
+    load() {
+      return SP.usesRealData() ? SP.api.get("/api/products") : Promise.resolve(sampleProductsData());
     },
-    wire(root) {
+    render(data) {
+      const cols = SP.orderCols(productCols, productOrders.get(PRODUCT_ORDER_KEY));
+      const rows = (data?.products || []).map(toGridRow);
+      return `${SP.actions([{ icon: "refresh", label: "Refresh products", act: "refresh" }, { icon: "download", label: "Download as CSV", act: "pdcsv" }])}
+        ${SP.note("Tip: You can customize <b>landing cost</b> for each <b>asin</b> based on a <b>start/end date</b> by clicking on <b>the arrow</b> on <b>the first column.</b>")}
+        ${SP.grid({
+          id: "pd",
+          cls: "pd-grid",
+          reorder: true,
+          columnFilters: new Map([["status", new Set(["Active"])]]),
+          colWidths: new Map(),
+          searchFields: PRODUCT_SEARCH_FIELDS,
+          details: landingCostPanel,
+          cols,
+          rows,
+        })}`;
+    },
+    wire(root, data) {
+      const grid = SP._grids.pd;
+      const sampleList = data?.products || [];
+      let refreshCursor = null;
+      let deferredProducts = null;
+      let requestSeq = 0;
+      let appliedSeq = 0;
+      let appliedUpdatedAt = data?.updatedAt ? String(data.updatedAt) : "";
+      const cmpIso = (a, b) => {
+        const ta = Date.parse(String(a || "")), tb = Date.parse(String(b || ""));
+        if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+        return String(a || "").localeCompare(String(b || ""));
+      };
+      const isFreshSnapshot = (seq, updatedAt) => {
+        const nextTs = String(updatedAt || "");
+        if (nextTs && appliedUpdatedAt) {
+          const diff = cmpIso(nextTs, appliedUpdatedAt);
+          if (diff < 0) return false;
+          if (diff > 0) return true;
+        }
+        return seq >= appliedSeq;
+      };
+      const acceptSnapshot = (seq, res) => {
+        if (!res || !Array.isArray(res.products) || !isFreshSnapshot(seq, res.updatedAt)) return false;
+        appliedSeq = Math.max(appliedSeq, seq);
+        if (res.updatedAt && (!appliedUpdatedAt || cmpIso(res.updatedAt, appliedUpdatedAt) > 0)) {
+          appliedUpdatedAt = String(res.updatedAt);
+        }
+        syncRows(res.products);
+        return true;
+      };
+      const hasOtherInlineEditor = () => Boolean(document.querySelector('[data-grid="pd"] .pd-inline-in:not([data-committing="1"])'));
+      const applyRows = products => {
+        grid.rows = (products || []).map(toGridRow);
+        SP.refreshGrid("pd");
+      };
+      const flushDeferredSync = () => {
+        if (!deferredProducts || hasOtherInlineEditor()) return;
+        const next = deferredProducts;
+        deferredProducts = null;
+        applyRows(next);
+      };
+      const syncRows = products => {
+        if (hasOtherInlineEditor()) {
+          grid.rows = (products || []).map(toGridRow);
+          deferredProducts = products;
+          return;
+        }
+        deferredProducts = null;
+        applyRows(products);
+      };
+      const applyMutationResult = async (res, msg, seq = 0) => {
+        if (res?.refreshFailed) {
+          SP.toast(`${msg} Reloading list…`);
+          try {
+            const reloadSeq = ++requestSeq;
+            const fresh = await SP.api.get("/api/products");
+            if (root.isConnected) acceptSnapshot(reloadSeq, fresh);
+            return { reloaded: true };
+          } catch {
+            SP.toast(`${msg} Reload the page to see updates.`);
+            return { reloaded: false };
+          }
+        }
+        acceptSnapshot(seq, res);
+        SP.toast(msg);
+        return { reloaded: true };
+      };
+      const refreshSampleCustomCosts = item => {
+        const eff = effectiveDatedCost(item.landingCosts, SP.iso(SP.today));
+        item.customProductionCost = eff?.productionCost ?? null;
+        item.customFreightCost = eff?.freightCost ?? null;
+      };
+      const findSample = asin => sampleList.find(p => p.asin === asin);
+
+      const postOrSample = async payload => {
+        if (SP.usesRealData()) return SP.api.post("/api/products", payload);
+        if (payload.action === "update") {
+          const item = findSample(payload.asin);
+          if (!item) throw new Error("Product not found.");
+          if (Object.hasOwn(payload, "parentShortName")) {
+            if (!item.parentAsin) throw new Error("Parent short name can only be set when Amazon reports a parent ASIN for this product.");
+            for (const sibling of sampleList) {
+              if (sibling.parentAsin === item.parentAsin) sibling.parentShortName = payload.parentShortName;
+            }
+          }
+          if (Object.hasOwn(payload, "obsolete")) {
+            item.obsolete = Boolean(payload.obsolete);
+            item.obsoleteDisplay = item.obsolete ? "True" : "False";
+          }
+          for (const k of ["preferredSku", "shortName", "productionCost", "freightCost", "productionLeadTime", "freightLeadTime", "note"]) {
+            if (Object.hasOwn(payload, k)) item[k] = payload[k];
+          }
+          return { products: sampleList };
+        }
+        if (payload.action === "save-cost") {
+          const item = findSample(payload.asin);
+          if (!item) throw new Error("Product not found.");
+          if (!payload.startDate) throw new Error("Start date is required.");
+          if (payload.endDate && payload.endDate < payload.startDate) throw new Error("End date must be on or after the start date.");
+          const existingIdx = payload.oldStartDate ? item.landingCosts.findIndex(c => c.startDate === payload.oldStartDate) : -1;
+          if (payload.oldStartDate && existingIdx < 0) throw new Error("Landing cost record was not found.");
+          const existing = existingIdx >= 0 ? item.landingCosts[existingIdx] : null;
+          const nextProd = Object.hasOwn(payload, "productionCost") ? (payload.productionCost ?? null) : (existing?.productionCost ?? null);
+          const nextFreight = Object.hasOwn(payload, "freightCost") ? (payload.freightCost ?? null) : (existing?.freightCost ?? null);
+          if (nextProd == null && nextFreight == null) throw new Error("Enter a production cost, freight cost, or both.");
+          const clash = item.landingCosts.some((c, idx) => idx !== existingIdx && c.startDate === payload.startDate);
+          if (clash) throw new Error("A landing cost already exists for that start date.");
+          const record = {
+            startDate: payload.startDate,
+            endDate: payload.endDate || "",
+            productionCost: nextProd,
+            freightCost: nextFreight,
+          };
+          if (existingIdx >= 0) item.landingCosts[existingIdx] = record;
+          else item.landingCosts.push(record);
+          item.landingCosts.sort((a, b) => b.startDate.localeCompare(a.startDate));
+          refreshSampleCustomCosts(item);
+          return { saved: true, products: sampleList };
+        }
+        if (payload.action === "delete-cost") {
+          const item = findSample(payload.asin);
+          if (!item) throw new Error("Product not found.");
+          item.landingCosts = item.landingCosts.filter(c => c.startDate !== payload.startDate);
+          refreshSampleCustomCosts(item);
+          return { saved: true, products: sampleList };
+        }
+        return { products: sampleList };
+      };
+
+      const parseInlineInput = (field, raw) => {
+        const trimmed = String(raw ?? "").trim();
+        if (field === "productionCost" || field === "freightCost") {
+          if (!trimmed) return { ok: true, value: null };
+          const n = Number(trimmed);
+          if (!Number.isFinite(n) || n < 0) return { ok: false, error: "Cost must be 0 or greater." };
+          if (n > 1_000_000_000) return { ok: false, error: "Cost is too large." };
+          const rounded = cents(n);
+          if (!Number.isFinite(rounded)) return { ok: false, error: "Cost is too large." };
+          return { ok: true, value: rounded };
+        }
+        if (field === "productionLeadTime" || field === "freightLeadTime") {
+          if (!trimmed) return { ok: true, value: null };
+          const n = Number(trimmed);
+          if (!Number.isInteger(n) || n < 0 || n > 3650) return { ok: false, error: "Lead time must be a whole number between 0 and 3650 days." };
+          return { ok: true, value: n };
+        }
+        return { ok: true, value: trimmed };
+      };
+
+      const mountInlineEditor = (btn, { field, initialVal, numeric, onCommit }) => {
+        if (!btn || btn.dataset.editing === "1") return;
+        const cell = btn.closest("td");
+        if (!cell) return;
+        const originalHtml = btn.outerHTML;
+        btn.dataset.editing = "1";
+        const multiline = field === "note";
+        /** @type {HTMLInputElement | HTMLTextAreaElement} */
+        let input;
+        if (multiline) {
+          const area = document.createElement("textarea");
+          area.rows = 2;
+          input = area;
+        } else {
+          const textIn = document.createElement("input");
+          textIn.type = numeric ? "number" : "text";
+          if (numeric) {
+            textIn.step = field.endsWith("Cost") || field.endsWith("cost") ? "0.01" : "1";
+            textIn.min = "0";
+          }
+          input = textIn;
+        }
+        input.className = `pd-inline-in${numeric ? " num" : ""}${multiline ? " area" : ""}`;
+        input.value = initialVal == null ? "" : String(initialVal);
+        input.setAttribute("aria-label", btn.title || field);
+        btn.replaceWith(input);
+        input.focus();
+        input.select?.();
+
+        let done = false;
+        const restore = (focusTrigger = false) => {
+          if (!input.isConnected) return;
+          const wrap = document.createElement("span");
+          wrap.innerHTML = originalHtml;
+          const nextBtn = /** @type {HTMLButtonElement | null} */ (wrap.firstElementChild);
+          if (!nextBtn) return;
+          delete nextBtn.dataset.editing;
+          input.replaceWith(nextBtn);
+          if (focusTrigger) nextBtn.focus();
+          flushDeferredSync();
+        };
+        const finish = async save => {
+          if (done) return;
+          done = true;
+          if (!save) {
+            restore(true);
+            return;
+          }
+          const parsed = parseInlineInput(field, input.value);
+          if (!parsed.ok) {
+            SP.toast(parsed.error);
+            restore();
+            return;
+          }
+          const prevNorm = initialVal == null ? null : (numeric ? Number(initialVal) : String(initialVal).trim());
+          const nextNorm = parsed.value == null ? null : (numeric ? Number(parsed.value) : String(parsed.value).trim());
+          if (prevNorm === nextNorm || (prevNorm === "" && nextNorm === "")) {
+            restore();
+            return;
+          }
+          input.dataset.committing = "1";
+          input.disabled = true;
+          try {
+            const outcome = await onCommit(parsed.value);
+            if (outcome?.reloaded === false) restore();
+          } catch (err) {
+            SP.toast(err.message);
+            restore();
+          }
+        };
+        input.addEventListener("keydown", /** @param {KeyboardEvent} e */ e => {
+          if (e.key === "Enter" && (!multiline || !e.shiftKey)) {
+            e.preventDefault();
+            finish(true);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            finish(false);
+          }
+        });
+        input.addEventListener("blur", () => {
+          finish(true);
+        });
+      };
+
+      const openEditModal = row => {
+        const initial = {
+          obsolete: Boolean(row.obsolete),
+          preferredSku: String(row.preferredSku || ""),
+          shortName: String(row.shortName || ""),
+          parentShortName: String(row.parentShortName || ""),
+          productionCost: row.productionCost ?? null,
+          freightCost: row.freightCost ?? null,
+          productionLeadTime: row.productionLeadTime ?? null,
+          freightLeadTime: row.freightLeadTime ?? null,
+          note: String(row.note || ""),
+        };
+        const skuListId = `pd-skus-${row.asin}`;
+        const body = `<div class="pd-edit-head">
+            ${renderProductThumb(row.p, row)}
+            <div>
+              <div><b>${SP.esc(row.title || row.asin)}</b></div>
+              <small class="sub">${SP.esc(row.asin)}${row.parentAsin ? ` · Parent: ${SP.esc(row.parentAsin)}` : ""}${row.price != null ? ` · ${money(row.price)}` : ""}</small>
+            </div>
+          </div>
+          <div class="pd-edit-grid">
+            <label class="field"><span>Preferred SKU</span>
+              <input name="preferredSku" list="${SP.esc(skuListId)}" value="${SP.esc(initial.preferredSku)}" maxlength="100">
+              <datalist id="${SP.esc(skuListId)}">${(row.skus || []).map(s => `<option value="${SP.esc(s)}"></option>`).join("")}</datalist>
+            </label>
+            <label class="field"><span>Obsolete</span>
+              <select name="obsolete"><option value="false"${!initial.obsolete ? " selected" : ""}>False</option><option value="true"${initial.obsolete ? " selected" : ""}>True</option></select>
+            </label>
+            <label class="field"><span>Short name</span><input name="shortName" value="${SP.esc(initial.shortName)}" maxlength="200"></label>
+            <label class="field"><span>Parent short name</span><input name="parentShortName" value="${SP.esc(initial.parentShortName)}" maxlength="200"${row.parentAsin ? "" : ' disabled placeholder="No parent ASIN"' }></label>
+            <label class="field"><span>Default production cost ($)</span><input type="number" step="0.01" min="0" name="productionCost" value="${initial.productionCost ?? ""}"></label>
+            <label class="field"><span>Default freight cost ($)</span><input type="number" step="0.01" min="0" name="freightCost" value="${initial.freightCost ?? ""}"></label>
+            <label class="field"><span>Production lead time (days)</span><input type="number" step="1" min="0" name="productionLeadTime" value="${initial.productionLeadTime ?? ""}"></label>
+            <label class="field"><span>Freight lead time (days)</span><input type="number" step="1" min="0" name="freightLeadTime" value="${initial.freightLeadTime ?? ""}"></label>
+            <label class="field full"><span>Note</span><textarea name="note" maxlength="1000">${SP.esc(initial.note)}</textarea></label>
+          </div>
+          <p class="pd-edit-error" data-pd-modal-err role="alert" hidden></p>`;
+
+        const modal = SP.modal(`Edit product — ${SP.esc(row.asin)}`, body, m => {
+          const errEl = $("[data-pd-modal-err]", m);
+          const okBtn = $("[data-ok]", m);
+          const showErr = msg => {
+            errEl.textContent = msg;
+            errEl.hidden = false;
+          };
+          errEl.hidden = true;
+
+          const prodCost = parseInlineInput("productionCost", $("[name=productionCost]", m).value);
+          if (!prodCost.ok) { showErr(prodCost.error); return false; }
+          const frCost = parseInlineInput("freightCost", $("[name=freightCost]", m).value);
+          if (!frCost.ok) { showErr(frCost.error); return false; }
+          const prodLead = parseInlineInput("productionLeadTime", $("[name=productionLeadTime]", m).value);
+          if (!prodLead.ok) { showErr(prodLead.error); return false; }
+          const frLead = parseInlineInput("freightLeadTime", $("[name=freightLeadTime]", m).value);
+          if (!frLead.ok) { showErr(frLead.error); return false; }
+
+          const next = {
+            obsolete: $("[name=obsolete]", m).value === "true",
+            preferredSku: $("[name=preferredSku]", m).value.trim(),
+            shortName: $("[name=shortName]", m).value.trim(),
+            ...(row.parentAsin ? { parentShortName: $("[name=parentShortName]", m).value.trim() } : {}),
+            productionCost: prodCost.value,
+            freightCost: frCost.value,
+            productionLeadTime: prodLead.value,
+            freightLeadTime: frLead.value,
+            note: $("[name=note]", m).value.trim(),
+          };
+          const changes = {};
+          for (const [k, v] of Object.entries(next)) {
+            if (v !== initial[k]) changes[k] = v;
+          }
+          if ("parentShortName" in changes) changes.expectedParentAsin = row.parentAsin;
+          if (!Object.keys(changes).length) {
+            m.remove();
+            SP.toast(`Saved product ${row.asin}.`);
+            return false;
+          }
+
+          const payload = { action: "update", asin: row.asin, ...changes };
+          const seq = ++requestSeq;
+          okBtn.disabled = true;
+          postOrSample(payload).then(res => {
+            m.remove();
+            return applyMutationResult(res, `Saved product ${row.asin}.`, seq);
+          }, err => {
+            okBtn.disabled = false;
+            showErr(err.message);
+          });
+          return false;
+        }, "Save");
+        modal.classList.add("pd-edit-modal");
+      };
+
+      const openLandingCostModal = (row, existing = null) => {
+        const title = existing ? `Edit landing cost — ${SP.esc(row.asin)}` : `Add landing cost — ${SP.esc(row.asin)}`;
+        const body = `<div class="pd-edit-grid">
+            <label class="field"><span>Start date</span><input type="date" name="startDate" value="${SP.esc(existing?.startDate || SP.iso(SP.today))}" required></label>
+            <label class="field"><span>End date (optional)</span><input type="date" name="endDate" value="${SP.esc(existing?.endDate || "")}"></label>
+            <label class="field"><span>Production cost ($)</span><input type="number" step="0.01" min="0" name="productionCost" value="${existing?.productionCost ?? ""}"></label>
+            <label class="field"><span>Freight cost ($)</span><input type="number" step="0.01" min="0" name="freightCost" value="${existing?.freightCost ?? ""}"></label>
+          </div>
+          <p class="pd-edit-error" data-pd-modal-err role="alert" hidden></p>`;
+
+        const modal = SP.modal(title, body, m => {
+          const errEl = $("[data-pd-modal-err]", m);
+          const okBtn = $("[data-ok]", m);
+          const showErr = msg => {
+            errEl.textContent = msg;
+            errEl.hidden = false;
+          };
+          errEl.hidden = true;
+
+          const startDate = $("[name=startDate]", m).value.trim();
+          const endDate = $("[name=endDate]", m).value.trim();
+          if (!startDate) { showErr("Start date is required."); return false; }
+          if (endDate && endDate < startDate) { showErr("End date must be on or after the start date."); return false; }
+          const prodCost = parseInlineInput("productionCost", $("[name=productionCost]", m).value);
+          if (!prodCost.ok) { showErr(prodCost.error); return false; }
+          const frCost = parseInlineInput("freightCost", $("[name=freightCost]", m).value);
+          if (!frCost.ok) { showErr(frCost.error); return false; }
+          if (prodCost.value == null && frCost.value == null) { showErr("Enter a production cost, freight cost, or both."); return false; }
+
+          const seq = ++requestSeq;
+          okBtn.disabled = true;
+          postOrSample({
+            action: "save-cost",
+            asin: row.asin,
+            ...(existing ? { oldStartDate: existing.startDate } : {}),
+            startDate,
+            endDate,
+            productionCost: prodCost.value,
+            freightCost: frCost.value,
+          }).then(res => {
+            m.remove();
+            return applyMutationResult(res, existing ? "Landing cost updated." : "Landing cost added.", seq);
+          }, err => {
+            okBtn.disabled = false;
+            showErr(err.message);
+          });
+          return false;
+        }, "Save");
+        modal.classList.add("pd-edit-modal");
+      };
+
+      root.addEventListener("gridreorder", e => {
+        if (e.detail.id !== "pd") return;
+        const nextOrder = productOrders.save(PRODUCT_ORDER_KEY, SP.mergeColumnOrder(grid.cols, grid.hidden, e.detail.keys));
+        SP.closePops();
+        grid.cols = SP.orderCols(grid.cols, nextOrder);
+        SP.refreshGrid("pd");
+      });
+
       root.addEventListener("click", e => {
-        if (e.target.closest("[data-act=refresh]")) SP.toast("Products refreshed.");
-        const save = e.target.closest("[data-savecost]");
-        if (save) { SP.toast("Landed cost saved for this sample."); }
+        const refreshBtn = e.target.closest("[data-act='refresh']");
+        if (refreshBtn) {
+          if (!SP.usesRealData()) {
+            SP.toast("Products refreshed.");
+            return;
+          }
+          if (refreshBtn.disabled) return;
+          refreshBtn.disabled = true;
+          const resetCycle = e.shiftKey;
+          const payload = {
+            action: "refresh",
+            ...(refreshCursor && !resetCycle ? { cursor: refreshCursor } : {}),
+            ...(resetCycle ? { reset: true } : {}),
+          };
+          const seq = ++requestSeq;
+          SP.api.post("/api/products", payload).then(res => {
+            if (!root.isConnected) return;
+            refreshCursor = res.summary?.nextCursor || null;
+            refreshBtn.title = refreshCursor
+              ? `Partially refreshed. Click to resume from ${refreshCursor} (Shift+click to restart).`
+              : "Refresh products";
+            acceptSnapshot(seq, res);
+            SP.toast(res.warnings?.length ? `Products refreshed with warnings: ${res.warnings[0]}` : "Products refreshed.");
+          }, err => {
+            if (root.isConnected) SP.toast(err.message);
+          }).finally(() => {
+            if (refreshBtn.isConnected) refreshBtn.disabled = false;
+          });
+          return;
+        }
+
+        if (e.target.closest("[data-act='pdcsv']")) {
+          const cols = grid.cols.filter(c => !grid.hidden.has(c.key) && c.key !== "p" && c.key !== "_action");
+          const rows = SP.gridFilteredRows("pd");
+          SP.downloadCSV("products.csv", [
+            cols.map(csvHeader),
+            ...rows.map(r => cols.map(c => csvValue(c, r))),
+          ]);
+          return;
+        }
+
+        const editBtn = e.target.closest("[data-pd-edit]");
+        if (editBtn) {
+          const field = editBtn.dataset.pdEdit;
+          const row = grid.rows.find(r => r.asin === editBtn.dataset.asin);
+          if (!row) return;
+          const numeric = ["productionCost", "freightCost", "productionLeadTime", "freightLeadTime"].includes(field);
+          mountInlineEditor(editBtn, {
+            field,
+            initialVal: row[field],
+            numeric,
+            onCommit: async nextVal => {
+              const seq = ++requestSeq;
+              const res = await postOrSample({
+                action: "update",
+                asin: row.asin,
+                [field]: nextVal,
+                ...(field === "parentShortName" ? { expectedParentAsin: row.parentAsin } : {}),
+              });
+              return applyMutationResult(res, `Updated ${row.asin}.`, seq);
+            },
+          });
+          return;
+        }
+
+        const modalBtn = e.target.closest("[data-pd-modal]");
+        if (modalBtn) {
+          const row = grid.rows.find(r => r.asin === modalBtn.dataset.pdModal);
+          if (row) openEditModal(row);
+          return;
+        }
+
+        const addCostBtn = e.target.closest("[data-pd-add-cost]");
+        if (addCostBtn) {
+          const row = grid.rows.find(r => r.asin === addCostBtn.dataset.pdAddCost);
+          if (row) openLandingCostModal(row, null);
+          return;
+        }
+
+        const editDatesBtn = e.target.closest("[data-pd-lc-dates]");
+        if (editDatesBtn) {
+          const row = grid.rows.find(r => r.asin === editDatesBtn.dataset.pdLcDates);
+          const lc = row?.landingCosts?.find(c => c.startDate === editDatesBtn.dataset.start);
+          if (row && lc) openLandingCostModal(row, lc);
+          return;
+        }
+
+        const lcEditBtn = e.target.closest("[data-pd-lc-edit]");
+        if (lcEditBtn) {
+          const field = lcEditBtn.dataset.pdLcEdit;
+          const row = grid.rows.find(r => r.asin === lcEditBtn.dataset.asin);
+          const lc = row?.landingCosts?.find(c => c.startDate === lcEditBtn.dataset.start);
+          if (!row || !lc) return;
+          mountInlineEditor(lcEditBtn, {
+            field,
+            initialVal: lc[field],
+            numeric: true,
+            onCommit: async nextVal => {
+              const seq = ++requestSeq;
+              const res = await postOrSample({
+                action: "save-cost",
+                asin: row.asin,
+                oldStartDate: lc.startDate,
+                startDate: lc.startDate,
+                endDate: lc.endDate || "",
+                [field]: nextVal,
+              });
+              return applyMutationResult(res, "Landing cost updated.", seq);
+            },
+          });
+          return;
+        }
+
+        const delCostBtn = e.target.closest("[data-pd-del-cost]");
+        if (delCostBtn) {
+          const asin = delCostBtn.dataset.pdDelCost, startDate = delCostBtn.dataset.start;
+          const modal = SP.modal("Delete landing cost", `<p>Are you sure you want to delete the landing cost starting <b>${SP.esc(fmtDashDate(startDate) || startDate)}</b> for ${SP.esc(asin)}?</p><p class="pd-edit-error" data-pd-modal-err role="alert" hidden></p>`, m => {
+            const okBtn = $("[data-ok]", m), errEl = $("[data-pd-modal-err]", m);
+            okBtn.disabled = true;
+            errEl.hidden = true;
+            const seq = ++requestSeq;
+            postOrSample({ action: "delete-cost", asin, startDate }).then(res => {
+              m.remove();
+              return applyMutationResult(res, "Landing cost deleted.", seq);
+            }, err => {
+              okBtn.disabled = false;
+              errEl.textContent = err.message;
+              errEl.hidden = false;
+            });
+            return false;
+          }, "Delete");
+          void modal;
+        }
       });
     },
   };
-  function detailsPanel(p) {
-    return `<div class="detpanel"><div class="detgrid">
-      <label class="field"><span>Start date</span><input type="date" value="${SP.iso(SP.addDays(SP.today, -60))}"></label>
-      <label class="field"><span>End date</span><input type="date"></label>
-      <label class="field"><span>Production cost</span><input type="number" step="0.01" value="${p.cost || ""}"></label>
-      <label class="field"><span>Freight cost</span><input type="number" step="0.01"></label>
-      <button class="btn-dark" data-savecost>Save</button></div></div>`;
-  }
+  SP.pages["/Products/Index"] = SP.pages["/Products"];
 
   // ---------- Inventory value ----------
   SP.pages["/Products/InventoryValue"] = {
@@ -524,7 +1250,7 @@
         if (okBtn) { okBtn.disabled = true; okBtn.textContent = "Saving…"; }
         const localSeq = ++nextLocalSeq;
         try {
-          const res = await SP.api.post("/api/products", { action: "save", asin: r.asin, ...payload });
+          const res = await SP.api.post("/api/products?view=roi", { action: "save", asin: r.asin, ...payload });
           if (!root.isConnected) return;
           if (res?.reloadRequired) {
             // An older revision than the one shown is already covered by the newer snapshot.
@@ -610,7 +1336,7 @@
         SP.toast(loadingMsg);
         const localSeq = ++nextLocalSeq;
         try {
-          const res = await SP.api.post("/api/products", { action });
+          const res = await SP.api.post("/api/products?view=roi", { action });
           if (!root.isConnected) return;
           const applied = applySnapshot(localSeq, res, { preserveSim });
           const msg = formatDone(res);
@@ -774,36 +1500,868 @@
   SP.pages["/Products/ROI/Index"] = SP.pages["/Products/ROI"];
 
   // ---------- Package & carton ----------
+  const SAMPLE_PACKAGE_DIMS = [
+    [2.874, 8.11, 17.874, 4.34],
+    [2.835, 8.07, 17.795, 4.5],
+    [7.87, 4.72, 2.83, 1.2],
+  ];
+  function samplePackageProducts() {
+    return {
+      sample: true,
+      products: P.map((p, i) => {
+        const [length, width, height, weight] = SAMPLE_PACKAGE_DIMS[i] || [null, null, null, null];
+        return {
+          asin: p.asin,
+          parent: null,
+          title: p.title,
+          sku: p.sku,
+          image: null,
+          hue: p.hue,
+          package: { length, width, height, weight },
+          carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null },
+        };
+      }),
+    };
+  }
+  function toPackageRows(products) {
+    return (products || []).map(item => {
+      const pkg = item.package || {};
+      const carton = item.carton || {};
+      return {
+        _k: item.asin,
+        p: {
+          asin: item.asin,
+          title: item.title || "",
+          sku: item.sku || "",
+          image: item.image || null,
+          hue: item.hue,
+        },
+        parent: item.parent || null,
+        asin: item.asin,
+        l: pkg.length ?? null,
+        w: pkg.width ?? null,
+        h: pkg.height ?? null,
+        wt: pkg.weight ?? null,
+        cl: carton.length ?? null,
+        cw: carton.width ?? null,
+        ch: carton.height ?? null,
+        cwt: carton.weight ?? null,
+        units: carton.unitsPerCarton ?? null,
+      };
+    });
+  }
+  function packageThumb(p) {
+    if (p?.image) {
+      const tip = p.title ? `${p.title} (${p.asin})` : p.asin;
+      return `<img class="zero-thumb" src="${SP.esc(p.image)}" alt="${SP.esc(p.title || p.asin)}" title="${SP.esc(tip)}" loading="lazy">`;
+    }
+    if (p?.hue != null) return SP.thumb(p);
+    return `<span class="zero-thumb zero-none" title="${SP.esc(p?.title || p?.asin || "")}" aria-label="Product image unavailable">▣</span>`;
+  }
+  const packageNum = v => (v == null ? ellipsis : v);
+  const packageCsvText = value => {
+    const text = String(value ?? "");
+    return /^[\s\u00a0]*[=+\-@]|^[\t\r]/.test(text) ? `'${text}` : text;
+  };
+  function packageCols() {
+    const dimCol = (grp, key, label) => ({ key, label, group: grp, align: "r", filterable: false, fmt: packageNum });
+    const cartonGroup = `<span class="i pkg-info" title="Master carton dimensions and units per carton.">${svg(I.info)}</span>Carton`;
+    return [
+      { key: "p", label: "Product", muted: true, filterable: false, fmt: packageThumb },
+      { key: "parent", label: "Parent", numeric: false, filterText: v => v || "Unavailable", fmt: v => (v ? SP.esc(v) : "") },
+      { key: "asin", label: "ASIN", numeric: false, filterText: v => v || "Unavailable", fmt: v => SP.esc(v || "") },
+      dimCol("Package", "l", "Length<br>(inch)"),
+      dimCol("Package", "w", "Width<br>(inch)"),
+      dimCol("Package", "h", "Height<br>(inch)"),
+      dimCol("Package", "wt", "Weight<br>(lb)"),
+      dimCol(cartonGroup, "cl", "Length<br>(inch)"),
+      dimCol(cartonGroup, "cw", "Width<br>(inch)"),
+      dimCol(cartonGroup, "ch", "Height<br>(inch)"),
+      dimCol(cartonGroup, "cwt", "Weight<br>(lb)"),
+      dimCol(cartonGroup, "units", "Units per<br>carton"),
+      {
+        key: "action",
+        label: "Action",
+        muted: true,
+        filterable: false,
+        fmt: (_, r) => `<button type="button" class="pkg-edit-btn" data-pkg-edit="${SP.esc(r.asin)}" aria-label="${SP.esc(`Edit carton for ${r.asin}`)}" title="Edit carton">${svg(I.editSquare)}</button>`,
+      },
+    ];
+  }
+  function parseCartonForm(modal) {
+    const numField = (name, label) => {
+      const raw = $(`[name=${name}]`, modal).value.trim();
+      if (!raw) return null;
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n <= 0) throw new Error(`${label} must be greater than 0.`);
+      const rounded = Math.round(n * 10000) / 10000;
+      // Stored to 4 decimals: a value that rounds to 0 or overflows can't be saved as entered.
+      if (!Number.isFinite(rounded)) throw new Error(`${label} is too large.`);
+      if (rounded <= 0) throw new Error(`${label} must be at least 0.0001.`);
+      return rounded;
+    };
+    const rawUnits = $("[name=units]", modal).value.trim();
+    let unitsPerCarton = null;
+    if (rawUnits) {
+      const n = Number(rawUnits);
+      if (!Number.isSafeInteger(n) || n < 1) throw new Error("Units per carton must be a whole number of 1 or more.");
+      unitsPerCarton = n;
+    }
+    return {
+      length: numField("cl", "Carton length (inch)"),
+      width: numField("cw", "Carton width (inch)"),
+      height: numField("ch", "Carton height (inch)"),
+      weight: numField("cwt", "Carton weight (lb)"),
+      unitsPerCarton,
+    };
+  }
+  let cartonSaveSeq = 0;
+  let savedCartons = new Map();
+  function applyCartonToRow(row, carton) {
+    row.cl = carton?.length ?? null;
+    row.cw = carton?.width ?? null;
+    row.ch = carton?.height ?? null;
+    row.cwt = carton?.weight ?? null;
+    row.units = carton?.unitsPerCarton ?? null;
+  }
+  // Carton saves in flight per ASIN, kept outside any modal: closing and reopening the modal keeps
+  // an active save, and each ASIN's PUTs go out one after another in the order they were submitted,
+  // each committing its own result to `savedCartons` and the grid (which the CSV reads) before the
+  // next is sent.
+  const pendingCartons = new Map();
+  function queueCartonSave(asin, carton) {
+    const entry = pendingCartons.get(asin) || { tail: Promise.resolve(), latest: null, count: 0 };
+    pendingCartons.set(asin, entry);
+    entry.latest = carton;
+    entry.count += 1;
+    const done = entry.tail.then(() => SP.api.put("/api/products?view=package", { asin, carton })).then(res => {
+      const saved = res.carton || carton;
+      const committed = {
+        length: saved.length ?? null,
+        width: saved.width ?? null,
+        height: saved.height ?? null,
+        weight: saved.weight ?? null,
+        unitsPerCarton: saved.unitsPerCarton ?? null,
+      };
+      cartonSaveSeq += 1;
+      savedCartons.set(asin, { seq: cartonSaveSeq, carton: committed });
+      const target = SP._grids.pkg?.rows.find(r => r.asin === asin);
+      if (target) applyCartonToRow(target, committed);
+      if (SP._grids.pkg) SP.refreshGrid("pkg");
+      return committed;
+    });
+    entry.tail = done.catch(() => {}).finally(() => {
+      entry.count -= 1;
+      if (!entry.count && pendingCartons.get(asin) === entry) pendingCartons.delete(asin);
+    });
+    return done;
+  }
+  function openCartonModal(row) {
+    const pkgDims = [row.l, row.w, row.h].every(v => v != null) ? `${row.l} × ${row.w} × ${row.h} in` : "Unavailable";
+    const pkgWeight = row.wt != null ? `${row.wt} lb` : "Unavailable";
+    const meta = [row.p?.title, row.p?.sku].filter(Boolean).map(SP.esc).join(" · ");
+    // While a save is in flight, the form starts from the carton last submitted, not the grid's.
+    const pending = pendingCartons.get(row.asin)?.latest;
+    const v = pending
+      ? { cl: pending.length, cw: pending.width, ch: pending.height, cwt: pending.weight, units: pending.unitsPerCarton }
+      : row;
+    const body = `${meta ? `<p class="pkg-modal-meta">${meta}</p>` : ""}
+      <div class="pkg-modal-ref"><b>Amazon Package:</b> ${pkgDims} · ${pkgWeight}</div>
+      <div class="pkg-modal-grid">
+        <label class="field"><span>Carton length (inch)</span><input type="number" step="any" min="0" name="cl" value="${v.cl ?? ""}"></label>
+        <label class="field"><span>Carton width (inch)</span><input type="number" step="any" min="0" name="cw" value="${v.cw ?? ""}"></label>
+        <label class="field"><span>Carton height (inch)</span><input type="number" step="any" min="0" name="ch" value="${v.ch ?? ""}"></label>
+        <label class="field"><span>Carton weight (lb)</span><input type="number" step="any" min="0" name="cwt" value="${v.cwt ?? ""}"></label>
+        <label class="field"><span>Units per carton</span><input type="number" step="1" min="1" name="units" value="${v.units ?? ""}"></label>
+      </div>
+      <p class="pkg-modal-error" data-pkg-error role="alert" hidden></p>`;
+    SP.modal(`Edit carton — ${SP.esc(row.asin)}`, body, modal => {
+      const errEl = $("[data-pkg-error]", modal);
+      const saveBtn = $("[data-ok]", modal);
+      errEl.hidden = true;
+      let carton;
+      try {
+        carton = parseCartonForm(modal);
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.hidden = false;
+        return false;
+      }
+      if (!SP.usesRealData()) {
+        applyCartonToRow(row, carton);
+        SP.refreshGrid("pkg");
+        SP.toast("Carton details saved.");
+        return;
+      }
+      saveBtn.disabled = true;
+      queueCartonSave(row.asin, carton).then(() => {
+        if (document.contains(modal)) modal.remove();
+        SP.toast("Carton details saved.");
+      }, err => {
+        if (document.contains(modal)) {
+          saveBtn.disabled = false;
+          errEl.textContent = err.message;
+          errEl.hidden = false;
+        } else {
+          SP.toast(err.message);
+        }
+      });
+      return false;
+    });
+  }
   SP.pages["/Products/Package"] = {
     title: "Package & carton",
-    render() {
-      const dims = [[2.874, 8.11, 17.874, 4.34], [2.835, 8.07, 17.795, 4.5], [7.87, 4.72, 2.83, 1.2]];
-      const rows = P.map((p, i) => ({ p, parent: "", asin: p.asin, l: dims[i][0], w: dims[i][1], h: dims[i][2], wt: dims[i][3], cl: null, cw: null, ch: null, cwt: null, units: null }));
-      const g = (grp, key, label) => ({ key, label, group: grp, align: "r", fmt: v => (v == null ? blank : v) });
-      return SP.grid({ id: "pkg", cols: [thumbCol, { key: "parent", label: "Parent", filter: true }, { key: "asin", label: "ASIN", filter: true }, g("Package", "l", "Length<br>(inch)"), g("Package", "w", "Width<br>(inch)"), g("Package", "h", "Height<br>(inch)"), g("Package", "wt", "Weight<br>(lb)"), g("Carton", "cl", "Length<br>(inch)"), g("Carton", "cw", "Width<br>(inch)"), g("Carton", "ch", "Height<br>(inch)"), g("Carton", "cwt", "Weight<br>(lb)"), g("Carton", "units", "Units per<br>carton")], rows });
+    load() {
+      if (!SP.usesRealData()) return Promise.resolve(samplePackageProducts());
+      // A carton save that finishes after this may be missing from the answer: render() applies it.
+      const sinceSeq = cartonSaveSeq;
+      return SP.api.get("/api/products?view=package").then(data => ({ ...data, sinceSeq }));
+    },
+    render(data) {
+      const rows = toPackageRows(data?.products);
+      if (data?.sinceSeq != null) {
+        for (const row of rows) {
+          const saved = savedCartons.get(row.asin);
+          if (saved && saved.seq > data.sinceSeq) applyCartonToRow(row, saved.carton);
+        }
+      }
+      savedCartons = new Map();
+      return `${SP.actions([{ icon: "refresh", label: "Refresh products", act: "refresh" }, { icon: "download", label: "Download as CSV", act: "pkgcsv" }])}
+        ${SP.grid({ id: "pkg", cls: "fit pkg-grid", columnFilters: new Map(), colWidths: new Map(), cols: packageCols(), rows })}`;
+    },
+    wire(root) {
+      let refreshing = false;
+      root.addEventListener("click", async e => {
+        const editBtn = e.target.closest("[data-pkg-edit]");
+        if (editBtn) {
+          const row = SP._grids.pkg?.rows.find(r => r.asin === editBtn.dataset.pkgEdit);
+          if (row) openCartonModal(row);
+          return;
+        }
+        if (e.target.closest("[data-act=pkgcsv]")) {
+          const rows = SP.gridFilteredRows("pkg");
+          SP.downloadCSV("package-and-carton.csv", [
+            ["Parent", "ASIN", "SKU", "Title", "Package Length (inch)", "Package Width (inch)", "Package Height (inch)", "Package Weight (lb)", "Carton Length (inch)", "Carton Width (inch)", "Carton Height (inch)", "Carton Weight (lb)", "Units per carton"],
+            ...rows.map(r => [
+              packageCsvText(r.parent || ""),
+              packageCsvText(r.asin),
+              packageCsvText(r.p?.sku || ""),
+              packageCsvText(r.p?.title || ""),
+              r.l ?? "",
+              r.w ?? "",
+              r.h ?? "",
+              r.wt ?? "",
+              r.cl ?? "",
+              r.cw ?? "",
+              r.ch ?? "",
+              r.cwt ?? "",
+              r.units ?? "",
+            ]),
+          ]);
+          return;
+        }
+        const refreshBtn = e.target.closest("[data-act=refresh]");
+        if (refreshBtn) {
+          if (!SP.usesRealData()) {
+            SP.toast("Products refreshed.");
+            return;
+          }
+          if (refreshing) return;
+          refreshing = true;
+          refreshBtn.disabled = true;
+          const startedSeq = cartonSaveSeq;
+          SP.toast("Refreshing products…");
+          try {
+            const res = await SP.api.post("/api/products?view=package", { action: "refresh" });
+            if (!root.isConnected) return;
+            const refreshedRows = toPackageRows(res.products);
+            for (const item of refreshedRows) {
+              const newer = savedCartons.get(item.asin);
+              if (newer && newer.seq > startedSeq) applyCartonToRow(item, newer.carton);
+            }
+            SP._grids.pkg.rows = refreshedRows;
+            SP.refreshGrid("pkg");
+            SP.toast(res.warning || "Products refreshed.");
+          } catch (err) {
+            if (root.isConnected) SP.toast(err.message);
+          } finally {
+            refreshing = false;
+            if (root.isConnected) refreshBtn.disabled = false;
+          }
+        }
+      });
     },
   };
 
   // ---------- Hide/show ----------
+  const hsThumb = p => (p?.image
+    ? `<img class="zero-thumb" src="${SP.esc(p.image)}" alt="${SP.esc(p.title || p.asin)}" title="${SP.esc(p.title || p.asin)}" loading="lazy">`
+    : p?.hue != null
+      ? SP.thumb(p, "sm")
+      : `<span class="zero-product" title="${SP.esc(p?.asin || "")}" aria-label="Product image unavailable">▣</span>`);
+  // /api/products answers in the Products page's shape (shared with /Products): its preferred SKU
+  // (else first known SKU) is shown as the SKU, and lead times are productionLeadTime/freightLeadTime.
+  const fromProductsApi = p => ({
+    ...p,
+    sku: p.preferredSku || p.skus?.[0] || "",
+    defaultSku: "defaultSku" in p
+      ? (p.defaultSku || "")
+      : (p.preferredSkuSetting
+        ? ((p.skus || []).find(s => s !== p.preferredSkuSetting) || "")
+        : (p.preferredSku || p.skus?.[0] || "")),
+    // The modal edits the stored override, not the fallback the API also calls preferredSku.
+    preferredSku: p.preferredSkuSetting ?? "",
+    productionTime: p.productionLeadTime ?? null,
+    freightTime: p.freightLeadTime ?? null,
+  });
+  const toProductsApi = patch => {
+    const out = { ...patch };
+    if ("productionTime" in out) { out.productionLeadTime = out.productionTime; delete out.productionTime; }
+    if ("freightTime" in out) { out.freightLeadTime = out.freightTime; delete out.freightTime; }
+    return out;
+  };
+  // A write that committed but whose list reload failed.
+  const reloadErrorOf = res => res?.refreshFailed ? (res.refreshError || "Could not reload products.") : "";
+
+  const toHideShowRow = p => ({
+    _k: p.asin,
+    hide: p.hidden ? "Yes" : "No",
+    status: p.status || "Active",
+    p: { asin: p.asin, sku: p.sku || "", title: p.title || "", image: p.image || null, hue: p.hue, data: p },
+    price: p.price ?? null,
+    title: p.title || "",
+    asin: p.asin,
+    sku: p.sku || "",
+    action: "",
+  });
+  const hideShowCols = () => [
+    { key: "hide", label: "Hide" },
+    { key: "status", label: "Status", filterText: v => v || "Unavailable" },
+    { key: "p", label: "Product", muted: true, sort: false, filterable: false, fmt: hsThumb },
+    { key: "price", label: "Price", align: "r", numeric: true, fmt: v => (v == null ? "" : money(v)), filterText: v => (v == null ? "Unavailable" : money(v)) },
+    { key: "title", label: "Title", sort: false, w: 300, fmt: v => `<span class="clamp2 wide">${SP.esc(v || "")}</span>`, filterText: v => v || "Unavailable" },
+    { key: "asin", label: "ASIN", sort: false, filterText: v => v || "Unavailable" },
+    { key: "sku", label: "SKU", sort: false, filterText: v => v || "Unavailable" },
+    { key: "action", label: "Action", muted: true, sort: false, filterable: false, fmt: (_, r) => `<button type="button" class="ic-btn hs-edit-btn" data-edit-product="${SP.esc(r.asin)}" aria-label="${SP.esc(`Edit product ${r.asin}`)}" title="Edit product">${svg(I.editSquare)}</button>` },
+  ];
+  const csvSafe = value => {
+    const text = String(value ?? "");
+    return /^[\s\u00a0]*[=+\-@]|^[\t\r]/.test(text) ? `'${text}` : text;
+  };
+  const fmtDec = v => (v == null || v === "" ? "" : Number(v).toFixed(2));
+  const fmtNum = v => (v == null || v === "" ? "" : String(v));
+  const modalRow = (label, tip, inputHtml) => `<label class="prod-edit-row"><span class="prod-edit-lab">${label}${tip ? `<span class="prod-edit-info" title="${SP.esc(tip)}">${svg(I.info)}</span>` : ""}</span>${inputHtml}</label>`;
+  const numInput = (name, value, { step = "1", min = "0" } = {}) => `<input class="prod-edit-in" type="number" step="${step}" min="${min}" name="${name}" value="${SP.esc(value)}">`;
+  const readOptNumber = (form, name, label, { integer = false, defaultZero = false } = {}) => {
+    const el = $(`[name=${name}]`, form);
+    if (el.validity?.badInput) {
+      throw new Error(`${label} must be ${integer ? "a whole number of 0 or more" : "0 or more"}.`);
+    }
+    const raw = el.value.trim();
+    if (!raw) return defaultZero ? 0 : null;
+    if (integer && !/^\+?\d+$/.test(raw)) {
+      throw new Error(`${label} must be a whole number of 0 or more.`);
+    }
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0 || (integer && !Number.isSafeInteger(n))) {
+      throw new Error(`${label} must be ${integer ? "a whole number of 0 or more" : "0 or more"}.`);
+    }
+    return n;
+  };
+
   SP.pages["/Products/HideShow"] = {
     title: "Hide/show product",
     render() {
-      const rows = P.map(p => ({ _k: p.asin, hide: "No", status: "Active", p, price: p.price, title: p.title, asin: p.asin, sku: p.sku }));
-      return `<div class="frow tight"><div class="joined">${ctl.select("Hide product?", ["Yes", "No"], "short")}<button class="btn-dark sq" data-update>Update</button></div></div>
-        ${SP.grid({ id: "hs", check: true, cols: [{ key: "hide", label: "Hide", filter: true }, { key: "status", label: "Status", filter: true }, thumbCol, { key: "price", label: "Price", align: "r", filter: true, fmt: money }, { key: "title", label: "Title", filter: true, fmt: v => `<span class="clamp2 wide">${SP.esc(v)}</span>` }, { key: "asin", label: "ASIN", filter: true, sort: false }, { key: "sku", label: "SKU", filter: true, sort: false }], rows })}`;
+      const real = SP.usesRealData();
+      const rows = real ? [] : sampleProducts.map(toHideShowRow);
+      return `${SP.actions([{ icon: "refresh", label: "Refresh products", act: "refresh" }, { icon: "download", label: "Download as CSV", act: "hscsv" }])}
+        <div class="frow tight"><div class="joined">${ctl.select("Hide product?", ["Yes", "No"], "short")}<button type="button" class="btn-dark sq" data-update>Update</button></div></div>
+        <p class="muted" data-hs-status role="status"${real ? "" : " hidden"}>${real ? "Loading products…" : ""}</p>
+        <div class="hs-grid">${SP.grid({ id: "hs", check: true, columnFilters: new Map(), colWidths: new Map(), empty: "No products found.", cols: hideShowCols(), rows })}</div>`;
     },
     wire(root) {
-      root.addEventListener("click", e => {
-        if (!e.target.closest("[data-update]")) return;
-        const v = $("[data-select]", root).dataset.value, sel = SP.gridChecked("hs");
-        if (!v) return SP.toast("Choose Yes or No first.");
-        if (!sel.length) return SP.toast("Select at least one product.");
-        SP._grids.hs.rows.forEach(r => { if (sel.includes(r._k)) r.hide = v; });
-        SP._grids.hs.checked.clear(); SP.refreshGrid("hs");
-        SP.toast(`${sel.length} product${sel.length > 1 ? "s" : ""} updated.`);
+      const real = SP.usesRealData();
+      const grid = SP._grids.hs;
+      const statusEl = $("[data-hs-status]", root);
+      const refreshBtn = $("[data-act=refresh]", root);
+      const updateBtn = $("[data-update]", root);
+      let products = real ? [] : sampleProducts;
+      let busy = false;
+      let reloadRequired = false;
+      let opGen = 0;
+      let completedGen = 0;
+      // Where a refresh the time limit cut short left off; the next one resumes there.
+      let refreshCursor = null;
+
+      const setBusy = on => {
+        busy = on;
+        if (refreshBtn) refreshBtn.disabled = on;
+        if (updateBtn) updateBtn.disabled = on;
+      };
+      const focusAfterSave = asin => {
+        if (!root.isConnected) return;
+        const match = $$("[data-edit-product]", root).find(b => b.dataset.editProduct === asin);
+        (match || $('[data-gsearch="hs"]', root) || updateBtn || refreshBtn)?.focus();
+      };
+      const syncProducts = (nextList, { clearChecked = false, focusAsin = null } = {}) => {
+        products = nextList;
+        const byAsin = new Set(products.map(p => p.asin));
+        if (clearChecked) grid.checked.clear();
+        else for (const k of [...grid.checked]) if (!byAsin.has(k)) grid.checked.delete(k);
+        grid.rows = products.map(toHideShowRow);
+        SP.refreshGrid("hs");
+        if (focusAsin) focusAfterSave(focusAsin);
+      };
+      const applyResponse = (seq, onApply) => {
+        if (!root.isConnected || seq <= completedGen || seq !== opGen) return false;
+        completedGen = seq;
+        onApply();
+        return true;
+      };
+      const showStatus = (msg = "", isError = false) => {
+        if (!statusEl) return;
+        statusEl.textContent = msg;
+        statusEl.hidden = !msg;
+        statusEl.className = isError ? "zero-status" : "muted";
+      };
+      const mergeProductUpdate = (item, patch) => {
+        let nextSku = item.sku;
+        if ("preferredSku" in patch) {
+          nextSku = patch.preferredSku || item.defaultSku || "";
+        }
+        return {
+          ...item,
+          ...patch,
+          sku: nextSku,
+          ...(patch.stocks ? { stocks: { ...item.stocks, ...patch.stocks } } : {}),
+          ...(patch.carton ? { carton: { ...item.carton, ...patch.carton } } : {}),
+        };
+      };
+      const postWithTimeout = async (body, timeoutMessage) => {
+        const ac = typeof AbortController === "function" ? new AbortController() : null;
+        const waitMs = Number(SP.PRODUCTS_SAVE_TIMEOUT_MS) > 0 ? Number(SP.PRODUCTS_SAVE_TIMEOUT_MS) : 30_000;
+        let timeoutErr = null;
+        let timeoutId;
+        const timeoutPromise = new Promise((_, reject) => {
+          timeoutId = setTimeout(() => {
+            reloadRequired = true;
+            timeoutErr = Object.assign(new Error(timeoutMessage), { name: "SaveTimeoutError" });
+            reject(timeoutErr);
+            ac?.abort();
+          }, waitMs);
+        });
+        try {
+          return await Promise.race([
+            SP.api.post("/api/products", body, ac ? { signal: ac.signal } : undefined),
+            timeoutPromise,
+          ]);
+        } catch (err) {
+          throw timeoutErr || err;
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      };
+      const load = async ({ focusAsin = null, statusPrefix = "" } = {}) => {
+        if (!real) {
+          syncProducts(sampleProducts, { focusAsin });
+          showStatus("");
+          return;
+        }
+        const seq = ++opGen;
+        setBusy(true);
+        showStatus("Loading products…");
+        try {
+          const data = await SP.api.get("/api/products");
+          if (!Array.isArray(data?.products)) throw new Error("Couldn't read the product list.");
+          applyResponse(seq, () => {
+            syncProducts(data.products.map(fromProductsApi), { focusAsin });
+            showStatus("");
+          });
+        } catch (err) {
+          applyResponse(seq, () => showStatus(statusPrefix ? `${statusPrefix}${err.message}` : err.message, true));
+        } finally {
+          if (root.isConnected) setBusy(false);
+        }
+      };
+
+      const openEditModal = (p, trigger) => {
+        const d = p.packageDimensions;
+        const dimsLine = d ? `${d.length} x ${d.width} x ${d.height} inches` : "Unavailable";
+        const wtLine = p.unitWeight != null ? `${p.unitWeight} pounds` : "Unavailable";
+        const formId = `prod-edit-form-${SP.esc(p.asin)}`;
+        const initProdCost = fmtDec(p.productionCost);
+        const initFreightCost = fmtDec(p.freightCost);
+        const body = `<form id="${formId}" data-prod-edit-form>
+          <div class="prod-edit-summary">
+            <div class="prod-edit-thumb">${hsThumb(p)}</div>
+            <div class="prod-edit-meta">
+              <div class="prod-edit-title">${SP.esc(p.title || p.asin)}</div>
+              <div>ASIN: ${SP.esc(p.asin)}</div>
+              <div>Package Dimensions: ${SP.esc(dimsLine)}</div>
+              <div>Unit Weight: ${SP.esc(wtLine)}</div>
+            </div>
+          </div>
+          <p class="prod-edit-err" data-prod-edit-err role="alert" hidden></p>
+          <div class="prod-edit-cols">
+            <div class="prod-edit-col">
+              <section class="prod-edit-card">
+                <h4>Cost of Goods</h4>
+                ${modalRow("Production cost", "Unit manufacturing cost in USD.", numInput("productionCost", initProdCost, { step: "0.01" }))}
+                ${modalRow("Freight cost", "Per-unit freight cost in USD.", numInput("freightCost", initFreightCost, { step: "0.01" }))}
+              </section>
+              <section class="prod-edit-card">
+                <h4>Stocks</h4>
+                ${modalRow("Production", "Units currently in production.", numInput("stockProduction", String(p.stocks?.production ?? 0)))}
+                ${modalRow("Inbound", "Units currently inbound to Amazon FBA.", numInput("stockInbound", String(p.stocks?.inbound ?? 0)))}
+                ${modalRow("Inbound to 3PL", "Units in transit to a 3PL warehouse.", numInput("stockInboundTo3pl", String(p.stocks?.inboundTo3pl ?? 0)))}
+                ${modalRow("Inbound to AWD", "Units in transit to Amazon Warehousing & Distribution.", numInput("stockInboundToAwd", String(p.stocks?.inboundToAwd ?? 0)))}
+                ${modalRow("3PL", "Units stored at a 3PL warehouse.", numInput("stockTpl", String(p.stocks?.tpl ?? 0)))}
+                ${modalRow("3PL to FBA", "Units in transit from 3PL to Amazon FBA.", numInput("stockTplToFba", String(p.stocks?.tplToFba ?? 0)))}
+                ${modalRow("Discontinued / hide", "Hide discontinued or unwanted products.", `<span class="prod-edit-chk-wrap"><input type="checkbox" name="hidden" ${p.hidden ? "checked" : ""} aria-label="Discontinued / hide"></span>`)}
+              </section>
+              <section class="prod-edit-card">
+                <h4>Misc</h4>
+                ${modalRow("Preferred SKU", "", `<input class="prod-edit-in" type="text" name="preferredSku" value="${SP.esc(p.preferredSku || "")}">`)}
+              </section>
+            </div>
+            <div class="prod-edit-col">
+              <section class="prod-edit-card">
+                <h4>Lead time (days)</h4>
+                ${modalRow("Production time", "Manufacturing lead time in days.", numInput("productionTime", fmtNum(p.productionTime)))}
+                ${modalRow("Freight time", "Shipping transit time in days.", numInput("freightTime", fmtNum(p.freightTime)))}
+              </section>
+              <section class="prod-edit-card">
+                <h4>Carton details</h4>
+                ${modalRow("Length (Inch)", "Master carton length in inches.", numInput("cartonLength", fmtNum(p.carton?.length), { step: "any" }))}
+                ${modalRow("Width (Inch)", "Master carton width in inches.", numInput("cartonWidth", fmtNum(p.carton?.width), { step: "any" }))}
+                ${modalRow("Height (Inch)", "Master carton height in inches.", numInput("cartonHeight", fmtNum(p.carton?.height), { step: "any" }))}
+                ${modalRow("Weight (LB)", "Master carton weight in pounds.", numInput("cartonWeight", fmtNum(p.carton?.weight), { step: "any" }))}
+                ${modalRow("Units per carton", "Sellable units packed per carton.", numInput("unitsPerCarton", fmtNum(p.carton?.unitsPerCarton)))}
+              </section>
+            </div>
+          </div>
+        </form>`;
+
+        let saving = false;
+        let dismissedBySave = false;
+        let handledInClick = false;
+        const submitEdit = modal => {
+          if (saving || dismissedBySave || !modal.isConnected) return false;
+          const form = $("[data-prod-edit-form]", modal);
+          const errEl = $("[data-prod-edit-err]", modal);
+          errEl.hidden = true;
+          if (reloadRequired) {
+            errEl.textContent = "Previous save timed out with an unknown outcome. Reload the page before retrying.";
+            errEl.hidden = false;
+            return false;
+          }
+          if (real && busy) {
+            errEl.textContent = "Wait for the current update to finish before saving.";
+            errEl.hidden = false;
+            return false;
+          }
+          const payload = {};
+          try {
+            const prodCostEl = $("[name=productionCost]", form);
+            if (prodCostEl.validity?.badInput || prodCostEl.value.trim() !== initProdCost) {
+              const productionCost = readOptNumber(form, "productionCost", "Production cost");
+              if (productionCost !== (p.productionCost ?? null)) payload.productionCost = productionCost;
+            }
+            const freightCostEl = $("[name=freightCost]", form);
+            if (freightCostEl.validity?.badInput || freightCostEl.value.trim() !== initFreightCost) {
+              const freightCost = readOptNumber(form, "freightCost", "Freight cost");
+              if (freightCost !== (p.freightCost ?? null)) payload.freightCost = freightCost;
+            }
+            const productionTime = readOptNumber(form, "productionTime", "Production time", { integer: true });
+            if (productionTime !== (p.productionTime ?? null)) payload.productionTime = productionTime;
+            const freightTime = readOptNumber(form, "freightTime", "Freight time", { integer: true });
+            if (freightTime !== (p.freightTime ?? null)) payload.freightTime = freightTime;
+
+            const stockDefs = [
+              ["production", "stockProduction", "Production"],
+              ["inbound", "stockInbound", "Inbound"],
+              ["inboundTo3pl", "stockInboundTo3pl", "Inbound to 3PL"],
+              ["inboundToAwd", "stockInboundToAwd", "Inbound to AWD"],
+              ["tpl", "stockTpl", "3PL"],
+              ["tplToFba", "stockTplToFba", "3PL to FBA"],
+            ];
+            const changedStocks = {};
+            for (const [key, field, label] of stockDefs) {
+              const val = readOptNumber(form, field, label, { integer: true, defaultZero: true });
+              if (val !== Number(p.stocks?.[key] ?? 0)) changedStocks[key] = val;
+            }
+            if (Object.keys(changedStocks).length) payload.stocks = changedStocks;
+
+            const hidden = Boolean($("[name=hidden]", form).checked);
+            if (hidden !== Boolean(p.hidden)) payload.hidden = hidden;
+            const preferredSku = $("[name=preferredSku]", form).value.trim();
+            if (preferredSku !== String(p.preferredSku || "")) payload.preferredSku = preferredSku;
+
+            const cartonDefs = [
+              { key: "length", field: "cartonLength", label: "Length (Inch)", integer: false },
+              { key: "width", field: "cartonWidth", label: "Width (Inch)", integer: false },
+              { key: "height", field: "cartonHeight", label: "Height (Inch)", integer: false },
+              { key: "weight", field: "cartonWeight", label: "Weight (LB)", integer: false },
+              { key: "unitsPerCarton", field: "unitsPerCarton", label: "Units per carton", integer: true },
+            ];
+            const changedCarton = {};
+            for (const { key, field, label, integer } of cartonDefs) {
+              const val = readOptNumber(form, field, label, { integer });
+              // As the server requires (blank clears): sizes above 0, and at least 1 unit per carton.
+              if (val !== null && (integer ? val < 1 : val <= 0)) throw new Error(`${label} must be ${integer ? "a whole number of 1 or more" : "greater than 0"}.`);
+              if (val !== (p.carton?.[key] ?? null)) changedCarton[key] = val;
+            }
+            if (Object.keys(changedCarton).length) payload.carton = changedCarton;
+          } catch (err) {
+            errEl.textContent = err.message;
+            errEl.hidden = false;
+            return false;
+          }
+          if (!real) {
+            dismissedBySave = true;
+            modal.remove();
+            sampleProducts = sampleProducts.map(item => (item.asin === p.asin ? mergeProductUpdate(item, payload) : item));
+            syncProducts(sampleProducts, { focusAsin: p.asin });
+            SP.toast(`Saved ${p.asin}.`);
+            return false;
+          }
+          const okBtn = $("[data-ok]", modal);
+          const cancelBtns = $$("[data-close]", modal);
+          const formInputs = $$("input", form);
+          const setSaving = on => {
+            saving = on;
+            if (on) modal.dataset.saving = "1";
+            else delete modal.dataset.saving;
+            if (okBtn) {
+              okBtn.disabled = on || reloadRequired;
+              okBtn.textContent = on ? "Saving…" : (reloadRequired ? "Reload to retry" : "Save");
+            }
+            for (const b of cancelBtns) b.disabled = on;
+            for (const el of formInputs) el.disabled = on;
+            setBusy(on);
+          };
+          const seq = ++opGen;
+          setSaving(true);
+          postWithTimeout(
+            // expectedVersion: the server refuses this save if the product changed since this view was
+            // read, so a timed-out save that lands late can't overwrite a newer one.
+            { action: "update", asin: p.asin, expectedVersion: p.settingsVersion ?? "", ...toProductsApi(payload) },
+            "Save timed out; the server outcome is unknown. Reload the page before retrying.",
+          ).then(
+            res => {
+              setSaving(false);
+              dismissedBySave = true;
+              modal.remove();
+              if (res?.saved !== true) {
+                focusAfterSave(p.asin);
+                // Answered without a readable confirmation: show what the server has, without saving again.
+                if (root.isConnected) SP.toast(`Couldn't confirm the save for ${p.asin}; reloading list…`);
+                void load({ focusAsin: p.asin, statusPrefix: `Couldn't confirm the save for ${p.asin}, and couldn't reload the list: ` });
+                return;
+              }
+              const hasProducts = Array.isArray(res.products);
+              const hasProduct = Boolean(res.product && typeof res.product === "object" && !Array.isArray(res.product));
+              const optimisticList = products.map(item => (item.asin === p.asin ? mergeProductUpdate(item, payload) : item));
+              const nextList = hasProducts
+                ? res.products.map(fromProductsApi)
+                : (hasProduct ? products.map(item => (item.asin === p.asin ? fromProductsApi(res.product) : item)) : optimisticList);
+              if (!applyResponse(seq, () => syncProducts(nextList, { focusAsin: p.asin }))) {
+                focusAfterSave(p.asin);
+              }
+              const needsReload = !hasProducts && (Boolean(reloadErrorOf(res)) || (!hasProduct && ("products" in res || "product" in res)));
+              if (root.isConnected) SP.toast(needsReload ? `Saved ${p.asin}; reloading list…` : `Saved ${p.asin}.`);
+              if (needsReload) void load({ focusAsin: p.asin, statusPrefix: `Saved ${p.asin}, but couldn't refresh list: ` });
+            },
+            err => {
+              setSaving(false);
+              if (!modal.isConnected) return;
+              errEl.textContent = err.message;
+              errEl.hidden = false;
+              if (err.name === "SaveTimeoutError") {
+                (cancelBtns[cancelBtns.length - 1] || cancelBtns[0])?.focus();
+              }
+            },
+          );
+          return false;
+        };
+        const m = SP.modal(`Edit product ${p.asin}`, body, modal => {
+          handledInClick = true;
+          queueMicrotask(() => { handledInClick = false; });
+          return submitEdit(modal);
+        });
+        const okBtn = $("[data-ok]", m);
+        if (okBtn) {
+          okBtn.type = "submit";
+          okBtn.setAttribute("form", formId);
+          if (reloadRequired) {
+            okBtn.disabled = true;
+            okBtn.textContent = "Reload to retry";
+          }
+        }
+        if (reloadRequired) {
+          const errEl = $("[data-prod-edit-err]", m);
+          if (errEl) {
+            errEl.textContent = "Previous save timed out with an unknown outcome. Reload the page before retrying.";
+            errEl.hidden = false;
+          }
+        }
+        m.classList.add("prod-edit-modal");
+        const dialog = $('[role="dialog"]', m);
+        dialog.setAttribute("aria-modal", "true");
+        dialog.setAttribute("tabindex", "-1");
+        const restoreFocus = () => {
+          // A refresh while the dialog was open re-renders the grid and drops the original button.
+          if (trigger?.isConnected) trigger.focus();
+          else focusAfterSave(p.asin);
+        };
+        const handleKeydown = e => {
+          if (!m.isConnected || m.hasAttribute("inert")) return false;
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!saving) {
+              m.remove();
+              restoreFocus();
+            }
+            return true;
+          }
+          if (e.key !== "Tab") return false;
+          const focusable = $$("button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex='-1'])", m);
+          if (!focusable.length) {
+            e.preventDefault();
+            dialog.focus();
+            return true;
+          }
+          const first = focusable[0];
+          const last = focusable.at(-1);
+          const active = document.activeElement;
+          if (!m.contains(active) || (e.shiftKey && active === dialog)) {
+            e.preventDefault();
+            (e.shiftKey ? last : first).focus();
+            return true;
+          }
+          if ((!e.shiftKey && active === last) || (e.shiftKey && active === first)) {
+            e.preventDefault();
+            (e.shiftKey ? last : first).focus();
+            return true;
+          }
+          return true;
+        };
+        const onDocKeydown = e => {
+          if (!m.isConnected) { document.removeEventListener("keydown", onDocKeydown); return; }
+          if (!m.contains(e.target)) handleKeydown(e);
+        };
+        document.addEventListener("keydown", onDocKeydown);
+        const origCloseModal = m.remove;
+        m.remove = () => {
+          document.removeEventListener("keydown", onDocKeydown);
+          origCloseModal();
+        };
+        m.addEventListener("click", () => { if (!m.isConnected && !dismissedBySave) restoreFocus(); });
+        m.addEventListener("keydown", e => { handleKeydown(e); });
+        $("[data-prod-edit-form]", m).addEventListener("submit", e => {
+          e.preventDefault();
+          if (!handledInClick) submitEdit(m);
+        });
+        $("[name=productionCost]", m)?.focus();
+      };
+
+      root.addEventListener("click", async e => {
+        const editBtn = e.target.closest("[data-edit-product]");
+        if (editBtn) {
+          const item = products.find(p => p.asin === editBtn.dataset.editProduct);
+          if (item) openEditModal(item, editBtn);
+          return;
+        }
+        if (e.target.closest("[data-act='hscsv']")) {
+          const rows = SP.gridFilteredRows("hs");
+          SP.downloadCSV("hide-show-products.csv", [
+            ["Hide", "Status", "Price", "Title", "ASIN", "SKU"],
+            ...rows.map(r => [r.hide, r.status, r.price == null ? "" : Number(r.price).toFixed(2), csvSafe(r.title), csvSafe(r.asin), csvSafe(r.sku)]),
+          ]);
+          return;
+        }
+        if (e.target.closest("[data-act='refresh']")) {
+          if (!real) { SP.toast("Products refreshed."); return; }
+          if (busy) return;
+          const seq = ++opGen;
+          setBusy(true);
+          showStatus("Refreshing products…");
+          try {
+            const restart = e.shiftKey;
+            const res = await SP.api.post("/api/products", {
+              action: "refresh",
+              ...(refreshCursor && !restart ? { cursor: refreshCursor } : {}),
+              ...(restart ? { reset: true } : {}),
+            });
+            // Unreadable: keep the list and any pending resume cursor shown rather than clear them.
+            if (!Array.isArray(res?.products)) throw new Error("Refreshed, but couldn't read the product list. Reload the page to see it.");
+            refreshCursor = res.summary?.nextCursor || null;
+            if (refreshBtn) {
+              refreshBtn.title = refreshCursor ? `Partially refreshed. Click to resume from ${refreshCursor} (Shift+click to restart).` : "Refresh products";
+            }
+            applyResponse(seq, () => {
+              syncProducts(res.products.map(fromProductsApi));
+              showStatus(res.warnings?.length ? `Refreshed with notes: ${res.warnings.join("; ")}` : "", Boolean(res.warnings?.length));
+            });
+            if (root.isConnected) SP.toast("Products refreshed.");
+          } catch (err) {
+            applyResponse(seq, () => showStatus(err.message, true));
+            if (root.isConnected) SP.toast(err.message);
+          } finally {
+            setBusy(false);
+          }
+          return;
+        }
+        if (e.target.closest("[data-update]")) {
+          if (busy) return;
+          if (reloadRequired) return SP.toast("Previous save outcome is unknown. Reload the page before retrying.");
+          const v = $("[data-select]", root).dataset.value;
+          const sel = SP.gridChecked("hs");
+          if (!v) return SP.toast("Choose Yes or No first.");
+          if (!sel.length) return SP.toast("Select at least one product.");
+          const hidden = v === "Yes";
+          if (!real) {
+            const selected = new Set(sel);
+            sampleProducts = sampleProducts.map(p => (selected.has(p.asin) ? { ...p, hidden } : p));
+            syncProducts(sampleProducts, { clearChecked: true });
+            SP.toast(`${sel.length} product${sel.length > 1 ? "s" : ""} updated.`);
+            return;
+          }
+          const seq = ++opGen;
+          setBusy(true);
+          let reloadNeeded = false;
+          try {
+            const res = await postWithTimeout(
+              { action: "bulkHide", asins: sel, hidden },
+              "Update timed out; the server outcome is unknown. Reload the page before retrying.",
+            );
+            if (res?.saved !== true) {
+              // Answered without a readable confirmation: reload rather than assume it saved.
+              if (root.isConnected) SP.toast("Couldn't confirm the update; reloading list…");
+              reloadNeeded = true;
+            } else {
+              const hasProducts = Array.isArray(res.products);
+              const selected = new Set(sel);
+              const nextList = hasProducts ? res.products.map(fromProductsApi) : products.map(p => (selected.has(p.asin) ? { ...p, hidden } : p));
+              applyResponse(seq, () => syncProducts(nextList, { clearChecked: true }));
+              reloadNeeded = !hasProducts && (Boolean(reloadErrorOf(res)) || "products" in res);
+              if (root.isConnected) SP.toast(reloadNeeded ? "Updated; reloading list…" : `${sel.length} product${sel.length > 1 ? "s" : ""} updated.`);
+            }
+          } catch (err) {
+            if (err.name === "SaveTimeoutError") applyResponse(seq, () => showStatus(err.message, true));
+            if (root.isConnected) SP.toast(err.message);
+          } finally {
+            setBusy(false);
+          }
+          if (reloadNeeded) void load({ statusPrefix: "Couldn't reload the list after the update: " });
+        }
       });
+
+      load();
     },
   };
+  SP.pages["/Products/HideShow/Index"] = SP.pages["/Products/HideShow"];
 
   // ---------- Custom COGS ----------
   SP.pages["/Products/COGS"] = {

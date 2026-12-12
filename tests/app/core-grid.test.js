@@ -238,3 +238,38 @@ it("matches multi-product rows, trimmed queries and non-null filterText in insta
   expect(shown()).toEqual([]);
   host.remove();
 });
+
+it("marks expanded detail rows with .open and limits instant search with searchFields", async () => {
+  const SP = await openApp("/");
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  host.innerHTML = SP.grid({
+    id: "pd-search-open",
+    searchFields: ["name"],
+    details: r => `<div class="det-box">Detail for ${r.id}</div>`,
+    cols: [
+      { key: "_det", label: "Details", sort: false, det: true },
+      { key: "name", label: "Name" },
+      { key: "hiddenCol", label: "Note" },
+    ],
+    rows: [
+      { _k: "R1", id: "R1", name: "Cordless Rope", hiddenCol: "Top secret" },
+      { _k: "R2", id: "R2", name: "Weighted Mat", hiddenCol: "Blue" },
+    ],
+  });
+  SP.wireCommon(host);
+
+  host.querySelector('[data-gdet="R1"]').click();
+  expect(host.querySelector('tr[data-k="R1"]').classList.contains("open")).toBe(true);
+  expect(host.querySelector(".det-box").textContent).toBe("Detail for R1");
+
+  const search = host.querySelector('[data-gsearch="pd-search-open"]');
+  search.value = "secret";
+  search.dispatchEvent(new Event("input", { bubbles: true }));
+  expect(host.querySelectorAll("tbody tr[data-k]")).toHaveLength(0);
+
+  search.value = "Cordless";
+  search.dispatchEvent(new Event("input", { bubbles: true }));
+  expect([...host.querySelectorAll("tbody tr[data-k]")].map(tr => tr.dataset.k)).toEqual(["R1"]);
+  host.remove();
+});

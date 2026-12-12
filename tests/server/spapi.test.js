@@ -37,12 +37,12 @@ describe("Selling Partner API write guard", () => {
 describe("Selling Partner sync planning", () => {
   const today = "2026-12-02", now = Date.UTC(2026, 11, 2, 20);
   it("plans recent days, complete weeks and months, refreshing only fresh periods", () => {
-    const synced = new Map([["DAY|2026-11-30", { synced_at: "2026-12-02T10:00:00Z" }], ["DAY|2026-11-20", { synced_at: "2026-11-21T00:00:00Z" }], ["DAY|2026-11-29", { synced_at: "2026-12-01T00:00:00Z" }]]);
+    const synced = new Map([["DAY|2026-11-30", { synced_at: "2026-12-02T19:45:00Z" }], ["DAY|2026-11-20", { synced_at: "2026-11-21T00:00:00Z" }], ["DAY|2026-11-29", { synced_at: "2026-12-02T19:00:00Z" }]]);
     const plan = planSalesTraffic({ today, synced, now, days: 14, weeks: 3, months: 2 });
     const days = plan.filter(p => p.period === "DAY").map(p => p.start);
     expect(days[0]).toBe("2026-12-01");
-    expect(days).not.toContain("2026-11-30"); // stored less than 20 hours ago
-    expect(days).toContain("2026-11-29"); // recent and stored more than 20 hours ago
+    expect(days).not.toContain("2026-11-30"); // stored less than 30 minutes ago
+    expect(days).toContain("2026-11-29"); // recent and stored more than 30 minutes ago
     expect(days).not.toContain("2026-11-20"); // old enough not to refresh
     expect(plan.filter(p => p.period === "WEEK").map(p => [p.start, p.end])).toEqual([["2026-11-22", "2026-11-28"], ["2026-11-15", "2026-11-21"], ["2026-11-08", "2026-11-14"]]);
     expect(plan.filter(p => p.period === "MONTH").map(p => p.start)).toEqual(["2026-11-01", "2026-10-01"]);
@@ -567,7 +567,7 @@ describe("catalog snapshot retries and planning", () => {
     expect(days).toEqual(["2026-12-01"]);
   });
 
-  it("marks an empty completed inventory snapshot done so sync does not re-fetch it the same day", async () => {
+  it("marks an empty completed inventory snapshot done so sync does not re-fetch immediately, and refreshes hourly", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     const now = Date.UTC(2026, 11, 2, 20);
     let invCalls = 0;
@@ -585,8 +585,53 @@ describe("catalog snapshot retries and planning", () => {
     expect(invCalls).toBe(1);
     const { rows } = await db.execute("SELECT row_count FROM sp_inventory_snapshots WHERE profile_id = '111' AND date = '2026-12-02'");
     expect(rows[0].row_count).toBe(0);
-    await syncSellingPartner({ db, sp, profileId: "111", budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, now: () => now });
+    await syncSellingPartner({ db, sp, profileId: "111", budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, now: () => now + 10 * 60_000 });
     expect(invCalls).toBe(1);
+    await syncSellingPartner({ db, sp, profileId: "111", budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, now: () => now + 3600_000 });
+    expect(invCalls).toBe(2);
+  });
+
+  it("refreshes catalog snapshots hourly while keeping catalog 404s skipped for the day and prioritizing missing ASINs", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const date = "2026-12-02";
+    const t0 = Date.UTC(2026, 11, 2, 20);
+    await db.batch([
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES ('111', 'B0FRESH001', 'S1', ?)", args: [new Date(t0 - 10 * 60_000).toISOString()] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES ('111', 'B0STALE002', 'S2', ?)", args: [new Date(t0 - 50 * 60_000).toISOString()] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES ('111', 'B0OLDER003', 'S3', ?)", args: [new Date(t0 - 90 * 60_000).toISOString()] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES ('111', 'B0MISSG004', 'S4', ?)", args: [new Date(t0 - 5 * 60_000).toISOString()] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES ('111', 'B0NOTFND05', 'S5', ?)", args: [new Date(t0 - 90 * 60_000).toISOString()] },
+      { sql: "INSERT INTO sp_catalog_snapshots VALUES ('111', ?, 'B0FRESH001', 'done', NULL, ?)", args: [date, new Date(t0 - 10 * 60_000).toISOString()] },
+      { sql: "INSERT INTO sp_catalog_snapshots VALUES ('111', ?, 'B0STALE002', 'done', NULL, ?)", args: [date, new Date(t0 - 50 * 60_000).toISOString()] },
+      { sql: "INSERT INTO sp_catalog_snapshots VALUES ('111', ?, 'B0OLDER003', 'done', NULL, ?)", args: [date, new Date(t0 - 90 * 60_000).toISOString()] },
+      { sql: "INSERT INTO sp_catalog_snapshots VALUES ('111', ?, 'B0NOTFND05', 'failed', 'catalog HTTP 404', ?)", args: [date, new Date(t0 - 90 * 60_000).toISOString()] },
+    ], "write");
+
+    const staleBefore = new Date(t0 - 30 * 60_000).toISOString();
+    const asins = ["B0FRESH001", "B0STALE002", "B0OLDER003", "B0MISSG004", "B0NOTFND05"];
+    expect(await catalogRemaining(db, "111", date, asins, { staleBefore })).toEqual(["B0MISSG004", "B0OLDER003", "B0STALE002"]);
+
+    const catalogCalls = [];
+    const sp = {
+      marketplaceId: "M",
+      async request(method, path) {
+        if (path.startsWith("/fba/inventory/")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path.startsWith("/catalog/")) {
+          catalogCalls.push(path.split("/").pop());
+          return { status: 200, data: item };
+        }
+        return { status: 404, data: {} };
+      },
+    };
+    await syncSellingPartner({ db, sp, profileId: "111", budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, now: () => t0 });
+    expect(catalogCalls).toEqual(["B0MISSG004", "B0OLDER003", "B0STALE002"]);
+
+    // Running again shortly after skips all refreshed ASINs; an hour later refreshes all non-404 ASINs.
+    catalogCalls.length = 0;
+    await syncSellingPartner({ db, sp, profileId: "111", budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, now: () => t0 + 10 * 60_000 });
+    expect(catalogCalls).toEqual([]);
+    await syncSellingPartner({ db, sp, profileId: "111", budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, now: () => t0 + 3600_000 });
+    expect(catalogCalls.sort()).toEqual(["B0FRESH001", "B0MISSG004", "B0OLDER003", "B0STALE002"]);
   });
 });
 

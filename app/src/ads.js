@@ -4467,7 +4467,7 @@
         const tables = [["ALL", "all campaign types"], ...AD_PRODUCTS.filter(([k]) => current.days.some(d => d.adProduct === k))];
         $("#adt", root).innerHTML = current.days.length
           ? tables.map(([k, name]) => `<h4 class="ttl">Advertising trend for ${name}</h4>${k === "ALL" ? allTypesNote(current) : ""}${liveTrend(st, current, k)}`).join("")
-          : `<p class="lead">No Amazon Ads data yet. It syncs every morning, or use Sync now.</p>`;
+          : `<p class="lead">No Amazon Ads data yet. It syncs every hour, or use Sync now.</p>`;
         SP.paintHeat(root);
       };
       const readControls = () => readTrendControls(root, st);
@@ -4625,7 +4625,7 @@
           const anySynced = current.sample || Object.values(current.adTypes || {}).some(t => t.state === "ok");
           out.innerHTML = note + (anySynced
             ? `<p class="lead">No search term data found for “${SP.esc(current.term || selectedTerm())}” and this product in these dates.</p>`
-            : `<p class="lead">No search term data yet. It syncs every morning, or use Sync now.</p>`);
+            : `<p class="lead">No search term data yet. It syncs every hour, or use Sync now.</p>`);
         }
         meta.textContent = syncedNote(current);
         costNote.hidden = !tables.length && real;

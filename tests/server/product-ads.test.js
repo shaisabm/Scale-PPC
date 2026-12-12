@@ -2630,8 +2630,8 @@ describe("productAdsPerformance", () => {
     const dayRowsSeed = [];
     for (let i = 2; i <= 90; i++) {
       const d = new Date(Date.UTC(2026, 10, 26) - i * 86_400_000).toISOString().slice(0, 10);
-      dayRowsSeed.push({ sql: "INSERT INTO ads_synced_days VALUES (?, 'SP', ?, '2026-11-27T23:00:00Z')", args: [profileId, d] });
-      dayRowsSeed.push({ sql: "INSERT INTO ads_product_ad_days VALUES (?, 'SP', ?, '2026-11-27T23:00:00Z')", args: [profileId, d] });
+      dayRowsSeed.push({ sql: "INSERT INTO ads_synced_days VALUES (?, 'SP', ?, '2026-11-28T00:00:00Z')", args: [profileId, d] });
+      dayRowsSeed.push({ sql: "INSERT INTO ads_product_ad_days VALUES (?, 'SP', ?, '2026-11-28T00:00:00Z')", args: [profileId, d] });
     }
     await overlapDb.batch(dayRowsSeed, "write");
     const earlyRun = syncAds({
@@ -3203,7 +3203,7 @@ describe("productAdsPerformance", () => {
     const seed = [];
     for (let i = 2; i <= 90; i++) {
       const d = new Date(Date.UTC(2026, 10, 26) - i * 86_400_000).toISOString().slice(0, 10);
-      seed.push({ sql: "INSERT INTO ads_synced_days VALUES (?, 'SP', ?, '2026-11-27T23:00:00Z')", args: [profileId, d] });
+      seed.push({ sql: "INSERT INTO ads_synced_days VALUES (?, 'SP', ?, '2026-11-27T23:45:00Z')", args: [profileId, d] });
     }
     await db.batch(seed, "write");
     const gate = () => {

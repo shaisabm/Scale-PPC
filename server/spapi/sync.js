@@ -5,14 +5,14 @@ import { addMonths, monthEnd, weekStart } from "../mcp/lib/dates.js";
 
 // Stores Selling Partner API data in Turso for the MCP tools: Sales and Traffic per child ASIN (daily,
 // weekly and monthly, as Amazon publishes each), Search Query Performance (weekly and monthly),
-// and daily snapshots of FBA stock, catalog details, Best Seller Rank, price and fees. Reports are
+// and snapshots of FBA stock, catalog details, Best Seller Rank, price and fees. Reports are
 // requested once per period and collected by later runs, like the Amazon Ads sync.
 
 export const SALES_TRAFFIC = "GET_SALES_AND_TRAFFIC_REPORT";
 export const SQP = "GET_BRAND_ANALYTICS_SEARCH_QUERY_PERFORMANCE_REPORT";
-const STALE_MS = 20 * 3600 * 1000;
+const STALE_MS = 30 * 60_000;
 const GIVE_UP_MS = 24 * 3600 * 1000;
-const FRESH_DAYS = 3; // Orders this recent can still be cancelled or change, so those days refresh daily.
+const FRESH_DAYS = 3; // Orders this recent can still be cancelled or change, so those days refresh hourly.
 const SQP_ASIN_CHARS = 200; // Amazon's limit on the space-separated ASIN list of one SQP request.
 const MAX_ATTEMPTS = 3; // A period whose report failed is requested again up to this many times in all,
 const RETRY_AFTER_MS = 6 * 3600 * 1000; // once this long after each failure.
@@ -56,7 +56,7 @@ export class DeadlineReached extends Error {
 /**
  * Sales and Traffic periods to request, newest first: each day of the last `days` (ending
  * yesterday), each complete week of the last `weeks` and each complete month of the last `months`.
- * A period is due when never stored, or when it's recent and was stored more than 20 hours ago.
+ * A period is due when never stored, or when it's recent and was stored more than 30 minutes ago.
  * `synced` maps "PERIOD|start" to { synced_at, end }.
  */
 export function planSalesTraffic({ today, synced, now, days = 90, weeks = 13, months = 12 }) {
@@ -375,29 +375,68 @@ export async function refreshInventory(db, sp, profileId, date, at, { timeUp = (
   return rows.length;
 }
 
-/** Whether today's inventory refresh has already succeeded (either rows stored or empty snapshot checkpointed). */
-export async function inventorySyncedOn(runner, profileId, date) {
+/**
+ * Whether today's inventory refresh has already succeeded (either rows stored or empty snapshot
+ * checkpointed), optionally requiring it to be at or after `staleBefore` (an ISO timestamp).
+ */
+export async function inventorySyncedOn(runner, profileId, date, { staleBefore = "" } = {}) {
+  const freshInv = staleBefore
+    ? "AND julianday(?) IS NOT NULL AND julianday(synced_at) IS NOT NULL AND julianday(synced_at) >= julianday(?)"
+    : "";
+  const freshRoi = staleBefore
+    ? "AND julianday(?) IS NOT NULL AND julianday(updated_at) IS NOT NULL AND julianday(updated_at) >= julianday(?)"
+    : "";
+  const freshArgs = staleBefore ? [staleBefore, staleBefore] : [];
   const { rows } = await runner.execute({
-    sql: `SELECT 1 FROM sp_inventory WHERE profile_id = ? AND date = ?
+    sql: `SELECT 1 FROM sp_inventory WHERE profile_id = ? AND date = ? ${freshInv}
           UNION ALL
-          SELECT 1 FROM sp_inventory_snapshots WHERE profile_id = ? AND date = ?
+          SELECT 1 FROM sp_inventory_snapshots WHERE profile_id = ? AND date = ? ${freshInv}
           UNION ALL
-          SELECT 1 FROM product_roi_refresh WHERE profile_id = ? AND kind = 'inventory' AND status = 'done' AND last_asin = ?
+          SELECT 1 FROM product_roi_refresh WHERE profile_id = ? AND kind = 'inventory' AND status = 'done' AND last_asin = ? ${freshRoi}
           LIMIT 1`,
-    args: [profileId, date, profileId, date, profileId, date],
+    args: [profileId, date, ...freshArgs, profileId, date, ...freshArgs, profileId, date, ...freshArgs],
   });
   return rows.length > 0;
 }
 
 /**
- * The ASINs among `asins` that today's catalog snapshot hasn't covered yet. Stored ones are covered;
- * a failed one is tried again on the next run, unless Amazon's catalog doesn't have it (HTTP 404),
- * which won't change within the day.
+ * The ASINs among `asins` that today's catalog snapshot hasn't covered yet (or, when `staleBefore`
+ * is given, whose `'done'` snapshot was stored before `staleBefore`). Stored ones within the window
+ * are covered; a failed one is tried again on the next run, unless Amazon's catalog doesn't have
+ * it (HTTP 404), which won't change within the day.
  */
-export async function catalogRemaining(db, profileId, date, asins) {
-  const { rows } = await db.execute({ sql: "SELECT asin FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND (status = 'done' OR (status = 'failed' AND error LIKE '%catalog HTTP 404%'))", args: [profileId, date] });
-  const done = new Set(rows.map(r => String(r.asin)));
-  return asins.filter(a => !done.has(a));
+export async function catalogRemaining(db, profileId, date, asins, { staleBefore = "" } = {}) {
+  const { rows } = await db.execute({
+    sql: "SELECT asin, status, synced_at FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND (status = 'done' OR (status = 'failed' AND error LIKE '%catalog HTTP 404%'))",
+    args: [profileId, date],
+  });
+  if (!staleBefore) {
+    const done = new Set(rows.map(r => String(r.asin)));
+    return asins.filter(a => !done.has(a));
+  }
+  const staleMs = Date.parse(staleBefore);
+  const covered = new Set();
+  const staleAt = new Map();
+  for (const r of rows) {
+    const asin = String(r.asin);
+    if (r.status !== "done") {
+      covered.add(asin);
+      continue;
+    }
+    const ts = String(r.synced_at || "");
+    const ms = /^\d{4}-/.test(ts) ? Date.parse(ts) : NaN;
+    if (Number.isFinite(ms) && Number.isFinite(staleMs) && ms >= staleMs) covered.add(asin);
+    else staleAt.set(asin, Number.isFinite(ms) ? ms : -Infinity);
+  }
+  const missingOrFailed = [];
+  const staleDone = [];
+  for (const a of asins) {
+    if (covered.has(a)) continue;
+    if (staleAt.has(a)) staleDone.push(a);
+    else missingOrFailed.push(a);
+  }
+  staleDone.sort((a, b) => staleAt.get(a) - staleAt.get(b));
+  return [...missingOrFailed, ...staleDone];
 }
 
 /** Compares two ISO-formatted catalog timestamps chronologically so fractional seconds order accurately. */
@@ -922,13 +961,14 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
 
   await collect();
 
-  // Today's snapshots, once a day. The catalog carries on from where a stopped run left it.
-  const inventoryDone = await inventorySyncedOn(db, profileId, today);
+  // Today's snapshots, refreshed when missing or older than STALE_MS. The catalog carries on from where a stopped run left it.
+  const staleBefore = new Date(now() - STALE_MS).toISOString();
+  const inventoryDone = await inventorySyncedOn(db, profileId, today, { staleBefore });
   if (!inventoryDone && !timeUp()) {
     try { await refreshInventory(db, sp, profileId, today, iso(), { timeUp }); }
     catch (err) { if (err instanceof DeadlineReached) stop(); else summary.errors.push(`Inventory: ${err.message}`); }
   }
-  const catalogDue = await catalogRemaining(db, profileId, today, await catalogAsins(db, profileId, adsProfileId));
+  const catalogDue = await catalogRemaining(db, profileId, today, await catalogAsins(db, profileId, adsProfileId), { staleBefore });
   if (catalogDue.length && !timeUp()) {
     try {
       const { errors, complete } = await refreshCatalog(db, sp, profileId, today, catalogDue, iso(), { timeUp, stepTimeUp: () => now() >= deadline });

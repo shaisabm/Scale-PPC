@@ -7,6 +7,7 @@ import { addDays } from "../../server/http.js";
 const PROFILE = "111";
 const LAST = "2026-11-21"; // yesterday in Los Angeles at NOW
 const NOW = Date.UTC(2026, 10, 22, 15); // 07:00 in Los Angeles
+const MINUTE = 60_000;
 const HOUR = 3_600_000;
 
 const datesBetween = (start, end) => {
@@ -16,12 +17,12 @@ const datesBetween = (start, end) => {
 };
 
 // A fake Amazon Ads client: every report has one row per day, and reports finish with `status`.
-function fakeAds({ status = "COMPLETED", sales = 20 } = {}) {
+function fakeAds({ status = "COMPLETED", sales = 20, idPrefix = "report" } = {}) {
   const specs = new Map();
   return {
     created: [],
     async createReport(profileId, spec) {
-      const id = `report-${specs.size + 1}`;
+      const id = `${idPrefix}-${specs.size + 1}`;
       specs.set(id, spec);
       this.created.push(spec);
       return id;
@@ -62,24 +63,24 @@ describe("planWindows", () => {
   });
 
   it("asks for nothing when every day is stored and fresh", () => {
-    const synced = new Map(datesBetween(addDays(LAST, -89), LAST).map(d => [d, new Date(NOW - HOUR).toISOString()]));
+    const synced = new Map(datesBetween(addDays(LAST, -89), LAST).map(d => [d, new Date(NOW - 10 * MINUTE).toISOString()]));
     expect(planWindows({ lastDate: LAST, synced, now: NOW, historyDays: 90 })).toEqual([]);
   });
 
   it("refreshes the 14-day window and the day that just left it once they are stale", () => {
-    const synced = new Map(datesBetween(addDays(LAST, -89), LAST).map(d => [d, new Date(NOW - 2 * 24 * HOUR).toISOString()]));
+    const synced = new Map(datesBetween(addDays(LAST, -89), LAST).map(d => [d, new Date(NOW - HOUR).toISOString()]));
     expect(planWindows({ lastDate: LAST, synced, now: NOW, historyDays: 90 })).toEqual([{ start: addDays(LAST, -14), end: LAST }]);
   });
 
   it("keeps the day that aged out of the window eligible for the next stale check", () => {
-    const recent = new Date(NOW - HOUR).toISOString();
+    const recent = new Date(NOW - 10 * MINUTE).toISOString();
     const synced = new Map(datesBetween(addDays(LAST, -89), LAST).map(d => [d, recent]));
     const edge = addDays(LAST, -14);
-    synced.set(edge, new Date(NOW - 21 * HOUR).toISOString());
+    synced.set(edge, new Date(NOW - 45 * MINUTE).toISOString());
     expect(planWindows({ lastDate: LAST, synced, now: NOW, historyDays: 90 })).toEqual([{ start: edge, end: edge }]);
-    synced.set(edge, new Date(NOW - 19 * HOUR).toISOString());
+    synced.set(edge, new Date(NOW - 20 * MINUTE).toISOString());
     expect(planWindows({ lastDate: LAST, synced, now: NOW, historyDays: 90 })).toEqual([]);
-    synced.set(addDays(LAST, -15), new Date(NOW - 21 * HOUR).toISOString());
+    synced.set(addDays(LAST, -15), new Date(NOW - 45 * MINUTE).toISOString());
     expect(planWindows({ lastDate: LAST, synced, now: NOW, historyDays: 90 })).toEqual([]);
   });
 
@@ -174,14 +175,22 @@ describe("syncAds", () => {
     expect(summary).toEqual({ requested: 5, stored: 5, failed: 0, pending: 0, rows: 150, errors: ["SB: Report request failed: HTTP 401 not authorized for Sponsored Brands"] });
   });
 
-  it("requests nothing new on a run soon after", async () => {
+  it("requests nothing new on a run soon after, and refreshes the fresh window an hour later", async () => {
     const db = createClient({ url: ":memory:" });
     const c = clock();
     await syncAds({ db, ads: fakeAds(), profileId: PROFILE, now: c.now, sleep: c.sleep });
+    c.advance(10 * MINUTE);
+    const soon = fakeAds();
+    expect(await syncAds({ db, ads: soon, profileId: PROFILE, now: c.now, sleep: c.sleep })).toMatchObject({ requested: 0, stored: 0 });
+    expect(soon.created).toEqual([]);
     c.advance(HOUR);
-    const again = fakeAds();
-    expect(await syncAds({ db, ads: again, profileId: PROFILE, now: c.now, sleep: c.sleep })).toMatchObject({ requested: 0, stored: 0 });
-    expect(again.created).toEqual([]);
+    const hourly = fakeAds({ idPrefix: "hourly" });
+    expect(await syncAds({ db, ads: hourly, profileId: PROFILE, now: c.now, sleep: c.sleep })).toMatchObject({ requested: 3, stored: 3 });
+    expect(hourly.created.map(s => [s.configuration.reportTypeId, s.startDate, s.endDate])).toEqual([
+      ["spAdvertisedProduct", addDays(LAST, -14), LAST],
+      ["sbCampaigns", addDays(LAST, -14), LAST],
+      ["sdCampaigns", addDays(LAST, -14), LAST],
+    ]);
   });
 
   it("leaves unfinished reports for the next run, which stores them without asking again", async () => {
@@ -201,8 +210,8 @@ describe("syncAds", () => {
     expect(await syncAds({ db, ads: failing, profileId: PROFILE, now: c.now, sleep: c.sleep })).toMatchObject({ requested: 7, stored: 6, failed: 1 });
     const { rows } = await db.execute("SELECT error FROM ads_report_requests WHERE report_id = 'report-1'");
     expect(rows[0].error).toBe("Amazon said no");
-    c.advance(HOUR);
-    const retry = fakeAds();
+    c.advance(10 * MINUTE);
+    const retry = fakeAds({ idPrefix: "retry" });
     await syncAds({ db, ads: retry, profileId: PROFILE, now: c.now, sleep: c.sleep });
     expect(retry.created.map(s => [s.configuration.reportTypeId, s.startDate])).toEqual([["spAdvertisedProduct", addDays(LAST, -89)]]);
   });

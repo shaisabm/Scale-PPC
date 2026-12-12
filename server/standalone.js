@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 // Runs Scale PPC as one Node process outside Vercel (Docker, Coolify): app/dist as static files, the
 // api/ functions at the paths Vercel gives them, vercel.json's rewrites, and the scheduled jobs in
 // crons.json. The jobs live outside vercel.json so that Vercel never schedules them: this server is
-// the only one that runs the daily sync. `node server/standalone.js` starts it on PORT (3000).
+// the only one that runs the hourly sync. `node server/standalone.js` starts it on PORT (3000).
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
@@ -217,6 +217,7 @@ export function startCrons({ crons = [], handle, env = process.env, origin = "ht
   let lastMinute = "";
   // The runs call `handle` directly, not through the HTTP server, so closing the server doesn't wait for them.
   const active = new Set();
+  const running = new Set();
   const run = async ({ path }) => {
     const started = Date.now();
     try {
@@ -234,7 +235,15 @@ export function startCrons({ crons = [], handle, env = process.env, origin = "ht
     lastMinute = minute;
     for (const cron of crons) {
       if (!cronMatches(cron.schedule, date)) continue;
-      const job = run(cron).finally(() => active.delete(job));
+      if (running.has(cron)) {
+        log.info(`cron ${cron.path}: skipped (previous run still in progress)`);
+        continue;
+      }
+      running.add(cron);
+      const job = run(cron).finally(() => {
+        running.delete(cron);
+        active.delete(job);
+      });
       active.add(job);
     }
   };

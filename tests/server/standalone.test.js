@@ -10,7 +10,10 @@ const quiet = { info() {}, warn() {}, error() {} };
 const at = iso => new Date(iso);
 
 describe("cronMatches", () => {
-  it("fires vercel.json's daily schedules at that UTC minute only", () => {
+  it("fires hourly and daily schedules at their UTC minutes only", () => {
+    expect(cronMatches("0 * * * *", at("2026-12-09T00:00:30Z"))).toBe(true);
+    expect(cronMatches("0 * * * *", at("2026-12-09T13:00:30Z"))).toBe(true);
+    expect(cronMatches("0 * * * *", at("2026-12-09T13:01:00Z"))).toBe(false);
     expect(cronMatches("0 13 * * *", at("2026-12-09T13:00:30Z"))).toBe(true);
     expect(cronMatches("0 13 * * *", at("2026-12-09T13:01:00Z"))).toBe(false);
     expect(cronMatches("0 13 * * *", at("2026-12-09T14:00:00Z"))).toBe(false);
@@ -242,6 +245,25 @@ describe("startCrons", () => {
     vi.useRealTimers();
   });
 
+  it("skips starting another run of a job while its previous run is still in progress", async () => {
+    vi.useFakeTimers();
+    let finish;
+    const handle = vi.fn(() => (finish ? Promise.resolve(new Response("{}")) : new Promise(resolve => (finish = () => resolve(new Response("{}"))))));
+    const hourly = [{ path: "/api/sync/ads", schedule: "0 * * * *" }];
+    const times = ["2026-12-09T13:00:05Z", "2026-12-09T14:00:05Z", "2026-12-09T15:00:05Z"];
+    let i = 0;
+    const stop = startCrons({ crons: hourly, handle, env: { VERCEL_ENV: "production", CRON_SECRET: "s3cret" }, log: quiet, now: () => at(times[Math.min(i++, times.length - 1)]), intervalMs: 1000 });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(handle).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(handle).toHaveBeenCalledTimes(1);
+    finish();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(handle).toHaveBeenCalledTimes(2);
+    await stop();
+    vi.useRealTimers();
+  });
+
   it("settles at once when nothing is running or the jobs are off", async () => {
     const stop = startCrons({ crons, handle: vi.fn(), env: { VERCEL_ENV: "production", CRON_SECRET: "s3cret" }, log: quiet, now: () => at("2026-12-09T12:00:00Z") });
     await expect(stop()).resolves.toBeUndefined();
@@ -307,11 +329,10 @@ describe("closeGracefully", () => {
 });
 
 describe("crons.json", () => {
-  it("holds the daily Ads sync, at paths a real function serves", () => {
+  it("holds the hourly Ads and Seller Central sync, at a path a real function serves", () => {
     const crons = loadCrons(REPO);
     expect(crons).toEqual([
-      { path: "/api/sync/ads?run=request", schedule: "0 13 * * *" },
-      { path: "/api/sync/ads?run=collect", schedule: "0 14 * * *" },
+      { path: "/api/sync/ads", schedule: "0 * * * *" },
     ]);
     const routes = apiRoutes(join(REPO, "api"));
     for (const { path } of crons) expect(matchApi(routes, new URL(path, "http://x").pathname)).toMatch(/api[/\\]sync[/\\]ads\.js$/);

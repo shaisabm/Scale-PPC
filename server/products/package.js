@@ -439,7 +439,7 @@ export async function refreshProductPackages(db, { profileId, sp, ads = null, ti
   if (ads && !timeUp()) {
     const remaining = Math.max(1000, Math.min(5000, deadline - now() - REFRESH_RESERVE_MS));
     try {
-      await refreshProducts(db, ads, profileId, at, { timeoutMs: remaining, missingOnly: true });
+      await refreshProducts(db, ads, profileId, at, { timeoutMs: remaining, missingOnly: true, excludeAsins: hiddenAsins });
     } catch (err) {
       errors.push(`Ads metadata: ${err.message}`);
     }

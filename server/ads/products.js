@@ -46,7 +46,7 @@ const beforeCutoff = (ts, cutoff, cutoffMs) => {
  * `staleBefore` (an ISO time), ASINs stored or tried since then are skipped, so a pass cut off by
  * its time limit carries on where it stopped.
  */
-export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, missingImageOnly = false, staleBefore = "", extraAsins = [], extraOnly = false, onStored } = {}) {
+export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, missingImageOnly = false, staleBefore = "", extraAsins = [], extraOnly = false, excludeAsins = null, onStored } = {}) {
   await migrate(db);
   const deadline = signal ?? AbortSignal.timeout(timeoutMs);
   // History rows list an ad group's ASINs comma-separated; a group advertising several needs them all.
@@ -63,7 +63,9 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
   const hasImageByAsin = new Set(existingRows.rows.filter(r => String(r.image_url || "").trim() !== "").map(r => String(r.asin)));
   const attemptedByAsin = new Map(attemptRows.rows.map(r => [String(r.asin), String(r.attempted_at || "")]));
   const extra = (extraAsins || []).map(a => String(a || "").trim().toUpperCase()).filter(Boolean);
-  const allAsins = [...new Set(extraOnly ? extra : [...known.rows.flatMap(r => String(r.asin).split(",")), ...extra])].filter(Boolean);
+  const excluded = new Set([...(excludeAsins || [])].map(a => String(a || "").trim().toUpperCase()).filter(Boolean));
+  const allAsins = [...new Set(extraOnly ? extra : [...known.rows.flatMap(r => String(r.asin).split(",")), ...extra])]
+    .filter(a => a && !excluded.has(a));
   const isIso = ts => /^\d{4}-/.test(ts);
   const byOldestStamp = stampMap => (a, b) => {
     const ta = stampMap.get(a) || "", tb = stampMap.get(b) || "";

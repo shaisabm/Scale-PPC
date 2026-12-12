@@ -920,8 +920,14 @@ export async function refreshRoiProducts(db, {
           });
           return start;
         });
+        const hiddenRes = await db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] });
+        const hiddenAsins = toHiddenAsinSet(hiddenRes.rows);
         const timeoutMs = Math.max(1, Math.min(8000, deadline - now()));
-        await refreshProducts(db, ads, profileId, new Date(now()).toISOString(), { timeoutMs, staleBefore: passStart });
+        await refreshProducts(db, ads, profileId, new Date(now()).toISOString(), {
+          timeoutMs,
+          staleBefore: passStart,
+          excludeAsins: hiddenAsins,
+        });
       } catch (err) {
         adsSkipped = true;
         if (err.name !== "AbortError" && err.name !== "TimeoutError" && !timeUp()) {

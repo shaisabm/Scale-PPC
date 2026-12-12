@@ -704,6 +704,9 @@ describe("Products settings and collector follow-ups", () => {
       await db.batch([
         { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0HIDHYD01', 'S1', 'Hidden', 10, '', '2026-12-10T01:00:00Z')", args: [PROFILE] },
         { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0VISHYD01', 'S2', 'Visible', 10, 'Active', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO ads_daily (profile_id, date, ad_product, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, '2026-12-09', 'SP', 'c1', 'ag1', 'B0HIDHYD01', 10, 1, 1, 0, 0, 0)", args: [PROFILE] },
+        { sql: "INSERT INTO ads_product_ads (profile_id, ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at) VALUES (?, 'SP', 'ad-hid', 'c1', 'ag1', 'B0HIDHYD01', 'S1', 'enabled', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO ads_search_product_history (profile_id, ad_product, campaign_id, ad_group_id, asins, valid_from, valid_to, observed_at) VALUES (?, 'SB', 'c2', 'ag2', 'B0HIDHYD01,B0HIDHYD02', '2026-12-01', '2026-12-09', '2026-12-10T01:00:00Z')", args: [PROFILE] },
         { sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0HIDHYD01', 1, '2026-12-10T02:00:00Z')", args: [PROFILE] },
       ], "write");
 

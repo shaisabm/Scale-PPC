@@ -2248,6 +2248,14 @@ describe("ROI retry bookkeeping, fee amounts, prices and freshness", () => {
         sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0HIDEROI1', 1, '2026-12-11T11:00:00Z')",
         args: [profileId],
       },
+      {
+        sql: "INSERT INTO ads_daily (profile_id, date, ad_product, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, '2026-12-10', 'SP', 'c1', 'ag1', 'B0HIDEROI1', 10, 1, 1, 0, 0, 0)",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO ads_daily (profile_id, date, ad_product, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, '2026-12-10', 'SP', 'c1', 'ag1', 'B0SHOWROI1', 10, 1, 1, 0, 0, 0)",
+        args: [profileId],
+      },
     ], "write");
 
     expect((await listRoiProducts(db, { profileId, now: NOW })).products.map(p => p.asin)).toEqual(["B0SHOWROI1"]);
@@ -2273,9 +2281,17 @@ describe("ROI retry bookkeeping, fee amounts, prices and freshness", () => {
         return feeEstimate(6.1);
       },
     };
-    const refreshed = await refreshRoiProducts(db, { profileId, sp, now: () => NOW });
+    const adsSeen = [];
+    const ads = {
+      async request(_m, _path, { body }) {
+        adsSeen.push(...(body?.asins || []));
+        return { status: 200, data: { ProductMetadataList: [] } };
+      },
+    };
+    const refreshed = await refreshRoiProducts(db, { profileId, sp, ads, now: () => NOW });
     expect(refreshed.products.map(p => p.asin)).toEqual(["B0SHOWROI1"]);
     expect(spSeen).toEqual(["B0SHOWROI1"]);
+    expect(adsSeen).toEqual(["B0SHOWROI1"]);
 
     // Unhiding restores the listing on /Products/ROI.
     await db.execute({ sql: "UPDATE product_settings SET hidden = 0 WHERE profile_id = ? AND asin = 'B0HIDEROI1'", args: [profileId] });

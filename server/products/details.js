@@ -908,7 +908,11 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
     } else {
       try {
         const asins = await visibleCatalogAsins();
-        summary.metadataUpdated = await refreshProducts(db, ads, profileId, at, { timeoutMs: Math.min(8000, remainingMs), extraAsins: asins });
+        summary.metadataUpdated = await refreshProducts(db, ads, profileId, at, {
+          timeoutMs: Math.min(8000, remainingMs),
+          extraAsins: asins,
+          extraOnly: true,
+        });
         await markAdsImageDone(db, profileId, today, asins, at);
       } catch (err) {
         warnings.push(`Ads metadata refresh: ${err.message}`);
@@ -1000,6 +1004,7 @@ async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZ
       await refreshProducts(db, ads, profileId, atAds, {
         timeoutMs: Math.min(5000, Math.max(0, deadline - now())),
         extraAsins: reserved,
+        extraOnly: true,
       });
       await finalizeAdsImageAttempts(db, profileId, today, reserved, "done", new Date(now()).toISOString());
     } catch {

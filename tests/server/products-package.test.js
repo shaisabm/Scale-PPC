@@ -724,6 +724,14 @@ describe("/api/products?view=package & /api/ads/product-image", () => {
         args: [profileId],
       },
       {
+        sql: "INSERT INTO ads_daily (profile_id, date, ad_product, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, '2026-12-03', 'SP', 'c1', 'ag1', 'B0HIDEPKG1', 10, 1, 1, 0, 0, 0)",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO ads_daily (profile_id, date, ad_product, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, '2026-12-03', 'SP', 'c1', 'ag1', 'B0SHOWPKG1', 10, 1, 1, 0, 0, 0)",
+        args: [profileId],
+      },
+      {
         sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, package, updated_at)
               VALUES ('other-pkg-profile', 'B0HIDEPKG1', 'SKU-O', '', 'Other Profile Pkg', NULL, '2026-12-03T00:00:00Z')`,
       },
@@ -743,9 +751,17 @@ describe("/api/products?view=package & /api/ads/product-image", () => {
         return { status: 200, data: { payload: [] } };
       },
     };
-    const refreshed = await refreshProductPackages(db, { profileId, sp });
+    const adsSeen = [];
+    const ads = {
+      async request(_m, _path, { body }) {
+        adsSeen.push(...(body?.asins || []));
+        return { status: 200, data: { ProductMetadataList: [] } };
+      },
+    };
+    const refreshed = await refreshProductPackages(db, { profileId, sp, ads });
     expect(refreshed.products.map(p => p.asin)).toEqual(["B0SHOWPKG1"]);
     expect(spSeen).toEqual(["B0SHOWPKG1"]);
+    expect(adsSeen).toEqual(["B0SHOWPKG1"]);
 
     await db.execute({ sql: "UPDATE product_settings SET hidden = 0 WHERE profile_id = ? AND asin = 'B0HIDEPKG1'", args: [profileId] });
     expect((await listProductPackages(db, { profileId })).products.map(p => p.asin).sort()).toEqual(["B0HIDEPKG1", "B0SHOWPKG1"]);

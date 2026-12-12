@@ -1,0 +1,777 @@
+// @vitest-environment happy-dom
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { openApp, stubFetch, stubNavigation } from "./load-app.js";
+
+afterEach(() => localStorage.clear());
+
+const gridRows = () => [...document.querySelectorAll('[data-grid="inv"] tbody tr[data-k]')];
+const sumRow = () => document.querySelector('[data-grid="inv"] tbody tr.sumrow');
+const headers = () => [...document.querySelectorAll('[data-grid="inv"] thead tr:last-child th')].map(th =>
+  [...th.childNodes].filter(n => !n.classList?.contains("th-tools")).map(n => n.textContent).join("").trim());
+const groupHeaders = () => [...document.querySelectorAll('[data-grid="inv"] thead tr.ghead th')].map(th => [th.textContent.trim(), Number(th.getAttribute("colspan") || 1)]);
+
+describe("/Products/InventoryValue", () => {
+  it("renders sample inventory value using the shared grid with grouped headers, tooltips, filter funnels, and totals", async () => {
+    const fetch = stubFetch({});
+    openApp("/Products/InventoryValue", { env: "preview", realData: false });
+
+    await vi.waitFor(() => expect(gridRows()).toHaveLength(3));
+    expect(fetch).not.toHaveBeenCalled();
+
+    expect(groupHeaders()).toEqual([
+      ["", 4],
+      ["Stock location", 12],
+      ["Payout value", 3],
+      ["", 1],
+    ]);
+    expect(headers()).toEqual([
+      "Product", "ASIN", "Price", "Payout",
+      "Production", "Freight", "To 3PL", "To AWD", "3PL", "3PL to FBA", "Inbound", "Available", "Transfer", "AWD to FBA", "AWD", "Total",
+      "Incoming", "In Amazon", "Total",
+      "Action",
+    ]);
+
+    // Filter funnels match reference: ASIN, AWD to FBA, AWD, and Stock location Total only.
+    const funnels = [...document.querySelectorAll('[data-grid="inv"] [data-gfilter]')].map(b => b.dataset.gfilter);
+    expect(funnels).toEqual(["asin", "awdToFba", "awd", "totalStock"]);
+    expect(document.querySelector('[data-grid="inv"] thead [data-gsort="asin"]')).toBeNull();
+    expect(document.querySelector('[data-grid="inv"] thead [data-gsort="totalStock"]')).not.toBeNull();
+
+    // Info icon tooltips match reference descriptions.
+    const tips = [...document.querySelectorAll('[data-grid="inv"] thead th .i')].map(el => el.getAttribute("title"));
+    expect(tips).toEqual([
+      "Stocks in 3PL warehouse.",
+      "FBA inbound shipments shipped to or being received at Amazon.",
+      "Stocks being internally transferred between Amazon warehouses.",
+      "Stocks in AWD warehouse.",
+      "Estimated value of stocks across Production, Freight, To 3PL, To AWD, 3PL, and 3PL to FBA based on payout from Amazon.",
+      "Estimated value of stocks currently in Amazon based on payout from Amazon.",
+    ]);
+
+    // Total row at top with blue Payout value totals.
+    expect(sumRow().children[0].textContent).toBe("▾ Total");
+    expect(sumRow().children[10].textContent).toBe("10");
+    expect(sumRow().children[11].textContent).toBe("228");
+    expect(sumRow().children[12].textContent).toBe("4");
+    expect(sumRow().children[15].textContent).toBe("242");
+    expect(sumRow().children[17].textContent).toBe("$3,138.74");
+    expect(sumRow().children[17].classList.contains("inv-sum-blue")).toBe(true);
+    expect(sumRow().children[18].textContent).toBe("$3,138.74");
+    expect(sumRow().children[18].classList.contains("inv-sum-blue")).toBe(true);
+
+    // Zero-stock row sorts last and keeps location/value cells blank.
+    expect(gridRows().map(r => r.dataset.k)).toEqual(["DEMO1001AA", "DEMO1002BB", "DEMO1003CC"]);
+    expect(gridRows()[2].children[10].textContent).toBe("");
+    expect(gridRows()[2].children[11].textContent).toBe("");
+    expect(gridRows()[2].children[15].textContent).toBe("");
+    expect(gridRows()[2].children[17].textContent).toBe("");
+    expect(document.querySelector(".grid-foot").textContent).toContain("Items 1 to 3 of 3");
+  });
+
+  it("loads live data, supports price simulation, inline/modal pipeline persistence, filtering, refresh, and CSV export", async () => {
+    const livePayload = {
+      snapshotDate: "2026-12-07",
+      syncedAt: "2026-12-07T14:00:00Z",
+      hasSpCreds: true,
+      rows: [
+        {
+          asin: "B0GWFSPMYQ", sku: "SLX-BLK-01", title: "Black Jump Rope",
+          image: "/api/ads/product-image?asin=B0GWFSPMYQ",
+          price: 26.99, referralRate: 4.05 / 26.99, fbaFee: 8.27, otherFees: 0, hasFees: true,
+          prod: 0, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0,
+          inbound: 5, avail: 130, transfer: 1, awdToFba: 0, awd: 0,
+        },
+        {
+          asin: "B0GV9B5Z8H", sku: "SLX-PNK-01", title: "Pink Jump Rope",
+          image: "/api/ads/product-image?asin=B0GV9B5Z8H",
+          price: 26.99, referralRate: 4.05 / 26.99, fbaFee: 8.27, otherFees: 0, hasFees: true,
+          prod: 0, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0,
+          inbound: 0, avail: 45, transfer: 2, awdToFba: 0, awd: 0,
+        },
+        {
+          asin: "B0HMPR79CZ", sku: "SLX-CNT-01", title: "Counter Jump Rope",
+          image: "/api/ads/product-image?asin=B0HMPR79CZ",
+          price: 14.99, referralRate: 2.25 / 14.99, fbaFee: 5.53, otherFees: 0, hasFees: true,
+          prod: 0, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0,
+          inbound: 0, avail: 0, transfer: 0, awdToFba: 0, awd: 0,
+        },
+      ],
+    };
+    const fetch = stubFetch({
+      "GET /api/products": livePayload,
+      "PUT /api/products": init => JSON.parse(init.body),
+      "POST /api/products": {
+        ...livePayload,
+        rows: livePayload.rows.map(r => (r.asin === "B0GWFSPMYQ" ? { ...r, avail: 140 } : r)),
+      },
+    });
+    stubNavigation();
+
+    openApp("/Products/InventoryValue", { env: "production" });
+    await vi.waitFor(() => expect(gridRows()).toHaveLength(3));
+
+    // Verify exact reference totals and product image URL.
+    expect(gridRows()[0].querySelector("img.zero-thumb").getAttribute("src")).toBe("/api/ads/product-image?asin=B0GWFSPMYQ");
+    expect(gridRows()[0].children[3].textContent).toBe("$14.67");
+    expect(gridRows()[0].children[10].textContent).toBe("5");
+    expect(gridRows()[0].children[17].textContent).toBe("$1,995.12");
+    expect(sumRow().children[10].textContent).toBe("5");
+    expect(sumRow().children[15].textContent).toBe("183");
+    expect(sumRow().children[17].textContent).toBe("$2,684.61");
+
+    // Simulate price change on B0GWFSPMYQ: 26.99 -> 24.99 (no PUT/POST call).
+    const callsBeforeSim = fetch.mock.calls.length;
+    document.querySelector('[data-inv-price][data-asin="B0GWFSPMYQ"]').click();
+    const priceInput = document.querySelector("[data-inv-input]");
+    expect(priceInput).not.toBeNull();
+    priceInput.value = "24.99";
+    priceInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+
+    expect(fetch.mock.calls.length).toBe(callsBeforeSim);
+    expect(gridRows()[0].children[3].textContent).toBe("$12.97");
+    expect(gridRows()[0].children[17].textContent).toBe("$1,763.92");
+    expect(sumRow().children[17].textContent).toBe("$2,453.41");
+
+    // Edit Production inline on B0GWFSPMYQ -> 20, persists via PUT /api/products?view=inventory-value.
+    const putCalls = () => fetch.mock.calls.filter(([, i]) => i?.method === "PUT");
+    const putCountBeforeInline = putCalls().length;
+    document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').click();
+    const prodInput = document.querySelector("[data-inv-input]");
+    prodInput.value = "20";
+    prodInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+
+    await vi.waitFor(() => expect(putCalls()).toHaveLength(putCountBeforeInline + 1));
+    expect(putCalls()[putCountBeforeInline][0]).toBe("/api/products?view=inventory-value");
+    expect(JSON.parse(putCalls()[putCountBeforeInline][1].body)).toMatchObject({ asin: "B0GWFSPMYQ", prod: 20 });
+    expect(gridRows()[0].children[15].textContent).toBe("156");
+    expect(gridRows()[0].children[16].textContent).toBe("$259.40");
+    expect(gridRows()[0].children[18].textContent).toBe("$2,023.32");
+    expect(sumRow().children[16].textContent).toBe("$259.40");
+    expect(sumRow().children[18].textContent).toBe("$2,712.81");
+
+    // Action button opens modal to edit pipeline stock for B0GV9B5Z8H.
+    const putCountBeforeModal = putCalls().length;
+    document.querySelector('[data-inv-edit="B0GV9B5Z8H"]').click();
+    const modal = document.querySelector(".modal");
+    expect(modal).not.toBeNull();
+    modal.querySelector('[name="freight"]').value = "10";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(putCalls()).toHaveLength(putCountBeforeModal + 1));
+    expect(putCalls()[putCountBeforeModal][0]).toBe("/api/products?view=inventory-value");
+    expect(JSON.parse(putCalls()[putCountBeforeModal][1].body)).toMatchObject({ asin: "B0GV9B5Z8H", freight: 10 });
+    await vi.waitFor(() => expect(gridRows()[1].children[16].textContent).toBe("$146.70"));
+
+    // Escape cancels price edit without changing values; switching directly between inline editors commits the first.
+    document.querySelector('[data-inv-price][data-asin="B0GWFSPMYQ"]').click();
+    const escInput = document.querySelector("[data-inv-input]");
+    escInput.value = "99.99";
+    escInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(gridRows()[0].children[3].textContent).toBe("$12.97");
+
+    document.querySelector('[data-inv-price][data-asin="B0GWFSPMYQ"]').click();
+    document.querySelector("[data-inv-input]").value = "26.99";
+    const nextTrigger = document.querySelector('[data-inv-loc="to3pl"][data-asin="B0GWFSPMYQ"]');
+    nextTrigger.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+    nextTrigger.click();
+    expect(gridRows()[0].children[3].textContent).toBe("$14.67");
+    const to3plInput = document.querySelector("[data-inv-input]");
+    expect(to3plInput.dataset.field).toBe("to3pl");
+    to3plInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+
+    // Instant search matches title/ASIN/SKU, not hidden fee parameters, and updates Total row.
+    const search = document.querySelector('[data-gsearch="inv"]');
+    search.value = "8.27";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(gridRows()).toHaveLength(0);
+    search.value = "Pink Jump";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(gridRows().map(r => r.dataset.k)).toEqual(["B0GV9B5Z8H"]);
+    expect(sumRow().children[15].textContent).toBe("57");
+    search.value = "";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(gridRows()).toHaveLength(3);
+
+    // Filter with numeric column filter on Total (>= 100) and verify Total row updates to matching row only.
+    document.querySelector('[data-gfilter="totalStock"]').click();
+    const op0 = document.querySelector('.grid-num-filter-pop [data-gfilter-op="0"]');
+    const val0 = document.querySelector('.grid-num-filter-pop [data-gfilter-val="0"]');
+    op0.value = "gte";
+    val0.value = "100";
+    val0.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector('.grid-num-filter-pop [data-gfilter-apply]').click();
+
+    expect(gridRows().map(r => r.dataset.k)).toEqual(["B0GWFSPMYQ"]);
+    expect(sumRow().children[15].textContent).toBe("156");
+    expect(document.querySelector(".grid-foot").textContent).toContain("Items 1 to 1 of 1");
+
+    // CSV export includes only the filtered row and the Inbound column.
+    const save = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:inv-csv");
+    const anchor = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      document.querySelector('[data-act="invcsv"]').click();
+      const reader = new FileReader();
+      reader.readAsText(save.mock.calls[0][0]);
+      await vi.waitFor(() => {
+        expect(reader.result).toContain("Inbound,Available");
+        expect(reader.result).toContain("B0GWFSPMYQ");
+        expect(reader.result).toContain(",5,130,1,");
+        expect(reader.result).not.toContain("B0GV9B5Z8H");
+      });
+    } finally {
+      save.mockRestore();
+      anchor.mockRestore();
+    }
+
+    // Refresh products posts to /api/products and updates the grid.
+    document.querySelector('[data-gfilter="totalStock"]').click();
+    document.querySelector('.grid-num-filter-pop [data-gfilter-remove]').click();
+    document.querySelector('[data-act="refresh"]').click();
+    await vi.waitFor(() => expect(gridRows()[0].children[11].textContent).toBe("140"));
+    expect(document.querySelector("#toast").textContent).toContain("Products refreshed.");
+  });
+
+  it("redirects signed-out users to login and reverts failed pipeline saves", async () => {
+    stubFetch({
+      "GET /api/products": { status: 401, json: { error: "Sign in required." } },
+    });
+    const assign = stubNavigation();
+    openApp("/Products/InventoryValue", { env: "production" });
+    await vi.waitFor(() => expect(assign).toHaveBeenCalledWith("/Identity/Login?next=%2FProducts%2FInventoryValue"));
+
+    stubFetch({
+      "GET /api/products": {
+        rows: [{
+          asin: "B0GWFSPMYQ", sku: "SLX-1", title: "Black Rope",
+          price: 26.99, referralRate: 0.15, fbaFee: 8.27, otherFees: 0, hasFees: true,
+          avail: 10, transfer: 0,
+        }],
+      },
+      "PUT /api/products": { status: 500, json: { error: "Save failed." } },
+    });
+    openApp("/Products/InventoryValue", { env: "production" });
+    await vi.waitFor(() => expect(gridRows()).toHaveLength(1));
+
+    document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').click();
+    const input = document.querySelector("[data-inv-input]");
+    input.value = "5";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+
+    await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Save failed."));
+    expect(gridRows()[0].children[15].textContent).toBe("10");
+  });
+
+  it("serializes per-ASIN saves, isolates partial rollbacks, and preserves edits across refresh", async () => {
+    function deferred() {
+      let resolve, reject;
+      const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+      return { promise, resolve, reject };
+    }
+
+    const baseRow = {
+      asin: "B0GWFSPMYQ", sku: "SLX-1", title: "Black Rope",
+      price: 26.99, referralRate: 0.15, fbaFee: 8.27, otherFees: 0, hasFees: true,
+      avail: 10, transfer: 0, prod: 0, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0,
+    };
+    const putQueue = [];
+    const postQueue = [];
+    const fetch = vi.fn((url, init = {}) => {
+      const method = init.method || "GET";
+      if (method === "GET") {
+        return Promise.resolve(new Response(JSON.stringify({ rows: [baseRow] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }));
+      }
+      if (method === "PUT") {
+        const d = deferred();
+        putQueue.push({ url, body: JSON.parse(init.body), ...d });
+        return d.promise;
+      }
+      if (method === "POST") {
+        const d = deferred();
+        postQueue.push({ url, body: JSON.parse(init.body), ...d });
+        return d.promise;
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+    vi.stubGlobal("fetch", fetch);
+    stubNavigation();
+
+    openApp("/Products/InventoryValue", { env: "production" });
+    await vi.waitFor(() => expect(gridRows()).toHaveLength(1));
+
+    // Edit 1 (prod = 10) and Edit 2 (freight = 20) while Edit 1 is still in flight: second PUT must wait.
+    document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').click();
+    let input = document.querySelector("[data-inv-input]");
+    input.value = "10";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+
+    await vi.waitFor(() => expect(putQueue).toHaveLength(1));
+
+    document.querySelector('[data-inv-loc="freight"][data-asin="B0GWFSPMYQ"]').click();
+    input = document.querySelector("[data-inv-input]");
+    input.value = "20";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+
+    await Promise.resolve();
+    expect(putQueue).toHaveLength(1);
+
+    // Edit 1 fails: only prod rolls back, freight stays 20, and queued Edit 2 sends only changed field (freight=20).
+    putQueue[0].resolve(new Response(JSON.stringify({ error: "Save A failed." }), {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
+    }));
+    await vi.waitFor(() => expect(putQueue).toHaveLength(2));
+    expect(putQueue[1].body).toEqual({ asin: "B0GWFSPMYQ", freight: 20 });
+    expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("..");
+    expect(document.querySelector('[data-inv-loc="freight"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("20");
+    expect(gridRows()[0].children[15].textContent).toBe("30");
+
+    putQueue[1].resolve(new Response(JSON.stringify({ asin: "B0GWFSPMYQ", prod: 0, freight: 20 }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }));
+    await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Save A failed."));
+
+    // Refresh waits for a prior pending save before POSTing, and preserves edits saved while POST is in flight.
+    document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').click();
+    input = document.querySelector("[data-inv-input]");
+    input.value = "5";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await vi.waitFor(() => expect(putQueue).toHaveLength(3));
+
+    document.querySelector('[data-act="refresh"]').click();
+    await Promise.resolve();
+    expect(postQueue).toHaveLength(0);
+
+    putQueue[2].resolve(new Response(JSON.stringify({ asin: "B0GWFSPMYQ", prod: 5, freight: 20 }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }));
+    await vi.waitFor(() => expect(postQueue).toHaveLength(1));
+
+    // Edit made while refresh POST is in flight completes first; delayed stale refresh (prod=5) must not overwrite it.
+    document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').click();
+    input = document.querySelector("[data-inv-input]");
+    input.value = "15";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await vi.waitFor(() => expect(putQueue).toHaveLength(4));
+    expect(putQueue[3].body).toEqual({ asin: "B0GWFSPMYQ", prod: 15 });
+    putQueue[3].resolve(new Response(JSON.stringify({ asin: "B0GWFSPMYQ", prod: 15, freight: 20 }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }));
+    await Promise.resolve();
+
+    // Another edit left pending (PUT still in flight) when stale refresh returns must also survive.
+    document.querySelector('[data-inv-loc="freight"][data-asin="B0GWFSPMYQ"]').click();
+    input = document.querySelector("[data-inv-input]");
+    input.value = "25";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await vi.waitFor(() => expect(putQueue).toHaveLength(5));
+
+    // Start an uncommitted inline draft while POST is in flight; refresh redraw must preserve it without auto-saving.
+    document.querySelector('[data-inv-loc="to3pl"][data-asin="B0GWFSPMYQ"]').click();
+    const draftInput = document.querySelector("[data-inv-input]");
+    draftInput.value = "18";
+
+    postQueue[0].resolve(new Response(JSON.stringify({
+      rows: [{ ...baseRow, avail: 12, prod: 5, freight: 20 }],
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+
+    await vi.waitFor(() => expect(gridRows()[0].children[11].textContent).toBe("12"));
+    expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("15");
+    expect(document.querySelector('[data-inv-loc="freight"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("25");
+    expect(gridRows()[0].children[15].textContent).toBe("52");
+    expect(putQueue).toHaveLength(5);
+    const preservedDraft = document.querySelector('[data-inv-input][data-field="to3pl"]');
+    expect(preservedDraft).not.toBeNull();
+    expect(preservedDraft.value).toBe("18");
+    preservedDraft.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(putQueue).toHaveLength(5);
+
+    putQueue[4].resolve(new Response(JSON.stringify({ asin: "B0GWFSPMYQ", prod: 15, freight: 25 }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }));
+    await Promise.resolve();
+
+    // Invalid number input (badInput with empty value) rejects without clearing existing stock.
+    document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').click();
+    const badEl = document.querySelector("[data-inv-input]");
+    badEl.value = "";
+    Object.defineProperty(badEl, "validity", { value: { badInput: true }, configurable: true });
+    badEl.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(putQueue).toHaveLength(5);
+    expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("15");
+    expect(document.querySelector("#toast").textContent).toContain("Enter a whole number of 0 or more.");
+
+    // Edit modal opened before a refresh finishes still writes against the live row after g.rows is replaced.
+    document.querySelector('[data-inv-edit="B0GWFSPMYQ"]').click();
+    document.querySelector('[data-act="refresh"]').click();
+    await vi.waitFor(() => expect(postQueue).toHaveLength(2));
+    postQueue[1].resolve(new Response(JSON.stringify({
+      rows: [{ ...baseRow, avail: 14, prod: 15, freight: 25 }],
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    await vi.waitFor(() => expect(gridRows()[0].children[11].textContent).toBe("14"));
+
+    const openModal = document.querySelector(".modal");
+    expect(openModal).not.toBeNull();
+    openModal.querySelector('[name="prod"]').value = "19";
+    openModal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(putQueue).toHaveLength(6));
+    expect(putQueue[5].body).toEqual({ asin: "B0GWFSPMYQ", prod: 19 });
+    expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("19");
+    expect(gridRows()[0].children[15].textContent).toBe("58");
+    putQueue[5].resolve(new Response(JSON.stringify({ asin: "B0GWFSPMYQ", prod: 19, freight: 25 }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }));
+    await Promise.resolve();
+
+    // Delayed PUT response must not clobber newer Freight returned by an intervening refresh.
+    document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').click();
+    input = document.querySelector("[data-inv-input]");
+    input.value = "21";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await vi.waitFor(() => expect(putQueue).toHaveLength(7));
+    document.querySelector('[data-act="refresh"]').click();
+    // Refresh waits for PUT[6] to finish, so hold an earlier refresh open? Instead test:
+    // modal opened with pending inline prod=21 that later rolls back while modal stays open, editing only Freight.
+    document.querySelector('[data-inv-edit="B0GWFSPMYQ"]').click();
+    const modalPartial = document.querySelector(".modal");
+    expect(modalPartial.querySelector('[name="prod"]').value).toBe("21");
+    putQueue[6].resolve(new Response(JSON.stringify({ error: "Inline failed." }), {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
+    }));
+    await vi.waitFor(() => expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("19"));
+    modalPartial.querySelector('[name="freight"]').value = "30";
+    modalPartial.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(putQueue).toHaveLength(8));
+    expect(putQueue[7].body).toEqual({ asin: "B0GWFSPMYQ", freight: 30 });
+    expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("19");
+    putQueue[7].resolve(new Response(JSON.stringify({ asin: "B0GWFSPMYQ", prod: 19, freight: 30 }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }));
+    await Promise.resolve();
+
+    // Pending refresh POST (sent once inline PUT[6] settled) must preserve the newer modal freight=30 saved in flight.
+    await vi.waitFor(() => expect(postQueue).toHaveLength(3));
+    postQueue[2].resolve(new Response(JSON.stringify({
+      rows: [{ ...baseRow, avail: 16, prod: 19, freight: 40 }],
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    await vi.waitFor(() => expect(gridRows()[0].children[11].textContent).toBe("16"));
+    expect(document.querySelector('[data-inv-loc="freight"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("30");
+
+    // Simulated price that overflows invRound (1e308 -> Infinity) is rejected cleanly.
+    document.querySelector('[data-inv-price][data-asin="B0GWFSPMYQ"]').click();
+    const bigPrice = document.querySelector("[data-inv-input]");
+    bigPrice.value = "1e308";
+    bigPrice.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(document.querySelector("#toast").textContent).toContain("Enter a valid non-negative price.");
+    expect(gridRows()[0].children[3].textContent).toBe("$14.67");
+  });
+
+  it("ignores unrelated fields from delayed PUT responses, drops invalid refresh drafts, and keeps recreated stock-only rows", async () => {
+    function deferred() {
+      let resolve, reject;
+      const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+      return { promise, resolve, reject };
+    }
+    const stockOnly = {
+      asin: "B0STOCK001", sku: "STK-1", title: "Stock Only",
+      price: 20, referralRate: 0.15, fbaFee: 5, otherFees: 0, hasFees: true,
+      prod: 5, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0, inbound: 0, avail: 0, transfer: 0,
+    };
+    const putQueue = [];
+    const postQueue = [];
+    const fetch = vi.fn((url, init = {}) => {
+      const m = init.method || "GET";
+      if (m === "GET") return Promise.resolve(new Response(JSON.stringify({ rows: [stockOnly] }), { status: 200, headers: { "Content-Type": "application/json" } }));
+      const d = deferred();
+      if (m === "PUT") putQueue.push({ body: JSON.parse(init.body), ...d });
+      else if (m === "POST") postQueue.push(d);
+      return d.promise;
+    });
+    vi.stubGlobal("fetch", fetch);
+    stubNavigation();
+    openApp("/Products/InventoryValue", { env: "production" });
+    await vi.waitFor(() => expect(gridRows()).toHaveLength(1));
+
+    // Start refresh while badInput draft is open on prod; redraw cancels invalid draft instead of clearing prod=5.
+    document.querySelector('[data-act="refresh"]').click();
+    await vi.waitFor(() => expect(postQueue).toHaveLength(1));
+    document.querySelector('[data-inv-loc="prod"][data-asin="B0STOCK001"]').click();
+    const badDraft = document.querySelector("[data-inv-input]");
+    badDraft.value = "";
+    Object.defineProperty(badDraft, "validity", { value: { badInput: true }, configurable: true });
+    postQueue[0].resolve(new Response(JSON.stringify({
+      rows: [{ ...stockOnly, prod: 5, freight: 10 }],
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    await vi.waitFor(() => expect(document.querySelector('[data-inv-loc="freight"][data-asin="B0STOCK001"]').textContent.trim()).toBe("10"));
+    expect(document.querySelector("[data-inv-input]")).toBeNull();
+    expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0STOCK001"]').textContent.trim()).toBe("5");
+
+    // Recreating a stock-only row during an in-flight refresh keeps the row when res.rows omits it.
+    document.querySelector('[data-act="refresh"]').click();
+    await vi.waitFor(() => expect(postQueue).toHaveLength(2));
+    document.querySelector('[data-inv-loc="prod"][data-asin="B0STOCK001"]').click();
+    const recreateInput = document.querySelector("[data-inv-input]");
+    recreateInput.value = "9";
+    recreateInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await vi.waitFor(() => expect(putQueue).toHaveLength(1));
+
+    // Queue another edit while keeping refresh deferred; PUT[1] only starts after PUT[0] finishes applying JSON.
+    document.querySelector('[data-inv-loc="to3pl"][data-asin="B0STOCK001"]').click();
+    const nextEditInput = document.querySelector("[data-inv-input]");
+    nextEditInput.value = "4";
+    nextEditInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+
+    // Resolve PUT[0] with stale freight=2 alongside prod=9, wait for PUT[1] to start (proving PUT[0] finished), and check freight stays 10.
+    putQueue[0].resolve(new Response(JSON.stringify({ asin: "B0STOCK001", prod: 9, freight: 2 }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }));
+    await vi.waitFor(() => expect(putQueue).toHaveLength(2));
+    expect(document.querySelector('[data-inv-loc="freight"][data-asin="B0STOCK001"]').textContent.trim()).toBe("10");
+    putQueue[1].resolve(new Response(JSON.stringify({ error: "Revert to3pl" }), {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
+    }));
+    await vi.waitFor(() => expect(document.querySelector('[data-inv-loc="to3pl"][data-asin="B0STOCK001"]').textContent.trim()).toBe(".."));
+
+    postQueue[1].resolve(new Response(JSON.stringify({ rows: [] }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    await vi.waitFor(() => expect(document.querySelector('[data-inv-loc="freight"][data-asin="B0STOCK001"]').textContent.trim()).toBe(".."));
+    expect(gridRows()).toHaveLength(1);
+    expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0STOCK001"]').textContent.trim()).toBe("9");
+  });
+
+  describe("when a refresh drops a stock-only product", () => {
+    const json = body => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    const failed = message => new Response(JSON.stringify({ error: message }), { status: 500, headers: { "Content-Type": "application/json" } });
+    const stockOnly = {
+      asin: "B0STOCK001", sku: "STK-1", title: "Stock Only",
+      price: 20, referralRate: 0.15, fbaFee: 5, otherFees: 0, hasFees: true,
+      prod: 5, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0, inbound: 0, avail: 0, transfer: 0,
+    };
+    let putQueue;
+    let postQueue;
+    const deferred = () => {
+      let resolve;
+      const promise = new Promise(res => { resolve = res; });
+      return { promise, resolve };
+    };
+    const openStockOnly = async () => {
+      putQueue = [];
+      postQueue = [];
+      vi.stubGlobal("fetch", vi.fn((url, init = {}) => {
+        const m = init.method || "GET";
+        if (m === "GET") return Promise.resolve(json({ rows: [stockOnly] }));
+        const d = deferred();
+        if (m === "PUT") putQueue.push({ body: JSON.parse(init.body), ...d });
+        else if (m === "POST") postQueue.push(d);
+        return d.promise;
+      }));
+      stubNavigation();
+      openApp("/Products/InventoryValue", { env: "production" });
+      await vi.waitFor(() => expect(gridRows()).toHaveLength(1));
+    };
+    const prodCell = () => document.querySelector('[data-inv-loc="prod"][data-asin="B0STOCK001"]');
+
+    it("still saves a count confirmed in a modal opened before the refresh, and drops the row again if that save fails", async () => {
+      await openStockOnly();
+      document.querySelector('[data-inv-edit="B0STOCK001"]').click();
+      const modal = document.querySelector(".modal");
+      expect(modal.querySelector('[name="prod"]').value).toBe("5");
+
+      // Another session cleared the count, so the refresh no longer returns the product.
+      document.querySelector('[data-act="refresh"]').click();
+      await vi.waitFor(() => expect(postQueue).toHaveLength(1));
+      postQueue[0].resolve(json({ rows: [] }));
+      await vi.waitFor(() => expect(gridRows()).toHaveLength(0));
+
+      modal.querySelector('[name="prod"]').value = "7";
+      modal.querySelector("[data-ok]").click();
+      await vi.waitFor(() => expect(putQueue).toHaveLength(1));
+      expect(putQueue[0].body).toEqual({ asin: "B0STOCK001", prod: 7 });
+      expect(gridRows()).toHaveLength(1);
+      expect(prodCell().textContent.trim()).toBe("7");
+
+      // The rollback goes to the refreshed baseline (no stock), not the 5 shown at load.
+      putQueue[0].resolve(failed("Save failed."));
+      await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Save failed."));
+      expect(gridRows()).toHaveLength(0);
+    });
+
+    it("rolls a failed in-flight save back to no stock instead of the count from before the refresh", async () => {
+      await openStockOnly();
+      document.querySelector('[data-act="refresh"]').click();
+      await vi.waitFor(() => expect(postQueue).toHaveLength(1));
+
+      prodCell().click();
+      const input = document.querySelector("[data-inv-input]");
+      input.value = "9";
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await vi.waitFor(() => expect(putQueue).toHaveLength(1));
+
+      // The refresh omits the product; the pending 9 keeps it on the grid.
+      postQueue[0].resolve(json({ rows: [] }));
+      await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Products refreshed."));
+      expect(gridRows()).toHaveLength(1);
+      expect(prodCell().textContent.trim()).toBe("9");
+
+      putQueue[0].resolve(failed("Save failed."));
+      await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Save failed."));
+      expect(gridRows()).toHaveLength(0);
+    });
+
+    it("preserves an open uncommitted inline draft when a different field's save fails", async () => {
+      await openStockOnly();
+      prodCell().click();
+      const prodInput = document.querySelector("[data-inv-input]");
+      prodInput.value = "9";
+      prodInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await vi.waitFor(() => expect(putQueue).toHaveLength(1));
+
+      document.querySelector('[data-inv-loc="freight"][data-asin="B0STOCK001"]').click();
+      const freightInput = document.querySelector("[data-inv-input]");
+      freightInput.focus();
+      freightInput.value = "12";
+
+      putQueue[0].resolve(failed("Save failed."));
+      await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Save failed."));
+      const preserved = document.querySelector("[data-inv-input]");
+      expect(preserved).not.toBeNull();
+      expect(preserved.dataset.field).toBe("freight");
+      expect(preserved.value).toBe("12");
+      expect(document.activeElement).toBe(preserved);
+      expect(prodCell().textContent.trim()).toBe("5");
+    });
+
+    it("keeps a stock-only row recreated from an open modal while a second refresh is pending", async () => {
+      await openStockOnly();
+      document.querySelector('[data-inv-edit="B0STOCK001"]').click();
+      const modal = document.querySelector(".modal");
+
+      // Refresh #1 omits the row; Refresh #2 starts before the user saves from the modal.
+      document.querySelector('[data-act="refresh"]').click();
+      await vi.waitFor(() => expect(postQueue).toHaveLength(1));
+      postQueue[0].resolve(json({ rows: [] }));
+      await vi.waitFor(() => expect(gridRows()).toHaveLength(0));
+
+      document.querySelector('[data-act="refresh"]').click();
+      await vi.waitFor(() => expect(postQueue).toHaveLength(2));
+
+      modal.querySelector('[name="prod"]').value = "7";
+      modal.querySelector("[data-ok]").click();
+      await vi.waitFor(() => expect(putQueue).toHaveLength(1));
+      expect(gridRows()).toHaveLength(1);
+
+      // Refresh #2 still omits B0STOCK001; the recreated live row must remain visible.
+      postQueue[1].resolve(json({ rows: [] }));
+      await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Products refreshed."));
+      expect(gridRows()).toHaveLength(1);
+      expect(prodCell().textContent.trim()).toBe("7");
+
+      putQueue[0].resolve(json({ asin: "B0STOCK001", prod: 7 }));
+      await new Promise(r => setTimeout(r, 0));
+      expect(gridRows()).toHaveLength(1);
+      expect(prodCell().textContent.trim()).toBe("7");
+    });
+
+    it("rejects a simulated price too large to value and keeps the previous price", async () => {
+      await openStockOnly();
+      const priceCell = () => document.querySelector('[data-inv-price][data-asin="B0STOCK001"]');
+      const before = priceCell().textContent;
+      const payoutBefore = gridRows()[0].children[3].textContent;
+
+      priceCell().click();
+      const input = document.querySelector("[data-inv-input]");
+      input.value = "5000000";
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      expect(document.querySelector("#toast").textContent).toContain("Enter a price of $1,000,000 or less.");
+      expect(priceCell().textContent).toBe(before);
+      expect(gridRows()[0].children[3].textContent).toBe(payoutBefore);
+
+      priceCell().click();
+      const ok = document.querySelector("[data-inv-input]");
+      ok.value = "1000000";
+      ok.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      expect(priceCell().textContent).not.toBe(before);
+      expect(gridRows()[0].children[3].textContent).not.toContain("Infinity");
+    });
+
+    it("keeps a simulated price (including cleared) committed while Refresh is in flight", async () => {
+      await openStockOnly();
+      const priceCell = () => document.querySelector('[data-inv-price][data-asin="B0STOCK001"]');
+
+      // A price simulated before Refresh starts yields to the refreshed catalog price.
+      priceCell().click();
+      let input = document.querySelector("[data-inv-input]");
+      input.value = "18.00";
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      expect(priceCell().textContent.trim()).toBe("$18.00");
+
+      document.querySelector('[data-act="refresh"]').click();
+      await vi.waitFor(() => expect(postQueue).toHaveLength(1));
+      postQueue[0].resolve(json({ rows: [{ ...stockOnly, price: 26.99 }] }));
+      await vi.waitFor(() => expect(priceCell().textContent.trim()).toBe("$26.99"));
+      await vi.waitFor(() => expect(document.querySelector('[data-act="refresh"]').disabled).toBe(false));
+
+      // A price committed while Refresh is in flight stays applied after the response lands.
+      document.querySelector('[data-act="refresh"]').click();
+      await vi.waitFor(() => expect(postQueue).toHaveLength(2));
+      priceCell().click();
+      input = document.querySelector("[data-inv-input]");
+      input.value = "24.99";
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      postQueue[1].resolve(json({ rows: [{ ...stockOnly, price: 26.99 }] }));
+      await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Products refreshed."));
+      expect(priceCell().textContent.trim()).toBe("$24.99");
+      expect(gridRows()[0].children[3].textContent.trim()).toBe("$16.24");
+      await vi.waitFor(() => expect(document.querySelector('[data-act="refresh"]').disabled).toBe(false));
+
+      // Clearing the simulated price during an in-flight Refresh also stays cleared.
+      document.querySelector('[data-act="refresh"]').click();
+      await vi.waitFor(() => expect(postQueue).toHaveLength(3));
+      priceCell().click();
+      input = document.querySelector("[data-inv-input]");
+      input.value = "";
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      postQueue[2].resolve(json({ rows: [{ ...stockOnly, price: 26.99 }] }));
+      await vi.waitFor(() => expect(priceCell().textContent.trim()).toBe("Set"));
+      expect(gridRows()[0].children[3].textContent.trim()).toBe("");
+    });
+
+    it("restores an omitted stock-only row when a committed save is followed by a failed queued clear", async () => {
+      await openStockOnly();
+      document.querySelector('[data-act="refresh"]').click();
+      await vi.waitFor(() => expect(postQueue).toHaveLength(1));
+
+      prodCell().click();
+      let input = document.querySelector("[data-inv-input]");
+      input.value = "9";
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await vi.waitFor(() => expect(putQueue).toHaveLength(1));
+
+      // Clear before PUT #1 (prod=9) settles, then Refresh omits the row cleanly.
+      prodCell().click();
+      input = document.querySelector("[data-inv-input]");
+      input.value = "";
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      postQueue[0].resolve(json({ rows: [] }));
+      await vi.waitFor(() => expect(gridRows()).toHaveLength(0));
+
+      // PUT #1 commits 9 to DB, then the queued clear fails and must recreate the row with 9.
+      putQueue[0].resolve(json({ asin: "B0STOCK001", prod: 9 }));
+      await vi.waitFor(() => expect(putQueue).toHaveLength(2));
+      expect(putQueue[1].body).toEqual({ asin: "B0STOCK001", prod: 0 });
+      putQueue[1].resolve(failed("Clear failed."));
+      await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Clear failed."));
+      expect(gridRows()).toHaveLength(1);
+      expect(prodCell().textContent.trim()).toBe("9");
+    });
+  });
+});

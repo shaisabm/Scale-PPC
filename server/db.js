@@ -502,6 +502,15 @@ const SCHEMA = [
     catalog_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (profile_id, asin, sku)
   )`,
+  // Manual stock pipeline locations entered on /Products/InventoryValue (Production, Freight, 3PL, AWD pipeline).
+  `CREATE TABLE IF NOT EXISTS product_stock_locations (
+    profile_id TEXT NOT NULL, asin TEXT NOT NULL,
+    production INTEGER NOT NULL DEFAULT 0, freight INTEGER NOT NULL DEFAULT 0,
+    to_3pl INTEGER NOT NULL DEFAULT 0, to_awd INTEGER NOT NULL DEFAULT 0,
+    tpl INTEGER NOT NULL DEFAULT 0, tpl_to_fba INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, asin)
+  )`,
   // User-managed product metadata per child ASIN (short name, preferred SKU, lead times, note, flags).
   // hidden is set on the Products > Hide/show page; the stock_* columns are units at each stage
   // before Amazon's FBA stock (in production, inbound, at a 3PL and so on), entered there too.
@@ -520,7 +529,6 @@ const SCHEMA = [
     profile_id TEXT NOT NULL, parent_asin TEXT NOT NULL, short_name TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, parent_asin)
   )`,
-  // Master carton dimensions and units per carton entered by the seller per ASIN.
   `CREATE TABLE IF NOT EXISTS product_cartons (
     profile_id TEXT NOT NULL,
     asin TEXT NOT NULL,

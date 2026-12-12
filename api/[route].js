@@ -9,6 +9,7 @@ import { authorizationServerMetadata, authorize, codeStore, originOf, protectedR
 import { approvalPage, connectorsPage } from "../server/mcp/pages.js";
 import { buildServer } from "../server/mcp/server.js";
 import { handleProductsRoute } from "../server/products/details.js";
+import { handleProductsRoute as handleInventoryValueRoute } from "../server/products/inventory-value.js";
 import { listProductPackages, refreshProductPackages, saveProductCarton } from "../server/products/package.js";
 import { RoiInputError, listRoiProducts, refreshRoiProducts, saveRoiProduct, updateExpectedFulfillmentFees } from "../server/products/roi.js";
 import { createSpClient, hasSpCredentials, spConfig } from "../server/spapi/client.js";
@@ -160,10 +161,11 @@ async function handleProductsPackage(request) {
   return json({ error: "Unsupported products action." }, 400);
 }
 
-// /api/products serves the Products page, ?view=roi for ROI, and ?view=package for Package & carton.
+// /api/products serves the Products page, ?view=inventory-value for Inventory value, ?view=roi for ROI, and ?view=package for Package & carton.
 async function products(request) {
   const view = new URL(request.url).searchParams.get("view");
   if (view === null) return handleProductsRoute(request, { db: database });
+  if (view === "inventory-value") return handleInventoryValueRoute(request);
   if (view === "roi") {
     if (request.method === "GET") return productsRoiGet(request);
     if (request.method === "POST") return productsRoiPost(request);

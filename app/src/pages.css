@@ -117,6 +117,7 @@ table.grid.is-resized th, table.grid.is-resized td { overflow: hidden; text-over
 .col-resizer { position: absolute; top: 0; right: 0; bottom: 0; width: 7px; cursor: col-resize; touch-action: none; user-select: none; z-index: 2; }
 .col-resizer:hover, .grid th.resizing .col-resizer { box-shadow: inset -2px 0 0 var(--link); }
 .grid thead tr.ghead th { border-left: 0; border-bottom: 0; padding-bottom: 0; color: var(--muted); font-weight: 600; font-size: .875rem; }
+.grid thead tr.ghead th.grp:not(:first-child), .grid thead tr.ghead th.grp + th { border-left: 1px solid var(--line); }
 .grid th.grp { color: var(--faint); }
 .grid th[data-gsort] { cursor: pointer; }
 .grid th.muted { color: var(--faint); }
@@ -240,6 +241,7 @@ table.trend { border-collapse: collapse; font-size: 1rem; min-width: 100%; }
 .trend.noheat td.heat { background: none !important; }
 .trend .neg { color: var(--loss); }
 .trend .i svg, .grid .i svg, .part .i svg { width: 14px; height: 14px; color: var(--faint); vertical-align: -2px; margin-left: 4px; }
+.grid th .i.i-left svg { margin: 0 4px 0 0; }
 .spark { display: inline-block; vertical-align: middle; }
 #adt .spark rect[data-col]:hover, #stt-out .spark rect[data-col]:hover { fill: #008000; }
 .spark-tooltip { position: fixed; z-index: 20; transform: translate(-50%, -100%); padding: 4px 8px; background: #666; color: #fff; font-size: 20px; line-height: 1.25; white-space: nowrap; pointer-events: none; }
@@ -594,6 +596,21 @@ body.hero .topbar { padding: 0 24px; }
 .popover.bulkmenu .bdot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 8px; vertical-align: middle; background: #c9ced6; }
 .popover.bulkmenu .bdot.on { background: #61ad98; }
 .popover.bulkmenu .bdot.off { background: #e5dda0; }
+
+/* Inventory value */
+[data-grid="inv"] tbody tr:not(.sumrow):hover td { background: #f4f5f7; }
+.inv-sum-label { white-space: nowrap; }
+.grid tr.sumrow td.inv-sum-blue { color: #0b46ff; }
+.inv-edit-btn { border: 0; background: none; padding: 0; font: inherit; color: inherit; cursor: pointer; }
+.inv-edit-btn:hover { color: var(--link); }
+.inv-cellin { width: 72px; outline: none; border-bottom: 1.5px solid var(--link); }
+.inv-cellin:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; border-radius: 3px; }
+.inv-action-btn { display: inline-grid; place-items: center; padding: 4px; border: 0; border-radius: 4px; background: none; color: #2f9e44; cursor: pointer; }
+.inv-action-btn:hover { background: #eaf7ee; }
+.inv-action-btn svg { width: 20px; height: 20px; }
+.inv-edit-sub { margin: 0 0 12px; color: var(--muted); font-size: .875rem; }
+.inv-edit-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; }
+.inv-edit-grid .field { margin-bottom: 0; }
 
 /* ---------- Products ROI ---------- */
 .cell-btn { border: 0; background: none; padding: 0; font: inherit; color: inherit; cursor: pointer; line-height: inherit; }

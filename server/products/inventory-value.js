@@ -266,10 +266,10 @@ async function readInventoryState(db, { profileId, today }) {
   }
 
   const hiddenAsins = toHiddenAsinSet(hiddenRows);
-  const allAsins = [...new Set([...catalog.keys(), ...invByAsin.keys(), ...locByAsin.keys(), ...settingStockAsins])]
-    .filter(asin => !hiddenAsins.has(asin))
-    .sort();
-  return { snapshotDate, syncedAt, allAsins, hiddenAsins, catalog, invByAsin, aspByAsin, adsProd, locByAsin, settingsByAsin };
+  const candidateAsins = [...new Set([...catalog.keys(), ...invByAsin.keys(), ...locByAsin.keys(), ...settingStockAsins])];
+  const allAsins = candidateAsins.filter(asin => !hiddenAsins.has(asin)).sort();
+  const hiddenInventoryCount = candidateAsins.length - allAsins.length;
+  return { snapshotDate, syncedAt, allAsins, hiddenAsins, hiddenInventoryCount, catalog, invByAsin, aspByAsin, adsProd, locByAsin, settingsByAsin };
 }
 
 function buildRows(state) {
@@ -327,7 +327,7 @@ export async function getInventoryValue(db, { profileId, today = todayIn("Americ
     let stored = 0;
     try {
       await refreshProducts(db, ads, profileId, new Date().toISOString(), {
-        timeoutMs: 4000, missingImageOnly: true, extraOnly: true, extraAsins: missingImages, onStored: n => { stored += n; },
+        timeoutMs: 4000, missingImageOnly: true, extraOnly: true, extraAsins: missingImages, excludeAsins: state.hiddenAsins, onStored: n => { stored += n; },
       });
     } catch {
       // Missing thumbnails are non-fatal; any earlier pages stored in Turso are still read below.
@@ -348,6 +348,7 @@ export async function getInventoryValue(db, { profileId, today = todayIn("Americ
     hasSpCreds,
     rows,
     hiddenAsins: [...state.hiddenAsins].sort(),
+    hiddenInventoryCount: state.hiddenInventoryCount,
     totals: summarizeInventoryRows(rows),
   };
 }
@@ -445,6 +446,7 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
           missingImageOnly: true,
           extraOnly: true,
           extraAsins: imageAsins,
+          excludeAsins: hiddenAsins,
         });
       }
     } catch {

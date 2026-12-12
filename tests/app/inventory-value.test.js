@@ -889,6 +889,7 @@ describe("/Products/InventoryValue", () => {
       const refreshQueue = [];
       const detailGets = [];
       const updatePosts = [];
+      let putCommitted = false;
       const dfr = () => {
         let resolve;
         return { promise: new Promise(res => { resolve = res; }), resolve };
@@ -904,9 +905,9 @@ describe("/Products/InventoryValue", () => {
               preferredSku: "SKU-H",
               preferredSkuSetting: "",
               skus: ["SKU-H"],
-              stocks: { production: 12, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+              stocks: { production: putCommitted ? 12 : 5, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
               hidden: false,
-              settingsVersion: "2:2026-12-11",
+              settingsVersion: putCommitted ? "2:2026-12-11" : "1:2026-12-11",
             },
           }));
         }
@@ -955,6 +956,7 @@ describe("/Products/InventoryValue", () => {
       await Promise.resolve();
       expect(detailGets).toHaveLength(0);
 
+      putCommitted = true;
       putQueue[0].resolve(json({ asin: "B0INVHID01", prod: 12 }));
       await vi.waitFor(() => expect(detailGets).toHaveLength(1));
       const modal = document.querySelector(".prod-edit-modal");
@@ -1007,8 +1009,13 @@ describe("/Products/InventoryValue", () => {
       await vi.waitFor(() => expect(gridRows()).toHaveLength(0));
       expect(document.querySelector(".meta").textContent).toContain("Updated");
 
-      // Re-open on a store where all stored inventory is already hidden on initial GET.
-      vi.stubGlobal("fetch", vi.fn(async () => json({ snapshotDate: "2026-12-07", rows: [], hiddenAsins: ["B0INVHID01"] })));
+      // Re-open on a store where all stored inventory is already hidden on initial GET vs only Ads-only hidden rows.
+      vi.stubGlobal("fetch", vi.fn(async () => json({ snapshotDate: "2026-12-07", rows: [], hiddenAsins: ["B0ADSONLY"], hiddenInventoryCount: 0 })));
+      openApp("/Products/InventoryValue", { env: "production" });
+      await vi.waitFor(() => expect(document.querySelector("[data-inv-status]").hidden).toBe(false));
+      expect(document.querySelector("[data-inv-status]").innerHTML).toContain("No products or inventory snapshots stored yet");
+
+      vi.stubGlobal("fetch", vi.fn(async () => json({ snapshotDate: "2026-12-07", rows: [], hiddenAsins: ["B0INVHID01"], hiddenInventoryCount: 1 })));
       openApp("/Products/InventoryValue", { env: "production" });
       await vi.waitFor(() => expect(document.querySelector("[data-inv-status]").hidden).toBe(false));
       const statusHtml = document.querySelector("[data-inv-status]").innerHTML;
@@ -1016,13 +1023,16 @@ describe("/Products/InventoryValue", () => {
       expect(statusHtml).not.toContain("No products or inventory snapshots stored yet");
     });
 
-    it("blocks modal Save when detail GET returns { product: null } until a retry succeeds, and preserves confirmed unhide + preferredSku across stale refresh", async () => {
+    it("blocks modal Save when detail GET returns { product: null } until a retry succeeds, keeps versioned unhide state, and ignores non-visibility edits as unhides", async () => {
       const row = {
         asin: "B0UNHIDINV", sku: "SKU-OLD", title: "Unhide Inventory Item",
         price: 20, referralRate: 0.15, fbaFee: 5, otherFees: 0, hasFees: true,
         prod: 3, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0, inbound: 0, avail: 4, transfer: 0,
       };
       let returnNullDetail = true;
+      let currentHidden = false;
+      let currentVer = 8;
+      let currentSku = "SKU-OLD";
       const updatePosts = [];
       let resolveStaleRefresh;
       vi.stubGlobal("fetch", vi.fn((url, init = {}) => {
@@ -1033,31 +1043,37 @@ describe("/Products/InventoryValue", () => {
             product: {
               asin: "B0UNHIDINV",
               title: "Unhide Inventory Item",
-              preferredSku: "SKU-OLD",
-              preferredSkuSetting: "",
-              skus: ["SKU-OLD"],
+              preferredSku: currentSku,
+              preferredSkuSetting: currentSku === "SKU-OLD" ? "" : currentSku,
+              skus: currentSku === "SKU-OLD" ? ["SKU-OLD"] : [currentSku, "SKU-OLD"],
               stocks: { production: 3, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
-              hidden: true,
-              settingsVersion: "8:2026-12-11",
+              hidden: currentHidden,
+              settingsVersion: `${currentVer}:2026-12-11`,
             },
           }));
         }
-        if (m === "GET") return Promise.resolve(json({ snapshotDate: "2026-12-07", syncedAt: "2026-12-07T14:00:00Z", rows: [row], hiddenAsins: [] }));
+        if (m === "GET") return Promise.resolve(json({ snapshotDate: "2026-12-07", syncedAt: "2026-12-07T14:00:00Z", rows: [row], hiddenAsins: [], hiddenInventoryCount: 0 }));
         const body = JSON.parse(init.body);
         if (body.action === "refresh") {
-          return new Promise(resolve => { resolveStaleRefresh = () => resolve(json({ rows: [{ ...row, hidden: true }], hiddenAsins: ["B0UNHIDINV"] })); });
+          return new Promise(resolve => { resolveStaleRefresh = () => resolve(json({ rows: [{ ...row, hidden: true }], hiddenAsins: ["B0UNHIDINV"], hiddenInventoryCount: 1 })); });
         }
         updatePosts.push(body);
+        if (body.expectedVersion !== `${currentVer}:2026-12-11`) {
+          return Promise.resolve(failed(`Stale version ${body.expectedVersion} != ${currentVer}:2026-12-11`, 409));
+        }
+        if ("hidden" in body) currentHidden = Boolean(body.hidden);
+        if ("preferredSku" in body) currentSku = body.preferredSku || "SKU-OLD";
+        currentVer += 1;
         return Promise.resolve(json({
           saved: true,
           product: {
             asin: "B0UNHIDINV",
-            preferredSku: "SKU-NEW",
-            preferredSkuSetting: "SKU-NEW",
-            skus: ["SKU-NEW", "SKU-OLD"],
+            preferredSku: currentSku,
+            preferredSkuSetting: currentSku === "SKU-OLD" ? "" : currentSku,
+            skus: currentSku === "SKU-OLD" ? ["SKU-OLD"] : [currentSku, "SKU-OLD"],
             stocks: { production: 3, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
-            hidden: false,
-            settingsVersion: "9:2026-12-11",
+            hidden: currentHidden,
+            settingsVersion: `${currentVer}:2026-12-11`,
           },
         }));
       }));
@@ -1074,12 +1090,8 @@ describe("/Products/InventoryValue", () => {
       await vi.waitFor(() => expect(modal.querySelector("[data-ok]").disabled).toBe(false));
       expect(updatePosts).toHaveLength(0);
 
-      // Recover detail GET -> modal loads hidden:true; start stale refresh while unhiding and saving preferredSku.
+      // Recover detail GET (ver 8, hidden:false); preferredSku-only save advances ver to 9 while staying visible.
       returnNullDetail = false;
-      document.querySelector('[data-act="refresh"]').click();
-      await vi.waitFor(() => expect(typeof resolveStaleRefresh).toBe("function"));
-
-      // Submit again to trigger retry load; once hidden loads as true, uncheck hidden so unhide is sent cleanly.
       modal.querySelector("[data-ok]").click();
       await vi.waitFor(() => expect(updatePosts).toHaveLength(1));
       expect(updatePosts[0]).toEqual({
@@ -1088,8 +1100,13 @@ describe("/Products/InventoryValue", () => {
         expectedVersion: "8:2026-12-11",
         preferredSku: "SKU-NEW",
       });
+      await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
 
-      // Reopen modal (now loaded hidden:true), uncheck hidden while another stale refresh is in flight, and save.
+      // Another tab hides B0UNHIDINV and starts an Inventory refresh before this tab reloads; opening modal2 sees ver 9, hidden:true.
+      currentHidden = true;
+      document.querySelector('[data-act="refresh"]').click();
+      await vi.waitFor(() => expect(typeof resolveStaleRefresh).toBe("function"));
+
       document.querySelector('[data-inv-edit="B0UNHIDINV"]').click();
       const modal2 = document.querySelector(".prod-edit-modal");
       await vi.waitFor(() => expect(modal2.querySelector('[name="hidden"]').checked).toBe(true));
@@ -1099,13 +1116,32 @@ describe("/Products/InventoryValue", () => {
       expect(updatePosts[1]).toEqual({
         action: "update",
         asin: "B0UNHIDINV",
-        expectedVersion: "8:2026-12-11",
+        expectedVersion: "9:2026-12-11",
         hidden: false,
       });
+      await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
 
       resolveStaleRefresh();
       await vi.waitFor(() => expect(document.querySelector('[data-act="refresh"]').disabled).toBe(false));
       expect(gridRows().map(r => r.dataset.k)).toEqual(["B0UNHIDINV"]);
+
+      // An ordinary preferredSku-only save (hidden already false, ver 10 -> 11) must NOT record an unhide op that blocks another session's hide on refresh.
+      document.querySelector('[data-act="refresh"]').click();
+      await vi.waitFor(() => expect(typeof resolveStaleRefresh).toBe("function"));
+      document.querySelector('[data-inv-edit="B0UNHIDINV"]').click();
+      const modal3 = document.querySelector(".prod-edit-modal");
+      await vi.waitFor(() => expect(modal3.querySelector('[name="preferredSku"]').value).toBe("SKU-NEW"));
+      modal3.querySelector('[name="preferredSku"]').value = "SKU-THIRD";
+      modal3.querySelector("[data-ok]").click();
+      await vi.waitFor(() => expect(updatePosts).toHaveLength(3));
+      expect(updatePosts[2]).toEqual({
+        action: "update",
+        asin: "B0UNHIDINV",
+        expectedVersion: "10:2026-12-11",
+        preferredSku: "SKU-THIRD",
+      });
+      resolveStaleRefresh();
+      await vi.waitFor(() => expect(gridRows()).toHaveLength(0));
     });
   });
 });

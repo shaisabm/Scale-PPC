@@ -982,11 +982,51 @@ describe("Products settings and collector follow-ups", () => {
           return { status: 200, data: { ProductMetadataList: [] } };
         },
       };
-      await hsDb.execute("INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, synced_at) SELECT ?, '2026-12-12', asin, 'failed', '2026-12-12T00:00:00Z' FROM sp_products WHERE profile_id = ?", [PROFILE]);
+      await hsDb.execute({
+        sql: "INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, synced_at) SELECT ?, '2026-12-12', asin, 'failed', '2026-12-12T00:00:00Z' FROM sp_products WHERE profile_id = ?",
+        args: [PROFILE, PROFILE],
+      });
       await hsDb.execute({ sql: "UPDATE sp_catalog_snapshots SET error = 'catalog HTTP 404' WHERE profile_id = ?", args: [PROFILE] });
       await refreshProductCatalog(hsDb, { profileId: PROFILE, sp: spHs, ads: adsHs, includeHidden: true, now: () => Date.UTC(2026, 11, 12, 12), deadline: Date.UTC(2026, 11, 12, 12) + 25_000 });
       expect(hsPages).toHaveLength(2);
       expect(hsPages[1]).toContain("B0HS000300");
+
+      // Page-1 hide before Ads metadata dispatch skips the newly hidden ASIN AND does not mark it done in ads_product_image_attempts.
+      const visDb = await memDb();
+      await visDb.batch([
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0ADSOK001', 'S-1', 'Visible', 10, 'Active', '2026-12-10T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0ADSSKP02', 'S-2', 'Hidden Mid Refresh', 10, 'Active', '2026-12-10T00:00:00Z')", args: [PROFILE] },
+      ], "write");
+      const origVisExec = visDb.execute.bind(visDb);
+      let hiddenReadCount = 0;
+      vi.spyOn(visDb, "execute").mockImplementation(async stmt => {
+        const sql = String(stmt?.sql ?? stmt);
+        if (sql === "SELECT asin FROM product_settings WHERE profile_id = ? AND hidden = 1") {
+          hiddenReadCount += 1;
+          // Call #1 (init) & #2 (visibleCatalogAsins(true)) see both visible; hide B0ADSSKP02 right as refreshProducts page 1 reads liveHidden (#3).
+          if (hiddenReadCount === 3) {
+            await origVisExec({ sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0ADSSKP02', 1, '2026-12-12T00:00:00Z')", args: [PROFILE] });
+          }
+        }
+        return origVisExec(stmt);
+      });
+      const adsSkippedSeen = [];
+      await refreshProductCatalog(visDb, {
+        profileId: PROFILE,
+        includeHidden: false,
+        ads: {
+          async request(_m, _p, { body }) {
+            adsSkippedSeen.push(...body.asins);
+            return { status: 200, data: { ProductMetadataList: [] } };
+          },
+        },
+        now: () => Date.UTC(2026, 11, 12, 12),
+        deadline: Date.UTC(2026, 11, 12, 12) + 25_000,
+      });
+      vi.restoreAllMocks();
+      expect(adsSkippedSeen).toEqual(["B0ADSOK001"]);
+      const doneRows = (await visDb.execute({ sql: "SELECT asin FROM ads_product_image_attempts WHERE profile_id = ? AND status = 'done' ORDER BY asin", args: [PROFILE] })).rows;
+      expect(doneRows.map(r => r.asin)).toEqual(["B0ADSOK001"]);
     });
   });
 });

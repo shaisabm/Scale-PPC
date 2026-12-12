@@ -2640,4 +2640,82 @@ describe("ROI retry bookkeeping, fee amounts, prices and freshness", () => {
     expect(partial.errors).toEqual(["B0SKIPR002: visibility lookup failed"]);
     expect(catDone).toEqual(["B0SKIPR002"]);
   });
+
+  it("tracks confirmed outcomes rather than initial claim targets when a concurrent resume prunes a skipped ASIN that later un-hides, and stops on expired deadline after shouldSkip", async () => {
+    const profileId = stubEnv();
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0RACEA001', 'S-1', 'Race Skipped A', 25, 3.75, 5.10, 0, 25, '2026-12-10T10:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0RACEB002', 'S-2', 'Race Kept B', 25, 3.75, 5.10, 0, 25, '2026-12-10T10:00:00Z')`,
+        args: [profileId],
+      },
+    ], "write");
+
+    const origExec = db.execute.bind(db);
+    let hidA = false;
+    const spy = vi.spyOn(db, "execute").mockImplementation(async stmt => {
+      const sql = String(stmt?.sql ?? stmt);
+      if (!hidA && sql.includes("UPPER(TRIM(asin))") && stmt?.args?.[1] === "B0RACEA001") {
+        hidA = true;
+        await origExec({ sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0RACEA001', 1, '2026-12-11T10:00:00Z')", args: [profileId] });
+      }
+      return origExec(stmt);
+    });
+
+    const spSeen = [];
+    const sp = {
+      marketplaceId: MARKETPLACE,
+      async request(_m, path) {
+        if (path.startsWith("/fba/inventory")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path.startsWith("/catalog/")) {
+          const asin = path.split("/").pop().split("?")[0];
+          spSeen.push(asin);
+          if (asin === "B0RACEB002") {
+            // Simulate concurrent Run 2 pruning skipped+hidden A from target_asins, then user unhiding A before Run 1 finishes B.
+            await origExec({
+              sql: "UPDATE product_roi_refresh SET target_asins = ? WHERE profile_id = ? AND kind = 'fee' AND status = 'partial'",
+              args: [JSON.stringify({ all: ["B0RACEB002"], todo: ["B0RACEB002"] }), profileId],
+            });
+            await origExec({ sql: "UPDATE product_settings SET hidden = 0, updated_at = '2026-12-11T12:00:00Z' WHERE profile_id = ? AND asin = 'B0RACEA001'", args: [profileId] });
+          }
+          return { status: 200, data: { summaries: [{ itemName: `Item ${asin}` }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+        }
+        if (path.startsWith("/products/pricing")) return offer(25, "SKU");
+        return feeEstimate(6.3);
+      },
+    };
+
+    const run1 = await updateExpectedFulfillmentFees(db, { profileId, sp, now: () => NOW });
+    spy.mockRestore();
+    expect(spSeen).toEqual(["B0RACEB002"]);
+    expect(run1.complete).toBe(false);
+
+    spSeen.length = 0;
+    const run3 = await updateExpectedFulfillmentFees(db, { profileId, sp, now: () => NOW + 1000 });
+    expect(run3.complete).toBe(true);
+    expect(spSeen).toEqual(["B0RACEA001"]);
+
+    // Recheck timeUp() after shouldSkip completes so expired deadlines never start SP requests.
+    let expired = false;
+    const timedOutCalls = [];
+    const spTimeout = {
+      marketplaceId: MARKETPLACE,
+      async request(_m, path) {
+        timedOutCalls.push(path);
+        return { status: 200, data: {} };
+      },
+    };
+    const resTimed = await refreshCatalog(db, spTimeout, profileId, "2026-12-12", ["B0RACEA001"], "2026-12-12T00:00:00Z", {
+      timeUp: () => expired,
+      shouldSkip: async () => { expired = true; return false; },
+    });
+    expect(resTimed.complete).toBe(false);
+    expect(timedOutCalls).toEqual([]);
+  });
 });

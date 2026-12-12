@@ -1324,4 +1324,67 @@ describe("/api/products route and product-image fallback", () => {
     await updateProduct(db, profileId, { asin: "B0PREFINV1", note: "Keep 9" }, { at: "2026-12-10T11:00:00Z" });
     expect((await getInventoryValue(db, { profileId, today: "2026-12-10" })).rows.find(r => r.asin === "B0PREFINV1").prod).toBe(9);
   });
+
+  it("reports hiddenInventoryCount separately from hidden Ads-only rows and rechecks visibility during Inventory Ads hydration", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO sp_inventory_snapshots (profile_id, date, row_count, synced_at) VALUES (?, '2026-12-10', 0, '2026-12-10T12:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0ADSHID01', 1, '2026-12-10T12:00:00Z')", args: [profileId] },
+    ], "write");
+
+    const emptyInv = await getInventoryValue(db, { profileId, today: "2026-12-10" });
+    expect(emptyInv.hiddenAsins).toEqual(["B0ADSHID01"]);
+    expect(emptyInv.hiddenInventoryCount).toBe(0);
+
+    // Adding 302 valid 10-char Inventory candidates: hiding B0INVI0301 during page 1 keeps it out of page 2 on both GET and refresh.
+    await db.batch([
+      ...Array.from({ length: 302 }, (_, i) => ({
+        sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, ?, ?, 'Inv Item', 20, '2026-12-10T01:00:00Z')",
+        args: [profileId, `B0INVI${String(i).padStart(4, "0")}`, `S-${i}`],
+      })),
+    ], "write");
+    const targetHide = "B0INVI0301";
+    const adsPages = [];
+    const ads = {
+      async request(_m, _p, { body }) {
+        adsPages.push([...body.asins]);
+        if (adsPages.length === 1) {
+          await db.execute({ sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, ?, 1, '2026-12-10T13:00:00Z')", args: [profileId, targetHide] });
+          return { status: 200, data: { ProductMetadataList: [{ asin: "B0INVI0000", title: "Inv Item", imageUrl: "https://m.media-amazon.com/images/I/0.jpg" }] } };
+        }
+        return { status: 200, data: { ProductMetadataList: [] } };
+      },
+    };
+    const res = await getInventoryValue(db, { profileId, today: "2026-12-10", ads });
+    expect(adsPages).toHaveLength(2);
+    expect(adsPages[1]).toEqual(["B0INVI0300"]);
+    expect(adsPages.flat()).not.toContain(targetHide);
+    expect(res.hiddenInventoryCount).toBe(1);
+
+    // refreshInventoryValue also rechecks product_settings visibility (profileId, not adsProfileId) during paginated Ads hydration.
+    await db.batch([
+      { sql: "DELETE FROM ads_product_metadata_attempts WHERE profile_id = ?", args: [profileId] },
+      { sql: "UPDATE product_settings SET hidden = 0 WHERE profile_id = ? AND asin = ?", args: [profileId, targetHide] },
+      { sql: "INSERT INTO sp_catalog_snapshots (profile_id, date, asin, status, error, synced_at) SELECT ?, '2026-12-10', asin, 'failed', 'catalog HTTP 404', '2026-12-10T01:00:00Z' FROM sp_products WHERE profile_id = ?", args: [profileId, profileId] },
+    ], "write");
+    adsPages.length = 0;
+    const spRefresh = {
+      async request(_m, path) {
+        if (path.startsWith("/fba/inventory")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        return { status: 404, data: {} };
+      },
+    };
+    const adsRefresh = {
+      async request(_m, _p, { body }) {
+        adsPages.push([...body.asins]);
+        if (adsPages.length === 1) {
+          await db.execute({ sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, ?, 1, '2026-12-10T14:00:00Z')", args: [profileId, targetHide] });
+        }
+        return { status: 200, data: { ProductMetadataList: [] } };
+      },
+    };
+    await refreshInventoryValue(db, { sp: spRefresh, ads: adsRefresh, profileId, adsProfileId: "other-ads-profile", today: "2026-12-10" });
+    expect(adsPages).toHaveLength(1);
+    expect(adsPages[0]).not.toContain(targetHide);
+  });
 });

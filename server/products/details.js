@@ -983,12 +983,15 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
     } else {
       try {
         const asins = await visibleCatalogAsins(true);
+        const skippedAds = new Set();
         summary.metadataUpdated = await refreshProducts(db, ads, profileId, at, {
           timeoutMs: Math.min(8000, remainingMs),
           extraAsins: asins,
           excludeAsins: includeHidden ? null : hiddenAsins,
+          onSkip: asin => skippedAds.add(asin),
         });
-        await markAdsImageDone(db, profileId, today, asins, at);
+        const hydratedAsins = skippedAds.size ? asins.filter(a => !skippedAds.has(a)) : asins;
+        await markAdsImageDone(db, profileId, today, hydratedAsins, at);
       } catch (err) {
         warnings.push(`Ads metadata refresh: ${err.message}`);
       }
@@ -1075,13 +1078,20 @@ async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZ
     const atAds = new Date(now()).toISOString();
     const reserved = await reserveAdsImageAttempts(db, profileId, today, adsCandidates, atAds);
     if (!reserved.length) return afterSp;
+    const skippedAuto = new Set();
     try {
       await refreshProducts(db, ads, profileId, atAds, {
         timeoutMs: Math.min(5000, Math.max(0, deadline - now())),
         extraAsins: reserved,
         extraOnly: true,
+        excludeAsins: includeHidden ? null : hiddenAsins,
+        onSkip: asin => skippedAuto.add(asin),
       });
-      await finalizeAdsImageAttempts(db, profileId, today, reserved, "done", new Date(now()).toISOString());
+      const processed = skippedAuto.size ? reserved.filter(a => !skippedAuto.has(a)) : reserved;
+      await finalizeAdsImageAttempts(db, profileId, today, processed, "done", new Date(now()).toISOString());
+      if (skippedAuto.size) {
+        await finalizeAdsImageAttempts(db, profileId, today, [...skippedAuto], "failed", new Date(now()).toISOString()).catch(() => {});
+      }
     } catch {
       await finalizeAdsImageAttempts(db, profileId, today, reserved, "failed", new Date(now()).toISOString()).catch(() => {});
     }

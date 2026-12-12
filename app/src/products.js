@@ -1719,7 +1719,7 @@
     ];
   }
 
-  const invEmptyStatusHtml = (payload, hasHidden = Boolean(payload?.hiddenAsins?.length)) => (payload?.snapshotDate && hasHidden
+  const invEmptyStatusHtml = (payload, hasHiddenInventory = Number(payload?.hiddenInventoryCount || 0) > 0) => (payload?.snapshotDate && hasHiddenInventory
     ? `All stored inventory products are currently hidden. Open <a href="/Products/HideShow">Hide/show products</a> to restore them.`
     : "No products or inventory snapshots stored yet. Click <b>Refresh products</b> to pull live SP-API inventory and catalog data.");
 
@@ -1759,6 +1759,8 @@
       let refreshing = false;
       let lastSnapshotDate = data?.snapshotDate || null;
       let lastSyncedAt = data?.syncedAt || null;
+      let hiddenInventoryCount = Number(data?.hiddenInventoryCount || 0);
+      const sessionHiddenInv = new Set();
       g.cols = invCols(() => editing);
       SP.refreshGrid("inv");
 
@@ -1769,6 +1771,10 @@
       const paintStatus = payload => {
         if (payload && "snapshotDate" in payload) lastSnapshotDate = payload.snapshotDate || null;
         if (payload && "syncedAt" in payload) lastSyncedAt = payload.syncedAt || null;
+        if (payload && "hiddenInventoryCount" in payload) {
+          hiddenInventoryCount = Number(payload.hiddenInventoryCount || 0);
+          sessionHiddenInv.clear();
+        }
         if (!statusEl) return;
         if (payload?.warning) {
           statusEl.hidden = false;
@@ -1777,9 +1783,12 @@
         } else if (SP.usesRealData() && !g.rows.length) {
           statusEl.hidden = false;
           statusEl.className = "zero-status";
+          const hiddenCount = payload && "hiddenInventoryCount" in payload
+            ? Number(payload.hiddenInventoryCount || 0)
+            : hiddenInventoryCount + sessionHiddenInv.size;
           statusEl.innerHTML = invEmptyStatusHtml(
             { ...payload, snapshotDate: payload?.snapshotDate ?? lastSnapshotDate },
-            Boolean(hiddenAsins.size || payload?.hiddenAsins?.length),
+            hiddenCount > 0,
           );
         } else {
           statusEl.hidden = true;
@@ -2223,19 +2232,21 @@
               if (payload.hidden || res?.product?.hidden || (res && "product" in res && !res.product && !res.refreshFailed)) {
                 confirmedVisOp.set(targetAsin, { hidden: true, opId: ++nextOpId });
                 hiddenAsins.add(targetAsin);
+                sessionHiddenInv.add(targetAsin);
                 invEditCache.delete(targetAsin);
                 refreshGridKeepingDraft(() => {
                   g.rows = g.rows.filter(r => r.asin !== targetAsin);
                 });
-                paintStatus({ snapshotDate: lastSnapshotDate, syncedAt: lastSyncedAt, hiddenAsins: [...hiddenAsins] });
+                paintStatus({ snapshotDate: lastSnapshotDate, syncedAt: lastSyncedAt });
                 focusInvRow(targetAsin);
                 SP.toast(`Saved ${targetAsin}.`);
                 return;
               }
-              const unhid = payload.hidden === false || res?.product?.hidden === false;
+              const unhid = payload.hidden === false;
               if (unhid) {
                 confirmedVisOp.set(targetAsin, { hidden: false, opId: ++nextOpId });
                 hiddenAsins.delete(targetAsin);
+                sessionHiddenInv.delete(targetAsin);
               }
               const savedProd = res?.product ? fromProductsApi(res.product) : mergeProductUpdate(current, payload);
               invEditCache.set(targetAsin, savedProd);
@@ -2269,7 +2280,7 @@
                 recalcInventoryRow(liveRow);
                 if (liveRow._local && liveRow.totalStock == null) g.rows = g.rows.filter(r => r !== liveRow);
               });
-              if (unhid) paintStatus({ snapshotDate: lastSnapshotDate, syncedAt: lastSyncedAt, hiddenAsins: [...hiddenAsins] });
+              if (unhid) paintStatus({ snapshotDate: lastSnapshotDate, syncedAt: lastSyncedAt });
               focusInvRow(targetAsin);
               SP.toast(`Saved ${targetAsin}.`);
             },
@@ -2670,9 +2681,33 @@
           appliedLocalSeq = ++nextLocalSeq;
           applyLocalEdit(r.asin, onLocalUpdate);
           const samplePatch = {};
-          if (Object.hasOwn(payload, "productionCost")) samplePatch.productionCost = payload.productionCost;
-          if (Object.hasOwn(payload, "freightCost")) samplePatch.freightCost = payload.freightCost;
           if (Object.hasOwn(payload, "expectedFee")) samplePatch.expFee = payload.expectedFee;
+          const touchesCost = Object.hasOwn(payload, "productionCost") || Object.hasOwn(payload, "freightCost");
+          if (touchesCost) {
+            const curSample = sampleProducts.find(item => item.asin === r.asin);
+            const activeDated = effectiveDatedCost(curSample?.landingCosts, SP.iso(SP.today));
+            if (activeDated) {
+              const nextDated = {
+                ...activeDated,
+                ...(Object.hasOwn(payload, "productionCost") ? { productionCost: payload.productionCost } : {}),
+                ...(Object.hasOwn(payload, "freightCost") ? { freightCost: payload.freightCost } : {}),
+              };
+              const remaining = (curSample.landingCosts || []).filter(c => c.startDate !== activeDated.startDate);
+              const hasFallback = curSample.productionCost != null || curSample.freightCost != null || Boolean(effectiveDatedCost(remaining, SP.iso(SP.today)));
+              if (nextDated.productionCost == null && nextDated.freightCost == null && !hasFallback) {
+                samplePatch.landingCosts = remaining;
+                samplePatch.customProductionCost = null;
+                samplePatch.customFreightCost = null;
+              } else {
+                samplePatch.landingCosts = (curSample.landingCosts || []).map(c => (c.startDate === activeDated.startDate ? nextDated : c));
+                samplePatch.customProductionCost = nextDated.productionCost ?? null;
+                samplePatch.customFreightCost = nextDated.freightCost ?? null;
+              }
+            } else {
+              if (Object.hasOwn(payload, "productionCost")) samplePatch.productionCost = payload.productionCost;
+              if (Object.hasOwn(payload, "freightCost")) samplePatch.freightCost = payload.freightCost;
+            }
+          }
           if (Object.keys(samplePatch).length) applySampleProductUpdate(r.asin, samplePatch);
           SP.refreshGrid("roi");
           modal.remove();

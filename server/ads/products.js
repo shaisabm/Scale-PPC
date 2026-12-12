@@ -47,7 +47,7 @@ const beforeCutoff = (ts, cutoff, cutoffMs) => {
  * `staleBefore` (an ISO time), ASINs stored or tried since then are skipped, so a pass cut off by
  * its time limit carries on where it stopped.
  */
-export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, missingImageOnly = false, staleBefore = "", extraAsins = [], extraOnly = false, excludeAsins = null, onStored } = {}) {
+export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, missingImageOnly = false, staleBefore = "", extraAsins = [], extraOnly = false, excludeAsins = null, onSkip = null, onStored } = {}) {
   await migrate(db);
   const deadline = signal ?? AbortSignal.timeout(timeoutMs);
   // History rows list an ad group's ASINs comma-separated; a group advertising several needs them all.
@@ -101,13 +101,17 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
   let liveHidden = new Set();
   for (let idx = 0; idx < asins.length;) {
     deadline.throwIfAborted();
-    if (idx > 0 && excludeAsins != null) {
+    if (excludeAsins != null) {
       liveHidden = toHiddenAsinSet((await db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] })).rows);
     }
     const pageAsins = [];
     while (idx < asins.length && pageAsins.length < PAGE) {
       const candidate = asins[idx++];
-      if (!callerExcluded.has(candidate) && !liveHidden.has(candidate)) pageAsins.push(candidate);
+      if (callerExcluded.has(candidate) || liveHidden.has(candidate)) {
+        if (liveHidden.has(candidate)) onSkip?.(candidate);
+        continue;
+      }
+      pageAsins.push(candidate);
     }
     if (!pageAsins.length) break;
     const { status, data } = await ads.request("POST", "/product/metadata", {

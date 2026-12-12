@@ -1230,6 +1230,22 @@ describe("/Products/ROI", () => {
     await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
     expect(rowByAsin("DEMO1001AA").children[5].textContent).toBe("$8.00");
     expect(rowByAsin("DEMO1001AA").children[6].textContent).toBe("Add cost");
+
+    // Quick-editing the ROI cost cell on sample persists to the displayed dated record across route reloads.
+    rowByAsin("DEMO1001AA").querySelector('[data-edit-cost="cost"]').click();
+    document.querySelector('.modal [name="c"]').value = "12.00";
+    document.querySelector(".modal [data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".modal")).toBeNull());
+    expect(rowByAsin("DEMO1001AA").children[5].textContent).toBe("$12.00");
+
+    history.pushState(null, "", "/Products/Package");
+    sw.checked = false;
+    sw.dispatchEvent(new Event("change"));
+    history.pushState(null, "", "/Products/ROI");
+    sw.checked = false;
+    sw.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => expect(rows()).toHaveLength(3));
+    expect(rowByAsin("DEMO1001AA").children[5].textContent).toBe("$12.00");
   });
 
   it("keeps active dated ROI costs when modal save returns refreshFailed and reconcile GET fails", async () => {
@@ -1238,6 +1254,8 @@ describe("/Products/ROI", () => {
       price: 30, cost: 8, freight: null, costStartDate: "2026-12-01", expFee: null, fee: 6, referral: 4.5, feesPrice: 30, referralRate: 0.15, otherFees: 0, daysToDouble: null,
     };
     let getCount = 0;
+    let rejectReconcile = null;
+    let reconcileDone = false;
     stubNavigation();
     vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
       const m = init.method || "GET";
@@ -1256,7 +1274,12 @@ describe("/Products/ROI", () => {
         if (getCount === 1) {
           return new Response(JSON.stringify({ rev: 10, asOf: "2026-12-11", products: [datedRow] }), { status: 200, headers: { "Content-Type": "application/json" } });
         }
-        return new Response(JSON.stringify({ error: "reconcile failed" }), { status: 500, headers: { "Content-Type": "application/json" } });
+        return await new Promise(resolve => {
+          rejectReconcile = () => {
+            resolve(new Response(JSON.stringify({ error: "reconcile failed" }), { status: 500, headers: { "Content-Type": "application/json" } }));
+            queueMicrotask(() => queueMicrotask(() => { reconcileDone = true; }));
+          };
+        });
       }
       return new Response(JSON.stringify({ saved: true, rev: 11, refreshFailed: true }), { status: 200, headers: { "Content-Type": "application/json" } });
     }));
@@ -1269,8 +1292,9 @@ describe("/Products/ROI", () => {
     await vi.waitFor(() => expect(modal.querySelector('[name="productionCost"]').value).toBe("4.00"));
     modal.querySelector('[name="productionCost"]').value = "5.00";
     modal.querySelector("[data-ok]").click();
-    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
-    await vi.waitFor(() => expect(getCount).toBe(2));
+    await vi.waitFor(() => expect(typeof rejectReconcile).toBe("function"));
+    rejectReconcile();
+    await vi.waitFor(() => expect(reconcileDone).toBe(true));
 
     expect(rowByAsin("B0DATED001").children[5].textContent).toBe("$8.00");
     expect(rowByAsin("B0DATED001").children[6].textContent).toBe("Add cost");

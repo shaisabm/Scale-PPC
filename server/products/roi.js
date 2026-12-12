@@ -790,6 +790,7 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
       args: [serializeTargetState({ ...state, retry: [...retrySet].sort() }), profileId, kind, claim.generation],
     });
   };
+  const acceptedOutcomes = new Set();
   const cat = await refreshCatalog(db, sp, profileId, today, claim.targetAsins, at, {
     timeUp,
     stepTimeUp: timeUp,
@@ -824,6 +825,7 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
         }
         return { status: res.status, feeSaved };
       });
+      if (saved.status !== "rejected") acceptedOutcomes.add(fetched.meta.asin);
       if (saved.feeSaved) updatedCount++;
       return { status: saved.status };
     },
@@ -852,7 +854,7 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
       const hiddenSet = toHiddenAsinSet((await tx.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] })).rows);
       const { state, changed: stateChanged } = pruneTargetState(parseTargetState(row.target_asins), hiddenSet);
       const persisted = state?.todo;
-      const coveredSet = new Set(claim.targetAsins);
+      const coveredSet = acceptedOutcomes;
       const allSet = new Set(state?.all || []);
       const newlyVisible = state ? asins.filter(a => !hiddenSet.has(a) && !allSet.has(a) && !coveredSet.has(a)) : [];
       if (newlyVisible.length) {

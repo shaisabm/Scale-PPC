@@ -572,6 +572,10 @@ export async function refreshCatalog(db, sp, profileId, date, asins, at, { timeU
         return { errors, complete: false };
       }
       if (skip) continue;
+      if (timeUp()) {
+        onIncomplete?.(asin);
+        return { errors, complete: false };
+      }
     }
     const rankStmts = [{ sql: "DELETE FROM sp_bsr WHERE profile_id = ? AND date = ? AND asin = ?", args: [profileId, date, asin] }];
     let fetched;

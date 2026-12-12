@@ -1,5 +1,6 @@
 import { migrate } from "../db.js";
 import { addDays, isoDate, todayIn } from "../http.js";
+import { roiRevisionStmt } from "../spapi/sync.js";
 import { normalizeProductSet, productList } from "./zero-sales.js";
 
 const METADATA_REQUEST = "application/vnd.productmetadatarequest.v1+json";
@@ -20,24 +21,37 @@ const normalizeAdState = value => {
   return PRODUCT_AD_STATES.has(s) ? s : "unknown";
 };
 
+export const ADS_KNOWN_ASINS_SQL = `SELECT DISTINCT asin FROM ads_daily WHERE profile_id = ? AND asin <> ''
+  UNION SELECT asins FROM ads_search_product_history WHERE profile_id = ?
+  UNION SELECT asin FROM ads_sd_product_ads WHERE profile_id = ?
+  UNION SELECT asin FROM ads_product_ads WHERE profile_id = ? AND asin <> ''
+  UNION SELECT asin FROM ads_product_ads_daily WHERE profile_id = ? AND asin <> ''
+  UNION SELECT asins AS asin FROM ads_sb_ad_product_history WHERE profile_id = ? AND ad_format = 'video' AND asins <> '' AND instr(asins, ',') = 0`;
+
+export const adsKnownAsinArgs = profileId => [profileId, profileId, profileId, profileId, profileId, profileId];
+
+const beforeCutoff = (ts, cutoff, cutoffMs) => {
+  if (!cutoff) return true;
+  const s = String(ts || "");
+  if (!/^\d{4}-/.test(s)) return true;
+  const ms = Date.parse(s);
+  if (!Number.isFinite(ms)) return true;
+  return Number.isFinite(cutoffMs) ? ms < cutoffMs : s < cutoff;
+};
+
 /**
  * Titles and image URLs for every ASIN the stored ads data mentions, from the read-only product
- * metadata lookup. Products Amazon doesn't return keep whatever was stored before.
+ * metadata lookup. Products Amazon doesn't return keep whatever was stored before. A page that
+ * stores any product also moves the /Products/ROI revision on, in the same batch. With
+ * `staleBefore` (an ISO time), ASINs stored or tried since then are skipped, so a pass cut off by
+ * its time limit carries on where it stopped.
  */
-export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, missingImageOnly = false, extraAsins = [], extraOnly = false, onStored } = {}) {
+export async function refreshProducts(db, ads, profileId, at = new Date().toISOString(), { timeoutMs = 8000, signal, missingOnly = false, missingImageOnly = false, staleBefore = "", extraAsins = [], extraOnly = false, onStored } = {}) {
   await migrate(db);
   const deadline = signal ?? AbortSignal.timeout(timeoutMs);
   // History rows list an ad group's ASINs comma-separated; a group advertising several needs them all.
   const batches = [
-    ...(extraOnly ? [] : [{
-      sql: `SELECT DISTINCT asin FROM ads_daily WHERE profile_id = ? AND asin <> ''
-            UNION SELECT asins FROM ads_search_product_history WHERE profile_id = ?
-            UNION SELECT asin FROM ads_sd_product_ads WHERE profile_id = ?
-            UNION SELECT asin FROM ads_product_ads WHERE profile_id = ? AND asin <> ''
-            UNION SELECT asin FROM ads_product_ads_daily WHERE profile_id = ? AND asin <> ''
-            UNION SELECT asins AS asin FROM ads_sb_ad_product_history WHERE profile_id = ? AND ad_format = 'video' AND asins <> '' AND instr(asins, ',') = 0`,
-      args: [profileId, profileId, profileId, profileId, profileId, profileId],
-    }]),
+    ...(extraOnly ? [] : [{ sql: ADS_KNOWN_ASINS_SQL, args: adsKnownAsinArgs(profileId) }]),
     { sql: "SELECT asin, image_url, updated_at FROM ads_products WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT asin, attempted_at FROM ads_product_metadata_attempts WHERE profile_id = ?", args: [profileId] },
   ];
@@ -48,8 +62,8 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
   const updatedByAsin = new Map(existingRows.rows.map(r => [String(r.asin), String(r.updated_at || "")]));
   const hasImageByAsin = new Set(existingRows.rows.filter(r => String(r.image_url || "").trim() !== "").map(r => String(r.asin)));
   const attemptedByAsin = new Map(attemptRows.rows.map(r => [String(r.asin), String(r.attempted_at || "")]));
-  const normalizedExtra = extraAsins.map(a => String(a || "").trim().toUpperCase());
-  const allAsins = [...new Set(extraOnly ? normalizedExtra : [...known.rows.flatMap(r => String(r.asin).split(",")), ...normalizedExtra])].filter(Boolean);
+  const extra = (extraAsins || []).map(a => String(a || "").trim().toUpperCase()).filter(Boolean);
+  const allAsins = [...new Set(extraOnly ? extra : [...known.rows.flatMap(r => String(r.asin).split(",")), ...extra])].filter(Boolean);
   const isIso = ts => /^\d{4}-/.test(ts);
   const byOldestStamp = stampMap => (a, b) => {
     const ta = stampMap.get(a) || "", tb = stampMap.get(b) || "";
@@ -68,8 +82,16 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
     })
     : attemptedMissing;
   const existing = allAsins.filter(a => !needsLookup(a)).sort(byOldestStamp(updatedByAsin));
+  const staleMs = staleBefore && /^\d{4}-/.test(staleBefore) ? Date.parse(staleBefore) : NaN;
+  const notThisPass = stampMap => a => beforeCutoff(stampMap.get(a), staleBefore, staleMs);
   // Prioritize unattempted ASINs, then oldest omitted attempts, then oldest refreshed ASINs so retries always advance.
-  const asins = (missingOnly || missingImageOnly) ? [...unattemptedMissing, ...eligibleAttemptedMissing] : [...unattemptedMissing, ...attemptedMissing, ...existing];
+  const asins = (missingOnly || missingImageOnly)
+    ? [...unattemptedMissing, ...eligibleAttemptedMissing]
+    : [
+      ...unattemptedMissing,
+      ...attemptedMissing.filter(notThisPass(attemptedByAsin)),
+      ...existing.filter(a => notThisPass(updatedByAsin)(a) && notThisPass(attemptedByAsin)(a)),
+    ];
   let updated = 0;
   for (let i = 0; i < asins.length; i += PAGE) {
     deadline.throwIfAborted();
@@ -126,6 +148,8 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
         args: [profileId, asin, at],
       });
     }
+    // A page where Amazon returned nothing only records attempts, which the ROI list doesn't read.
+    if (returnedCount) pageStmts.push(roiRevisionStmt(profileId, at));
     if (pageStmts.length) await db.batch(pageStmts, "write");
     updated += returnedCount;
     // Reported per committed page, so a caller still learns about earlier pages when a later one fails.
@@ -693,4 +717,16 @@ export function imageSource(url) {
   // "._SL160_" in their place caps the longer side at 160px instead.
   u.pathname = u.pathname.replace(/^(\/images\/I\/[^./]+)(?:\.[^/]*)?(\.[a-z]+)$/i, "$1._SL160_$2");
   return u.href;
+}
+
+/**
+ * Selects the first valid Amazon thumbnail URL across prioritized Ads candidates then SP candidates,
+ * ensuring an invalid URL earlier in the list never discards a valid fallback.
+ */
+export function pickProductImage(adsUrls = [], spUrls = []) {
+  for (const raw of [...adsUrls, ...spUrls]) {
+    const valid = imageSource(raw);
+    if (valid) return valid;
+  }
+  return null;
 }

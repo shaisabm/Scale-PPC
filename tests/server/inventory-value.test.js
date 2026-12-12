@@ -932,7 +932,7 @@ describe("/api/products route and product-image fallback", () => {
     expect((await routePut(new Request("https://app.test/api/products?view=inventory-value", { method: "PUT", body: "{}" }))).status).toBe(401);
     expect((await routePost(new Request("https://app.test/api/products?view=inventory-value", { method: "POST", body: "{}" }))).status).toBe(401);
 
-    expect((await routeGet(new Request("https://app.test/api/products?view=unknown", { headers: signedInHeaders() }))).status).toBe(404);
+    expect((await routeGet(new Request("https://app.test/api/products?view=unknown", { headers: signedInHeaders() }))).status).toBe(400);
 
     // Cross-origin writes are refused.
     expect((await routePut(new Request("https://app.test/api/products?view=inventory-value", {

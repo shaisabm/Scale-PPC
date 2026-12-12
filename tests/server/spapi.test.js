@@ -144,15 +144,22 @@ describe("SQP tools", () => {
 
 describe("Selling Partner sync limits and recovery", () => {
   const NOW = Date.UTC(2026, 11, 2, 20);
-  const item = { summaries: [{ itemName: "Rope" }], salesRanks: [{ displayGroupRanks: [{ websiteDisplayGroup: "sports", title: "Sports", rank: 5 }] }], relationships: [], attributes: {} };
+  const item = {
+    summaries: [{ itemName: "Rope" }],
+    salesRanks: [{ displayGroupRanks: [{ websiteDisplayGroup: "sports", title: "Sports", rank: 5 }] }],
+    relationships: [],
+    attributes: {},
+    images: [{ marketplaceId: "M", images: [{ variant: "MAIN", link: "https://m.media-amazon.com/images/I/rope._SS60_.jpg" }] }],
+  };
   const money = Amount => ({ CurrencyCode: "USD", Amount });
 
   it("reads the capitalized amounts the pricing and fees APIs send, and keeps a fee Amazon didn't give unknown", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
+    const catalogQueries = [];
     const sp = {
       marketplaceId: "M",
-      async request(method, path) {
-        if (path.startsWith("/catalog/")) return { status: 200, data: item };
+      async request(method, path, opts) {
+        if (path.startsWith("/catalog/")) { catalogQueries.push(opts?.query); return { status: 200, data: item }; }
         if (path.startsWith("/products/pricing")) return { status: 200, data: { payload: [{ Product: { Offers: [{ BuyingPrice: { ListingPrice: money(24.99) }, FulfillmentChannel: "AMAZON", SellerSKU: "SKU-1" }] } }] } };
         const estimate = path.includes("B0AAAAAAAA")
           ? { TotalFeesEstimate: money(8.95), FeeDetailList: [{ FeeType: "ReferralFee", FinalFee: money(3.75) }, { FeeType: "FBAFees", FinalFee: money(5.2) }] }
@@ -161,8 +168,243 @@ describe("Selling Partner sync limits and recovery", () => {
       },
     };
     expect(await refreshCatalog(db, sp, "111", "2026-12-02", ["B0AAAAAAAA", "B0BBBBBBBB"], "t")).toEqual({ errors: [], complete: true });
-    const { rows } = await db.execute("SELECT asin, price, referral_fee, fba_fee, other_fees FROM sp_products ORDER BY asin");
-    expect(rows.map(r => [r.asin, r.price, r.referral_fee, r.fba_fee, r.other_fees])).toEqual([["B0AAAAAAAA", 24.99, 3.75, 5.2, 0], ["B0BBBBBBBB", 24.99, 3.75, null, null]]);
+    expect(catalogQueries[0].includedData).toContain("images");
+    const { rows } = await db.execute("SELECT asin, price, referral_fee, fba_fee, other_fees, image_url FROM sp_products ORDER BY asin");
+    expect(rows.map(r => [r.asin, r.price, r.referral_fee, r.fba_fee, r.other_fees, r.image_url])).toEqual([
+      ["B0AAAAAAAA", 24.99, 3.75, 5.2, 0, "https://m.media-amazon.com/images/I/rope._SS60_.jpg"],
+      ["B0BBBBBBBB", 24.99, 3.75, null, null, "https://m.media-amazon.com/images/I/rope._SS60_.jpg"],
+    ]);
+  });
+
+  it("extracts MAIN catalog images into sp_products.image_url and records Active or Inactive offer status", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const sp = {
+      marketplaceId: "M",
+      async request(method, path, opts) {
+        if (path.startsWith("/catalog/")) {
+          expect(String(opts?.query?.includedData || "")).toContain("images");
+          const isA = path.includes("B0ACTIVE01");
+          return {
+            status: 200,
+            data: {
+              summaries: [{ itemName: isA ? "Active Rope" : "Inactive Rope" }],
+              images: isA ? [{
+                images: [
+                  { variant: "PT01", link: "https://m.media-amazon.com/images/I/side.jpg" },
+                  { variant: "MAIN", link: "https://m.media-amazon.com/images/I/main-a.jpg" },
+                ],
+              }] : [],
+              salesRanks: [],
+              relationships: [],
+              attributes: {},
+            },
+          };
+        }
+        if (path.startsWith("/products/pricing")) {
+          const isA = String(opts?.query?.Asins || "").includes("B0ACTIVE01");
+          return {
+            status: 200,
+            data: {
+              payload: [{
+                Product: {
+                  Offers: isA ? [{ BuyingPrice: { ListingPrice: money(21.5) }, FulfillmentChannel: "AMAZON", SellerSKU: "SKU-ACT" }] : [],
+                },
+              }],
+            },
+          };
+        }
+        return { status: 200, data: { payload: { FeesEstimateResult: { FeesEstimate: { FeeDetailList: [] } } } } };
+      },
+    };
+    expect(await refreshCatalog(db, sp, "111", "2026-12-07", ["B0ACTIVE01", "B0INACT002"], "t")).toEqual({ errors: [], complete: true });
+    const { rows } = await db.execute("SELECT asin, image_url, status FROM sp_products WHERE profile_id = '111' ORDER BY asin");
+    expect(rows.map(r => [r.asin, r.image_url, r.status])).toEqual([
+      ["B0ACTIVE01", "https://m.media-amazon.com/images/I/main-a.jpg", "Active"],
+      ["B0INACT002", "", "Inactive"],
+    ]);
+
+    // Previously Active SKU row is marked Inactive if offers later disappear or catalog returns 404
+    const closedSp = {
+      ...sp,
+      async request(method, path, opts) {
+        if (path.includes("B0INACT002") && path.startsWith("/catalog/")) return { status: 404, data: {} };
+        if (path.startsWith("/catalog/")) return sp.request(method, path, opts);
+        if (path.startsWith("/products/pricing")) return { status: 200, data: { payload: [{ Product: { Offers: [] } }] } };
+        return sp.request(method, path, opts);
+      },
+    };
+    await refreshCatalog(db, closedSp, "111", "2026-12-08", ["B0ACTIVE01", "B0INACT002"], "2026-12-08T10:00:00Z");
+    const afterClose = await db.execute("SELECT asin, sku, status, status_updated_at FROM sp_products WHERE profile_id = '111' ORDER BY asin, sku");
+    expect(afterClose.rows.map(r => [r.asin, r.sku, r.status, r.status_updated_at])).toEqual([
+      ["B0ACTIVE01", "", "Inactive", "2026-12-08T10:00:00Z"],
+      ["B0ACTIVE01", "SKU-ACT", "Inactive", "2026-12-08T10:00:00Z"],
+      ["B0INACT002", "", "Inactive", "2026-12-08T10:00:00Z"],
+    ]);
+
+    // Older observation or status-less pricing response (e.g. HTTP 400) preserves newer status, status_updated_at, and image_url
+    const unconfirmedSp = {
+      ...sp,
+      async request(method, path, opts) {
+        if (path.startsWith("/catalog/")) {
+          return {
+            status: 200,
+            data: { summaries: [{ itemName: "Stale" }], images: [{ images: [{ variant: "MAIN", link: "https://m.media-amazon.com/images/I/older.jpg" }] }], salesRanks: [], relationships: [], attributes: {} },
+          };
+        }
+        if (path.startsWith("/products/pricing")) return { status: 400, data: {} };
+        return sp.request(method, path, opts);
+      },
+    };
+    await refreshCatalog(db, unconfirmedSp, "111", "2026-12-08", ["B0ACTIVE01"], "2026-12-08T09:00:00Z");
+    const staleRow = (await db.execute("SELECT image_url, status, status_updated_at, updated_at FROM sp_products WHERE profile_id = '111' AND asin = 'B0ACTIVE01' AND sku = ''")).rows[0];
+    expect([staleRow.image_url, staleRow.status, staleRow.status_updated_at, staleRow.updated_at]).toEqual([
+      "https://m.media-amazon.com/images/I/main-a.jpg", "Inactive", "2026-12-08T10:00:00Z", "2026-12-08T10:00:00Z",
+    ]);
+    // Newer run with HTTP 400 pricing advances catalog_at while preserving offer updated_at, retained status, and status_updated_at
+    await refreshCatalog(db, unconfirmedSp, "111", "2026-12-08", ["B0ACTIVE01"], "2026-12-08T11:00:00Z");
+    const newerRetained = (await db.execute("SELECT image_url, status, status_updated_at, catalog_at, updated_at FROM sp_products WHERE profile_id = '111' AND asin = 'B0ACTIVE01' AND sku = ''")).rows[0];
+    expect([newerRetained.image_url, newerRetained.status, newerRetained.status_updated_at, newerRetained.catalog_at, newerRetained.updated_at]).toEqual([
+      "https://m.media-amazon.com/images/I/older.jpg", "Inactive", "2026-12-08T10:00:00Z", "2026-12-08T11:00:00Z", "2026-12-08T10:00:00Z",
+    ]);
+
+    // Pricing HTTP 200 with ClientError / missing Product / mismatched ASIN must preserve Active status
+    await refreshCatalog(db, sp, "111", "2026-12-09", ["B0ACTIVE01"], "2026-12-09T10:00:00Z");
+    const badResultPricingSp = {
+      ...sp,
+      async request(method, path, opts) {
+        if (path.startsWith("/products/pricing")) {
+          return {
+            status: 200,
+            data: { payload: [{ ASIN: "B0ACTIVE01", status: "ClientError" }] },
+          };
+        }
+        return sp.request(method, path, opts);
+      },
+    };
+    await refreshCatalog(db, badResultPricingSp, "111", "2026-12-09", ["B0ACTIVE01"], "2026-12-09T11:00:00Z");
+    const afterClientErr = (await db.execute("SELECT status, status_updated_at FROM sp_products WHERE profile_id = '111' AND asin = 'B0ACTIVE01' AND sku = 'SKU-ACT'")).rows[0];
+    expect([afterClientErr.status, afterClientErr.status_updated_at]).toEqual(["Active", "2026-12-09T10:00:00Z"]);
+    const statusRowAfterErr = (await db.execute("SELECT status, updated_at FROM sp_product_statuses WHERE profile_id = '111' AND asin = 'B0ACTIVE01'")).rows[0];
+    expect([statusRowAfterErr.status, statusRowAfterErr.updated_at]).toEqual(["Active", "2026-12-09T10:00:00Z"]);
+
+    // Older 404 finishing after a newer done snapshot cannot overwrite status or sp_catalog_snapshots
+    const notFoundSp = {
+      ...sp,
+      async request(method, path, opts) {
+        if (path.startsWith("/catalog/")) return { status: 404, data: {} };
+        return sp.request(method, path, opts);
+      },
+    };
+    // ClientError pricing at 11:00 leaves the 10:00 done snapshot untouched, and an older 404 still cannot overwrite it
+    await refreshCatalog(db, notFoundSp, "111", "2026-12-09", ["B0ACTIVE01"], "2026-12-09T09:00:00Z");
+    const snapAfterRace = (await db.execute("SELECT status, synced_at FROM sp_catalog_snapshots WHERE profile_id = '111' AND date = '2026-12-09' AND asin = 'B0ACTIVE01'")).rows[0];
+    expect([snapAfterRace.status, snapAfterRace.synced_at]).toEqual(["done", "2026-12-09T10:00:00Z"]);
+    const rowAfterRace = (await db.execute("SELECT status, status_updated_at FROM sp_products WHERE profile_id = '111' AND asin = 'B0ACTIVE01' AND sku = 'SKU-ACT'")).rows[0];
+    expect([rowAfterRace.status, rowAfterRace.status_updated_at]).toEqual(["Active", "2026-12-09T10:00:00Z"]);
+    expect(await catalogRemaining(db, "111", "2026-12-09", ["B0ACTIVE01"])).toEqual([]);
+
+    // Older catalog 404 is rejected when a newer successful catalog observation exists even with empty status_updated_at
+    await db.execute("INSERT INTO sp_products (profile_id, asin, sku, title, updated_at, status, status_updated_at) VALUES ('111', 'B0PRICING4', 'SKU-P4', 'New Title', '2026-12-10T11:00:00Z', '', '')");
+    await refreshCatalog(db, notFoundSp, "111", "2026-12-10", ["B0PRICING4"], "2026-12-10T10:00:00Z");
+    const p4 = (await db.execute("SELECT status, status_updated_at FROM sp_products WHERE profile_id = '111' AND asin = 'B0PRICING4'")).rows[0];
+    expect([p4.status, p4.status_updated_at]).toEqual(["", ""]);
+    expect((await db.execute("SELECT status FROM sp_product_statuses WHERE profile_id = '111' AND asin = 'B0PRICING4'")).rows).toHaveLength(0);
+
+    // Older catalog refresh cannot overwrite newer sp_bsr ranks, while newer empty salesRanks clears them
+    const rankSp = rank => ({
+      ...sp,
+      async request(method, path, opts) {
+        if (path.startsWith("/catalog/")) {
+          return {
+            status: 200,
+            data: {
+              summaries: [{ itemName: "Ranked Rope" }],
+              images: [],
+              salesRanks: rank == null ? [] : [{ classificationRanks: [{ classificationId: "1", title: "Sports", rank }] }],
+              relationships: [],
+              attributes: {},
+            },
+          };
+        }
+        return sp.request(method, path, opts);
+      },
+    });
+    await refreshCatalog(db, rankSp(10), "111", "2026-12-10", ["B0RANK0001"], "2026-12-10T11:00:00Z");
+    await refreshCatalog(db, rankSp(50), "111", "2026-12-10", ["B0RANK0001"], "2026-12-10T10:00:00Z");
+    const keptRank = (await db.execute("SELECT rank FROM sp_bsr WHERE profile_id = '111' AND date = '2026-12-10' AND asin = 'B0RANK0001'")).rows;
+    expect(keptRank.map(r => r.rank)).toEqual([10]);
+    await refreshCatalog(db, rankSp(null), "111", "2026-12-10", ["B0RANK0001"], "2026-12-10T12:00:00Z");
+    expect((await db.execute("SELECT rank FROM sp_bsr WHERE profile_id = '111' AND date = '2026-12-10' AND asin = 'B0RANK0001'")).rows).toEqual([]);
+  });
+
+  it("prefers the requested marketplace's MAIN image over smaller images in other marketplaces", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(method, path) {
+        if (path.startsWith("/catalog/")) {
+          const fallbackOnly = path.includes("B0FALLBK01");
+          return {
+            status: 200,
+            data: {
+              summaries: [{ itemName: "Rope" }],
+              images: [
+                {
+                  marketplaceId: "A1F83G8C2ARO7P",
+                  images: [{ variant: "MAIN", height: 100, link: "https://m.media-amazon.com/images/I/uk-100.jpg" }],
+                },
+                {
+                  marketplaceId: "ATVPDKIKX0DER",
+                  images: fallbackOnly ? [] : [{ variant: "MAIN", height: 500, link: "https://m.media-amazon.com/images/I/us-500.jpg" }],
+                },
+              ],
+              salesRanks: [],
+              relationships: [],
+              attributes: {},
+            },
+          };
+        }
+        return { status: 404, data: {} };
+      },
+    };
+    await refreshCatalog(db, sp, "111", "2026-12-11", ["B0USMAIN01", "B0FALLBK01"], "2026-12-11T10:00:00Z");
+    const { rows } = await db.execute("SELECT asin, image_url FROM sp_products WHERE profile_id = '111' ORDER BY asin");
+    expect(rows.map(r => [r.asin, r.image_url])).toEqual([
+      ["B0FALLBK01", "https://m.media-amazon.com/images/I/uk-100.jpg"],
+      ["B0USMAIN01", "https://m.media-amazon.com/images/I/us-500.jpg"],
+    ]);
+  });
+
+  it("marks an Active ASIN Inactive when a later same-day catalog lookup returns 404 while preserving the done snapshot", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const sp = {
+      marketplaceId: "M",
+      async request(method, path) {
+        if (path.startsWith("/catalog/")) {
+          return { status: 200, data: { summaries: [{ itemName: "Active Item" }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+        }
+        if (path.startsWith("/products/pricing")) {
+          return { status: 200, data: { payload: [{ ASIN: "B0DELIST01", status: "Success", Product: { Offers: [{ BuyingPrice: { ListingPrice: { Amount: 19.99 } }, FulfillmentChannel: "AMAZON", SellerSKU: "SKU-DEL" }] } }] } };
+        }
+        return { status: 200, data: { payload: { FeesEstimateResult: { FeesEstimate: { FeeDetailList: [] } } } } };
+      },
+    };
+    await refreshCatalog(db, sp, "111", "2026-12-11", ["B0DELIST01"], "2026-12-11T10:00:00Z");
+    const sp404 = {
+      marketplaceId: "M",
+      async request(method, path) {
+        return path.startsWith("/catalog/") ? { status: 404, data: {} } : sp.request(method, path);
+      },
+    };
+    const res = await refreshCatalog(db, sp404, "111", "2026-12-11", ["B0DELIST01"], "2026-12-11T11:00:00Z");
+    expect(res).toEqual({ errors: ["B0DELIST01: catalog HTTP 404"], complete: true });
+
+    const prodRow = (await db.execute("SELECT status, status_updated_at FROM sp_products WHERE profile_id = '111' AND asin = 'B0DELIST01' AND sku = 'SKU-DEL'")).rows[0];
+    expect([prodRow.status, prodRow.status_updated_at]).toEqual(["Inactive", "2026-12-11T11:00:00Z"]);
+    const statusRow = (await db.execute("SELECT status, updated_at FROM sp_product_statuses WHERE profile_id = '111' AND asin = 'B0DELIST01'")).rows[0];
+    expect([statusRow.status, statusRow.updated_at]).toEqual(["Inactive", "2026-12-11T11:00:00Z"]);
+    const snapRow = (await db.execute("SELECT status, synced_at FROM sp_catalog_snapshots WHERE profile_id = '111' AND date = '2026-12-11' AND asin = 'B0DELIST01'")).rows[0];
+    expect([snapRow.status, snapRow.synced_at]).toEqual(["done", "2026-12-11T10:00:00Z"]);
   });
 
   it("stores each catalog product as it goes, so a run stopped by its time limit or a throttle carries on next time", async () => {
@@ -187,6 +429,25 @@ describe("Selling Partner sync limits and recovery", () => {
     await refreshCatalog(db, sp, "111", "2026-12-02", await catalogRemaining(db, "111", "2026-12-02", asins), "t");
     expect(await catalogRemaining(db, "111", "2026-12-02", asins)).toEqual([]);
     expect((await db.execute("SELECT COUNT(*) n FROM sp_bsr")).rows[0].n).toBe(3);
+  });
+
+  it("keeps a product row a newer run stored when an older overlapping run commits after it", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const withSize = inches => ({ ...item, attributes: { item_package_dimensions: [{ length: { unit: "inches", value: inches } }] } });
+    const spFor = catalog => ({ marketplaceId: "M", async request(method, path) {
+      if (path.startsWith("/catalog/")) return { status: 200, data: catalog };
+      return { status: 404, data: {} };
+    } });
+    const stored = async () => (await db.execute("SELECT package, updated_at FROM sp_products WHERE asin = 'B0AAAAAAAA'")).rows.map(r => [JSON.parse(r.package).dimensions.length.value, r.updated_at]);
+
+    // The run that started at 18:00 finishes first; the one that started at 17:59 writes its older snapshot afterwards.
+    await refreshCatalog(db, spFor(withSize(5)), "111", "2026-12-02", ["B0AAAAAAAA"], "2026-12-02T18:00:00.000Z");
+    await refreshCatalog(db, spFor(withSize(4)), "111", "2026-12-02", ["B0AAAAAAAA"], "2026-12-02T17:59:00.000Z");
+    expect(await stored()).toEqual([[5, "2026-12-02T18:00:00.000Z"]]);
+
+    // A later run still replaces it, as before.
+    await refreshCatalog(db, spFor(withSize(6)), "111", "2026-12-02", ["B0AAAAAAAA"], "2026-12-02T18:05:00.000Z");
+    expect(await stored()).toEqual([[6, "2026-12-02T18:05:00.000Z"]]);
   });
 
   it("starts nothing that calls Amazon within 5 seconds of the deadline", async () => {
@@ -288,6 +549,7 @@ describe("catalog snapshot retries and planning", () => {
     // A merchant-fulfilled offer has a known FBA fee of 0.
     const { rows } = await db.execute("SELECT asin, referral_fee, fba_fee, other_fees FROM sp_products ORDER BY asin");
     expect(rows.map(r => [r.asin, r.referral_fee, r.fba_fee, r.other_fees])).toEqual([["B0A0000003", 1.5, 0, 0], ["B0A0000004", 1.5, 0, 0]]);
+    expect((await db.execute("SELECT status, updated_at FROM sp_product_statuses WHERE profile_id = '111' AND asin = 'B0A0000001'")).rows[0]).toMatchObject({ status: "Inactive", updated_at: "t" });
   });
 
   it("leaves a product cut off by the time limit unmarked", async () => {
@@ -303,6 +565,28 @@ describe("catalog snapshot retries and planning", () => {
     const synced = new Map([["DAY|2026-12-01", { status: "done", synced_at: old }], ["DAY|2026-11-30", { status: "failed", synced_at: old }]]);
     const days = planSalesTraffic({ today, synced, now, days: 2, weeks: 0, months: 0 }).map(p => p.start);
     expect(days).toEqual(["2026-12-01"]);
+  });
+
+  it("marks an empty completed inventory snapshot done so sync does not re-fetch it the same day", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const now = Date.UTC(2026, 11, 2, 20);
+    let invCalls = 0;
+    const sp = {
+      marketplaceId: "M",
+      async request(method, path) {
+        if (path.startsWith("/fba/inventory/")) {
+          invCalls += 1;
+          return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        }
+        return { status: 200, data: {} };
+      },
+    };
+    await syncSellingPartner({ db, sp, profileId: "111", budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, now: () => now });
+    expect(invCalls).toBe(1);
+    const { rows } = await db.execute("SELECT row_count FROM sp_inventory_snapshots WHERE profile_id = '111' AND date = '2026-12-02'");
+    expect(rows[0].row_count).toBe(0);
+    await syncSellingPartner({ db, sp, profileId: "111", budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, now: () => now });
+    expect(invCalls).toBe(1);
   });
 });
 

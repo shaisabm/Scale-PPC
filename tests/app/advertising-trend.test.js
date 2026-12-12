@@ -141,7 +141,7 @@ describe("Advertising trend page", () => {
   it("explains when there is no data yet", async () => {
     await openTrend(() => []);
     expect(document.querySelector("table.trend")).toBeNull();
-    expect(document.querySelector("#adt").textContent).toContain("No Amazon Ads data yet");
+    expect(document.querySelector("#adt").textContent).toContain("No Amazon Ads data yet. It syncs every hour");
   });
 
   it("Sync now runs a sync and redraws", async () => {

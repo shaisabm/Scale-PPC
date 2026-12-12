@@ -576,7 +576,7 @@ async function getInventoryData(args, ctx) {
   if (profile.test || !profile.sellingPartner) throw new ToolError(`${profile.name} has no Selling Partner connection, so there is no inventory data.`);
   const { rows: latest } = await db.execute({ sql: "SELECT MAX(date) d FROM sp_inventory WHERE profile_id = ?", args: [pid] });
   const day = latest[0]?.d;
-  if (!day) return { Country: "US", Status: "unavailable", ASINs: [], Note: "No stock snapshot has been stored yet; the Selling Partner sync takes one a day." };
+  if (!day) return { Country: "US", Status: "unavailable", ASINs: [], Note: "No stock snapshot has been stored yet; the Selling Partner sync takes one every hour." };
   const { rows: stock } = await db.execute({ sql: "SELECT * FROM sp_inventory WHERE profile_id = ? AND date = ?", args: [pid, day] });
   const sales = await salesBySku(db, pid, range);
   const model = await loadModel(ctx, profile);

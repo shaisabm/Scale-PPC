@@ -250,7 +250,7 @@ describe("Keywords with 0 Sales", () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     await store(db, "SB_TARGETING", [], "2026-09-29", "2026-11-26");
     await db.batch(["2026-11-20", "2026-11-13", "2026-10-28"].map(start => ({
-      sql: "INSERT INTO ads_target_share_windows VALUES (?, 'SB_TARGETING', ?, '2026-11-26', '2026-11-28T00:00:00Z')",
+      sql: "INSERT INTO ads_target_share_windows VALUES (?, 'SB_TARGETING', ?, '2026-11-26', '2026-11-28T00:45:00Z')",
       args: [profileId, start],
     })), "write");
     const asked = [];
@@ -753,13 +753,20 @@ describe("Ad Groups with High ACOS", () => {
     expect(summarySpec.configuration.columns).not.toContain("date");
 
     const nowMs = Date.UTC(2026, 10, 28, 15);
-    const recent = new Date(nowMs - 2 * 3600_000).toISOString();
+    const recent = new Date(nowMs - 10 * 60_000).toISOString();
+    const stale = new Date(nowMs - 45 * 60_000).toISOString();
     expect(planShareWindows({
       lastDate: "2026-11-27",
       synced: new Map([["2026-11-21|2026-11-27", recent]]),
       now: nowMs,
       retentionStart: "2026-11-10",
     })).toEqual([{ start: "2026-11-14", end: "2026-11-27" }]);
+    expect(planShareWindows({
+      lastDate: "2026-11-27",
+      synced: new Map([["2026-11-21|2026-11-27", stale], ["2026-11-14|2026-11-27", recent]]),
+      now: nowMs,
+      retentionStart: "2026-11-10",
+    })).toEqual([{ start: "2026-11-21", end: "2026-11-27" }]);
 
     expect(normalizeShareSummary("SP_TARGETING", [
       { campaignId: 944, adGroupId: 121, keywordId: 785, topOfSearchImpressionShare: 1.24, impressions: 31 },

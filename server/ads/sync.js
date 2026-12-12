@@ -341,8 +341,8 @@ export async function refreshSbProducts(db, ads, profileId, { timeZone = "Americ
   }
 }
 
-const FRESH_DAYS = 14; // Attribution can still change numbers this recent, so refresh them daily.
-const STALE_MS = 20 * 3600 * 1000;
+const FRESH_DAYS = 14; // Attribution can still change numbers this recent, so refresh them hourly.
+const STALE_MS = 30 * 60_000;
 const MAX_WINDOW = 31; // Longest date range a daily report may cover.
 const GIVE_UP_MS = 24 * 3600 * 1000;
 const POLL_MS = 10_000;
@@ -394,7 +394,7 @@ export function planWindows({ lastDate, synced, now, historyDays, freshDays = FR
   for (let i = historyDays - 1; i >= 0; i--) {
     const date = addDays(lastDate, -i);
     const at = synced.get(date);
-    // i === freshDays just left the window. The previous daily run can store that day and
+    // i === freshDays just left the window. The previous run can store that day and
     // return before STALE_MS, so this run still applies the stale check.
     const due = !at || (i <= freshDays && now - Date.parse(at) > STALE_MS);
     if (!due) current = null;
@@ -1072,6 +1072,7 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
   // Work after polling ends with the budget (no limit when budgetMs is 0 or less). Each step gets
   // its usual timeout cut to the time left, and once none is left it is skipped for the next run.
   const runDeadline = budgetMs > 0 ? started + budgetMs : null;
+  const stepTimeout = (shortMs, longMs) => (budgetMs > 60_000 || budgetMs <= 0 ? longMs : shortMs);
   const postPollStep = async (label, timeoutMs, step) => {
     const ms = runDeadline == null ? timeoutMs : Math.min(timeoutMs, runDeadline - now());
     return ms > 0 ? step(ms) : [`${label}: Timed out`];
@@ -1332,7 +1333,7 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
 
   await collect();
   const metadata = typeof ads.request === "function"
-    ? refreshCampaignMetadata(db, ads, profileId, products, iso()) : Promise.resolve([]);
+    ? refreshCampaignMetadata(db, ads, profileId, products, iso(), { timeoutMs: stepTimeout(8000, 30_000) }) : Promise.resolve([]);
 
   const lastDate = addDays(todayIn(timeZone, now()), -1);
   const pending = await pendingRequests();
@@ -1417,7 +1418,7 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
 
   // Search term details and keyword insights both show keyword states.
   if (products.some(p => SEARCH_PRODUCTS.includes(p) || TARGETING_PRODUCTS.includes(p)) && typeof ads.request === "function") {
-    summary.errors.push(...await refreshKeywordStates(db, ads, profileId, { now, products }));
+    summary.errors.push(...await refreshKeywordStates(db, ads, profileId, { now, products, sourceTimeoutMs: stepTimeout(10_000, 30_000) }));
   }
   // Product ad states (SP and SB) for Product Ads. They leave the work after polling its time, and a
   // polling cycle too when reports are pending; only a budget of 0 or less leaves them unlimited.
@@ -1437,7 +1438,7 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
       args: [profileId],
     })).rows[0]?.n || 0);
     if (!pendingCount) return false;
-    const sbMetaErrors = await postPollStep("SB campaigns", 8000, ms => refreshCampaignMetadata(db, ads, profileId, ["SB"], iso(), { missingOnly: true, timeoutMs: ms }));
+    const sbMetaErrors = await postPollStep("SB campaigns", stepTimeout(8000, 30_000), ms => refreshCampaignMetadata(db, ads, profileId, ["SB"], iso(), { missingOnly: true, timeoutMs: ms }));
     summary.errors.push(...sbMetaErrors);
     return sbMetaErrors.length > 0;
   };
@@ -1484,7 +1485,7 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
   // The refresh above starts before this run stores its reports, so a campaign seen for the
   // first time here has no name or budget yet. List those once the reports are in.
   if (typeof ads.request === "function") {
-    summary.errors.push(...await postPollStep("Campaigns", 8000, ms => refreshCampaignMetadata(db, ads, profileId, products, iso(), { missingOnly: true, timeoutMs: ms })));
+    summary.errors.push(...await postPollStep("Campaigns", stepTimeout(8000, 30_000), ms => refreshCampaignMetadata(db, ads, profileId, products, iso(), { missingOnly: true, timeoutMs: ms })));
   }
   await ensureSbCampaignMeta();
   // Finalizing SB coverage and clearing stale SB coverage markers only use the database, but once
@@ -1535,12 +1536,12 @@ export async function syncAds({ db, ads, profileId, timeZone = "America/Los_Ange
       ...(products.includes("SD_PRODUCT_ADS") ? ["SP_TARGETING", "SD_TARGETING"] : []),
       ...(products.includes("SB_PRODUCT_ADS") ? ["SP_TARGETING", "SB_TARGETING"] : []),
     ])];
-    summary.errors.push(...await postPollStep("Ad groups", 5000, ms => refreshAdGroupMetadata(db, ads, profileId, { now, products: groupProducts, timeoutMs: ms })));
+    summary.errors.push(...await postPollStep("Ad groups", stepTimeout(5000, 20_000), ms => refreshAdGroupMetadata(db, ads, profileId, { now, products: groupProducts, timeoutMs: ms })));
   }
 
   // The search term, keyword and product ads insights show each product's title and image.
   if (products.some(p => SEARCH_PRODUCTS.includes(p) || PRODUCT_AD_PRODUCTS.includes(p) || p === "SD_TARGETING") && typeof ads.request === "function") {
-    summary.errors.push(...await postPollStep("Product details", 8000, async ms => {
+    summary.errors.push(...await postPollStep("Product details", stepTimeout(8000, 30_000), async ms => {
       try { await refreshProducts(db, ads, profileId, iso(), { timeoutMs: ms }); return []; }
       catch (err) { return [`Product details: ${err.message}`]; }
     }));

@@ -1,11 +1,13 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { GET as trend } from "../../api/ads/trend.js";
-import { GET as cronSync, POST as syncNow } from "../../api/sync/ads.js";
+import { CRON_ADS_BUDGET_MS, CRON_SP_BUDGET_MS, CRON_SP_MAX_REQUESTS, GET as cronSync, POST as syncNow, SP_DEADLINE_MS } from "../../api/sync/ads.js";
 import { storeWindow, syncAds } from "../../server/ads/sync.js";
+import { syncSellingPartner } from "../../server/spapi/sync.js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
 import { getDb, migrate } from "../../server/db.js";
 
 vi.mock("../../server/ads/sync.js", async importOriginal => ({ ...(await importOriginal()), syncAds: vi.fn(async () => ({ requested: 2, stored: 0, failed: 0, pending: 2, rows: 0 })) }));
+vi.mock("../../server/spapi/sync.js", async importOriginal => ({ ...(await importOriginal()), syncSellingPartner: vi.fn(async () => ({ requested: 1, stored: 0, empty: 0, failed: 0, pending: 1, due: 0, errors: [] })) }));
 
 const SECRET = "session-secret";
 const signedIn = (url, init = {}) => new Request(url, { ...init, headers: { cookie: `${SESSION_COOKIE}=${createSessionToken(SECRET)}` } });
@@ -59,20 +61,45 @@ describe("GET /api/ads/trend", () => {
 });
 
 describe("/api/sync/ads", () => {
-  it("lets the cron job in only with the cron secret", async () => {
+  it("lets the cron job in only with the cron secret and runs with full Coolify budgets", async () => {
     stubEnv();
-    expect((await cronSync(new Request("https://app.test/api/sync/ads"))).status).toBe(401);
-    expect((await cronSync(new Request("https://app.test/api/sync/ads", { headers: { authorization: "Bearer wrong" } }))).status).toBe(401);
-    const res = await cronSync(new Request("https://app.test/api/sync/ads", { headers: { authorization: "Bearer cron-secret" } }));
-    expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ requested: 2, pending: 2 });
-    expect(syncAds).toHaveBeenCalledWith(expect.objectContaining({ profileId: "111", timeZone: "America/Los_Angeles", budgetMs: 45_000 }));
+    vi.stubEnv("SP_API_PROD_CLIENT_ID", "sp-client");
+    vi.stubEnv("SP_API_PROD_CLIENT_SECRET", "sp-secret");
+    vi.stubEnv("SP_API_PROD_REFRESH_TOKEN", "sp-refresh");
+    try {
+      expect((await cronSync(new Request("https://app.test/api/sync/ads"))).status).toBe(401);
+      expect((await cronSync(new Request("https://app.test/api/sync/ads", { headers: { authorization: "Bearer wrong" } }))).status).toBe(401);
+      const before = Date.now();
+      const res = await cronSync(new Request("https://app.test/api/sync/ads", { headers: { authorization: "Bearer cron-secret" } }));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ requested: 2, pending: 2, sellingPartner: { requested: 1, pending: 1 } });
+      expect(syncAds).toHaveBeenCalledWith(expect.objectContaining({ profileId: "111", timeZone: "America/Los_Angeles", budgetMs: CRON_ADS_BUDGET_MS }));
+      const spCall = vi.mocked(syncSellingPartner).mock.lastCall[0];
+      expect(spCall).toMatchObject({ profileId: "111", timeZone: "America/Los_Angeles", budgetMs: CRON_SP_BUDGET_MS, maxRequests: CRON_SP_MAX_REQUESTS });
+      expect(spCall.deadline).toBeGreaterThanOrEqual(before + CRON_SP_BUDGET_MS);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
-  it("lets a signed-in person sync now", async () => {
+  it("lets a signed-in person sync now within HTTP proxy limits", async () => {
     stubEnv();
-    expect((await syncNow(new Request("https://app.test/api/sync/ads", { method: "POST" }))).status).toBe(401);
-    expect((await syncNow(signedIn("https://app.test/api/sync/ads", { method: "POST" }))).status).toBe(200);
+    vi.stubEnv("SP_API_PROD_CLIENT_ID", "sp-client");
+    vi.stubEnv("SP_API_PROD_CLIENT_SECRET", "sp-secret");
+    vi.stubEnv("SP_API_PROD_REFRESH_TOKEN", "sp-refresh");
+    try {
+      expect((await syncNow(new Request("https://app.test/api/sync/ads", { method: "POST" }))).status).toBe(401);
+      const started = Date.now();
+      const res = await syncNow(signedIn("https://app.test/api/sync/ads", { method: "POST" }));
+      expect(res.status).toBe(200);
+      expect(syncAds).toHaveBeenLastCalledWith(expect.objectContaining({ profileId: "111", timeZone: "America/Los_Angeles", budgetMs: 45_000 }));
+      const spCall = vi.mocked(syncSellingPartner).mock.lastCall[0];
+      expect(spCall).toMatchObject({ profileId: "111", timeZone: "America/Los_Angeles", budgetMs: 8_000, maxRequests: 4 });
+      expect(spCall.deadline).toBeLessThanOrEqual(Date.now() + SP_DEADLINE_MS);
+      expect(spCall.deadline).toBeGreaterThanOrEqual(started + SP_DEADLINE_MS);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("refuses the cron call when no cron secret is set", async () => {

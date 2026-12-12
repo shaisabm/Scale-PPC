@@ -633,6 +633,42 @@ describe("catalog snapshot retries and planning", () => {
     await syncSellingPartner({ db, sp, profileId: "111", budgetMs: 0, maxRequests: 0, days: 0, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0, now: () => t0 + 3600_000 });
     expect(catalogCalls.sort()).toEqual(["B0FRESH001", "B0MISSG004", "B0OLDER003", "B0STALE002"]);
   });
+
+  it("requests due Sales & Traffic reports before refreshing catalog snapshots so a slow catalog cannot starve reports", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    let t = Date.UTC(2026, 11, 2, 20);
+    const deadline = t + 20_000;
+    await db.batch([
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES ('111', 'B0CAT00001', 'S1', ?)", args: [new Date(t - 60 * 60_000).toISOString()] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, updated_at) VALUES ('111', 'B0CAT00002', 'S2', ?)", args: [new Date(t - 60 * 60_000).toISOString()] },
+    ], "write");
+    const order = [];
+    const sp = {
+      marketplaceId: "M",
+      async createReport(spec) {
+        order.push(`report:${spec.start}`);
+        t += 1_000;
+        return `rep-${spec.start}`;
+      },
+      async getReport() { return { processingStatus: "IN_QUEUE" }; },
+      async request(_method, path) {
+        if (path.startsWith("/fba/inventory/")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path.startsWith("/catalog/")) {
+          const asin = path.split("/").pop();
+          order.push(`catalog:${asin}`);
+          t += 15_000;
+          return { status: 200, data: item };
+        }
+        return { status: 404, data: {} };
+      },
+    };
+    const summary = await syncSellingPartner({
+      db, sp, profileId: "111", budgetMs: 60_000, maxRequests: 1, days: 1, weeks: 0, months: 0, sqpWeeks: 0, sqpMonths: 0,
+      deadline, now: () => t,
+    });
+    expect(summary).toMatchObject({ requested: 1, pending: 1, stopped: "time_limit" });
+    expect(order).toEqual(["report:2026-12-01", "catalog:B0CAT00001"]);
+  });
 });
 
 describe("report bookkeeping", () => {

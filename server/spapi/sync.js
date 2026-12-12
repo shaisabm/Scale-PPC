@@ -961,23 +961,16 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
 
   await collect();
 
-  // Today's snapshots, refreshed when missing or older than STALE_MS. The catalog carries on from where a stopped run left it.
+  // Today's inventory snapshot, refreshed when missing or older than STALE_MS.
   const staleBefore = new Date(now() - STALE_MS).toISOString();
   const inventoryDone = await inventorySyncedOn(db, profileId, today, { staleBefore });
   if (!inventoryDone && !timeUp()) {
     try { await refreshInventory(db, sp, profileId, today, iso(), { timeUp }); }
     catch (err) { if (err instanceof DeadlineReached) stop(); else summary.errors.push(`Inventory: ${err.message}`); }
   }
-  const catalogDue = await catalogRemaining(db, profileId, today, await catalogAsins(db, profileId, adsProfileId), { staleBefore });
-  if (catalogDue.length && !timeUp()) {
-    try {
-      const { errors, complete } = await refreshCatalog(db, sp, profileId, today, catalogDue, iso(), { timeUp, stepTimeUp: () => now() >= deadline });
-      summary.errors.push(...errors.map(e => `Catalog ${e}`));
-      if (!complete && timeUp()) stop();
-    } catch (err) { summary.errors.push(`Catalog: ${err.message}`); }
-  }
 
-  // Request what is missing, newest first, a few per run.
+  // Request missing or stale reports before catalog work so a large or slow catalog cannot starve
+  // Sales & Traffic / SQP requests (and Amazon can prepare them while catalog snapshots run).
   const open = await pending();
   const isOpen = (type, period, start) => open.some(r => r.report_type === type && r.period === period && r.start_date === start);
   const syncedRows = await syncedPeriods(db, profileId, now());
@@ -1054,6 +1047,19 @@ export async function syncSellingPartner({ db, sp, profileId, adsProfileId = pro
       if (isThrottled(err)) break;
     }
   }
+
+  // Catalog snapshots carry on from where a stopped run left them.
+  const catalogDue = await catalogRemaining(db, profileId, today, await catalogAsins(db, profileId, adsProfileId), { staleBefore });
+  let ranCatalog = false;
+  if (catalogDue.length && !timeUp()) {
+    ranCatalog = true;
+    try {
+      const { errors, complete } = await refreshCatalog(db, sp, profileId, today, catalogDue, iso(), { timeUp, stepTimeUp: () => now() >= deadline });
+      summary.errors.push(...errors.map(e => `Catalog ${e}`));
+      if (!complete && timeUp()) stop();
+    } catch (err) { summary.errors.push(`Catalog: ${err.message}`); }
+  }
+  if (ranCatalog && (await pending()).length && !timeUp()) await collect();
 
   while ((await pending()).length && now() - started + 15_000 < budgetMs && !timeUp(15_000 + STEP_MS)) {
     await sleep(15_000);

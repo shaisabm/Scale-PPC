@@ -838,5 +838,105 @@ describe("/Products/InventoryValue", () => {
       getUpdateQueue()[0].resolve(json({ saved: true, products: [], product: null }));
       await vi.waitFor(() => expect(gridRows()).toHaveLength(0));
     });
+
+    it("waits for a pending inline stock save before reading modal settingsVersion and keeps a confirmed hide when an earlier refresh finishes", async () => {
+      const visibleRow = {
+        asin: "B0INVHID01", sku: "SKU-H", title: "Hide Inventory Row",
+        price: 20, referralRate: 0.15, fbaFee: 5, otherFees: 0, hasFees: true,
+        prod: 5, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0, inbound: 0, avail: 0, transfer: 0,
+      };
+      const keptRow = {
+        asin: "B0INVSHW02", sku: "SKU-K", title: "Visible Inventory Row",
+        price: 20, referralRate: 0.15, fbaFee: 5, otherFees: 0, hasFees: true,
+        prod: 0, freight: 0, to3pl: 0, toawd: 0, tpl: 0, tplfba: 0, inbound: 0, avail: 10, transfer: 0,
+      };
+      const putQueue = [];
+      const refreshQueue = [];
+      const detailGets = [];
+      const updatePosts = [];
+      const dfr = () => {
+        let resolve;
+        return { promise: new Promise(res => { resolve = res; }), resolve };
+      };
+      vi.stubGlobal("fetch", vi.fn((url, init = {}) => {
+        const m = init.method || "GET";
+        if (m === "GET" && String(url).includes("asin=B0INVHID01")) {
+          detailGets.push(String(url));
+          return Promise.resolve(json({
+            product: {
+              asin: "B0INVHID01",
+              title: "Hide Inventory Row",
+              preferredSku: "SKU-H",
+              preferredSkuSetting: "",
+              skus: ["SKU-H"],
+              stocks: { production: 12, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+              hidden: false,
+              settingsVersion: "2:2026-12-11",
+            },
+          }));
+        }
+        if (m === "GET") return Promise.resolve(json({ rows: [visibleRow, keptRow], hiddenAsins: [] }));
+        const body = init.body ? JSON.parse(init.body) : {};
+        const d = dfr();
+        if (m === "PUT") putQueue.push({ body, ...d });
+        else if (body.action === "update") updatePosts.push({ body, ...d });
+        else refreshQueue.push(d);
+        return d.promise;
+      }));
+      stubNavigation();
+      openApp("/Products/InventoryValue", { env: "production" });
+      await vi.waitFor(() => expect(gridRows()).toHaveLength(2));
+
+      // Inline PUT is in flight when modal opens: modal must wait for PUT to finish before fetching settingsVersion.
+      document.querySelector('[data-inv-loc="prod"][data-asin="B0INVHID01"]').click();
+      const invIn = document.querySelector("[data-inv-input]");
+      invIn.value = "12";
+      invIn.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await vi.waitFor(() => expect(putQueue).toHaveLength(1));
+
+      document.querySelector('[data-inv-edit="B0INVHID01"]').click();
+      await Promise.resolve();
+      expect(detailGets).toHaveLength(0);
+
+      putQueue[0].resolve(json({ asin: "B0INVHID01", prod: 12 }));
+      await vi.waitFor(() => expect(detailGets).toHaveLength(1));
+      const modal = document.querySelector(".prod-edit-modal");
+      modal.querySelector('[name="stockInbound"]').value = "7";
+      modal.querySelector("[data-ok]").click();
+      await vi.waitFor(() => expect(updatePosts).toHaveLength(1));
+      expect(updatePosts[0].body).toEqual({
+        action: "update",
+        asin: "B0INVHID01",
+        expectedVersion: "2:2026-12-11",
+        stocks: { inbound: 7 },
+      });
+      updatePosts[0].resolve(json({
+        saved: true,
+        product: {
+          asin: "B0INVHID01",
+          stocks: { production: 12, inbound: 7, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+          hidden: false,
+          settingsVersion: "3:2026-12-11",
+        },
+      }));
+      await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+
+      // Stale Refresh started before hiding via modal must not resurrect the hidden row or add it back to totals.
+      document.querySelector('[data-act="refresh"]').click();
+      await vi.waitFor(() => expect(refreshQueue).toHaveLength(1));
+      document.querySelector('[data-inv-edit="B0INVHID01"]').click();
+      const hideModal = document.querySelector(".prod-edit-modal");
+      await vi.waitFor(() => expect(hideModal.querySelector('[name="stockInbound"]').value).toBe("7"));
+      hideModal.querySelector('[name="hidden"]').checked = true;
+      hideModal.querySelector("[data-ok]").click();
+      await vi.waitFor(() => expect(updatePosts).toHaveLength(2));
+      updatePosts[1].resolve(json({ saved: true, products: [], product: null }));
+      await vi.waitFor(() => expect(gridRows().map(r => r.dataset.k)).toEqual(["B0INVSHW02"]));
+
+      refreshQueue[0].resolve(json({ rows: [visibleRow, keptRow], hiddenAsins: [] }));
+      await vi.waitFor(() => expect(document.querySelector('[data-act="refresh"]').disabled).toBe(false));
+      expect(gridRows().map(r => r.dataset.k)).toEqual(["B0INVSHW02"]);
+      expect(sumRow().children[15].textContent).toBe("10");
+    });
   });
 });

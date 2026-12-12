@@ -390,13 +390,13 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
   for (const e of productsByAsin.values()) {
     const s = settingsMap.get(e.asin);
     const hidden = Boolean(s?.hidden);
-    if (!includeHidden && hidden) continue;
     const parentAsin = resolveParentAsin(e.asin, e._catalogRows, e._salesRows);
     const parentSetting = parentAsin ? parentMap.get(parentAsin) : null;
     if (parentSetting?.updated_at && cmpTsDesc(parentSetting.updated_at, e.updatedAt) < 0) {
       e.updatedAt = String(parentSetting.updated_at);
     }
     if (e.updatedAt && cmpTsDesc(e.updatedAt, latestUpdate) < 0) latestUpdate = e.updatedAt;
+    if (!includeHidden && hidden) continue;
 
     const defCost = e.costs.find(c => !c.start_date) || null;
     const datedRaw = e.costs.filter(c => Boolean(c.start_date)).sort((a, b) => b.start_date.localeCompare(a.start_date));
@@ -534,10 +534,19 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
     };
     const touchesSettings = [obsolete, hidden, preferredSku, shortName, productionLeadTime, freightLeadTime, note, stocks].some(v => v !== undefined);
     if (touchesSettings) {
-      const existing = (await tx.execute({
-        sql: "SELECT * FROM product_settings WHERE profile_id = ? AND asin = ?",
-        args: [profileId, asin],
-      })).rows[0];
+      const [existingRes, existingLocRes] = await Promise.all([
+        tx.execute({
+          sql: "SELECT * FROM product_settings WHERE profile_id = ? AND asin = ?",
+          args: [profileId, asin],
+        }),
+        tx.execute({
+          sql: "SELECT production, freight, to_3pl, to_awd, tpl, tpl_to_fba, updated_at FROM product_stock_locations WHERE profile_id = ? AND asin = ?",
+          args: [profileId, asin],
+        }),
+      ]);
+      const existing = existingRes.rows[0];
+      const existingLoc = existingLocRes.rows[0];
+      const currentStocks = resolveSyncedStocks(existing, existingLoc);
       const next = {
         obsolete: obsolete !== undefined ? (obsolete ? 1 : 0) : Number(existing?.obsolete || 0),
         hidden: hidden !== undefined ? (hidden ? 1 : 0) : Number(existing?.hidden || 0),
@@ -546,9 +555,9 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
         productionLeadTime: productionLeadTime !== undefined ? productionLeadTime : (existing?.production_lead_time ?? null),
         freightLeadTime: freightLeadTime !== undefined ? freightLeadTime : (existing?.freight_lead_time ?? null),
         note: note !== undefined ? note : String(existing?.note || ""),
-        stocks: Object.fromEntries(STOCK_FIELDS.map(([key, col]) => [key, stocks && has(stocks, key) ? stocks[key] : Number(existing?.[col] ?? 0)])),
+        stocks: Object.fromEntries(STOCK_FIELDS.map(([key]) => [key, stocks && has(stocks, key) ? stocks[key] : currentStocks[key]])),
       };
-      const prevStocks = Object.fromEntries(STOCK_FIELDS.map(([key, col]) => [key, Number(existing?.[col] ?? 0)]));
+      const prevStocks = currentStocks;
       logIfChanged("hidden", Boolean(existing?.hidden), Boolean(next.hidden));
       logIfChanged("obsolete", Boolean(existing?.obsolete), Boolean(next.obsolete));
       logIfChanged("preferred_sku", String(existing?.preferred_sku || "") || null, next.preferredSku || null);

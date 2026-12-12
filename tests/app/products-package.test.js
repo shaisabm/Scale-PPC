@@ -470,4 +470,105 @@ describe("/Products/Package", () => {
     await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toBe("Products refreshed."));
     expect(rows()).toHaveLength(0);
   });
+
+  it("blocks unversioned Package saves when detail GET fails, retries GET on Save, and keeps completion-ordered hides hidden across overlapping loads", async () => {
+    stubNavigation();
+    const product = {
+      asin: "B0PKGRTY01",
+      parent: null,
+      title: "Retry Package Product",
+      sku: "PKG-RTY",
+      image: null,
+      package: { length: 3, width: 8, height: 18, weight: 4 },
+      carton: { length: 10, width: 8, height: 6, weight: 12, unitsPerCarton: 4 },
+    };
+    let failDetailGet = true;
+    let listGets = 0;
+    let resolveDelayedListGet;
+    let deferredHide;
+    const posts = [];
+    vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+      const m = init.method || "GET";
+      if (m === "GET" && String(url).includes("asin=B0PKGRTY01")) {
+        if (failDetailGet) {
+          return new Response(JSON.stringify({ error: "Detail read unavailable." }), {
+            status: 500,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({
+          product: {
+            asin: "B0PKGRTY01",
+            title: "Retry Package Product",
+            preferredSku: "PKG-RTY",
+            preferredSkuSetting: "",
+            skus: ["PKG-RTY"],
+            carton: product.carton,
+            packageDimensions: product.package,
+            unitWeight: 4,
+            hidden: false,
+            settingsVersion: "9:2026-12-10",
+          },
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (m === "GET") {
+        listGets += 1;
+        if (listGets <= 1) {
+          return new Response(JSON.stringify({ products: [product] }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return await new Promise(resolve => {
+          resolveDelayedListGet = () => resolve(new Response(JSON.stringify({ products: [product] }), { status: 200, headers: { "Content-Type": "application/json" } }));
+        });
+      }
+      const body = JSON.parse(init.body);
+      posts.push(body);
+      if (body.hidden) {
+        return await new Promise(resolve => {
+          deferredHide = () => resolve(new Response(JSON.stringify({ saved: true, products: [], product: null }), { status: 200, headers: { "Content-Type": "application/json" } }));
+        });
+      }
+      return new Response(JSON.stringify({ saved: true, product: { ...product, carton: { ...product.carton, ...body.carton } } }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+
+    openApp("/Products/Package", { env: "preview", realData: true });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+
+    // When detail GET fails on first edit, Save stays blocked (no unversioned POST) and keeps the draft.
+    document.querySelector('[data-pkg-edit="B0PKGRTY01"]').click();
+    const modal = document.querySelector(".prod-edit-modal");
+    await vi.waitFor(() => expect(modal.querySelector("[data-prod-edit-err]").textContent).toContain("Detail read unavailable."));
+    modal.querySelector('[name="cartonLength"]').value = "25";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(modal.querySelector("[data-ok]").disabled).toBe(false));
+    expect(posts).toHaveLength(0);
+    expect(modal.querySelector('[name="cartonLength"]').value).toBe("25");
+
+    // Once detail GET recovers, Save retries the read and sends the POST with expectedVersion.
+    failDetailGet = false;
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+    expect(posts).toEqual([{ action: "update", asin: "B0PKGRTY01", expectedVersion: "9:2026-12-10", carton: { length: 25 } }]);
+
+    // Queue a hide save; start an overlapping page load while it is in flight, then settle hide before load returns.
+    document.querySelector('[data-pkg-edit="B0PKGRTY01"]').click();
+    const hideModal = document.querySelector(".prod-edit-modal");
+    await vi.waitFor(() => expect(hideModal.querySelector('[name="cartonLength"]').value).toBe("10"));
+    hideModal.querySelector('[name="hidden"]').checked = true;
+    hideModal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(typeof deferredHide).toBe("function"));
+    hideModal.querySelector("[data-close]").click();
+
+    const realData = document.querySelector(".data-switch input");
+    realData.checked = false;
+    realData.dispatchEvent(new Event("change"));
+    realData.checked = true;
+    realData.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => expect(typeof resolveDelayedListGet).toBe("function"));
+
+    deferredHide();
+    await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toBe("Saved B0PKGRTY01."));
+    resolveDelayedListGet();
+    await vi.waitFor(() => expect(document.querySelector('[data-grid="pkg"]')).not.toBeNull());
+    expect(rows()).toHaveLength(0);
+  });
 });

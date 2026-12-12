@@ -1222,4 +1222,53 @@ describe("/api/products route and product-image fallback", () => {
     });
     expect(mergedLegacy).toMatchObject({ prod: 5, freight: 12 });
   });
+
+  it("keeps hidden ASINs excluded from Ads fallback when catalog discovery fails and skips Ads when visibility fails", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO product_stock_locations (profile_id, asin, production, updated_at) VALUES (?, 'B0HIDEFAIL', 7, 't')", args: [profileId] },
+      { sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0HIDEFAIL', 1, 't')", args: [profileId] },
+      { sql: "INSERT INTO product_stock_locations (profile_id, asin, production, updated_at) VALUES (?, 'B0SHOWOK01', 3, 't')", args: [profileId] },
+    ], "write");
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(m, path) {
+        if (path === "/fba/inventory/v1/summaries") return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        return { status: 404, data: {} };
+      },
+    };
+    const origExecute = db.execute.bind(db);
+
+    // Case 1: knownAsins fails, visibility succeeds -> B0HIDEFAIL stays out of Ads fallback.
+    const adsSeen = [];
+    const ads1 = {
+      request: vi.fn(async (_m, _p, { body }) => {
+        adsSeen.push(...(body?.asins || []));
+        return { status: 200, data: { ProductMetadataList: [] } };
+      }),
+    };
+    const spy = vi.spyOn(db, "execute").mockImplementation(stmt => {
+      if (String(stmt?.sql ?? stmt).includes("FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND")) {
+        return Promise.reject(new Error("known lookup failed"));
+      }
+      return origExecute(stmt);
+    });
+    const out1 = await refreshInventoryValue(db, { sp, ads: ads1, profileId, today: "2026-12-07" });
+    expect(adsSeen).toEqual(["B0SHOWOK01"]);
+    expect(out1.warning).toContain("known lookup failed");
+    spy.mockRestore();
+
+    // Case 2: HIDDEN_ASINS_SQL fails -> Ads lookup is skipped completely while stored inventory returns.
+    const ads2 = { request: vi.fn(async () => ({ status: 200, data: { ProductMetadataList: [] } })) };
+    const visSpy = vi.spyOn(db, "execute").mockImplementation(stmt => {
+      const sql = String(stmt?.sql ?? stmt);
+      if (sql.includes("hidden = 1")) return Promise.reject(new Error("visibility lookup failed"));
+      return origExecute(stmt);
+    });
+    const out2 = await refreshInventoryValue(db, { sp, ads: ads2, profileId, today: "2026-12-07" });
+    expect(ads2.request).not.toHaveBeenCalled();
+    expect(out2.warning).toContain("visibility lookup failed");
+    visSpy.mockRestore();
+    expect(out2.rows.map(r => r.asin)).toEqual(["B0SHOWOK01"]);
+  });
 });

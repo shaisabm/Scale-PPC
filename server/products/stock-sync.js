@@ -12,7 +12,7 @@ export function cmpTsDesc(a, b) {
   const sa = String(a || ""), sb = String(b || "");
   if (sa === sb) return 0;
   const ta = Date.parse(sa), tb = Date.parse(sb);
-  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
+  if (Number.isFinite(ta) && Number.isFinite(tb)) return tb - ta;
   return sb.localeCompare(sa);
 }
 

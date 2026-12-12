@@ -551,7 +551,7 @@ export async function saveRoiProduct(db, {
 }
 
 async function allKnownProductAsins(db, profileId) {
-  const [fromSync, extra, hiddenRes] = await Promise.all([
+  const [fromSync, extra] = await Promise.all([
     knownAsins(db, profileId, profileId),
     db.execute({
       sql: `${ADS_KNOWN_ASINS_SQL}
@@ -561,11 +561,9 @@ async function allKnownProductAsins(db, profileId) {
             UNION SELECT asin FROM product_roi_settings WHERE profile_id = ? AND expected_fulfillment_fee IS NOT NULL`,
       args: [...adsKnownAsinArgs(profileId), profileId, profileId, profileId, profileId],
     }),
-    db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] }),
   ]);
-  const hiddenAsins = toHiddenAsinSet(hiddenRes.rows);
   return [...new Set([...fromSync, ...extra.rows.flatMap(r => String(r.asin || "").split(",")).map(s => s.trim().toUpperCase())])]
-    .filter(a => ASIN_RE.test(a) && !hiddenAsins.has(a))
+    .filter(a => ASIN_RE.test(a))
     .sort();
 }
 
@@ -744,10 +742,15 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
   const saveExpectedFeeIfAllowed = async (tx, asin, rawFee) => {
     const feeVal = round2(Number(rawFee));
     if (feeVal == null || !Number.isFinite(feeVal)) return false;
-    const existingSetting = (await tx.execute({
-      sql: "SELECT manual_rev FROM product_roi_settings WHERE profile_id = ? AND asin = ?",
-      args: [profileId, asin],
-    })).rows[0];
+    const [settingRes, hiddenRes] = await Promise.all([
+      tx.execute({
+        sql: "SELECT manual_rev FROM product_roi_settings WHERE profile_id = ? AND asin = ?",
+        args: [profileId, asin],
+      }),
+      tx.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] }),
+    ]);
+    if (toHiddenAsinSet(hiddenRes.rows).has(asin)) return false;
+    const existingSetting = settingRes.rows[0];
     const cutoffRev = claim.cutoffs && Object.hasOwn(claim.cutoffs, asin) ? claim.cutoffs[asin] : claim.startedRev;
     if (Number(existingSetting?.manual_rev || 0) > cutoffRev) return false;
     const feeAt = new Date(now()).toISOString();

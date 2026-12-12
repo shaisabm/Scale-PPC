@@ -864,4 +864,130 @@ describe("/Products/ROI", () => {
     await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Refreshed"));
     expect(rows()).toHaveLength(0);
   });
+
+  it("matches sample ROI fees by ASIN after hide and preserves dirty costs, dated null freight, and overlapping fee-update hides", async () => {
+    stubNavigation();
+    stubFetch({});
+
+    // Sample mode: hiding DEMO1002BB leaves DEMO1003CC at index 1 with its own blank fee instead of P[1]'s $8.27.
+    openApp("/Products/ROI", { env: "preview", realData: false });
+    await vi.waitFor(() => expect(rows()).toHaveLength(3));
+    rowByAsin("DEMO1002BB").querySelector('[data-edit-product="DEMO1002BB"]').click();
+    const sampleModal = document.querySelector(".prod-edit-modal");
+    sampleModal.querySelector('[name="hidden"]').checked = true;
+    sampleModal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+    expect(rowByAsin("DEMO1003CC").children[8].textContent).toBe("");
+
+    // Real mode: dirty cost edited back to 10 before load resolves, dated row with null freight, and fee update overlapping hide.
+    const rowDated = {
+      asin: "B0ROIDRT01", sku: "SKU-D", parent: "", title: "Dated ROI Item", image: null,
+      price: 25, cost: 10, freight: 2, costStartDate: "", expFee: null, fee: 6, referral: 3.75, feesPrice: 25, referralRate: 0.15, otherFees: 0, daysToDouble: null,
+    };
+    const rowHide = {
+      asin: "B0ROIHIJ01", sku: "SKU-H", parent: "", title: "Hide Overlap Item", image: null,
+      price: 25, cost: 4, freight: 1, expFee: null, fee: 6, referral: 3.75, feesPrice: 25, referralRate: 0.15, otherFees: 0, daysToDouble: null,
+    };
+    let resolveDetail;
+    let resolveHide;
+    let resolveFee;
+    const posts = [];
+    vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+      const m = init.method || "GET";
+      if (m === "GET" && String(url).includes("asin=B0ROIDRT01")) {
+        return await new Promise(resolve => {
+          resolveDetail = () => resolve(new Response(JSON.stringify({
+            product: {
+              asin: "B0ROIDRT01",
+              title: "Dated ROI Item",
+              preferredSku: "SKU-D",
+              preferredSkuSetting: "",
+              skus: ["SKU-D"],
+              productionCost: 20,
+              freightCost: 2,
+              customProductionCost: 5,
+              customFreightCost: null,
+              landingCosts: [{ startDate: "2026-12-01", endDate: "", productionCost: 5, freightCost: null }],
+              hidden: false,
+              settingsVersion: "7:2026-12-10",
+            },
+          }), { status: 200, headers: { "Content-Type": "application/json" } }));
+        });
+      }
+      if (m === "GET" && String(url).includes("asin=B0ROIHIJ01")) {
+        return new Response(JSON.stringify({
+          product: { asin: "B0ROIHIJ01", title: "Hide Overlap Item", preferredSku: "SKU-H", skus: ["SKU-H"], hidden: false, settingsVersion: "2:2026-12-10" },
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (m === "GET") {
+        return new Response(JSON.stringify({ rev: 1, asOf: "2026-12-11", products: [rowDated, rowHide] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      const body = JSON.parse(init.body);
+      posts.push(body);
+      if (body.action === "updateExpectedFees") {
+        return await new Promise(resolve => {
+          resolveFee = () => resolve(new Response(JSON.stringify({ ok: true, rev: 2, asOf: "2026-12-11", updatedCount: 1, products: [rowHide] }), { status: 200, headers: { "Content-Type": "application/json" } }));
+        });
+      }
+      if (body.hidden) {
+        return await new Promise(resolve => {
+          resolveHide = () => resolve(new Response(JSON.stringify({ saved: true, products: [], product: null }), { status: 200, headers: { "Content-Type": "application/json" } }));
+        });
+      }
+      return new Response(JSON.stringify({
+        saved: true,
+        product: {
+          asin: "B0ROIDRT01",
+          preferredSku: "SKU-D",
+          productionCost: 10,
+          freightCost: 2,
+          customProductionCost: 5,
+          customFreightCost: null,
+          landingCosts: [{ startDate: "2026-12-01", endDate: "", productionCost: 5, freightCost: null }],
+          hidden: false,
+          settingsVersion: "8:2026-12-11",
+        },
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+
+    openApp("/Products/ROI", { env: "production", realData: true });
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+
+    // Dirty productionCost typed back to "10.00" before detail GET returns server value 20 must still send 10,
+    // and saving with an active dated landing cost (prod 5, freight null) must keep ROI freight blank instead of leaking default $2.00.
+    rowByAsin("B0ROIDRT01").querySelector('[data-edit-product="B0ROIDRT01"]').click();
+    const costModal = document.querySelector(".prod-edit-modal");
+    const prodCostIn = costModal.querySelector('[name="productionCost"]');
+    prodCostIn.value = "12.00";
+    prodCostIn.dispatchEvent(new Event("input", { bubbles: true }));
+    prodCostIn.value = "10.00";
+    prodCostIn.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.waitFor(() => expect(typeof resolveDetail).toBe("function"));
+    resolveDetail();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(prodCostIn.value).toBe("10.00");
+    costModal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+    expect(posts[0]).toEqual({ action: "update", asin: "B0ROIDRT01", expectedVersion: "7:2026-12-10", productionCost: 10 });
+    expect(rowByAsin("B0ROIDRT01").children[5].textContent).toBe("$5.00");
+    expect(rowByAsin("B0ROIDRT01").children[6].textContent).toBe("Add cost");
+
+    // Overlapping fee update started while hide is pending cannot re-add the hidden row after hide finishes.
+    rowByAsin("B0ROIHIJ01").querySelector('[data-edit-product="B0ROIHIJ01"]').click();
+    const hideModal = document.querySelector(".prod-edit-modal");
+    await vi.waitFor(() => expect(hideModal.querySelector("[data-prod-edit-form]")).not.toBeNull());
+    hideModal.querySelector('[name="hidden"]').checked = true;
+    hideModal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(typeof resolveHide).toBe("function"));
+
+    document.querySelector('[data-act="fee"]').click();
+    await vi.waitFor(() => expect(typeof resolveFee).toBe("function"));
+
+    resolveHide();
+    await vi.waitFor(() => expect(rowByAsin("B0ROIHIJ01")).toBeUndefined());
+    resolveFee();
+    await vi.waitFor(() => expect(document.querySelector('[data-act="fee"]').disabled).toBe(false));
+    expect(rowByAsin("B0ROIHIJ01")).toBeUndefined();
+  });
 });

@@ -393,17 +393,26 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
     }
   }
   let asins = [];
-  let hiddenAsins = new Set();
-  try {
-    const [known, extraRes, hiddenRes] = await Promise.all([
+  let hiddenAsins = null;
+  const [catalogRes, hiddenRes] = await Promise.allSettled([
+    Promise.all([
       knownAsins(db, profileId, adsProfileId),
       db.execute({ sql: CATALOG_CANDIDATE_ASINS_SQL, args: [profileId, profileId, profileId] }),
-      db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] }),
-    ]);
-    hiddenAsins = toHiddenAsinSet(hiddenRes.rows);
-    asins = mergeAsins(known, extraRes.rows.map(r => r.asin)).filter(a => !hiddenAsins.has(a));
-  } catch (err) {
-    errors.push(`Catalog: ${err.message}`);
+    ]),
+    db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] }),
+  ]);
+  if (hiddenRes.status === "fulfilled") {
+    hiddenAsins = toHiddenAsinSet(hiddenRes.value.rows);
+  } else {
+    errors.push(`Catalog: ${hiddenRes.reason.message}`);
+  }
+  if (catalogRes.status === "fulfilled") {
+    const [known, extraRes] = catalogRes.value;
+    if (hiddenAsins) {
+      asins = mergeAsins(known, extraRes.rows.map(r => r.asin)).filter(a => !hiddenAsins.has(a));
+    }
+  } else {
+    errors.push(`Catalog: ${catalogRes.reason.message}`);
   }
   if (asins.length) {
     if (timeUp()) {
@@ -422,7 +431,7 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
     }
   }
   const remainingAdsMs = () => (deadline === Infinity ? 5000 : Math.min(5000, Math.floor(deadline - Date.now() - 2000)));
-  if (ads && remainingAdsMs() >= 250) {
+  if (ads && hiddenAsins && remainingAdsMs() >= 250) {
     try {
       const imageAsins = await missingImageAsins(db, profileId, asins, hiddenAsins);
       const adsBudgetMs = remainingAdsMs();

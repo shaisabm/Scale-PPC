@@ -6,6 +6,7 @@ import { getDb, migrate } from "../../server/db.js";
 import { refreshProducts } from "../../server/ads/products.js";
 import { ProductInputError, bulkSetProductHidden, handleProductsRoute, listProducts, updateProduct } from "../../server/products/details.js";
 import { saveProductCarton } from "../../server/products/package.js";
+import { cmpTsDesc, resolveSyncedStocks } from "../../server/products/stock-sync.js";
 import { createSpClient } from "../../server/spapi/client.js";
 import { SALES_TRAFFIC, storeSalesTraffic, syncSellingPartner } from "../../server/spapi/sync.js";
 
@@ -828,6 +829,52 @@ describe("Products settings and collector follow-ups", () => {
         db: async () => db,
       });
       expect(badRes.status).toBe(400);
+    });
+
+    it("advances listProducts updatedAt when hiding the newest listing and compares equivalent ISO instants cleanly", async () => {
+      const db = await memDb();
+      await db.batch([
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0OLDLST01', 'S-OLD', 'Old Product', 10, 'Active', '2026-12-09T10:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0NEWLST01', 'S-NEW', 'New Product', 20, 'Active', '2026-12-10T10:00:00Z')", args: [PROFILE] },
+      ], "write");
+
+      expect((await listProducts(db, PROFILE, { today: "2026-12-10", includeHidden: false })).updatedAt).toBe("2026-12-10T10:00:00Z");
+
+      const afterHide = await updateProduct(db, PROFILE, { asin: "B0NEWLST01", hidden: true }, { today: "2026-12-10", at: "2026-12-11T10:00:00Z", includeHidden: false });
+      expect(afterHide.products.map(p => p.asin)).toEqual(["B0OLDLST01"]);
+      expect(afterHide.updatedAt).toBe("2026-12-11T10:00:00Z");
+
+      expect(cmpTsDesc("2026-12-10T03:00:00+01:00", "2026-12-10T02:00:00Z")).toBe(0);
+      expect(resolveSyncedStocks(
+        { stock_inbound: 4, updated_at: "2026-12-10T03:00:00+01:00" },
+        { freight: 23, updated_at: "2026-12-10T02:00:00Z" },
+      )).toEqual({ production: 0, inbound: 23, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 });
+    });
+
+    it("preserves newer location stocks across unrelated edits and merges partial stock patches without losing sibling stages", async () => {
+      const db = await memDb();
+      await db.batch([
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0LOCMRG01', 'S-1', 'Conflict Stock', 10, 'Active', '2026-12-01T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_settings (profile_id, asin, stock_inbound, settings_version, updated_at) VALUES (?, 'B0LOCMRG01', 4, 1, '2026-12-01T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_stock_locations (profile_id, asin, freight, updated_at) VALUES (?, 'B0LOCMRG01', 23, '2026-12-10T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0LOCMRG02', 'S-2', 'Location Only', 15, 'Active', '2026-12-01T00:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_stock_locations (profile_id, asin, freight, updated_at) VALUES (?, 'B0LOCMRG02', 23, '2026-12-10T00:00:00Z')", args: [PROFILE] },
+      ], "write");
+
+      await save(db, { asin: "B0LOCMRG01", note: "Keep freight 23" }, "2026-12-11T00:00:00Z");
+      expect((await productOf(db, "B0LOCMRG01")).stocks).toEqual({
+        production: 0, inbound: 23, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0,
+      });
+      const locRow1 = (await db.execute({ sql: "SELECT freight FROM product_stock_locations WHERE profile_id = ? AND asin = 'B0LOCMRG01'", args: [PROFILE] })).rows[0];
+      expect(Number(locRow1.freight)).toBe(23);
+      expect((await changeLog(db)).filter(([id, f]) => id === "B0LOCMRG01" && f === "stocks")).toEqual([]);
+
+      await save(db, { asin: "B0LOCMRG02", stocks: { production: 5 } }, "2026-12-11T00:00:00Z");
+      expect((await productOf(db, "B0LOCMRG02")).stocks).toEqual({
+        production: 5, inbound: 23, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0,
+      });
+      const locRow2 = (await db.execute({ sql: "SELECT production, freight FROM product_stock_locations WHERE profile_id = ? AND asin = 'B0LOCMRG02'", args: [PROFILE] })).rows[0];
+      expect([Number(locRow2.production), Number(locRow2.freight)]).toEqual([5, 23]);
     });
   });
 });

@@ -2430,4 +2430,65 @@ describe("ROI retry bookkeeping, fee amounts, prices and freshness", () => {
     expect(stateRow.status).toBe("idle");
     expect(stateRow.target_asins).toBe("");
   });
+
+  it("applies visibility inside the ROI claim transaction and skips expected-fee writes when hidden mid-fetch", async () => {
+    const profileId = stubEnv();
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0UNHIDE01', 'SKU-U', 'Unhidden Before Claim', 25, 3.75, 5.10, 0, 25, '2026-12-10T10:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0UNHIDE01', 1, '2026-12-10T11:00:00Z')",
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0MIDHIDE2', 'SKU-H2', 'Hidden Mid Fetch', 25, 3.75, 5.10, 0, 25, '2026-12-10T10:00:00Z')`,
+        args: [profileId],
+      },
+    ], "write");
+
+    let unhidBeforeClaim = false;
+    const origExec = db.execute.bind(db);
+    const execSpy = vi.spyOn(db, "execute").mockImplementation(async stmt => {
+      const res = await origExec(stmt);
+      if (!unhidBeforeClaim && String(stmt?.sql ?? stmt).includes("product_roi_settings WHERE profile_id = ? AND expected_fulfillment_fee IS NOT NULL")) {
+        unhidBeforeClaim = true;
+        await origExec({ sql: "UPDATE product_settings SET hidden = 0 WHERE profile_id = ? AND asin = 'B0UNHIDE01'", args: [profileId] });
+      }
+      return res;
+    });
+
+    const spSeen = [];
+    const sp = {
+      marketplaceId: MARKETPLACE,
+      async request(_m, path) {
+        if (path.startsWith("/fba/inventory")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path.startsWith("/catalog/")) {
+          const asin = path.split("/").pop().split("?")[0];
+          spSeen.push(asin);
+          return { status: 200, data: { summaries: [{ itemName: `Item ${asin}` }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+        }
+        if (path.startsWith("/products/pricing")) return offer(25, "SKU");
+        if (path.includes("B0MIDHIDE2")) {
+          await origExec({
+            sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0MIDHIDE2', 1, '2026-12-11T12:30:00Z')",
+            args: [profileId],
+          });
+        }
+        return feeEstimate(6.4);
+      },
+    };
+    const feeResult = await updateExpectedFulfillmentFees(db, { profileId, sp, now: () => NOW });
+    execSpy.mockRestore();
+
+    // B0UNHIDE01 (unhidden right before claim tx) was picked up and updated; B0MIDHIDE2 (hidden mid-fetch) was skipped.
+    expect(spSeen).toEqual(["B0MIDHIDE2", "B0UNHIDE01"]);
+    expect(feeResult.updatedCount).toBe(1);
+    expect(feeResult.products.map(p => [p.asin, p.expFee])).toEqual([["B0UNHIDE01", 6.4]]);
+    expect((await db.execute({ sql: "SELECT * FROM product_roi_settings WHERE profile_id = ? AND asin = 'B0MIDHIDE2'", args: [profileId] })).rows).toEqual([]);
+  });
 });

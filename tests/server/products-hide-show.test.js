@@ -790,5 +790,44 @@ describe("Products settings and collector follow-ups", () => {
       await refreshProducts(db, ads, PROFILE, "2026-12-10T02:00:00Z", { excludeAsins: ["B0HIDNORM1"] });
       expect(adsSeen.sort()).toEqual(["B0VISNORM1", "B0VISNORM2"]);
     });
+
+    it("returns a single product via GET /api/products?view=hide-show&asin=... without hydrating and rejects invalid ASINs", async () => {
+      vi.stubEnv("SESSION_SECRET", "test-secret");
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", PROFILE);
+      const db = await memDb();
+      await db.batch([
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0SINGL001', 'S-1', 'Single Product', 19.99, '', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at) VALUES (?, 'B0SINGL001', '', '', 4.25, 1.10, '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_stock_locations (profile_id, asin, production, tpl, updated_at) VALUES (?, 'B0SINGL001', 9, 4, '2026-12-10T02:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_settings (profile_id, asin, hidden, settings_version, updated_at) VALUES (?, 'B0SINGL001', 1, 2, '2026-12-10T01:30:00Z')", args: [PROFILE] },
+      ], "write");
+
+      let spCalled = false;
+      const auth = { cookie: `${SESSION_COOKIE}=${createSessionToken("test-secret")}` };
+      const singleRes = await handleProductsRoute(new Request("https://app.test/api/products?view=hide-show&asin=b0singl001", { headers: auth }), {
+        db: async () => db,
+        createSp: () => { spCalled = true; return null; },
+      });
+      expect(singleRes.status).toBe(200);
+      expect(spCalled).toBe(false);
+      const { product } = await singleRes.json();
+      expect(product).toMatchObject({
+        asin: "B0SINGL001",
+        hidden: true,
+        productionCost: 4.25,
+        freightCost: 1.1,
+        stocks: { production: 9, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 4, tplToFba: 0 },
+      });
+
+      const hiddenOnMain = await handleProductsRoute(new Request("https://app.test/api/products?asin=B0SINGL001", { headers: auth }), {
+        db: async () => db,
+      });
+      expect((await hiddenOnMain.json()).product).toBeNull();
+
+      const badRes = await handleProductsRoute(new Request("https://app.test/api/products?view=hide-show&asin=bad", { headers: auth }), {
+        db: async () => db,
+      });
+      expect(badRes.status).toBe(400);
+    });
   });
 });

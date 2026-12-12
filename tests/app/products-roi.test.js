@@ -128,9 +128,16 @@ describe("/Products/ROI", () => {
     expect(r1.children[13].textContent).toBe("22.86%");
     expect(r1.children[14].textContent).toBe("$19.73");
 
-    // Edit DEMO1003CC via Edit Product modal: Production cost $2.30, Expected fulfillment fee $5.53.
+    // Edit DEMO1003CC via unified Edit product modal (Production cost $2.30) and inline Expected fulfillment fee ($5.53).
     rowByAsin("DEMO1003CC").querySelector('[data-edit-product="DEMO1003CC"]').click();
-    document.querySelector('.modal [name="cost"]').value = "2.30";
+    const modal = document.querySelector(".prod-edit-modal");
+    expect(modal).not.toBeNull();
+    expect(modal.querySelector(".modal-head h3").textContent).toBe("Edit product DEMO1003CC");
+    expect(modal.querySelector('[name="stockProduction"]')).not.toBeNull();
+    expect(modal.querySelector('[name="cartonLength"]')).not.toBeNull();
+    modal.querySelector('[name="productionCost"]').value = "2.30";
+    modal.querySelector("[data-ok]").click();
+    rowByAsin("DEMO1003CC").querySelector('[data-edit-expfee="DEMO1003CC"]').click();
     document.querySelector('.modal [name="expFee"]').value = "5.53";
     document.querySelector(".modal [data-ok]").click();
 
@@ -498,15 +505,24 @@ describe("/Products/ROI", () => {
     openApp("/Products/ROI", { env: "production", realData: true });
     await vi.waitFor(() => expect(rows()).toHaveLength(2));
 
-    // Edit Product changing ONLY production cost and clearing expFee must omit unchanged freightCost.
+    // Edit product via unified modal sends only changed fields; clearing expFee inline uses action: "save".
     rowByAsin("B0EDT00001").querySelector('[data-edit-product="B0EDT00001"]').click();
-    document.querySelector('.modal [name="cost"]').value = "5.50";
+    const roiModal = document.querySelector(".prod-edit-modal");
+    expect(roiModal).not.toBeNull();
+    await vi.waitFor(() => {
+      roiModal.querySelector('[name="productionCost"]').value = "5.50";
+      roiModal.querySelector('[name="stockProduction"]').value = "8";
+    });
+    roiModal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+    rowByAsin("B0EDT00001").querySelector('[data-edit-expfee="B0EDT00001"]').click();
     document.querySelector('.modal [name="expFee"]').value = "";
     document.querySelector(".modal [data-ok]").click();
     await vi.waitFor(() => expect(document.querySelector(".modal")).toBeNull());
-    expect(posts).toHaveLength(1);
-    expect(posts[0]).toEqual({ action: "save", asin: "B0EDT00001", productionCost: 5.5, expectedFee: null });
+    expect(posts).toHaveLength(2);
+    expect(posts[0]).toEqual({ action: "update", asin: "B0EDT00001", productionCost: 5.5, stocks: { production: 8 } });
     expect("freightCost" in posts[0]).toBe(false);
+    expect(posts[1]).toEqual({ action: "save", asin: "B0EDT00001", expectedFee: null });
 
     // Filter price >= 24, lower Row One below 24 while clicking Row Two's Selling price: Row One leaves, Row Two input stays open & focused.
     grid().querySelector('[data-gfilter="price"]').click();
@@ -676,13 +692,16 @@ describe("/Products/ROI", () => {
     expect(document.querySelector(".modal")).toBeNull();
     await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Saved, but could not reload all rows"));
 
+    // Action button opens the unified Edit product modal cleanly.
+    rowByAsin("B0RELOAD01").querySelector('[data-edit-product="B0RELOAD01"]').click();
+    const editTitle = document.querySelector(".prod-edit-modal h3");
+    expect(editTitle.textContent).toBe("Edit product B0RELOAD01");
+    document.querySelector(".prod-edit-modal [data-close]").click();
+
     // A reload-required answer older than the revision shown doesn't apply what was submitted.
     saveReply = null;
-    rowByAsin("B0RELOAD01").querySelector('[data-edit-product="B0RELOAD01"]').click();
-    const editTitle = document.querySelector(".modal h3");
-    expect(editTitle.querySelector("b")).toBeNull();
-    expect(editTitle.textContent).toBe("Edit Product — <b>SKU&1</b>");
-    document.querySelector('.modal [name="freight"]').value = "2";
+    rowByAsin("B0RELOAD01").querySelector('[data-edit-cost="freight"]').click();
+    document.querySelector('.modal [name="c"]').value = "2";
     document.querySelector(".modal [data-ok]").click();
     await vi.waitFor(() => expect(saveReply).toBeTypeOf("function"));
     saveReply({ ok: true, reloadRequired: true, rev: 6, asOf: "2026-12-11", products: null });
@@ -779,5 +798,70 @@ describe("/Products/ROI", () => {
       expect(rowByAsin(asin).children[9].textContent).toBe("$0.62");
       expect(rowByAsin(asin).children[10].textContent).toBe("$2.48");
     }
+  });
+
+  it("hydrates unified modal fields and drops a hidden product even if an earlier refresh finishes afterwards", async () => {
+    const row = {
+      asin: "B0ROIHID01", sku: "SKU-H", parent: "", title: "Hide From ROI", image: null,
+      price: 25, cost: 5, freight: 1, expFee: null, fee: 6, referral: 3.75, feesPrice: 25, referralRate: 0.15, otherFees: 0, daysToDouble: null,
+    };
+    let resolveRefresh;
+    const posts = [];
+    stubNavigation();
+    vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+      const m = init.method || "GET";
+      if (m === "GET" && String(url).includes("asin=B0ROIHID01")) {
+        return new Response(JSON.stringify({
+          product: {
+            asin: "B0ROIHID01",
+            title: "Hide From ROI",
+            preferredSku: "SKU-H",
+            preferredSkuSetting: "",
+            skus: ["SKU-H"],
+            productionCost: 5,
+            freightCost: 1,
+            productionLeadTime: 18,
+            freightLeadTime: 10,
+            stocks: { production: 12, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+            carton: { length: 16, width: 10, height: 8, weight: 20, unitsPerCarton: 12 },
+            packageDimensions: null,
+            unitWeight: null,
+            hidden: false,
+            settingsVersion: "4:2026-12-10",
+          },
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (m === "GET") {
+        return new Response(JSON.stringify({ rev: 5, asOf: "2026-12-11", products: [row] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      const body = JSON.parse(init.body);
+      posts.push(body);
+      if (body.action === "refresh") {
+        return await new Promise(resolve => { resolveRefresh = () => resolve(new Response(JSON.stringify({ ok: true, rev: 6, asOf: "2026-12-11", refreshed: 1, products: [row] }), { status: 200, headers: { "Content-Type": "application/json" } })); });
+      }
+      return new Response(JSON.stringify({ saved: true, products: [], product: null }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+
+    openApp("/Products/ROI", { env: "production", realData: true });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+
+    // Start refresh before hiding the listing through the unified modal.
+    document.querySelector('[data-act="refresh"]').click();
+    await vi.waitFor(() => expect(typeof resolveRefresh).toBe("function"));
+
+    rowByAsin("B0ROIHID01").querySelector('[data-edit-product="B0ROIHID01"]').click();
+    const modal = document.querySelector(".prod-edit-modal");
+    await vi.waitFor(() => expect(modal.querySelector('[name="productionTime"]').value).toBe("18"));
+    expect(modal.querySelector('[name="stockProduction"]').value).toBe("12");
+    expect(modal.querySelector('[name="unitsPerCarton"]').value).toBe("12");
+    modal.querySelector('[name="hidden"]').checked = true;
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(rows()).toHaveLength(0));
+    expect(posts.at(-1)).toEqual({ action: "update", asin: "B0ROIHID01", expectedVersion: "4:2026-12-10", hidden: true });
+
+    // Stale refresh resolving after hiding must not re-add the hidden row.
+    resolveRefresh();
+    await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Refreshed"));
+    expect(rows()).toHaveLength(0);
   });
 });

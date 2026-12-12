@@ -60,24 +60,26 @@ describe("/Products/Package", () => {
     expect(rows()).toHaveLength(1);
     expect(rows()[0].dataset.k).toBe("DEMO1002BB");
 
-    // Edit carton modal validates and updates the row in memory.
+    // Unified Edit product modal validates and updates carton and product fields in memory.
     document.querySelector('[data-pkg-edit="DEMO1002BB"]').click();
-    const modal = document.querySelector(".modal");
-    expect(modal.textContent).toContain("Edit carton — DEMO1002BB");
-    expect(modal.textContent).toContain("2.835 × 8.07 × 17.795 in");
+    const modal = document.querySelector(".prod-edit-modal");
+    expect(modal.textContent).toContain("Edit product DEMO1002BB");
+    expect(modal.textContent).toContain("2.835 x 8.07 x 17.795 inches");
+    expect(modal.querySelector('[name="stockProduction"]')).not.toBeNull();
+    expect(modal.querySelector('[name="productionCost"]')).not.toBeNull();
 
-    modal.querySelector('[name="units"]').value = "0";
+    modal.querySelector('[name="unitsPerCarton"]').value = "0";
     modal.querySelector("[data-ok]").click();
-    expect(modal.querySelector("[data-pkg-error]").textContent).toContain("whole number");
-    expect(document.querySelector(".modal")).not.toBeNull();
+    expect(modal.querySelector("[data-prod-edit-err]").textContent).toContain("whole number");
+    expect(document.querySelector(".prod-edit-modal")).not.toBeNull();
 
-    modal.querySelector('[name="cl"]').value = "18";
-    modal.querySelector('[name="cw"]').value = "12";
-    modal.querySelector('[name="ch"]').value = "10";
-    modal.querySelector('[name="cwt"]').value = "24.5";
-    modal.querySelector('[name="units"]').value = "10";
+    modal.querySelector('[name="cartonLength"]').value = "18";
+    modal.querySelector('[name="cartonWidth"]').value = "12";
+    modal.querySelector('[name="cartonHeight"]').value = "10";
+    modal.querySelector('[name="cartonWeight"]').value = "24.5";
+    modal.querySelector('[name="unitsPerCarton"]').value = "10";
     modal.querySelector("[data-ok]").click();
-    expect(document.querySelector(".modal")).toBeNull();
+    expect(document.querySelector(".prod-edit-modal")).toBeNull();
     expect(rows()[0].textContent).toContain("24.5");
     expect(rows()[0].textContent).toContain("10");
 
@@ -138,23 +140,25 @@ describe("/Products/Package", () => {
     let refreshes = 0;
     const fetch = stubFetch({
       "GET /api/products": initial,
-      "PUT /api/products": init => {
-        if (rejectSave) return { status: 400, json: { error: "Carton length (inch) must be greater than 0." } };
+      "POST /api/products": init => {
         const body = JSON.parse(init.body);
-        return { asin: body.asin, carton: body.carton, updatedAt: "2026-12-06T00:00:00Z" };
+        if (body.action === "update") {
+          if (rejectSave) return { status: 400, json: { error: "Carton length (inch) must be greater than 0." } };
+          return { saved: true, product: { ...initial.products[0], carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null, ...body.carton } } };
+        }
+        return {
+          products: [
+            {
+              ...initial.products[0],
+              package: { length: 3, width: 8.2, height: 18, weight: 4.4 },
+              carton: { length: 20, width: 14, height: 12, weight: 30, unitsPerCarton: 12 },
+            },
+            initial.products[1],
+          ],
+          refreshed: true,
+          ...(++refreshes > 1 ? { complete: false, nextAsin: "B0GWFSPMYQ", warning: "Catalog refresh paused before finishing all products. Click Refresh products again to resume." } : {}),
+        };
       },
-      "POST /api/products": () => ({
-        products: [
-          {
-            ...initial.products[0],
-            package: { length: 3, width: 8.2, height: 18, weight: 4.4 },
-            carton: { length: 20, width: 14, height: 12, weight: 30, unitsPerCarton: 12 },
-          },
-          initial.products[1],
-        ],
-        refreshed: true,
-        ...(++refreshes > 1 ? { complete: false, nextAsin: "B0GWFSPMYQ", warning: "Catalog refresh paused before finishing all products. Click Refresh products again to resume." } : {}),
-      }),
     });
 
     openApp("/Products/Package", { env: "production" });
@@ -172,18 +176,18 @@ describe("/Products/Package", () => {
     expect(pop.textContent).toContain("Unavailable");
     document.querySelector('[data-gfilter="parent"]').click();
 
-    // Failed PUT keeps modal open with server error message; retry succeeds and updates row.
+    // Failed save keeps unified modal open with server error message; retry succeeds and updates row.
     document.querySelector('[data-pkg-edit="B0GWFSPMYQ"]').click();
-    const modal = document.querySelector(".modal");
-    modal.querySelector('[name="cl"]').value = "20";
-    modal.querySelector('[name="units"]').value = "12";
+    const modal = document.querySelector(".prod-edit-modal");
+    modal.querySelector('[name="cartonLength"]').value = "20";
+    modal.querySelector('[name="unitsPerCarton"]').value = "12";
     modal.querySelector("[data-ok]").click();
-    await vi.waitFor(() => expect(modal.querySelector("[data-pkg-error]").textContent).toContain("Carton length (inch)"));
-    expect(document.querySelector(".modal")).not.toBeNull();
+    await vi.waitFor(() => expect(modal.querySelector("[data-prod-edit-err]").textContent).toContain("Carton length (inch)"));
+    expect(document.querySelector(".prod-edit-modal")).not.toBeNull();
 
     rejectSave = false;
     modal.querySelector("[data-ok]").click();
-    await vi.waitFor(() => expect(document.querySelector(".modal")).toBeNull());
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
     expect(rows().find(r => r.dataset.k === "B0GWFSPMYQ").textContent).toContain("20");
     expect(rows().find(r => r.dataset.k === "B0GWFSPMYQ").textContent).toContain("12");
 
@@ -191,10 +195,8 @@ describe("/Products/Package", () => {
     document.querySelector('[data-act="refresh"]').click();
     await vi.waitFor(() => expect(rows().find(r => r.dataset.k === "B0GWFSPMYQ").textContent).toContain("30"));
     expect(fetch).toHaveBeenCalledWith("/api/products?view=package", expect.objectContaining({ method: "POST" }));
-    // Loading and saving go to the same package view as the refresh.
     expect(fetch).toHaveBeenCalledWith("/api/products?view=package", expect.objectContaining({ method: "GET" }));
-    expect(fetch).toHaveBeenCalledWith("/api/products?view=package", expect.objectContaining({ method: "PUT" }));
-    expect(fetch.mock.calls.every(([url]) => url === "/api/products?view=package")).toBe(true);
+    expect(fetch).toHaveBeenCalledWith("/api/products", expect.objectContaining({ method: "POST" }));
 
     // A refresh that pauses says so, and the button stays available to resume it.
     const refreshBtn = document.querySelector('[data-act="refresh"]');
@@ -222,11 +224,13 @@ describe("/Products/Package", () => {
     let resolveRefresh;
     stubFetch({
       "GET /api/products": initial,
-      "PUT /api/products": init => {
+      "POST /api/products": init => {
         const body = JSON.parse(init.body);
-        return { asin: body.asin, carton: body.carton, updatedAt: "2026-12-06T00:00:00Z" };
+        if (body.action === "update") {
+          return { saved: true, product: { ...initial.products[0], carton: body.carton } };
+        }
+        return new Promise(resolve => { resolveRefresh = resolve; });
       },
-      "POST /api/products": () => new Promise(resolve => { resolveRefresh = resolve; }),
     });
 
     openApp("/Products/Package", { env: "production" });
@@ -237,14 +241,14 @@ describe("/Products/Package", () => {
     await vi.waitFor(() => expect(typeof resolveRefresh).toBe("function"));
 
     document.querySelector('[data-pkg-edit="B0GWFSPMYQ"]').click();
-    const modal = document.querySelector(".modal");
-    modal.querySelector('[name="cl"]').value = "22";
-    modal.querySelector('[name="cw"]').value = "14";
-    modal.querySelector('[name="ch"]').value = "11";
-    modal.querySelector('[name="cwt"]').value = "29";
-    modal.querySelector('[name="units"]').value = "14";
+    const modal = document.querySelector(".prod-edit-modal");
+    modal.querySelector('[name="cartonLength"]').value = "22";
+    modal.querySelector('[name="cartonWidth"]').value = "14";
+    modal.querySelector('[name="cartonHeight"]').value = "11";
+    modal.querySelector('[name="cartonWeight"]').value = "29";
+    modal.querySelector('[name="unitsPerCarton"]').value = "14";
     modal.querySelector("[data-ok]").click();
-    await vi.waitFor(() => expect(document.querySelector(".modal")).toBeNull());
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
     expect(rows()[0].textContent).toContain("29");
     expect(rows()[0].textContent).toContain("14");
 
@@ -277,12 +281,16 @@ describe("/Products/Package", () => {
         carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null },
       }],
     };
-    const puts = [];
+    let serverCarton = { ...initial.products[0].carton };
+    const posts = [];
     stubFetch({
       "GET /api/products": initial,
-      "PUT /api/products": init => new Promise(resolve => puts.push({ body: JSON.parse(init.body), resolve })),
+      "POST /api/products": init => new Promise(resolve => posts.push({ body: JSON.parse(init.body), resolve })),
     });
-    const reply = put => put.resolve({ asin: put.body.asin, carton: put.body.carton, updatedAt: "2026-12-06T00:00:00Z" });
+    const reply = post => {
+      serverCarton = { ...serverCarton, ...post.body.carton };
+      post.resolve({ saved: true, product: { ...initial.products[0], carton: serverCarton } });
+    };
     const cartonLength = () => rows()[0].querySelectorAll("td")[7].textContent;
 
     openApp("/Products/Package", { env: "production" });
@@ -290,45 +298,40 @@ describe("/Products/Package", () => {
 
     // A positive length that rounds to 0 at 4 decimals, or overflows, is refused before any request.
     document.querySelector('[data-pkg-edit="B0GWFSPMYQ"]').click();
-    let modal = document.querySelector(".modal");
-    modal.querySelector('[name="cl"]').value = "0.00001";
+    let modal = document.querySelector(".prod-edit-modal");
+    modal.querySelector('[name="cartonLength"]').value = "0.00001";
     modal.querySelector("[data-ok]").click();
-    expect(modal.querySelector("[data-pkg-error]").textContent).toBe("Carton length (inch) must be at least 0.0001.");
-    modal.querySelector('[name="cl"]').value = "1e305";
+    expect(modal.querySelector("[data-prod-edit-err]").textContent).toBe("Length (Inch) must be at least 0.0001.");
+    modal.querySelector('[name="cartonLength"]').value = "9".repeat(306);
     modal.querySelector("[data-ok]").click();
-    expect(modal.querySelector("[data-pkg-error]").textContent).toBe("Carton length (inch) is too large.");
-    modal.querySelector('[name="cl"]').value = "20";
-    modal.querySelector('[name="units"]').value = "9007199254740993";
+    expect(modal.querySelector("[data-prod-edit-err]").textContent).toBe("Length (Inch) is too large.");
+    modal.querySelector('[name="cartonLength"]').value = "20";
+    modal.querySelector('[name="unitsPerCarton"]').value = "9007199254740993";
     modal.querySelector("[data-ok]").click();
-    expect(modal.querySelector("[data-pkg-error]").textContent).toBe("Units per carton must be a whole number of 1 or more.");
-    expect(puts).toHaveLength(0);
+    expect(modal.querySelector("[data-prod-edit-err]").textContent).toBe("Units per carton must be a whole number of 0 or more.");
+    expect(posts).toHaveLength(0);
 
-    // The first save goes out, and the modal is closed while it is in flight.
-    modal.querySelector('[name="cl"]').value = "20";
-    modal.querySelector('[name="units"]').value = "10";
+    // The first save locks dismissal while in flight, commits on settle, and allows reopening for a second edit.
+    modal.querySelector('[name="cartonLength"]').value = "20";
+    modal.querySelector('[name="unitsPerCarton"]').value = "10";
     modal.querySelector("[data-ok]").click();
-    await vi.waitFor(() => expect(puts).toHaveLength(1));
-    modal.querySelector("[data-close]").click();
-    expect(document.querySelector(".modal")).toBeNull();
-
-    // Reopened, the form starts from the save in flight, and a second save waits for the first.
-    document.querySelector('[data-pkg-edit="B0GWFSPMYQ"]').click();
-    modal = document.querySelector(".modal");
-    expect(modal.querySelector('[name="cl"]').value).toBe("20");
-    expect(modal.querySelector('[name="units"]').value).toBe("10");
-    modal.querySelector('[name="cl"]').value = "25";
-    modal.querySelector("[data-ok]").click();
-    await new Promise(resolve => setTimeout(resolve, 0));
-    expect(puts).toHaveLength(1);
-
-    // The first commits to the grid before the second is sent; the second then commits its own result.
-    reply(puts[0]);
-    await vi.waitFor(() => expect(puts).toHaveLength(2));
+    await vi.waitFor(() => expect(posts).toHaveLength(1));
+    expect(modal.dataset.saving).toBe("1");
+    expect(modal.querySelector("[data-close]").disabled).toBe(true);
+    reply(posts[0]);
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
     expect(cartonLength()).toBe("20");
-    expect(document.querySelector(".modal")).not.toBeNull();
-    reply(puts[1]);
-    await vi.waitFor(() => expect(document.querySelector(".modal")).toBeNull());
-    expect(puts.map(p => p.body.carton.length)).toEqual([20, 25]);
+
+    document.querySelector('[data-pkg-edit="B0GWFSPMYQ"]').click();
+    modal = document.querySelector(".prod-edit-modal");
+    expect(modal.querySelector('[name="cartonLength"]').value).toBe("20");
+    expect(modal.querySelector('[name="unitsPerCarton"]').value).toBe("10");
+    modal.querySelector('[name="cartonLength"]').value = "25";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(posts).toHaveLength(2));
+    reply(posts[1]);
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+    expect(posts.map(p => p.body.carton.length)).toEqual([20, 25]);
     expect(cartonLength()).toBe("25");
 
     // The CSV has the committed carton, and the title's carriage return stays inside one quoted field.
@@ -361,10 +364,10 @@ describe("/Products/Package", () => {
     };
     let gets = 0;
     let resolveGet;
-    let put;
+    let post;
     stubFetch({
-      "GET /api/products": () => (++gets === 1 ? { products: [product] } : new Promise(resolve => { resolveGet = resolve; })),
-      "PUT /api/products": init => new Promise(resolve => { put = { body: JSON.parse(init.body), resolve }; }),
+      "GET /api/products": () => (++gets <= 2 ? { products: [product] } : new Promise(resolve => { resolveGet = resolve; })),
+      "POST /api/products": init => new Promise(resolve => { post = { body: JSON.parse(init.body), resolve }; }),
     });
     const cartonLength = () => rows()[0].querySelectorAll("td")[7].textContent;
 
@@ -372,10 +375,10 @@ describe("/Products/Package", () => {
     await vi.waitFor(() => expect(rows()).toHaveLength(1));
 
     document.querySelector('[data-pkg-edit="B0GWFSPMYQ"]').click();
-    const modal = document.querySelector(".modal");
-    modal.querySelector('[name="cl"]').value = "20";
+    const modal = document.querySelector(".prod-edit-modal");
+    modal.querySelector('[name="cartonLength"]').value = "20";
     modal.querySelector("[data-ok]").click();
-    await vi.waitFor(() => expect(put).toBeDefined());
+    await vi.waitFor(() => expect(post).toBeDefined());
     modal.querySelector("[data-close]").click();
 
     // Turning Real data off and on loads the page again; that GET reads the carton from before the save.
@@ -387,8 +390,8 @@ describe("/Products/Package", () => {
     await vi.waitFor(() => expect(typeof resolveGet).toBe("function"));
 
     // The save finishes before the page renders the stale answer, and is kept.
-    put.resolve({ asin: put.body.asin, carton: put.body.carton, updatedAt: "2026-12-06T00:00:00Z" });
-    await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toBe("Carton details saved."));
+    post.resolve({ saved: true, product: { ...product, carton: { ...product.carton, ...post.body.carton } } });
+    await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toBe("Saved B0GWFSPMYQ."));
     resolveGet({ products: [product] });
     await vi.waitFor(() => expect(rows()).toHaveLength(1));
     expect(cartonLength()).toBe("20");
@@ -399,5 +402,72 @@ describe("/Products/Package", () => {
     const assign = stubNavigation();
     openApp("/Products/Package", { env: "preview", realData: true });
     await vi.waitFor(() => expect(assign).toHaveBeenCalledWith("/Identity/Login?next=%2FProducts%2FPackage"));
+  });
+
+  it("hydrates untouched fields from single-ASIN GET and removes the row when Discontinued / hide is saved", async () => {
+    stubNavigation();
+    let resolveRefresh;
+    const product = {
+      asin: "B0PKGHID01",
+      parent: null,
+      title: "Hide From Package",
+      sku: "PKG-1",
+      image: null,
+      package: { length: 3, width: 8, height: 18, weight: 4 },
+      carton: { length: 12, width: 10, height: 8, weight: 20, unitsPerCarton: 6 },
+    };
+    const posts = [];
+    vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
+      const m = init.method || "GET";
+      if (m === "GET" && String(url).includes("asin=B0PKGHID01")) {
+        return new Response(JSON.stringify({
+          product: {
+            asin: "B0PKGHID01",
+            title: "Hide From Package",
+            preferredSku: "PKG-1",
+            preferredSkuSetting: "",
+            skus: ["PKG-1"],
+            productionCost: 7.5,
+            freightCost: 1.25,
+            productionLeadTime: 21,
+            freightLeadTime: 14,
+            stocks: { production: 5, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+            carton: product.carton,
+            packageDimensions: product.package,
+            unitWeight: 4,
+            hidden: false,
+            settingsVersion: "3:2026-12-10",
+          },
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (m === "GET") return new Response(JSON.stringify({ products: [product] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      const body = JSON.parse(init.body);
+      posts.push(body);
+      if (body.action === "refresh") {
+        return await new Promise(resolve => { resolveRefresh = () => resolve(new Response(JSON.stringify({ products: [product] }), { status: 200, headers: { "Content-Type": "application/json" } })); });
+      }
+      return new Response(JSON.stringify({ saved: true, products: [], product: null }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+
+    openApp("/Products/Package", { env: "production" });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+
+    // Start an in-flight refresh before hiding the row via the unified modal.
+    document.querySelector('[data-act="refresh"]').click();
+    await vi.waitFor(() => expect(typeof resolveRefresh).toBe("function"));
+
+    document.querySelector('[data-pkg-edit="B0PKGHID01"]').click();
+    const modal = document.querySelector(".prod-edit-modal");
+    await vi.waitFor(() => expect(modal.querySelector('[name="productionCost"]').value).toBe("7.50"));
+    expect(modal.querySelector('[name="stockProduction"]').value).toBe("5");
+    modal.querySelector('[name="hidden"]').checked = true;
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(rows()).toHaveLength(0));
+    expect(posts.at(-1)).toEqual({ action: "update", asin: "B0PKGHID01", expectedVersion: "3:2026-12-10", hidden: true });
+
+    // Delayed refresh started prior to hiding must not bring the hidden row back.
+    resolveRefresh();
+    await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toBe("Products refreshed."));
+    expect(rows()).toHaveLength(0);
   });
 });

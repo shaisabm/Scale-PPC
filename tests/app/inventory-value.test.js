@@ -100,9 +100,21 @@ describe("/Products/InventoryValue", () => {
     const fetch = stubFetch({
       "GET /api/products": livePayload,
       "PUT /api/products": init => JSON.parse(init.body),
-      "POST /api/products": {
-        ...livePayload,
-        rows: livePayload.rows.map(r => (r.asin === "B0GWFSPMYQ" ? { ...r, avail: 140 } : r)),
+      "POST /api/products": init => {
+        const body = JSON.parse(init.body);
+        if (body.action === "update") {
+          return {
+            saved: true,
+            product: {
+              asin: body.asin,
+              stocks: { production: 0, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0, ...body.stocks },
+            },
+          };
+        }
+        return {
+          ...livePayload,
+          rows: livePayload.rows.map(r => (r.asin === "B0GWFSPMYQ" ? { ...r, avail: 140 } : r)),
+        };
       },
     });
     stubNavigation();
@@ -149,16 +161,22 @@ describe("/Products/InventoryValue", () => {
     expect(sumRow().children[16].textContent).toBe("$259.40");
     expect(sumRow().children[18].textContent).toBe("$2,712.81");
 
-    // Action button opens modal to edit pipeline stock for B0GV9B5Z8H.
-    const putCountBeforeModal = putCalls().length;
+    // Action button opens the unified Edit product modal to edit pipeline stock for B0GV9B5Z8H.
+    const postCountBeforeModal = fetch.mock.calls.filter(([, i]) => i?.method === "POST").length;
     document.querySelector('[data-inv-edit="B0GV9B5Z8H"]').click();
-    const modal = document.querySelector(".modal");
+    const modal = document.querySelector(".prod-edit-modal");
     expect(modal).not.toBeNull();
-    modal.querySelector('[name="freight"]').value = "10";
+    expect(modal.querySelector(".modal-head h3").textContent).toBe("Edit product B0GV9B5Z8H");
+    expect(modal.querySelector('[name="productionCost"]')).not.toBeNull();
+    expect(modal.querySelector('[name="cartonLength"]')).not.toBeNull();
+    await vi.waitFor(() => {
+      modal.querySelector('[name="stockInbound"]').value = "10";
+    });
     modal.querySelector("[data-ok]").click();
-    await vi.waitFor(() => expect(putCalls()).toHaveLength(putCountBeforeModal + 1));
-    expect(putCalls()[putCountBeforeModal][0]).toBe("/api/products?view=inventory-value");
-    expect(JSON.parse(putCalls()[putCountBeforeModal][1].body)).toMatchObject({ asin: "B0GV9B5Z8H", freight: 10 });
+    await vi.waitFor(() => expect(fetch.mock.calls.filter(([, i]) => i?.method === "POST")).toHaveLength(postCountBeforeModal + 1));
+    const modalPost = fetch.mock.calls.filter(([, i]) => i?.method === "POST")[postCountBeforeModal];
+    expect(modalPost[0]).toBe("/api/products");
+    expect(JSON.parse(modalPost[1].body)).toEqual({ action: "update", asin: "B0GV9B5Z8H", stocks: { inbound: 10 } });
     await vi.waitFor(() => expect(gridRows()[1].children[16].textContent).toBe("$146.70"));
 
     // Escape cancels price edit without changing values; switching directly between inline editors commits the first.
@@ -415,51 +433,48 @@ describe("/Products/InventoryValue", () => {
     }), { status: 200, headers: { "Content-Type": "application/json" } }));
     await vi.waitFor(() => expect(gridRows()[0].children[11].textContent).toBe("14"));
 
-    const openModal = document.querySelector(".modal");
+    const openModal = document.querySelector(".prod-edit-modal");
     expect(openModal).not.toBeNull();
-    openModal.querySelector('[name="prod"]').value = "19";
+    openModal.querySelector('[name="stockProduction"]').value = "19";
     openModal.querySelector("[data-ok]").click();
-    await vi.waitFor(() => expect(putQueue).toHaveLength(6));
-    expect(putQueue[5].body).toEqual({ asin: "B0GWFSPMYQ", prod: 19 });
+    await vi.waitFor(() => expect(postQueue).toHaveLength(3));
+    expect(postQueue[2].body).toEqual({ action: "update", asin: "B0GWFSPMYQ", stocks: { production: 19 } });
+    postQueue[2].resolve(new Response(JSON.stringify({
+      saved: true,
+      product: { asin: "B0GWFSPMYQ", stocks: { production: 19, inbound: 25, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 } },
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
     expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("19");
     expect(gridRows()[0].children[15].textContent).toBe("58");
-    putQueue[5].resolve(new Response(JSON.stringify({ asin: "B0GWFSPMYQ", prod: 19, freight: 25 }), {
-      status: 200,
-      headers: { "Content-Type": "application/json" },
-    }));
-    await Promise.resolve();
 
-    // Delayed PUT response must not clobber newer Freight returned by an intervening refresh.
+    // Inline prod=21 is in flight when unified modal opens, then rolls back; editing only Inbound omits Production and preserves 30 across pending Refresh.
     document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').click();
     input = document.querySelector("[data-inv-input]");
     input.value = "21";
     input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-    await vi.waitFor(() => expect(putQueue).toHaveLength(7));
+    await vi.waitFor(() => expect(putQueue).toHaveLength(6));
     document.querySelector('[data-act="refresh"]').click();
-    // Refresh waits for PUT[6] to finish, so hold an earlier refresh open? Instead test:
-    // modal opened with pending inline prod=21 that later rolls back while modal stays open, editing only Freight.
     document.querySelector('[data-inv-edit="B0GWFSPMYQ"]').click();
-    const modalPartial = document.querySelector(".modal");
-    expect(modalPartial.querySelector('[name="prod"]').value).toBe("21");
-    putQueue[6].resolve(new Response(JSON.stringify({ error: "Inline failed." }), {
+    const modalPartial = document.querySelector(".prod-edit-modal");
+    expect(modalPartial.querySelector('[name="stockProduction"]').value).toBe("21");
+    putQueue[5].resolve(new Response(JSON.stringify({ error: "Inline failed." }), {
       status: 500,
       headers: { "Content-Type": "application/json" },
     }));
     await vi.waitFor(() => expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("19"));
-    modalPartial.querySelector('[name="freight"]').value = "30";
+    modalPartial.querySelector('[name="stockInbound"]').value = "30";
     modalPartial.querySelector("[data-ok]").click();
-    await vi.waitFor(() => expect(putQueue).toHaveLength(8));
-    expect(putQueue[7].body).toEqual({ asin: "B0GWFSPMYQ", freight: 30 });
+    await vi.waitFor(() => expect(postQueue).toHaveLength(5));
+    expect(postQueue[4].body).toEqual({ action: "update", asin: "B0GWFSPMYQ", stocks: { inbound: 30 } });
     expect(document.querySelector('[data-inv-loc="prod"][data-asin="B0GWFSPMYQ"]').textContent.trim()).toBe("19");
-    putQueue[7].resolve(new Response(JSON.stringify({ asin: "B0GWFSPMYQ", prod: 19, freight: 30 }), {
-      status: 200,
-      headers: { "Content-Type": "application/json" },
-    }));
-    await Promise.resolve();
+    postQueue[4].resolve(new Response(JSON.stringify({
+      saved: true,
+      product: { asin: "B0GWFSPMYQ", stocks: { production: 19, inbound: 30, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 } },
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
 
-    // Pending refresh POST (sent once inline PUT[6] settled) must preserve the newer modal freight=30 saved in flight.
-    await vi.waitFor(() => expect(postQueue).toHaveLength(3));
-    postQueue[2].resolve(new Response(JSON.stringify({
+    // Pending refresh POST (postQueue[3], sent once inline PUT settled) must preserve the newer modal freight=30 saved in flight.
+    postQueue[3].resolve(new Response(JSON.stringify({
       rows: [{ ...baseRow, avail: 16, prod: 19, freight: 40 }],
     }), { status: 200, headers: { "Content-Type": "application/json" } }));
     await vi.waitFor(() => expect(gridRows()[0].children[11].textContent).toBe("16"));
@@ -566,25 +581,29 @@ describe("/Products/InventoryValue", () => {
     const openStockOnly = async () => {
       putQueue = [];
       postQueue = [];
+      const updateQueue = [];
       vi.stubGlobal("fetch", vi.fn((url, init = {}) => {
         const m = init.method || "GET";
         if (m === "GET") return Promise.resolve(json({ rows: [stockOnly] }));
         const d = deferred();
-        if (m === "PUT") putQueue.push({ body: JSON.parse(init.body), ...d });
+        const body = init.body ? JSON.parse(init.body) : null;
+        if (m === "PUT") putQueue.push({ body, ...d });
+        else if (m === "POST" && body?.action === "update") updateQueue.push({ body, ...d });
         else if (m === "POST") postQueue.push(d);
         return d.promise;
       }));
       stubNavigation();
       openApp("/Products/InventoryValue", { env: "production" });
       await vi.waitFor(() => expect(gridRows()).toHaveLength(1));
+      return { getUpdateQueue: () => updateQueue };
     };
     const prodCell = () => document.querySelector('[data-inv-loc="prod"][data-asin="B0STOCK001"]');
 
-    it("still saves a count confirmed in a modal opened before the refresh, and drops the row again if that save fails", async () => {
-      await openStockOnly();
+    it("still saves a count confirmed in a modal opened before the refresh, and keeps modal open without resurrecting if save fails", async () => {
+      const { getUpdateQueue } = await openStockOnly();
       document.querySelector('[data-inv-edit="B0STOCK001"]').click();
-      const modal = document.querySelector(".modal");
-      expect(modal.querySelector('[name="prod"]').value).toBe("5");
+      const modal = document.querySelector(".prod-edit-modal");
+      expect(modal.querySelector('[name="stockProduction"]').value).toBe("5");
 
       // Another session cleared the count, so the refresh no longer returns the product.
       document.querySelector('[data-act="refresh"]').click();
@@ -592,17 +611,22 @@ describe("/Products/InventoryValue", () => {
       postQueue[0].resolve(json({ rows: [] }));
       await vi.waitFor(() => expect(gridRows()).toHaveLength(0));
 
-      modal.querySelector('[name="prod"]').value = "7";
+      modal.querySelector('[name="stockProduction"]').value = "7";
       modal.querySelector("[data-ok]").click();
-      await vi.waitFor(() => expect(putQueue).toHaveLength(1));
-      expect(putQueue[0].body).toEqual({ asin: "B0STOCK001", prod: 7 });
-      expect(gridRows()).toHaveLength(1);
-      expect(prodCell().textContent.trim()).toBe("7");
+      await vi.waitFor(() => expect(getUpdateQueue()).toHaveLength(1));
+      expect(getUpdateQueue()[0].body).toEqual({ action: "update", asin: "B0STOCK001", stocks: { production: 7 } });
 
-      // The rollback goes to the refreshed baseline (no stock), not the 5 shown at load.
-      putQueue[0].resolve(failed("Save failed."));
-      await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Save failed."));
+      // Failed save keeps modal open with error without recreating the row.
+      getUpdateQueue()[0].resolve(failed("Save failed."));
+      await vi.waitFor(() => expect(modal.querySelector("[data-prod-edit-err]").textContent).toContain("Save failed."));
       expect(gridRows()).toHaveLength(0);
+
+      // Retry succeeds and recreates the stock-only row with 7.
+      modal.querySelector("[data-ok]").click();
+      await vi.waitFor(() => expect(getUpdateQueue()).toHaveLength(2));
+      getUpdateQueue()[1].resolve(json({ saved: true, product: { asin: "B0STOCK001", stocks: { production: 7 } } }));
+      await vi.waitFor(() => expect(gridRows()).toHaveLength(1));
+      expect(prodCell().textContent.trim()).toBe("7");
     });
 
     it("rolls a failed in-flight save back to no stock instead of the count from before the refresh", async () => {
@@ -651,9 +675,9 @@ describe("/Products/InventoryValue", () => {
     });
 
     it("keeps a stock-only row recreated from an open modal while a second refresh is pending", async () => {
-      await openStockOnly();
+      const { getUpdateQueue } = await openStockOnly();
       document.querySelector('[data-inv-edit="B0STOCK001"]').click();
-      const modal = document.querySelector(".modal");
+      const modal = document.querySelector(".prod-edit-modal");
 
       // Refresh #1 omits the row; Refresh #2 starts before the user saves from the modal.
       document.querySelector('[data-act="refresh"]').click();
@@ -664,19 +688,15 @@ describe("/Products/InventoryValue", () => {
       document.querySelector('[data-act="refresh"]').click();
       await vi.waitFor(() => expect(postQueue).toHaveLength(2));
 
-      modal.querySelector('[name="prod"]').value = "7";
+      modal.querySelector('[name="stockProduction"]').value = "7";
       modal.querySelector("[data-ok]").click();
-      await vi.waitFor(() => expect(putQueue).toHaveLength(1));
-      expect(gridRows()).toHaveLength(1);
+      await vi.waitFor(() => expect(getUpdateQueue()).toHaveLength(1));
+      getUpdateQueue()[0].resolve(json({ saved: true, product: { asin: "B0STOCK001", stocks: { production: 7 } } }));
+      await vi.waitFor(() => expect(gridRows()).toHaveLength(1));
 
       // Refresh #2 still omits B0STOCK001; the recreated live row must remain visible.
       postQueue[1].resolve(json({ rows: [] }));
       await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Products refreshed."));
-      expect(gridRows()).toHaveLength(1);
-      expect(prodCell().textContent.trim()).toBe("7");
-
-      putQueue[0].resolve(json({ asin: "B0STOCK001", prod: 7 }));
-      await new Promise(r => setTimeout(r, 0));
       expect(gridRows()).toHaveLength(1);
       expect(prodCell().textContent.trim()).toBe("7");
     });
@@ -775,7 +795,7 @@ describe("/Products/InventoryValue", () => {
     });
 
     it("does not recreate a hidden product after overlapping stock edits, failed PUT rollback, or stale edit modal submission", async () => {
-      await openStockOnly();
+      const { getUpdateQueue } = await openStockOnly();
       document.querySelector('[data-act="refresh"]').click();
       await vi.waitFor(() => expect(postQueue).toHaveLength(1));
 
@@ -788,21 +808,35 @@ describe("/Products/InventoryValue", () => {
 
       // Also open the Edit modal before Refresh resolves so the modal remains mounted after the row disappears.
       document.querySelector('[data-inv-edit="B0STOCK001"]').click();
-      const openModal = document.querySelector(".modal");
+      const openModal = document.querySelector(".prod-edit-modal");
       expect(openModal).not.toBeNull();
-      openModal.querySelector('[name="freight"]').value = "4";
+      openModal.querySelector('[name="stockInbound"]').value = "4";
 
       postQueue[0].resolve(json({ rows: [], hiddenAsins: ["B0STOCK001"] }));
       await vi.waitFor(() => expect(gridRows()).toHaveLength(0));
 
-      // Submitting the still-open modal and failing the in-flight PUT must neither recreate the row nor toast a resurrection.
+      // Submitting the still-open modal refuses to resurrect the hidden row and failing the in-flight PUT keeps the grid empty.
       openModal.querySelector("[data-ok]").click();
-      expect(putQueue).toHaveLength(1);
+      await vi.waitFor(() => expect(openModal.querySelector("[data-prod-edit-err]").textContent).toContain("hidden"));
+      expect(getUpdateQueue()).toHaveLength(0);
       expect(gridRows()).toHaveLength(0);
 
       putQueue[0].resolve(failed("Save failed."));
       await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Save failed."));
       expect(gridRows()).toHaveLength(0);
+    });
+
+    it("removes a product immediately when Discontinued / hide is saved from the unified modal", async () => {
+      const { getUpdateQueue } = await openStockOnly();
+      document.querySelector('[data-inv-edit="B0STOCK001"]').click();
+      const modal = document.querySelector(".prod-edit-modal");
+      modal.querySelector('[name="hidden"]').checked = true;
+      modal.querySelector("[data-ok]").click();
+      await vi.waitFor(() => expect(getUpdateQueue()).toHaveLength(1));
+      expect(getUpdateQueue()[0].body).toEqual({ action: "update", asin: "B0STOCK001", hidden: true });
+
+      getUpdateQueue()[0].resolve(json({ saved: true, products: [], product: null }));
+      await vi.waitFor(() => expect(gridRows()).toHaveLength(0));
     });
   });
 });

@@ -7,6 +7,7 @@ import { addDays, isoDate, json, todayIn } from "../http.js";
 import { costOn } from "../mcp/lib/products.js";
 import { HIDDEN_ASINS_SQL, toHiddenAsinSet } from "./hidden.js";
 import { parseCartonFields, parsePackageDimensions } from "./package.js";
+import { STOCK_STAGE_MAP, cmpTsDesc, resolveSyncedStocks, writeStockLocationsTx } from "./stock-sync.js";
 import { createSpClient, hasSpCredentials, spConfig } from "../spapi/client.js";
 import { catalogAsins, refreshCatalog, refreshInventory } from "../spapi/sync.js";
 
@@ -64,15 +65,8 @@ const parseLeadTime = (raw, label) => {
   return n;
 };
 
-// Units at each stage before Amazon's FBA stock, edited on Products > Hide/show: [payload key, column].
-const STOCK_FIELDS = [
-  ["production", "stock_production", "Production"],
-  ["inbound", "stock_inbound", "Inbound"],
-  ["inboundTo3pl", "stock_inbound_3pl", "Inbound to 3PL"],
-  ["inboundToAwd", "stock_inbound_awd", "Inbound to AWD"],
-  ["tpl", "stock_3pl", "3PL"],
-  ["tplToFba", "stock_3pl_fba", "3PL to FBA"],
-];
+// Units at each stage before Amazon's FBA stock: [payload key, column, label].
+const STOCK_FIELDS = STOCK_STAGE_MAP.map(s => [s.key, s.settingsCol, s.label]);
 
 /** A partial stock edit: whole numbers of 0 or more for the stages it names (blank is 0). */
 const parseStocks = raw => {
@@ -143,14 +137,6 @@ async function refreshAfterMutation(db, profileId, asin, today, { includeHidden 
   }
 }
 
-function cmpTsDesc(a, b) {
-  const sa = String(a || ""), sb = String(b || "");
-  if (sa === sb) return 0;
-  const ta = Date.parse(sa), tb = Date.parse(sb);
-  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
-  return sb.localeCompare(sa);
-}
-
 function resolveParentAsin(asin, spRows = [], salesRows = []) {
   const authoritative = spRows.filter(r => String(r.updated_at || "") !== "");
   if (authoritative.length) {
@@ -201,7 +187,7 @@ async function parentAsinFor(db, profileId, asin) {
  */
 export async function listProducts(db, profileId, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), includeHidden = true } = {}) {
   await migrate(db);
-  const [spRows, invRows, invSnapRows, salesRows, adsProdRows, productAdRows, adsDailyRows, costRows, settingRows, parentRows, spStatusRows, cartonRows] = await db.batch([
+  const [spRows, invRows, invSnapRows, salesRows, adsProdRows, productAdRows, adsDailyRows, costRows, settingRows, parentRows, spStatusRows, cartonRows, locRows] = await db.batch([
     {
       sql: `SELECT asin, sku, parent_asin, title, price, image_url, status, status_updated_at, package, updated_at
             FROM sp_products WHERE profile_id = ? AND asin <> ''
@@ -259,6 +245,10 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     },
     {
       sql: "SELECT asin, length_in, width_in, height_in, weight_lb, units_per_carton, updated_at FROM product_cartons WHERE profile_id = ? AND asin <> ''",
+      args: [profileId],
+    },
+    {
+      sql: "SELECT asin, production, freight, to_3pl, to_awd, tpl, tpl_to_fba, updated_at FROM product_stock_locations WHERE profile_id = ? AND asin <> ''",
       args: [profileId],
     },
   ], "read");
@@ -380,6 +370,13 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     cartonMap.set(e.asin, r);
     bumpUpdated(e, r.updated_at);
   }
+  const locMap = new Map();
+  for (const r of locRows.rows) {
+    const e = ensure(r.asin);
+    if (!e) continue;
+    locMap.set(e.asin, r);
+    bumpUpdated(e, r.updated_at);
+  }
   const numOrNull = v => (v != null ? Number(v) : null);
   for (const r of costRows.rows) {
     const e = ensure(r.asin);
@@ -437,9 +434,9 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
       // expectedVersion so a save made from an older view is refused.
       settingsVersion: formatSettingsVersion(
         s?.settings_version,
-        [s?.updated_at, defCost?.updated_at, cartonMap.get(e.asin)?.updated_at].map(v => String(v || "")).reduce((a, b) => (b > a ? b : a), ""),
+        [s?.updated_at, defCost?.updated_at, cartonMap.get(e.asin)?.updated_at, locMap.get(e.asin)?.updated_at].map(v => String(v || "")).reduce((a, b) => (b > a ? b : a), ""),
       ),
-      stocks: Object.fromEntries(STOCK_FIELDS.map(([key, col]) => [key, Number(s?.[col] ?? 0)])),
+      stocks: resolveSyncedStocks(s, locMap.get(e.asin)),
       carton: {
         length: numOrNull(cartonMap.get(e.asin)?.length_in),
         width: numOrNull(cartonMap.get(e.asin)?.width_in),
@@ -513,8 +510,9 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
                      COALESCE(MAX(v), '') AS ts FROM (
                 SELECT updated_at AS v FROM product_settings WHERE profile_id = ? AND asin = ?
                 UNION ALL SELECT updated_at FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ''
-                UNION ALL SELECT updated_at FROM product_cartons WHERE profile_id = ? AND asin = ?)`,
-        args: [profileId, asin, profileId, asin, profileId, asin, profileId, asin],
+                UNION ALL SELECT updated_at FROM product_cartons WHERE profile_id = ? AND asin = ?
+                UNION ALL SELECT updated_at FROM product_stock_locations WHERE profile_id = ? AND asin = ?)`,
+        args: [profileId, asin, profileId, asin, profileId, asin, profileId, asin, profileId, asin],
       });
       if (formatSettingsVersion(current?.rev, current?.ts) !== expectedVersion) {
         throw new ProductInputError("This product changed since the page loaded. Reload and try again.", 409);
@@ -583,6 +581,9 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
         args: [profileId, asin, next.obsolete, next.hidden, next.preferredSku, next.shortName, next.productionLeadTime, next.freightLeadTime, next.note,
           ...STOCK_FIELDS.map(([key]) => next.stocks[key]), at],
       });
+      if (stocks !== undefined) {
+        await writeStockLocationsTx(tx, { profileId, asin, stocks: next.stocks, at });
+      }
     }
 
     if (parentShortName !== undefined) {
@@ -1030,6 +1031,17 @@ export async function handleProductsRoute(request, { db: getDatabase = () => mig
 
   if (request.method === "GET") {
     const db = await getDatabase();
+    const asinParam = reqUrl.searchParams.get("asin");
+    if (asinParam !== null) {
+      try {
+        const asin = normalizeAsin(asinParam);
+        const state = await listProducts(db, profileId, { today, includeHidden });
+        return json({ product: state.products.find(p => p.asin === asin) || null, updatedAt: state.updatedAt });
+      } catch (err) {
+        const status = err instanceof ProductInputError ? err.status : 500;
+        return json({ error: err.message }, status);
+      }
+    }
     return json(await hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZone, now, includeHidden }));
   }
 

@@ -5,6 +5,7 @@ import { GET as productImage } from "../../api/ads/product-image.js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
 import { migrate } from "../../server/db.js";
 import { getInventoryValue, refreshInventoryValue, saveProductStockLocations } from "../../server/products/inventory-value.js";
+import { listProducts, updateProduct } from "../../server/products/details.js";
 import { refreshProducts } from "../../server/ads/products.js";
 import { refreshCatalog } from "../../server/spapi/sync.js";
 
@@ -1166,5 +1167,59 @@ describe("/api/products route and product-image fallback", () => {
     const other = await getInventoryValue(db, { profileId: "999", today: "2026-12-07" });
     expect(other.rows.map(r => r.asin)).toEqual(["B0HIDEINV1"]);
     expect(other.hiddenAsins).toEqual([]);
+  });
+
+  it("syncs manual stocks two-way between InventoryValue (product_stock_locations) and Products modal (product_settings)", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.execute({
+      sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0SYNCSTK1', 'S-1', 'Sync Item', 20, '2026-12-10T01:00:00Z')",
+      args: [profileId],
+    });
+
+    // Save via InventoryValue inline PUT -> mirrors to product_settings and listProducts.
+    await saveProductStockLocations(db, {
+      profileId,
+      asin: "B0SYNCSTK1",
+      locations: { prod: 14, freight: 6, to3pl: 3 },
+      at: "2026-12-10T02:00:00Z",
+    });
+    const prodAfterPut = (await listProducts(db, profileId)).products.find(p => p.asin === "B0SYNCSTK1");
+    expect(prodAfterPut.stocks).toEqual({
+      production: 14, inbound: 6, inboundTo3pl: 3, inboundToAwd: 0, tpl: 0, tplToFba: 0,
+    });
+    expect(prodAfterPut.settingsVersion).toContain("1:");
+
+    // Update via unified modal (updateProduct) -> mirrors back to product_stock_locations and InventoryValue.
+    await updateProduct(db, profileId, {
+      asin: "B0SYNCSTK1",
+      expectedVersion: prodAfterPut.settingsVersion,
+      stocks: { production: 22, tpl: 9 },
+    }, { at: "2026-12-10T03:00:00Z" });
+    const invAfterUpdate = await getInventoryValue(db, { profileId, today: "2026-12-10" });
+    expect(invAfterUpdate.rows.find(r => r.asin === "B0SYNCSTK1")).toMatchObject({
+      prod: 22, freight: 6, to3pl: 3, toawd: 0, tpl: 9, tplfba: 0,
+    });
+
+    // Zeroing all 6 stocks via updateProduct deletes product_stock_locations and keeps legacy stock fallback working.
+    await updateProduct(db, profileId, {
+      asin: "B0SYNCSTK1",
+      stocks: { production: 0, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+    }, { at: "2026-12-10T04:00:00Z" });
+    expect((await db.execute({ sql: "SELECT * FROM product_stock_locations WHERE profile_id = ? AND asin = 'B0SYNCSTK1'", args: [profileId] })).rows).toEqual([]);
+
+    // Pre-sync legacy product_settings stock-only ASIN appears in getInventoryValue and merges partial PUT updates.
+    await db.execute({
+      sql: "INSERT INTO product_settings (profile_id, asin, stock_inbound, updated_at) VALUES (?, 'B0LEGSTK02', 12, '2026-12-10T05:00:00Z')",
+      args: [profileId],
+    });
+    const invLegacy = await getInventoryValue(db, { profileId, today: "2026-12-10" });
+    expect(invLegacy.rows.find(r => r.asin === "B0LEGSTK02")).toMatchObject({ freight: 12, prod: 0 });
+    const mergedLegacy = await saveProductStockLocations(db, {
+      profileId,
+      asin: "B0LEGSTK02",
+      locations: { prod: 5 },
+      at: "2026-12-10T06:00:00Z",
+    });
+    expect(mergedLegacy).toMatchObject({ prod: 5, freight: 12 });
   });
 });

@@ -725,6 +725,76 @@ describe("Inventory Value server service", () => {
     });
   });
 
+  it("refreshes catalog data for dormant sp_products ASINs absent from knownAsins and stock locations", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.execute({
+      sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+            VALUES (?, 'B0CATONLY1', 'SLX-CAT-1', 'Stale Title', 19.99, 3.00, 5.00, 0, 19.99, '2026-11-01T00:00:00Z')`,
+      args: [profileId],
+    });
+
+    const before = await getInventoryValue(db, { profileId, today: "2026-12-07" });
+    expect(before.rows[0]).toMatchObject({ asin: "B0CATONLY1", title: "Stale Title", price: 19.99, payout: 11.99 });
+
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      request: vi.fn(async (_m, path) => {
+        if (path === "/fba/inventory/v1/summaries") return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path === "/awd/2024-05-09/inventory") return { status: 404, data: {} };
+        if (path === "/catalog/2022-04-01/items/B0CATONLY1") {
+          return {
+            status: 200,
+            data: {
+              summaries: [{ itemName: "Fresh Title" }],
+              images: [{ images: [{ variant: "MAIN", link: "https://m.media-amazon.com/images/I/catonly.jpg" }] }],
+              relationships: [],
+              attributes: {},
+              salesRanks: [],
+            },
+          };
+        }
+        if (path === "/products/pricing/v0/price") {
+          return {
+            status: 200,
+            data: { payload: [{ Product: { Offers: [{ BuyingPrice: { ListingPrice: { Amount: 29.99 } }, FulfillmentChannel: "AMAZON", SellerSKU: "SLX-CAT-1" }] } }] },
+          };
+        }
+        if (path === "/products/fees/v0/items/B0CATONLY1/feesEstimate") {
+          return {
+            status: 200,
+            data: {
+              payload: {
+                FeesEstimateResult: {
+                  FeesEstimate: {
+                    TotalFeesEstimate: { Amount: 13.00 },
+                    FeeDetailList: [
+                      { FeeType: "ReferralFee", FinalFee: { Amount: 4.50 } },
+                      { FeeType: "FBAFees", FinalFee: { Amount: 8.50 } },
+                    ],
+                  },
+                },
+              },
+            },
+          };
+        }
+        return { status: 404, data: {} };
+      }),
+    };
+
+    const out = await refreshInventoryValue(db, { sp, profileId, today: "2026-12-07" });
+    expect(out.warning).toBeUndefined();
+    expect(sp.request).toHaveBeenCalledWith("GET", "/catalog/2022-04-01/items/B0CATONLY1", expect.anything());
+    expect(out.rows).toHaveLength(1);
+    expect(out.rows[0]).toMatchObject({
+      asin: "B0CATONLY1",
+      sku: "SLX-CAT-1",
+      title: "Fresh Title",
+      price: 29.99,
+      payout: 16.99,
+      image: "/api/ads/product-image?asin=B0CATONLY1",
+    });
+  });
+
   it("returns stored rows with a warning when Refresh's catalog or image queries fail", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     await saveProductStockLocations(db, { profileId, asin: "B0STOCK001", locations: { prod: 50 } });

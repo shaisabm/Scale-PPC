@@ -322,6 +322,8 @@ export async function getInventoryValue(db, { profileId, today = todayIn("Americ
 }
 
 const STOCK_LOCATION_ASINS_SQL = "SELECT asin FROM product_stock_locations WHERE profile_id = ?";
+const CATALOG_CANDIDATE_ASINS_SQL = `${STOCK_LOCATION_ASINS_SQL}
+  UNION SELECT DISTINCT asin FROM sp_products WHERE profile_id = ?`;
 const normAsin = v => String(v || "").trim().toUpperCase();
 const mergeAsins = (...lists) => [...new Set(lists.flat().map(normAsin))].filter(a => ASIN_RE.test(a)).sort();
 
@@ -360,11 +362,11 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
   }
   let asins = [];
   try {
-    const [known, stockRes] = await Promise.all([
+    const [known, extraRes] = await Promise.all([
       knownAsins(db, profileId, adsProfileId),
-      db.execute({ sql: STOCK_LOCATION_ASINS_SQL, args: [profileId] }),
+      db.execute({ sql: CATALOG_CANDIDATE_ASINS_SQL, args: [profileId, profileId] }),
     ]);
-    asins = mergeAsins(known, stockRes.rows.map(r => r.asin));
+    asins = mergeAsins(known, extraRes.rows.map(r => r.asin));
   } catch (err) {
     errors.push(`Catalog: ${err.message}`);
   }

@@ -795,6 +795,82 @@ describe("Inventory Value server service", () => {
     });
   });
 
+  it("uses completed sp_inventory_snapshots markers to supersede older rows when newer snapshots are empty", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0EMP00001', 'EMP-1', 'Empty Day Rope', 20.00, 3.00, 5.00, 0, 20.00, 't')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, total, synced_at)
+              VALUES (?, '2026-12-10', 'EMP-1', 'B0EMP00001', 40, 40, '2026-12-10T10:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_inventory_snapshots (profile_id, date, row_count, synced_at)
+              VALUES (?, '2026-12-11', 0, '2026-12-11T10:00:00Z')`,
+        args: [profileId],
+      },
+    ], "write");
+
+    const res = await getInventoryValue(db, { profileId, today: "2026-12-11" });
+    expect(res.snapshotDate).toBe("2026-12-11");
+    expect(res.syncedAt).toBe("2026-12-11T10:00:00Z");
+    expect(res.rows[0]).toMatchObject({ asin: "B0EMP00001", avail: 0, totalStock: 0, inAmazonValue: null });
+  });
+
+  it("treats tab-only image_url values as missing during both GET and Refresh", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await saveProductStockLocations(db, { profileId, asin: "B0TABIMG02", locations: { prod: 1 } });
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, image_url, updated_at)
+              VALUES (?, 'B0TABIMG01', 'TAB-1', 'Tab Catalog', 15, ?, 't')`,
+        args: [profileId, "\t"],
+      },
+      {
+        sql: `INSERT INTO ads_products (profile_id, asin, title, image_url, updated_at)
+              VALUES (?, 'B0TABIMG02', 'Tab Ads', ?, 't')`,
+        args: [profileId, "\t"],
+      },
+    ], "write");
+
+    const getAds = { request: vi.fn(async () => ({ status: 200, data: { ProductMetadataList: [] } })) };
+    const before = await getInventoryValue(db, { profileId, today: "2026-12-07", ads: getAds });
+    expect(before.rows.map(r => r.image)).toEqual([null, null]);
+    expect(getAds.request).toHaveBeenCalledWith("POST", "/product/metadata", expect.objectContaining({
+      body: expect.objectContaining({ asins: ["B0TABIMG01", "B0TABIMG02"] }),
+    }));
+
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(_m, path) {
+        if (path === "/fba/inventory/v1/summaries") return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        return { status: 404, data: {} };
+      },
+    };
+    const refreshAds = {
+      request: vi.fn(async () => ({
+        status: 200,
+        data: {
+          ProductMetadataList: [
+            { asin: "B0TABIMG01", title: "Tab Catalog", imageUrl: "https://m.media-amazon.com/images/I/tab1.jpg" },
+            { asin: "B0TABIMG02", title: "Tab Ads", imageUrl: "https://m.media-amazon.com/images/I/tab2.jpg" },
+          ],
+        },
+      })),
+    };
+    // Clear recent attempts from GET so Refresh can re-query immediately.
+    await db.execute({ sql: "DELETE FROM ads_product_metadata_attempts WHERE profile_id = ?", args: [profileId] });
+    const after = await refreshInventoryValue(db, { sp, ads: refreshAds, profileId, today: "2026-12-07" });
+    expect(refreshAds.request).toHaveBeenCalledWith("POST", "/product/metadata", expect.objectContaining({
+      body: expect.objectContaining({ asins: ["B0TABIMG01", "B0TABIMG02"] }),
+    }));
+    expect(after.rows.every(r => r.image?.startsWith("/api/ads/product-image?asin="))).toBe(true);
+  });
+
   it("returns stored rows with a warning when Refresh's catalog or image queries fail", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     await saveProductStockLocations(db, { profileId, asin: "B0STOCK001", locations: { prod: 50 } });
@@ -912,6 +988,9 @@ describe("/api/products route and product-image fallback", () => {
     vi.stubEnv("SESSION_SECRET", secret);
     vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
     vi.stubEnv("AMAZON_ADS_PROFILE_ID", profileId);
+    vi.stubEnv("AMAZON_ADS_CLIENT_ID", "");
+    vi.stubEnv("AMAZON_ADS_CLIENT_SECRET", "");
+    vi.stubEnv("AMAZON_ADS_REFRESH_TOKEN", "");
     vi.stubEnv("SP_API_PROD_CLIENT_ID", "");
     vi.stubEnv("SP_API_PROD_CLIENT_SECRET", "");
     vi.stubEnv("SP_API_PROD_REFRESH_TOKEN", "");

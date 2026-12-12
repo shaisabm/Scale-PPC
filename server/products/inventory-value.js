@@ -134,15 +134,18 @@ export function summarizeInventoryRows(rows) {
   };
 }
 
+const hasImageUrl = v => String(v || "").trim() !== "";
+
 async function readInventoryState(db, { profileId, today }) {
   const start = addDays(today, -30);
-  const [catalogRes, latestRes, aspRes, adsProdRes, locRes] = await db.batch([
+  const [catalogRes, latestRes, snapRes, aspRes, adsProdRes, locRes] = await db.batch([
     {
       sql: `SELECT asin, sku, parent_asin, title, price, referral_fee, fba_fee, other_fees, fees_price, image_url, updated_at
             FROM sp_products WHERE profile_id = ?`,
       args: [profileId],
     },
     { sql: "SELECT MAX(date) AS d FROM sp_inventory WHERE profile_id = ?", args: [profileId] },
+    { sql: "SELECT date, synced_at FROM sp_inventory_snapshots WHERE profile_id = ? ORDER BY date DESC, synced_at DESC LIMIT 1", args: [profileId] },
     {
       sql: `SELECT asin, SUM(ordered_sales) AS s, SUM(units) AS u
             FROM sp_sales_traffic
@@ -154,13 +157,17 @@ async function readInventoryState(db, { profileId, today }) {
     { sql: "SELECT * FROM product_stock_locations WHERE profile_id = ?", args: [profileId] },
   ], "read");
 
-  const snapshotDate = latestRes.rows[0]?.d ? String(latestRes.rows[0].d) : null;
+  const invDate = latestRes.rows[0]?.d ? String(latestRes.rows[0].d) : null;
+  const snapDate = snapRes.rows[0]?.date ? String(snapRes.rows[0].date) : null;
+  const snapSyncedAt = snapRes.rows[0]?.synced_at ? String(snapRes.rows[0].synced_at) : null;
+  // A newer completed snapshot marker supersedes prior inventory rows even when that snapshot had 0 rows.
+  const snapshotDate = snapDate && (!invDate || snapDate >= invDate) ? snapDate : invDate;
   const invRes = snapshotDate
     ? await db.execute({ sql: "SELECT * FROM sp_inventory WHERE profile_id = ? AND date = ?", args: [profileId, snapshotDate] })
     : { rows: [] };
 
   const invByAsin = new Map();
-  let syncedAt = null;
+  let syncedAt = snapshotDate && snapshotDate === snapDate ? snapSyncedAt : null;
   for (const r of invRes.rows) {
     const asin = String(r.asin || "").trim().toUpperCase();
     if (!ASIN_RE.test(asin)) continue;
@@ -336,12 +343,12 @@ async function missingImageAsins(db, profileId, knownList) {
   const [stockRes, imagedRes] = await db.batch([
     { sql: STOCK_LOCATION_ASINS_SQL, args: [profileId] },
     {
-      sql: `SELECT asin FROM sp_products WHERE profile_id = ? AND TRIM(image_url) <> ''
-            UNION SELECT asin FROM ads_products WHERE profile_id = ? AND TRIM(image_url) <> ''`,
+      sql: `SELECT asin, image_url FROM sp_products WHERE profile_id = ? AND image_url <> ''
+            UNION ALL SELECT asin, image_url FROM ads_products WHERE profile_id = ? AND image_url <> ''`,
       args: [profileId, profileId],
     },
   ], "read");
-  const imaged = new Set(imagedRes.rows.map(r => normAsin(r.asin)));
+  const imaged = new Set(imagedRes.rows.filter(r => hasImageUrl(r.image_url)).map(r => normAsin(r.asin)));
   return mergeAsins(knownList, stockRes.rows.map(r => r.asin)).filter(a => !imaged.has(a));
 }
 

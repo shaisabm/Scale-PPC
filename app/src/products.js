@@ -1165,7 +1165,7 @@
       { key: "awdToFba", label: "AWD to FBA", group: "Stock location", align: "r", blankZero: true, fmt: invStock },
       { key: "awd", label: invInfo("AWD", "Stocks in AWD warehouse."), ariaLabel: "AWD", group: "Stock location", align: "r", blankZero: true, fmt: invStock },
       { key: "totalStock", label: "Total", group: "Stock location", align: "r", blankZero: true, fmt: invStock },
-      { key: "incomingValue", label: invInfo("Incoming", "Estimated value of stocks currently in production or in freight based on payout from Amazon."), ariaLabel: "Incoming", group: "Payout value", align: "r", filterable: false, cls: invSumBlue, fmt: invMoney },
+      { key: "incomingValue", label: invInfo("Incoming", "Estimated value of stocks across Production, Freight, To 3PL, To AWD, 3PL, and 3PL to FBA based on payout from Amazon."), ariaLabel: "Incoming", group: "Payout value", align: "r", filterable: false, cls: invSumBlue, fmt: invMoney },
       { key: "inAmazonValue", label: invInfo("In Amazon", "Estimated value of stocks currently in Amazon based on payout from Amazon."), ariaLabel: "In Amazon", group: "Payout value", align: "r", filterable: false, cls: invSumBlue, fmt: invMoney },
       { key: "totalValue", label: "Total", group: "Payout value", align: "r", filterable: false, cls: invSumBlue, fmt: invMoney },
       {
@@ -1274,6 +1274,7 @@
       const confirmedOp = new Map();
       const owners = new Map();
       const saveChains = new Map();
+      const priceOverrides = new Map();
 
       // A row the server no longer returns, kept or recreated here for counts saved since: no stock but
       // those counts. A rollback that leaves it empty removes it.
@@ -1282,13 +1283,21 @@
         row._local = true;
         return row;
       };
+      const localTemplates = new Map(g.rows.map(r => [r.asin, localStockRow(r)]));
 
       const mergeRefreshedRow = (raw, prevRow, refreshStartOp) => {
         const row = inventoryRowFrom(raw);
+        localTemplates.set(row.asin, localStockRow(row));
         const base = committed.get(row.asin) || snapshotLocations(row);
         const conf = confirmedOp.get(row.asin) || {};
         const own = owners.get(row.asin) || {};
         let dirty = false;
+        const priceOverride = priceOverrides.get(row.asin);
+        if (priceOverride && priceOverride.opId > refreshStartOp) {
+          row.price = priceOverride.price;
+          localTemplates.get(row.asin).price = priceOverride.price;
+          dirty = true;
+        }
         for (const key of INV_LOC_KEYS) {
           if ((conf[key] || 0) <= refreshStartOp) base[key] = row[key];
           if ((own[key] || 0) > refreshStartOp && prevRow) {
@@ -1304,6 +1313,7 @@
       };
 
       const applyLocationChanges = (row, patch, { skipRefresh = false } = {}) => {
+        localTemplates.set(row.asin, localStockRow(row));
         const changes = {};
         for (const key of INV_LOC_KEYS) {
           if (Object.prototype.hasOwnProperty.call(patch, key) && patch[key] !== row[key]) {
@@ -1357,20 +1367,32 @@
               refreshGridKeepingDraft(() => recalcInventoryRow(liveRow));
             }
           } catch (err) {
-            const liveRow = g.rows.find(x => x.asin === asin);
+            let liveRow = g.rows.find(x => x.asin === asin);
             const latestCommitted = committed.get(asin) || base;
             let rolledBack = false;
+            const restoredKeys = [];
             for (const key of changedKeys) {
               if (own[key] === opId) {
                 delete own[key];
+                restoredKeys.push(key);
                 if (liveRow) {
                   liveRow[key] = latestCommitted[key] ?? null;
                   rolledBack = true;
                 }
               }
             }
+            if (!liveRow && restoredKeys.length) {
+              const hasCommittedStock = INV_LOC_KEYS.some(key => (latestCommitted[key] || 0) > 0);
+              const tpl = localTemplates.get(asin);
+              if (hasCommittedStock && tpl) {
+                liveRow = localStockRow(tpl);
+                for (const key of INV_LOC_KEYS) liveRow[key] = latestCommitted[key] ?? null;
+                rolledBack = true;
+              }
+            }
             if (rolledBack && liveRow) {
               refreshGridKeepingDraft(() => {
+                if (!g.rows.includes(liveRow)) g.rows.push(liveRow);
                 recalcInventoryRow(liveRow);
                 if (liveRow._local && liveRow.totalStock == null) g.rows = g.rows.filter(r => r !== liveRow);
               });
@@ -1400,6 +1422,7 @@
             if (!skipRefresh) SP.refreshGrid("inv");
             return;
           }
+          const prevPrice = row.price;
           if (raw === "") {
             row.price = null;
           } else {
@@ -1416,6 +1439,11 @@
               return;
             }
             row.price = rounded;
+          }
+          if (row.price !== prevPrice) {
+            priceOverrides.set(row.asin, { opId: ++nextOpId, price: row.price });
+            const tpl = localTemplates.get(row.asin);
+            if (tpl) tpl.price = row.price;
           }
           recalcInventoryRow(row);
           if (!skipRefresh) SP.refreshGrid("inv");

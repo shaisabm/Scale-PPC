@@ -44,7 +44,7 @@ describe("/Products/InventoryValue", () => {
       "FBA inbound shipments shipped to or being received at Amazon.",
       "Stocks being internally transferred between Amazon warehouses.",
       "Stocks in AWD warehouse.",
-      "Estimated value of stocks currently in production or in freight based on payout from Amazon.",
+      "Estimated value of stocks across Production, Freight, To 3PL, To AWD, 3PL, and 3PL to FBA based on payout from Amazon.",
       "Estimated value of stocks currently in Amazon based on payout from Amazon.",
     ]);
 
@@ -701,6 +701,77 @@ describe("/Products/InventoryValue", () => {
       ok.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
       expect(priceCell().textContent).not.toBe(before);
       expect(gridRows()[0].children[3].textContent).not.toContain("Infinity");
+    });
+
+    it("keeps a simulated price (including cleared) committed while Refresh is in flight", async () => {
+      await openStockOnly();
+      const priceCell = () => document.querySelector('[data-inv-price][data-asin="B0STOCK001"]');
+
+      // A price simulated before Refresh starts yields to the refreshed catalog price.
+      priceCell().click();
+      let input = document.querySelector("[data-inv-input]");
+      input.value = "18.00";
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      expect(priceCell().textContent.trim()).toBe("$18.00");
+
+      document.querySelector('[data-act="refresh"]').click();
+      await vi.waitFor(() => expect(postQueue).toHaveLength(1));
+      postQueue[0].resolve(json({ rows: [{ ...stockOnly, price: 26.99 }] }));
+      await vi.waitFor(() => expect(priceCell().textContent.trim()).toBe("$26.99"));
+      await vi.waitFor(() => expect(document.querySelector('[data-act="refresh"]').disabled).toBe(false));
+
+      // A price committed while Refresh is in flight stays applied after the response lands.
+      document.querySelector('[data-act="refresh"]').click();
+      await vi.waitFor(() => expect(postQueue).toHaveLength(2));
+      priceCell().click();
+      input = document.querySelector("[data-inv-input]");
+      input.value = "24.99";
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      postQueue[1].resolve(json({ rows: [{ ...stockOnly, price: 26.99 }] }));
+      await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Products refreshed."));
+      expect(priceCell().textContent.trim()).toBe("$24.99");
+      expect(gridRows()[0].children[3].textContent.trim()).toBe("$16.24");
+      await vi.waitFor(() => expect(document.querySelector('[data-act="refresh"]').disabled).toBe(false));
+
+      // Clearing the simulated price during an in-flight Refresh also stays cleared.
+      document.querySelector('[data-act="refresh"]').click();
+      await vi.waitFor(() => expect(postQueue).toHaveLength(3));
+      priceCell().click();
+      input = document.querySelector("[data-inv-input]");
+      input.value = "";
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      postQueue[2].resolve(json({ rows: [{ ...stockOnly, price: 26.99 }] }));
+      await vi.waitFor(() => expect(priceCell().textContent.trim()).toBe("Set"));
+      expect(gridRows()[0].children[3].textContent.trim()).toBe("");
+    });
+
+    it("restores an omitted stock-only row when a committed save is followed by a failed queued clear", async () => {
+      await openStockOnly();
+      document.querySelector('[data-act="refresh"]').click();
+      await vi.waitFor(() => expect(postQueue).toHaveLength(1));
+
+      prodCell().click();
+      let input = document.querySelector("[data-inv-input]");
+      input.value = "9";
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await vi.waitFor(() => expect(putQueue).toHaveLength(1));
+
+      // Clear before PUT #1 (prod=9) settles, then Refresh omits the row cleanly.
+      prodCell().click();
+      input = document.querySelector("[data-inv-input]");
+      input.value = "";
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      postQueue[0].resolve(json({ rows: [] }));
+      await vi.waitFor(() => expect(gridRows()).toHaveLength(0));
+
+      // PUT #1 commits 9 to DB, then the queued clear fails and must recreate the row with 9.
+      putQueue[0].resolve(json({ asin: "B0STOCK001", prod: 9 }));
+      await vi.waitFor(() => expect(putQueue).toHaveLength(2));
+      expect(putQueue[1].body).toEqual({ asin: "B0STOCK001", prod: 0 });
+      putQueue[1].resolve(failed("Clear failed."));
+      await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toContain("Clear failed."));
+      expect(gridRows()).toHaveLength(1);
+      expect(prodCell().textContent.trim()).toBe("9");
     });
   });
 });

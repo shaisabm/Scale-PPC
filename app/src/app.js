@@ -21,19 +21,25 @@
   const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
   const today = new Date(); today.setHours(0, 0, 0, 0);
   const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
-  const longDate = d => `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
-  const shortDate = d => `${d.getDate()} ${MONTHS[d.getMonth()].slice(0, 3)} ${String(d.getFullYear()).slice(2)}`;
+  const longDate = d => `${String(d.getDate()).padStart(2, "0")} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
+  const parseIso = s => new Date(`${s}T12:00:00`);
 
   // ---------- Sample data (invented, not the account's real numbers) ----------
   const money = v => (v < 0 ? `($${Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })})` : `$${v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
-  const pct = v => `${v.toFixed(1)}%`;
+  const pct = v => (v == null || !Number.isFinite(v) ? "" : `${v.toFixed(1)}%`);
 
-  const PERIODS = [
+  const SAMPLE_PERIODS = [
     { key: "today", title: "Today", color: "#4796E0", from: 0, to: 0, sales: 64.5, pl: -18.4, fees: 0, orders: [2, 2, 0], ppc: [1, 1], ad: -28.7, payout: -2.15, roi: -84.2, margin: -28.5, acos: 132.4, tacos: 44.5 },
     { key: "yesterday", title: "Yesterday", color: "#32A6A6", from: -1, to: -1, sales: 96.4, pl: -61.3, fees: 0, orders: [4, 4, 1], ppc: [2, 2], ad: -92.1, payout: -41.8, roi: -210.6, margin: -63.6, acos: 181.2, tacos: 95.5 },
-    { key: "d7", title: "7 Days", color: "#D2B934", from: -7, to: -1, sales: 212.8, pl: -288.4, fees: 0, orders: [9, 9, 2], ppc: [4, 4], ad: -301.5, payout: -244.9, roi: -402.3, margin: -135.5, acos: 341.8, tacos: 141.7, cls: "p7" },
-    { key: "d30", title: "30 Days", color: "#AB60DA", from: -30, to: -1, sales: 2240.6, pl: -1384.1, fees: 0, orders: [92, 95, 7], ppc: [47, 48], ad: -1126.3, payout: -702.6, roi: -148.9, margin: -61.8, acos: 96.4, tacos: 50.3 },
+    { key: "d7", title: "7 Days", color: "#D2B934", from: -7, to: -1, sales: 212.8, pl: -288.4, fees: 0, orders: [9, 9, 2], ppc: [4, 4], ad: -301.5, payout: -244.9, roi: -402.3, margin: -135.5, acos: 341.8, tacos: 141.7 },
+    { key: "d14", title: "14 Days", color: "#DA6094", from: -14, to: -1, sales: 894.2, pl: -612.8, fees: 12.97, orders: [36, 37, 2], ppc: [19, 19], ad: -648.4, payout: -311.5, roi: -199.1, margin: -70.0, acos: 134.1, tacos: 72.5 },
+    { key: "d30", title: "30 Days", color: "#AB60DA", from: -30, to: -1, sales: 2240.6, pl: -1384.1, fees: 0.33, orders: [92, 95, 7], ppc: [47, 48], ad: -1126.3, payout: -702.6, roi: -148.9, margin: -61.8, acos: 96.4, tacos: 50.3 },
   ];
+
+  const loadingPeriods = () => SAMPLE_PERIODS.map(({ key, title, color, from, to }) => ({
+    key, title, color, from, to,
+    sales: null, pl: null, fees: null, orders: null, ppc: null, ad: null, payout: null, roi: null, margin: null, acos: null, tacos: null,
+  }));
 
   const PRODUCTS = [
     { id: "SKU-A1", sku: "DEMO-01-BLU", title: "Weighted Training Rope, 30 ft, Blue", stock: 140, supply: "70d", base: { orders: 2, units: 2, sales: 39.98, profits: 1.42, ads: 4.8, acos: 19.4, tacos: 12.0, organic: 1, promo: 1, ppcSales: 19.99, ppcOrders: 1, ppcUnits: 1, roi: 7.1, margin: 3.6, velocity: 2.1, payout: 21.55, plUnit: 0.71 } },
@@ -109,51 +115,40 @@
   }
   document.addEventListener("click", e => { if (!e.target.closest(".popover, .menu")) closePops(); });
 
-  function popover(anchor, items, onPick) {
-    closePops();
-    const pop = document.createElement("div");
-    pop.className = "popover";
-    pop.innerHTML = items.map((it, i) => `<button data-i="${i}" class="${it.on ? "on" : ""}">${it.label}</button>`).join("");
-    pop.style.top = `${anchor.offsetHeight + 6}px`;
-    pop.style.left = "0";
-    pop.style.minWidth = `${anchor.offsetWidth}px`;
-    anchor.parentElement.appendChild(pop);
-    pop.addEventListener("click", e => {
-      const b = e.target.closest("button"); if (!b) return;
-      e.stopPropagation(); onPick(items[+b.dataset.i]); pop.remove();
-    });
-  }
-
   // ---------- Dashboard view ----------
-  const state = { range: 30, products: [], tab: "today", sort: { key: "profits", dir: -1 }, query: "", series: { tacos: true, ppc: true, organic: true }, bucket: "days" };
+  const state = { tab: "today", sort: { key: "profits", dir: -1 }, query: "", series: { tacos: true, ppc: true, organic: true }, bucket: "days" };
 
   function cardHTML(p) {
-    const from = addDays(today, p.from), to = addDays(today, p.to);
-    const dateText = p.from === p.to ? longDate(from) : `${longDate(from)} —<br>${longDate(to)}`;
-    const sign = v => (v < 0 ? "neg" : "");
+    const from = typeof p.from === "string" ? parseIso(p.from) : addDays(today, p.from);
+    const to = typeof p.to === "string" ? parseIso(p.to) : addDays(today, p.to);
+    const dateText = from.getTime() === to.getTime() ? longDate(from) : `${longDate(from)} —<br>${longDate(to)}`;
+    const moneyClass = v => (v == null ? "" : v > 0 ? "pos-sales" : v < 0 ? "neg" : "");
+    const negClass = v => (v != null && v < 0 ? "neg" : "");
+    const fmtMoney = v => (v == null ? "—" : money(v));
+    const fmtPair = arr => (Array.isArray(arr) ? arr.join(" / ") : "—");
     return `
-      <div class="${p.cls || ""}">
-        <div class="dash-card">
+      <div>
+        <div class="dash-card" data-period="${p.key}">
           <div class="dash-card-head" style="border-bottom-color:${p.color}">
             <div class="head-left">
-              <div><h4 style="color:${p.color}">${p.title}</h4><p>${dateText}</p></div>
-              <div><div class="card-text">Account fees</div><div class="head-value">${money(p.fees)}</div></div>
+              <div><h4 style="color:${p.color}">${SP.esc(p.title)}</h4><p>${dateText}</p></div>
+              <div><div class="card-text">Account fees</div><div class="head-value ${moneyClass(p.fees)}">${fmtMoney(p.fees)}</div></div>
             </div>
             <div class="head-left right">
-              <div><div class="card-text">Sales</div><div class="head-value pos-sales">${money(p.sales)}</div></div>
-              <div><div class="card-text">Overall P&amp;L</div><div class="head-value ${sign(p.pl)}">${money(p.pl)}</div></div>
+              <div><div class="card-text">Sales</div><div class="head-value ${p.sales != null && p.sales > 0 ? "pos-sales" : ""}">${fmtMoney(p.sales)}</div></div>
+              <div><div class="card-text">Overall P&amp;L</div><div class="head-value ${moneyClass(p.pl)}">${fmtMoney(p.pl)}</div></div>
             </div>
           </div>
           <div class="dash-card-body">
             <div class="col">
-              <div class="card-text">Orders / Units / Refunds</div><div class="val">${p.orders.join(" / ")}</div>
-              <div class="card-text">PPC Orders / PPC Units</div><div class="val">${p.ppc.join(" / ")}</div>
-              <div class="card-text">Advertising Cost</div><div class="val">${money(p.ad)}</div>
-              <div class="card-text">Est. Payout</div><div class="val ${sign(p.payout)}">${money(p.payout)}</div>
+              <div class="card-text">Orders / Units / Refunds</div><div class="val">${fmtPair(p.orders)}</div>
+              <div class="card-text">PPC Orders / PPC Units</div><div class="val">${fmtPair(p.ppc)}</div>
+              <div class="card-text">Advertising Cost</div><div class="val">${fmtMoney(p.ad)}</div>
+              <div class="card-text">Est. Payout</div><div class="val ${negClass(p.payout)}">${fmtMoney(p.payout)}</div>
             </div>
             <div class="col right">
-              <div class="card-text">ROI</div><div class="val ${sign(p.roi)}">${pct(p.roi)}</div>
-              <div class="card-text">Margin</div><div class="val ${sign(p.margin)}">${pct(p.margin)}</div>
+              <div class="card-text">ROI</div><div class="val ${negClass(p.roi)}">${pct(p.roi)}</div>
+              <div class="card-text">Margin</div><div class="val ${negClass(p.margin)}">${pct(p.margin)}</div>
               <div class="card-text">ACOS</div><div class="val">${pct(p.acos)}</div>
               <div class="card-text">TACOS</div><div class="val">${pct(p.tacos)}</div>
             </div>
@@ -173,17 +168,50 @@
       </div>`;
   }
 
+  const dashStatus = data => {
+    if (!SP.usesRealData() || !data) return "";
+    if (data.error) return `<div class="zero-status" data-zero-status>Dashboard data couldn't load: ${SP.esc(data.error)} <button type="button" class="link-btn" data-sync>Sync now</button></div>`;
+    const c = data.coverage || {};
+    const notes = [];
+    if (c.missingCostsCount > 0) notes.push(`${c.missingCostsCount} sold ASIN${c.missingCostsCount === 1 ? " has" : "s have"} no product cost in ROI settings.`);
+    if (c.missingFeesCount > 0) notes.push(`${c.missingFeesCount} sold ASIN${c.missingFeesCount === 1 ? " has" : "s have"} no Amazon fee estimate yet.`);
+    const incomplete = !c.ordersSynced || !c.financesCovered || c.salesDays < c.expectedSalesDays || c.adsDays < c.expectedAdsDays;
+    if (!incomplete) {
+      if (c.todayAdsPending) notes.unshift("Today's Amazon Ads reports are still being prepared.");
+      return notes.length ? `<div class="zero-status" data-zero-status>${notes.join(" ")}</div>` : "";
+    }
+    const reason = (c.adsPending || c.todayAdsPending) ? "Amazon reports are still being prepared."
+      : (!c.ordersSynced && !c.financesCovered && !c.salesDays && !c.adsDays) ? "Dashboard metrics haven't synced yet."
+      : (!c.ordersSynced || !c.financesCovered) ? "Today's orders or recent financial events aren't synced yet."
+      : "Sales or ad reports for the last 30 days are not fully synced.";
+    return `<div class="zero-status" data-zero-status>${[reason, ...notes].join(" ")} <button type="button" class="link-btn" data-sync>Sync now</button></div>`;
+  };
+
+  const dashMeta = data => {
+    if (!SP.usesRealData()) return "Sample data. Turn on Real data at the top to see your live Amazon numbers.";
+    if (!data) return "Loading live Amazon data…";
+    if (data.error) return "Live Amazon data couldn't load.";
+    return data.lastSyncedAt ? `Live Amazon data, last synced ${new Date(data.lastSyncedAt).toLocaleString("en-US")}.` : "Live Amazon data hasn't synced yet.";
+  };
+
+  const syncMessage = res => {
+    const problems = [
+      ...(res?.refresh?.errors || []),
+      ...(res?.ads?.errors || []),
+      ...(res?.sellingPartner?.errors || []),
+    ];
+    const pending = (res?.refresh?.todayAds?.pending || 0) + (res?.ads?.pending || 0);
+    if (problems.length) return `Sync finished with problems: ${problems.join("; ")}.${pending ? " Some reports are still being prepared." : ""}`;
+    return pending ? "Amazon is still preparing some reports. Check back in a few minutes." : "Dashboard data is up to date.";
+  };
+
   function dashboardHTML() {
-    const start = addDays(today, -state.range + 1);
+    const real = SP.usesRealData();
+    const initialPeriods = real ? loadingPeriods() : SAMPLE_PERIODS;
+    const syncButton = real ? `<button type="button" class="btn-outline add" data-sync>${svg(SP.ICON.refresh)}Sync now</button>` : "";
     return `
       <div class="toolbar-row">
-        <div class="filters">
-          <div class="anchor"><button class="date-btn" id="date-btn">
-            ${svg('<rect x="4" y="5" width="16" height="15" rx="2" class="fill"/><path d="M8 3v4M16 3v4" />')}
-            <span id="date-label">${shortDate(start)} - ${shortDate(today)}</span><span class="caret"></span></button></div>
-          ${SP.ctl.products()}
-          <button class="btn-dark" id="apply">Apply filter</button>
-        </div>
+        <div class="dash-actions">${syncButton}</div>
         <div class="auto-strip">
           <div class="robot">${svg(ICONS.automation)}</div>
           <div class="stat"><div class="stat-label">Saved by automations</div><div class="stat-value">$0.00 USD</div></div>
@@ -193,7 +221,9 @@
         </div>
       </div>
 
-      <div class="sales-cards">${PERIODS.map(cardHTML).join("")}</div>
+      <div data-dash-status></div>
+      <div class="sales-cards" data-dash-cards>${initialPeriods.map(cardHTML).join("")}</div>
+      ${SP.meta(dashMeta(null))}
 
       <section class="section" id="sec-opt">
         <div class="section-head">
@@ -486,7 +516,6 @@
   function dashboardRows() {
     let rows = rowsFor(state.tab);
     const q = state.query.trim().toLowerCase();
-    if (state.products.length) rows = rows.filter(r => state.products.includes(r.id));
     if (q) rows = rows.filter(r => `${r.title} ${r.id} ${r.sku}`.toLowerCase().includes(q));
     const { key, dir } = state.sort;
     return rows.sort((a, b) => (a[key] - b[key]) * dir);
@@ -528,28 +557,52 @@
     $("#grid-foot").textContent = rows.length ? `Items 1 to ${rows.length} of ${rows.length}` : "No items to display";
   }
 
-  function wireDashboard() {
-    const ranges = [[1, "Today"], [7, "Last 7 days"], [14, "Last 14 days"], [30, "Last 30 days"], [60, "Last 60 days"], [90, "Last 90 days"]];
-    $("#date-btn").addEventListener("click", e => {
-      e.stopPropagation();
-      popover(e.currentTarget, ranges.map(([d, l]) => ({ d, label: l, on: d === state.range })), it => {
-        state.range = it.d;
-        $("#date-label").textContent = `${shortDate(addDays(today, -it.d + 1))} - ${shortDate(today)}`;
+  function wireDashboard(root) {
+    const cardsEl = $("[data-dash-cards]", root);
+    const statusEl = $("[data-dash-status]", root);
+    const metaEl = $(".meta", root);
+    let syncing = null;
+
+    const paintSyncButtons = () => {
+      const label = syncing ? `Syncing with Amazon… ${Math.floor((Date.now() - syncing.started) / 1000)}s` : `${svg(SP.ICON.refresh)}Sync now`;
+      $$("[data-sync]", root).forEach(btn => {
+        btn.disabled = Boolean(syncing);
+        if (btn.classList.contains("btn-outline")) btn.innerHTML = label;
+        else btn.textContent = syncing ? `Syncing… ${Math.floor((Date.now() - syncing.started) / 1000)}s` : "Sync now";
       });
-    });
-    const product = $("[data-products]");
-    product._catalog = PRODUCTS.map(p => ({ ...p, asin: p.id }));
-    product._applied = new Set(state.products);
-    SP.syncProductLabel(product);
-    product.addEventListener("click", e => {
-      e.stopPropagation();
-      SP.productPicker(product);
-    });
-    $("#apply").addEventListener("click", () => {
-      product._applied = new Set(product._sel || product._applied);
-      state.products = [...product._applied];
-      SP.syncProductLabel(product);
-      renderTable();
+    };
+
+    const paintDashboard = data => {
+      if (!root.isConnected) return;
+      if (data?.periods && cardsEl) cardsEl.innerHTML = data.periods.map(cardHTML).join("");
+      if (statusEl) statusEl.innerHTML = dashStatus(data);
+      if (metaEl) metaEl.textContent = dashMeta(data);
+      paintSyncButtons();
+    };
+
+    if (SP.usesRealData()) {
+      SP.api.get("/api/dashboard").then(
+        data => paintDashboard(data),
+        err => paintDashboard({ error: err.message }),
+      );
+    }
+
+    root.addEventListener("click", async e => {
+      if (!e.target.closest("[data-sync]") || syncing || !SP.usesRealData()) return;
+      syncing = { started: Date.now(), timer: setInterval(paintSyncButtons, 1000) };
+      paintSyncButtons();
+      SP.toast("Syncing with Amazon…");
+      try {
+        const res = await SP.api.post("/api/dashboard");
+        if (res?.dashboard) paintDashboard(res.dashboard);
+        SP.toast(syncMessage(res));
+      } catch (err) {
+        SP.toast(err.message);
+      } finally {
+        clearInterval(syncing.timer);
+        syncing = null;
+        if (root.isConnected) paintSyncButtons();
+      }
     });
 
     $$(".collapse").forEach(b => b.addEventListener("click", () => {

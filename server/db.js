@@ -566,6 +566,46 @@ const SCHEMA = [
     updated_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (profile_id, kind)
   )`,
+  // Dashboard live data: daily Selling Partner Orders (for today and recent unsynced days),
+  // daily Financial events (refunds posted & account-level fees/reimbursements), today's intraday
+  // Amazon Ads totals (kept separate from finalized ads_daily), and sync watermarks.
+  `CREATE TABLE IF NOT EXISTS sp_orders_daily (
+    profile_id TEXT NOT NULL, date TEXT NOT NULL, asin TEXT NOT NULL, sku TEXT NOT NULL DEFAULT '',
+    units INTEGER NOT NULL DEFAULT 0, sales REAL NOT NULL DEFAULT 0, promos REAL NOT NULL DEFAULT 0,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, date, asin, sku)
+  )`,
+  `CREATE TABLE IF NOT EXISTS sp_orders_day_totals (
+    profile_id TEXT NOT NULL, date TEXT NOT NULL,
+    orders INTEGER NOT NULL DEFAULT 0, units INTEGER NOT NULL DEFAULT 0,
+    sales REAL NOT NULL DEFAULT 0, promos REAL NOT NULL DEFAULT 0,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, date)
+  )`,
+  `CREATE TABLE IF NOT EXISTS sp_finances_daily (
+    profile_id TEXT NOT NULL, date TEXT NOT NULL,
+    refund_units INTEGER NOT NULL DEFAULT 0, refund_amount REAL NOT NULL DEFAULT 0,
+    account_fees REAL NOT NULL DEFAULT 0,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, date)
+  )`,
+  `CREATE TABLE IF NOT EXISTS sp_dashboard_ads_today (
+    profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, date TEXT NOT NULL,
+    cost REAL NOT NULL DEFAULT 0, orders INTEGER NOT NULL DEFAULT 0,
+    units INTEGER NOT NULL DEFAULT 0, sales REAL NOT NULL DEFAULT 0,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, ad_product, date)
+  )`,
+  `CREATE TABLE IF NOT EXISTS sp_dashboard_ads_reports (
+    report_id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, ad_product TEXT NOT NULL, date TEXT NOT NULL,
+    status TEXT NOT NULL, requested_at TEXT NOT NULL, updated_at TEXT NOT NULL, error TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS sp_dashboard_sync (
+    profile_id TEXT NOT NULL, kind TEXT NOT NULL,
+    from_date TEXT NOT NULL DEFAULT '', to_date TEXT NOT NULL DEFAULT '',
+    synced_at TEXT NOT NULL, error TEXT,
+    PRIMARY KEY (profile_id, kind)
+  )`,
   // Organic rank checks of tracked search terms, imported from a rank tracker (scripts/import-ranks.mjs).
   `CREATE TABLE IF NOT EXISTS rank_tracked (
     profile_id TEXT NOT NULL, term TEXT NOT NULL, asin TEXT NOT NULL, domain TEXT NOT NULL DEFAULT 'com',

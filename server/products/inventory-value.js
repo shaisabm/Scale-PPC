@@ -5,6 +5,7 @@ import { requireUser } from "../auth.js";
 import { getDb, migrate } from "../db.js";
 import { addDays, json, todayIn } from "../http.js";
 import { round } from "../mcp/lib/metrics.js";
+import { HIDDEN_ASINS_SQL, toHiddenAsinSet } from "./hidden.js";
 import { createSpClient, hasSpCredentials, spConfig } from "../spapi/client.js";
 import { catalogRemaining, knownAsins, refreshCatalog, refreshInventory } from "../spapi/sync.js";
 
@@ -138,7 +139,7 @@ const hasImageUrl = v => String(v || "").trim() !== "";
 
 async function readInventoryState(db, { profileId, today }) {
   const start = addDays(today, -30);
-  const [catalogRes, latestRes, snapRes, aspRes, adsProdRes, locRes] = await db.batch([
+  const [catalogRes, latestRes, snapRes, aspRes, adsProdRes, locRes, hiddenRes] = await db.batch([
     {
       sql: `SELECT asin, sku, parent_asin, title, price, referral_fee, fba_fee, other_fees, fees_price, image_url, updated_at
             FROM sp_products WHERE profile_id = ?`,
@@ -155,6 +156,7 @@ async function readInventoryState(db, { profileId, today }) {
     },
     { sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT * FROM product_stock_locations WHERE profile_id = ?", args: [profileId] },
+    { sql: HIDDEN_ASINS_SQL, args: [profileId] },
   ], "read");
 
   const invDate = latestRes.rows[0]?.d ? String(latestRes.rows[0].d) : null;
@@ -247,7 +249,10 @@ async function readInventoryState(db, { profileId, today }) {
     if (ASIN_RE.test(asin)) locByAsin.set(asin, r);
   }
 
-  const allAsins = [...new Set([...catalog.keys(), ...invByAsin.keys(), ...locByAsin.keys()])].sort();
+  const hiddenAsins = toHiddenAsinSet(hiddenRes.rows);
+  const allAsins = [...new Set([...catalog.keys(), ...invByAsin.keys(), ...locByAsin.keys()])]
+    .filter(asin => !hiddenAsins.has(asin))
+    .sort();
   return { snapshotDate, syncedAt, allAsins, catalog, invByAsin, aspByAsin, adsProd, locByAsin };
 }
 
@@ -339,7 +344,7 @@ const mergeAsins = (...lists) => [...new Set(lists.flat().map(normAsin))].filter
  * manual stock counts (on the grid but in none of the synced tables), skipping any that already have
  * an Ads or catalog image, as the page load does.
  */
-async function missingImageAsins(db, profileId, knownList) {
+async function missingImageAsins(db, profileId, knownList, hiddenAsins = new Set()) {
   const [stockRes, imagedRes] = await db.batch([
     { sql: STOCK_LOCATION_ASINS_SQL, args: [profileId] },
     {
@@ -349,7 +354,7 @@ async function missingImageAsins(db, profileId, knownList) {
     },
   ], "read");
   const imaged = new Set(imagedRes.rows.filter(r => hasImageUrl(r.image_url)).map(r => normAsin(r.asin)));
-  return mergeAsins(knownList, stockRes.rows.map(r => r.asin)).filter(a => !imaged.has(a));
+  return mergeAsins(knownList, stockRes.rows.map(r => r.asin)).filter(a => !imaged.has(a) && !hiddenAsins.has(a));
 }
 
 /** Runs a read-only SP-API inventory & catalog refresh plus Ads image lookup, then returns updated rows. */
@@ -368,12 +373,15 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
     }
   }
   let asins = [];
+  let hiddenAsins = new Set();
   try {
-    const [known, extraRes] = await Promise.all([
+    const [known, extraRes, hiddenRes] = await Promise.all([
       knownAsins(db, profileId, adsProfileId),
       db.execute({ sql: CATALOG_CANDIDATE_ASINS_SQL, args: [profileId, profileId] }),
+      db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] }),
     ]);
-    asins = mergeAsins(known, extraRes.rows.map(r => r.asin));
+    hiddenAsins = toHiddenAsinSet(hiddenRes.rows);
+    asins = mergeAsins(known, extraRes.rows.map(r => r.asin)).filter(a => !hiddenAsins.has(a));
   } catch (err) {
     errors.push(`Catalog: ${err.message}`);
   }
@@ -396,7 +404,7 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
   const remainingAdsMs = () => (deadline === Infinity ? 5000 : Math.min(5000, Math.floor(deadline - Date.now() - 2000)));
   if (ads && remainingAdsMs() >= 250) {
     try {
-      const imageAsins = await missingImageAsins(db, profileId, asins);
+      const imageAsins = await missingImageAsins(db, profileId, asins, hiddenAsins);
       const adsBudgetMs = remainingAdsMs();
       if (imageAsins.length && adsBudgetMs >= 250) {
         await refreshProducts(db, ads, profileId, at, {

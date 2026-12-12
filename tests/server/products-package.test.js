@@ -701,4 +701,53 @@ describe("/api/products?view=package & /api/ads/product-image", () => {
     expect(imgRes.status).toBe(200);
     expect(imgRes.headers.get("Content-Type")).toBe("image/jpeg");
   });
+
+  it("excludes hidden ASINs from listProductPackages and refreshProductPackages per profile", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, package, updated_at)
+              VALUES (?, 'B0HIDEPKG1', 'SKU-H', '', 'Hidden Pkg', NULL, '2026-12-03T00:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, package, updated_at)
+              VALUES (?, 'B0SHOWPKG1', 'SKU-S', '', 'Visible Pkg', NULL, '2026-12-03T00:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO product_cartons (profile_id, asin, length_in, units_per_carton, updated_at) VALUES (?, 'B0HIDEPKG1', 15, 8, '2026-12-04T00:00:00Z')",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0HIDEPKG1', 1, '2026-12-04T01:00:00Z')",
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, package, updated_at)
+              VALUES ('other-pkg-profile', 'B0HIDEPKG1', 'SKU-O', '', 'Other Profile Pkg', NULL, '2026-12-03T00:00:00Z')`,
+      },
+    ], "write");
+
+    expect((await listProductPackages(db, { profileId })).products.map(p => p.asin)).toEqual(["B0SHOWPKG1"]);
+    expect((await listProductPackages(db, { profileId: "other-pkg-profile" })).products.map(p => p.asin)).toEqual(["B0HIDEPKG1"]);
+
+    const spSeen = [];
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(_m, path) {
+        if (path.startsWith("/catalog/")) {
+          spSeen.push(path.split("/").pop().split("?")[0]);
+          return { status: 200, data: { summaries: [{ itemName: "Visible Pkg" }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+        }
+        return { status: 200, data: { payload: [] } };
+      },
+    };
+    const refreshed = await refreshProductPackages(db, { profileId, sp });
+    expect(refreshed.products.map(p => p.asin)).toEqual(["B0SHOWPKG1"]);
+    expect(spSeen).toEqual(["B0SHOWPKG1"]);
+
+    await db.execute({ sql: "UPDATE product_settings SET hidden = 0 WHERE profile_id = ? AND asin = 'B0HIDEPKG1'", args: [profileId] });
+    expect((await listProductPackages(db, { profileId })).products.map(p => p.asin).sort()).toEqual(["B0HIDEPKG1", "B0SHOWPKG1"]);
+  });
 });

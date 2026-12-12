@@ -2219,4 +2219,66 @@ describe("ROI retry bookkeeping, fee amounts, prices and freshness", () => {
     expect((await productImage(signedIn("https://app.test/api/ads/product-image?asin=B0PHOLD001"))).status).toBe(200);
     expect(fetchMock.mock.calls[0][0]).toBe("https://m.media-amazon.com/images/I/newph._SL160_.jpg");
   });
+
+  it("excludes hidden listings from listRoiProducts, refreshRoiProducts, and updateExpectedFulfillmentFees until unhidden", async () => {
+    const profileId = stubEnv();
+    const otherProfile = nextProfile();
+    const db = await migrate(getDb());
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0HIDEROI1', 'SKU-H', 'Hidden ROI', 25, 3.75, 5.25, 0, 25, '2026-12-11T10:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0SHOWROI1', 'SKU-S', 'Visible ROI', 25, 3.75, 6.10, 0, 25, '2026-12-11T10:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0HIDEROI1', 'SKU-O', 'Other Profile ROI', 25, 3.75, 5.25, 0, 25, '2026-12-11T10:00:00Z')`,
+        args: [otherProfile],
+      },
+      {
+        sql: "INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at) VALUES (?, 'B0HIDEROI1', '', '', 5, 1, '2026-12-11T10:00:00Z')",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0HIDEROI1', 1, '2026-12-11T11:00:00Z')",
+        args: [profileId],
+      },
+    ], "write");
+
+    expect((await listRoiProducts(db, { profileId, now: NOW })).products.map(p => p.asin)).toEqual(["B0SHOWROI1"]);
+    expect((await listRoiProducts(db, { profileId: otherProfile, now: NOW })).products.map(p => p.asin)).toEqual(["B0HIDEROI1"]);
+
+    // Cached expected-fee update only touches visible ASINs.
+    const cachedFee = await updateExpectedFulfillmentFees(db, { profileId, now: () => NOW });
+    expect(cachedFee.updatedCount).toBe(1);
+    expect(cachedFee.products.map(p => [p.asin, p.expFee])).toEqual([["B0SHOWROI1", 6.1]]);
+    expect((await db.execute({ sql: "SELECT * FROM product_roi_settings WHERE profile_id = ? AND asin = 'B0HIDEROI1'", args: [profileId] })).rows).toEqual([]);
+
+    // SP catalog refresh skips hidden ASINs.
+    const spSeen = [];
+    const sp = {
+      marketplaceId: MARKETPLACE,
+      async request(_m, path) {
+        if (path.startsWith("/fba/inventory")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path.startsWith("/catalog/")) {
+          spSeen.push(path.split("/").pop().split("?")[0]);
+          return { status: 200, data: { summaries: [{ itemName: "Visible ROI" }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+        }
+        if (path.startsWith("/products/pricing")) return offer(25, "SKU-S");
+        return feeEstimate(6.1);
+      },
+    };
+    const refreshed = await refreshRoiProducts(db, { profileId, sp, now: () => NOW });
+    expect(refreshed.products.map(p => p.asin)).toEqual(["B0SHOWROI1"]);
+    expect(spSeen).toEqual(["B0SHOWROI1"]);
+
+    // Unhiding restores the listing on /Products/ROI.
+    await db.execute({ sql: "UPDATE product_settings SET hidden = 0 WHERE profile_id = ? AND asin = 'B0HIDEROI1'", args: [profileId] });
+    expect((await listRoiProducts(db, { profileId, now: NOW })).products.map(p => p.asin).sort()).toEqual(["B0HIDEROI1", "B0SHOWROI1"]);
+  });
 });

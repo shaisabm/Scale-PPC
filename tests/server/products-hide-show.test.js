@@ -1,7 +1,8 @@
 import { createClient } from "@libsql/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { GET as routeGet, POST as routePost } from "../../api/[route].js";
 import { SESSION_COOKIE, createSessionToken } from "../../server/auth.js";
-import { migrate } from "../../server/db.js";
+import { getDb, migrate } from "../../server/db.js";
 import { ProductInputError, bulkSetProductHidden, handleProductsRoute, listProducts, updateProduct } from "../../server/products/details.js";
 import { saveProductCarton } from "../../server/products/package.js";
 import { createSpClient } from "../../server/spapi/client.js";
@@ -570,6 +571,196 @@ describe("Products settings and collector follow-ups", () => {
       asin: "B0CART0001",
       carton: { length: 12 },
       defaultSku: "",
+    });
+  });
+
+  describe("hiding listings across Products routes", () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    });
+
+    it("removes hidden listings from /Products, InventoryValue, ROI, and Package while keeping them on HideShow, and restores them when unhidden", async () => {
+      vi.stubEnv("SESSION_SECRET", "test-secret");
+      vi.stubEnv("TURSO_DATABASE_URL", ":memory:");
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", PROFILE);
+
+      const db = await migrate(getDb());
+      await db.batch([
+        {
+          sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, price, referral_fee, fba_fee, other_fees, fees_price, status, updated_at)
+                VALUES (?, 'B0HIDE0001', 'SKU-H1', 'B0PAR00001', 'Hidden One', 25.00, 3.75, 5.00, 0, 25.00, 'Active', '2026-12-10T01:00:00Z')`,
+          args: [PROFILE],
+        },
+        {
+          sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, price, referral_fee, fba_fee, other_fees, fees_price, status, updated_at)
+                VALUES (?, 'B0HIDE0002', 'SKU-H2', 'B0PAR00001', 'Hidden Two', 30.00, 4.50, 6.00, 0, 30.00, 'Active', '2026-12-10T01:00:00Z')`,
+          args: [PROFILE],
+        },
+        {
+          sql: `INSERT INTO sp_products (profile_id, asin, sku, parent_asin, title, price, referral_fee, fba_fee, other_fees, fees_price, status, updated_at)
+                VALUES (?, 'B0SHOW0003', 'SKU-S3', 'B0PAR00001', 'Visible Three', 20.00, 3.00, 4.00, 0, 20.00, 'Active', '2026-12-10T01:00:00Z')`,
+          args: [PROFILE],
+        },
+        // Same ASIN in another profile must stay isolated and unaffected.
+        {
+          sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, status, updated_at)
+                VALUES ('222', 'B0HIDE0001', 'OTHER-SKU', 'Other Store', 15.00, 2.25, 3.00, 0, 15.00, 'Active', '2026-12-10T01:00:00Z')`,
+        },
+        {
+          sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, product_name, fulfillable, total, synced_at)
+                VALUES (?, '2026-12-10', 'SKU-H1', 'B0HIDE0001', 'Hidden One', 10, 10, '2026-12-10T02:00:00Z')`,
+          args: [PROFILE],
+        },
+        {
+          sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, product_name, fulfillable, total, synced_at)
+                VALUES (?, '2026-12-10', 'SKU-S3', 'B0SHOW0003', 'Visible Three', 5, 5, '2026-12-10T02:00:00Z')`,
+          args: [PROFILE],
+        },
+        {
+          sql: "INSERT INTO product_cartons (profile_id, asin, length_in, units_per_carton, updated_at) VALUES (?, 'B0HIDE0001', 12, 6, '2026-12-10T02:00:00Z')",
+          args: [PROFILE],
+        },
+        {
+          sql: "INSERT INTO product_costs (profile_id, asin, start_date, end_date, production_cost, freight_cost, updated_at) VALUES (?, 'B0HIDE0001', '', '', 6, 1, '2026-12-10T02:00:00Z')",
+          args: [PROFILE],
+        },
+      ], "write");
+
+      const authHeaders = {
+        cookie: `${SESSION_COOKIE}=${createSessionToken("test-secret")}`,
+        origin: "https://app.test",
+        "content-type": "application/json",
+      };
+      const reqGet = url => routeGet(new Request(url, { headers: { cookie: authHeaders.cookie } }));
+      const reqPost = (url, body) => routePost(new Request(url, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify(body),
+      }));
+
+      // Bulk hide B0HIDE0001 and modal-hide B0HIDE0002 through the HideShow route.
+      const bulkRes = await reqPost("https://app.test/api/products?view=hide-show", {
+        action: "bulkHide",
+        asins: ["B0HIDE0001"],
+        hidden: true,
+      });
+      expect(bulkRes.status).toBe(200);
+      expect((await bulkRes.json()).products.map(p => p.asin).sort()).toEqual(["B0HIDE0001", "B0HIDE0002", "B0SHOW0003"]);
+
+      const modalRes = await reqPost("https://app.test/api/products?view=hide-show", {
+        action: "update",
+        asin: "B0HIDE0002",
+        hidden: true,
+      });
+      expect(modalRes.status).toBe(200);
+      expect((await modalRes.json()).products.find(p => p.asin === "B0HIDE0002")?.hidden).toBe(true);
+
+      // Hide/show page still receives all listings with accurate hidden flags.
+      const hsBody = await (await reqGet("https://app.test/api/products?view=hide-show")).json();
+      expect(hsBody.products.map(p => [p.asin, p.hidden]).sort()).toEqual([
+        ["B0HIDE0001", true],
+        ["B0HIDE0002", true],
+        ["B0SHOW0003", false],
+      ]);
+
+      // /Products, InventoryValue, ROI, and Package exclude hidden listings (and InventoryValue totals exclude their stock/value).
+      const detailsBody = await (await reqGet("https://app.test/api/products")).json();
+      expect(detailsBody.products.map(p => p.asin)).toEqual(["B0SHOW0003"]);
+
+      const invBody = await (await reqGet("https://app.test/api/products?view=inventory-value")).json();
+      expect(invBody.rows.map(r => r.asin)).toEqual(["B0SHOW0003"]);
+      expect(invBody.totals).toMatchObject({ avail: 5, totalStock: 5, inAmazonValue: 65, totalValue: 65 });
+
+      const roiBody = await (await reqGet("https://app.test/api/products?view=roi")).json();
+      expect(roiBody.products.map(p => p.asin)).toEqual(["B0SHOW0003"]);
+
+      const pkgBody = await (await reqGet("https://app.test/api/products?view=package")).json();
+      expect(pkgBody.products.map(p => p.asin)).toEqual(["B0SHOW0003"]);
+
+      // Profile 222 keeps B0HIDE0001 visible across all 4 endpoints.
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", "222");
+      expect((await (await reqGet("https://app.test/api/products")).json()).products.map(p => p.asin)).toEqual(["B0HIDE0001"]);
+      expect((await (await reqGet("https://app.test/api/products?view=inventory-value")).json()).rows.map(r => r.asin)).toEqual(["B0HIDE0001"]);
+      expect((await (await reqGet("https://app.test/api/products?view=roi")).json()).products.map(p => p.asin)).toEqual(["B0HIDE0001"]);
+      expect((await (await reqGet("https://app.test/api/products?view=package")).json()).products.map(p => p.asin)).toEqual(["B0HIDE0001"]);
+
+      // Unhiding B0HIDE0001 on HideShow restores it across all 4 endpoints.
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", PROFILE);
+      await reqPost("https://app.test/api/products?view=hide-show", { action: "bulkHide", asins: ["B0HIDE0001"], hidden: false });
+      expect((await (await reqGet("https://app.test/api/products")).json()).products.map(p => p.asin).sort()).toEqual(["B0HIDE0001", "B0SHOW0003"]);
+      const unhiddenInv = await (await reqGet("https://app.test/api/products?view=inventory-value")).json();
+      expect(unhiddenInv.rows.map(r => r.asin).sort()).toEqual(["B0HIDE0001", "B0SHOW0003"]);
+      expect(unhiddenInv.totals.totalStock).toBe(15);
+      expect((await (await reqGet("https://app.test/api/products?view=roi")).json()).products.map(p => p.asin).sort()).toEqual(["B0HIDE0001", "B0SHOW0003"]);
+      expect((await (await reqGet("https://app.test/api/products?view=package")).json()).products.map(p => p.asin).sort()).toEqual(["B0HIDE0001", "B0SHOW0003"]);
+    });
+
+    it("skips hidden listings during /Products hydration and refresh while including them on HideShow", async () => {
+      vi.stubEnv("SESSION_SECRET", "test-secret");
+      vi.stubEnv("AMAZON_ADS_PROFILE_ID", PROFILE);
+
+      const db = await memDb();
+      await db.batch([
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0HIDHYD01', 'S1', 'Hidden', 10, '', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0VISHYD01', 'S2', 'Visible', 10, 'Active', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0HIDHYD01', 1, '2026-12-10T02:00:00Z')", args: [PROFILE] },
+      ], "write");
+
+      const spSeen = [];
+      const adsSeen = [];
+      const createSp = () => ({
+        marketplaceId: "ATVPDKIKX0DER",
+        async request(_m, path) {
+          if (path.startsWith("/fba/inventory/")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+          if (path.startsWith("/catalog/")) {
+            spSeen.push(path.split("/").pop().split("?")[0]);
+            return { status: 200, data: { summaries: [{ itemName: "Item" }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+          }
+          if (path.startsWith("/products/pricing")) return { status: 200, data: { payload: [] } };
+          return { status: 200, data: { payload: { FeesEstimateResult: { FeesEstimate: { FeeDetailList: [] } } } } };
+        },
+      });
+      const createAds = () => ({
+        async request(_m, _path, { body }) {
+          adsSeen.push(...(body?.asins || []));
+          return { status: 200, data: { ProductMetadataList: [] } };
+        },
+      });
+      const auth = { cookie: `${SESSION_COOKIE}=${createSessionToken("test-secret")}`, origin: "https://app.test", "content-type": "application/json" };
+
+      // GET /api/products skips B0HIDHYD01 during hydration and omits it from response.
+      const getProductsRes = await handleProductsRoute(new Request("https://app.test/api/products", { headers: auth }), {
+        db: async () => db,
+        createSp,
+        createAds,
+      });
+      expect(getProductsRes.status).toBe(200);
+      expect((await getProductsRes.json()).products.map(p => p.asin)).toEqual(["B0VISHYD01"]);
+      expect(spSeen).toEqual(["B0VISHYD01"]);
+      expect(adsSeen).toEqual(["B0VISHYD01"]);
+
+      // POST /api/products refresh also skips B0HIDHYD01 and returns only visible products.
+      spSeen.length = 0;
+      adsSeen.length = 0;
+      const refreshRes = await handleProductsRoute(new Request("https://app.test/api/products", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ action: "refresh" }),
+      }), { db: async () => db, createSp, createAds });
+      expect(refreshRes.status).toBe(200);
+      expect((await refreshRes.json()).products.map(p => p.asin)).toEqual(["B0VISHYD01"]);
+      expect(spSeen).toEqual(["B0VISHYD01"]);
+      expect(adsSeen).toEqual(["B0VISHYD01"]);
+
+      // GET /api/products?view=hide-show includes B0HIDHYD01.
+      const hsRes = await handleProductsRoute(new Request("https://app.test/api/products?view=hide-show", { headers: auth }), {
+        db: async () => db,
+        createSp,
+        createAds,
+      });
+      expect(hsRes.status).toBe(200);
+      expect((await hsRes.json()).products.map(p => p.asin).sort()).toEqual(["B0HIDHYD01", "B0VISHYD01"]);
     });
   });
 });

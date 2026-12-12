@@ -5,6 +5,7 @@ import { adsConfig } from "../config.js";
 import { getDb, migrate } from "../db.js";
 import { addDays, isoDate, json, todayIn } from "../http.js";
 import { costOn } from "../mcp/lib/products.js";
+import { HIDDEN_ASINS_SQL, toHiddenAsinSet } from "./hidden.js";
 import { parseCartonFields, parsePackageDimensions } from "./package.js";
 import { createSpClient, hasSpCredentials, spConfig } from "../spapi/client.js";
 import { catalogAsins, refreshCatalog, refreshInventory } from "../spapi/sync.js";
@@ -133,9 +134,9 @@ const validDate = (raw, label, { required = false } = {}) => {
   return s;
 };
 
-async function refreshAfterMutation(db, profileId, asin, today) {
+async function refreshAfterMutation(db, profileId, asin, today, { includeHidden = true } = {}) {
   try {
-    const state = await listProducts(db, profileId, { today });
+    const state = await listProducts(db, profileId, { today, includeHidden });
     return { saved: true, ...state, product: state.products.find(p => p.asin === asin) || null };
   } catch (err) {
     return { saved: true, refreshFailed: true, refreshError: err.message };
@@ -198,7 +199,7 @@ async function parentAsinFor(db, profileId, asin) {
  * Lists all known products for a seller profile with status, SKUs, parent ASIN, images,
  * user-managed product settings, default costs, and dated landing cost schedules.
  */
-export async function listProducts(db, profileId, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles") } = {}) {
+export async function listProducts(db, profileId, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), includeHidden = true } = {}) {
   await migrate(db);
   const [spRows, invRows, invSnapRows, salesRows, adsProdRows, productAdRows, adsDailyRows, costRows, settingRows, parentRows, spStatusRows, cartonRows] = await db.batch([
     {
@@ -391,6 +392,8 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
   const products = [];
   for (const e of productsByAsin.values()) {
     const s = settingsMap.get(e.asin);
+    const hidden = Boolean(s?.hidden);
+    if (!includeHidden && hidden) continue;
     const parentAsin = resolveParentAsin(e.asin, e._catalogRows, e._salesRows);
     const parentSetting = parentAsin ? parentMap.get(parentAsin) : null;
     if (parentSetting?.updated_at && cmpTsDesc(parentSetting.updated_at, e.updatedAt) < 0) {
@@ -429,7 +432,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
       productionLeadTime: s?.production_lead_time != null ? Number(s.production_lead_time) : null,
       freightLeadTime: s?.freight_lead_time != null ? Number(s.freight_lead_time) : null,
       note: String(s?.note || ""),
-      hidden: Boolean(s?.hidden),
+      hidden,
       // When this product's settings, default cost or carton last changed; an editor sends it back as
       // expectedVersion so a save made from an older view is refused.
       settingsVersion: formatSettingsVersion(
@@ -472,7 +475,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
  * Clearing both default production and freight costs deletes the default row from product_costs
  * so MCP unit-economics tools keep treating unset costs as unknown.
  */
-export async function updateProduct(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), at = new Date().toISOString() } = {}) {
+export async function updateProduct(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), at = new Date().toISOString(), includeHidden = true } = {}) {
   await migrate(db);
   if (!input || typeof input !== "object") throw new ProductInputError("Invalid update payload.");
   const asin = normalizeAsin(input.asin);
@@ -666,11 +669,11 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
     tx.close();
   }
 
-  return refreshAfterMutation(db, profileId, asin, today);
+  return refreshAfterMutation(db, profileId, asin, today, { includeHidden });
 }
 
 /** Sets the Hide/show flag for one or more ASINs, logging each change. */
-export async function bulkSetProductHidden(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), at = new Date().toISOString() } = {}) {
+export async function bulkSetProductHidden(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), at = new Date().toISOString(), includeHidden = true } = {}) {
   await migrate(db);
   const { asins, hidden } = input || {};
   if (!Array.isArray(asins) || !asins.length) throw new ProductInputError("Select at least one product.");
@@ -703,12 +706,12 @@ export async function bulkSetProductHidden(db, profileId, input, { today = today
   } finally {
     tx.close();
   }
-  const state = await refreshAfterMutation(db, profileId, null, today);
+  const state = await refreshAfterMutation(db, profileId, null, today, { includeHidden });
   return { ...state, updated: normalized.length };
 }
 
 /** Creates or updates a dated landing cost row in product_costs. */
-export async function saveLandingCost(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), at = new Date().toISOString() } = {}) {
+export async function saveLandingCost(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), at = new Date().toISOString(), includeHidden = true } = {}) {
   await migrate(db);
   if (!input || typeof input !== "object") throw new ProductInputError("Invalid landing cost payload.");
   const asin = normalizeAsin(input.asin);
@@ -771,11 +774,11 @@ export async function saveLandingCost(db, profileId, input, { today = todayIn(pr
     tx.close();
   }
 
-  return refreshAfterMutation(db, profileId, asin, today);
+  return refreshAfterMutation(db, profileId, asin, today, { includeHidden });
 }
 
 /** Deletes a dated landing cost row from product_costs. */
-export async function deleteLandingCost(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles") } = {}) {
+export async function deleteLandingCost(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), includeHidden = true } = {}) {
   await migrate(db);
   if (!input || typeof input !== "object") throw new ProductInputError("Invalid delete payload.");
   const asin = normalizeAsin(input.asin);
@@ -784,7 +787,7 @@ export async function deleteLandingCost(db, profileId, input, { today = todayIn(
     sql: "DELETE FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ?",
     args: [profileId, asin, startDate],
   });
-  return refreshAfterMutation(db, profileId, asin, today);
+  return refreshAfterMutation(db, profileId, asin, today, { includeHidden });
 }
 
 async function markAdsImageDone(db, profileId, today, asins, at) {
@@ -846,13 +849,20 @@ async function finalizeAdsImageAttempts(db, profileId, today, asins, status, at)
  * Refreshes product inventory, catalog details (price, parent ASIN, status, image), and Ads
  * product metadata through read-only API clients, returning updated product details.
  */
-export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone = "America/Los_Angeles", now = Date.now, deadline = now() + 25_000, cursor = "", reset = false } = {}) {
+export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone = "America/Los_Angeles", now = Date.now, deadline = now() + 25_000, cursor = "", reset = false, includeHidden = true } = {}) {
   await migrate(db);
   const today = todayIn(timeZone, now());
   const at = new Date(now()).toISOString();
   const warnings = [];
   const summary = { inventoryCount: 0, catalogErrors: 0, metadataUpdated: 0, nextCursor: null };
   const startFrom = reset ? "" : String(cursor || "").trim().toUpperCase();
+  const hiddenAsins = includeHidden
+    ? new Set()
+    : toHiddenAsinSet((await db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] })).rows);
+  const visibleCatalogAsins = async () => {
+    const all = await catalogAsins(db, profileId, profileId);
+    return hiddenAsins.size ? all.filter(a => !hiddenAsins.has(a)) : all;
+  };
 
   if (sp) {
     if (!startFrom) {
@@ -862,7 +872,7 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
         warnings.push(`Inventory refresh: ${err.message}`);
       }
     }
-    const allAsins = await catalogAsins(db, profileId, profileId);
+    const allAsins = await visibleCatalogAsins();
     const { rows: notFoundRows } = await db.execute({
       sql: "SELECT asin FROM sp_catalog_snapshots WHERE profile_id = ? AND date = ? AND status = 'failed' AND error LIKE '%HTTP 404%'",
       args: [profileId, today],
@@ -897,7 +907,7 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
       warnings.push("Ads metadata refresh skipped at the time limit.");
     } else {
       try {
-        const asins = await catalogAsins(db, profileId, profileId);
+        const asins = await visibleCatalogAsins();
         summary.metadataUpdated = await refreshProducts(db, ads, profileId, at, { timeoutMs: Math.min(8000, remainingMs), extraAsins: asins });
         await markAdsImageDone(db, profileId, today, asins, at);
       } catch (err) {
@@ -906,15 +916,15 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
     }
   }
 
-  const state = await listProducts(db, profileId, { today });
+  const state = await listProducts(db, profileId, { today, includeHidden });
   return { ...state, summary, warnings };
 }
 
-async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZone = "America/Los_Angeles", now = Date.now } = {}) {
+async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZone = "America/Los_Angeles", now = Date.now, includeHidden = true } = {}) {
   const nowMs = now();
   const today = todayIn(timeZone, nowMs);
-  const state = await listProducts(db, profileId, { today });
-  const [unhydratedRes, snapRes, missing404Res, adsAttemptRes] = await db.batch([
+  const state = await listProducts(db, profileId, { today, includeHidden });
+  const batchRes = await db.batch([
     {
       sql: "SELECT DISTINCT asin FROM sp_products WHERE profile_id = ? AND asin <> '' AND status = ''",
       args: [profileId],
@@ -931,8 +941,13 @@ async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZ
       sql: "SELECT asin, status, attempts, updated_at FROM ads_product_image_attempts WHERE profile_id = ? AND date = ?",
       args: [profileId, today],
     },
+    ...(includeHidden ? [] : [{ sql: HIDDEN_ASINS_SQL, args: [profileId] }]),
   ], "read");
-  const missingStatus = new Set(unhydratedRes.rows.map(r => String(r.asin)));
+  const [unhydratedRes, snapRes, missing404Res, adsAttemptRes, hiddenRes] = batchRes;
+  const hiddenAsins = hiddenRes ? toHiddenAsinSet(hiddenRes.rows) : new Set();
+  const missingStatus = new Set(
+    unhydratedRes.rows.map(r => String(r.asin).trim().toUpperCase()).filter(a => !hiddenAsins.has(a)),
+  );
   const spCheckedToday = new Set(snapRes.rows.map(r => String(r.asin)));
   const missing404 = new Set(missing404Res.rows.map(r => String(r.asin)));
   const staleBefore = nowMs - ADS_HYDRATION_LEASE_MS;
@@ -969,7 +984,7 @@ async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZ
       // Best-effort auto-hydration on GET; Refresh products surfaces upstream warnings.
     }
   }
-  const afterSp = sp && spCandidates.length ? await listProducts(db, profileId, { today }) : state;
+  const afterSp = sp && spCandidates.length ? await listProducts(db, profileId, { today, includeHidden }) : state;
   const adsCandidates = afterSp.products
     .filter(p => p.status === "Active" && !p.image && !adsBlockedToday.has(p.asin))
     .map(p => p.asin);
@@ -990,7 +1005,7 @@ async function hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZ
     } catch {
       await finalizeAdsImageAttempts(db, profileId, today, reserved, "failed", new Date(now()).toISOString()).catch(() => {});
     }
-    return listProducts(db, profileId, { today });
+    return listProducts(db, profileId, { today, includeHidden });
   }
   return afterSp;
 }
@@ -1003,17 +1018,20 @@ export async function handleProductsRoute(request, { db: getDatabase = () => mig
   if (!profileId) return json({ error: "Amazon Ads is not configured." }, 500);
   const timeZone = process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles";
   const today = todayIn(timeZone, now());
+  const reqUrl = new URL(request.url);
+  const view = reqUrl.searchParams.get("view");
+  const includeHiddenParam = reqUrl.searchParams.get("includeHidden");
+  const includeHidden = includeHiddenParam === "1" || (includeHiddenParam !== "0" && view === "hide-show");
 
   if (request.method === "GET") {
     const db = await getDatabase();
-    return json(await hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZone, now }));
+    return json(await hydrateMissingCatalog(db, { profileId, createSp, createAds, timeZone, now, includeHidden }));
   }
 
   if (request.method !== "POST") {
     return json({ error: "Method not allowed." }, 405, { Allow: "GET, POST" });
   }
 
-  const reqUrl = new URL(request.url);
   const origin = request.headers.get("origin");
   const fetchSite = request.headers.get("sec-fetch-site");
   if ((origin && origin !== reqUrl.origin) || (!origin && fetchSite && fetchSite !== "same-origin" && fetchSite !== "none")) {
@@ -1025,16 +1043,16 @@ export async function handleProductsRoute(request, { db: getDatabase = () => mig
   const db = await getDatabase();
 
   try {
-    if (body.action === "update") return json(await updateProduct(db, profileId, body, { today, at: new Date(now()).toISOString() }));
-    if (body.action === "bulkHide") return json(await bulkSetProductHidden(db, profileId, body, { today, at: new Date(now()).toISOString() }));
-    if (body.action === "save-cost") return json(await saveLandingCost(db, profileId, body, { today, at: new Date(now()).toISOString() }));
-    if (body.action === "delete-cost") return json(await deleteLandingCost(db, profileId, body, { today }));
+    if (body.action === "update") return json(await updateProduct(db, profileId, body, { today, at: new Date(now()).toISOString(), includeHidden }));
+    if (body.action === "bulkHide") return json(await bulkSetProductHidden(db, profileId, body, { today, at: new Date(now()).toISOString(), includeHidden: includeHiddenParam !== "0" }));
+    if (body.action === "save-cost") return json(await saveLandingCost(db, profileId, body, { today, at: new Date(now()).toISOString(), includeHidden }));
+    if (body.action === "delete-cost") return json(await deleteLandingCost(db, profileId, body, { today, includeHidden }));
     if (body.action === "refresh") {
       const deadline = now() + 25_000;
       const sp = createSp ? createSp({ deadline }) : (hasSpCredentials() ? createSpClient(spConfig(), { deadline }) : null);
       const ads = createAds ? createAds() : (hasAdsCreds() ? createAdsClient(adsConfig()) : null);
       if (!sp && !ads) return json({ error: "Amazon API credentials are not configured." }, 500);
-      return json(await refreshProductCatalog(db, { profileId, sp, ads, timeZone, now, deadline, cursor: body.cursor, reset: Boolean(body.reset) }));
+      return json(await refreshProductCatalog(db, { profileId, sp, ads, timeZone, now, deadline, cursor: body.cursor, reset: Boolean(body.reset), includeHidden }));
     }
     return json({ error: "Unsupported product action." }, 400);
   } catch (err) {

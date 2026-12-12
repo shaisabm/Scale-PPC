@@ -1,6 +1,7 @@
 import { ADS_KNOWN_ASINS_SQL, adsKnownAsinArgs, imageSource, refreshProducts } from "../ads/products.js";
 import { migrate } from "../db.js";
 import { addDays, todayIn } from "../http.js";
+import { HIDDEN_ASINS_SQL, toHiddenAsinSet } from "./hidden.js";
 import { costOn } from "../mcp/lib/products.js";
 import { DeadlineReached, applyCatalogWrite, inventorySyncedOn, isNewerTimestamp, knownAsins, refreshCatalog, refreshInventory, roiRevisionStmt } from "../spapi/sync.js";
 
@@ -301,15 +302,17 @@ export async function listRoiProducts(db, { profileId, timeZone = DEFAULT_TIME_Z
       { sql: "SELECT * FROM product_costs WHERE profile_id = ?", args: [profileId] },
       { sql: "SELECT asin, expected_fulfillment_fee, updated_at FROM product_roi_settings WHERE profile_id = ?", args: [profileId] },
       { sql: "SELECT COALESCE(SUM(rev), 0) AS rev FROM product_roi_refresh WHERE profile_id = ?", args: [profileId] },
+      { sql: HIDDEN_ASINS_SQL, args: [profileId] },
     ], "read"));
     if (typeof now !== "function" || todayIn(timeZone, getNow()) === asOf) break;
   }
-  const [catalog, inventory, parents, aspSales, adsProducts, productAds, knownExtra, costs, settings, revRow] = batch;
+  const [catalog, inventory, parents, aspSales, adsProducts, productAds, knownExtra, costs, settings, revRow, hiddenRes] = batch;
+  const hiddenAsins = toHiddenAsinSet(hiddenRes.rows);
 
   const byAsin = new Map();
   const ensure = asin => {
     const clean = String(asin || "").trim().toUpperCase();
-    if (!ASIN_RE.test(clean)) return null;
+    if (!ASIN_RE.test(clean) || hiddenAsins.has(clean)) return null;
     let entry = byAsin.get(clean);
     if (!entry) {
       entry = {
@@ -548,7 +551,7 @@ export async function saveRoiProduct(db, {
 }
 
 async function allKnownProductAsins(db, profileId) {
-  const [fromSync, extra] = await Promise.all([
+  const [fromSync, extra, hiddenRes] = await Promise.all([
     knownAsins(db, profileId, profileId),
     db.execute({
       sql: `${ADS_KNOWN_ASINS_SQL}
@@ -558,9 +561,11 @@ async function allKnownProductAsins(db, profileId) {
             UNION SELECT asin FROM product_roi_settings WHERE profile_id = ? AND expected_fulfillment_fee IS NOT NULL`,
       args: [...adsKnownAsinArgs(profileId), profileId, profileId, profileId, profileId],
     }),
+    db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] }),
   ]);
+  const hiddenAsins = toHiddenAsinSet(hiddenRes.rows);
   return [...new Set([...fromSync, ...extra.rows.flatMap(r => String(r.asin || "").split(",")).map(s => s.trim().toUpperCase())])]
-    .filter(a => ASIN_RE.test(a))
+    .filter(a => ASIN_RE.test(a) && !hiddenAsins.has(a))
     .sort();
 }
 
@@ -983,15 +988,19 @@ export async function updateExpectedFulfillmentFees(db, {
   } else {
     const at = new Date(now()).toISOString();
     updatedCount = await withWriteTx(db, async tx => {
-      const { rows } = await tx.execute({
-        sql: "SELECT asin, sku, fba_fee, updated_at FROM sp_products WHERE profile_id = ?",
-        args: [profileId],
-      });
+      const [{ rows }, hiddenRes] = await Promise.all([
+        tx.execute({
+          sql: "SELECT asin, sku, fba_fee, updated_at FROM sp_products WHERE profile_id = ?",
+          args: [profileId],
+        }),
+        tx.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] }),
+      ]);
+      const hiddenAsins = toHiddenAsinSet(hiddenRes.rows);
       const seen = new Set();
       const feeByAsin = new Map();
       for (const r of sortCatalogRowsNewestFirst(rows)) {
         const asin = String(r.asin || "").trim().toUpperCase();
-        if (!ASIN_RE.test(asin) || seen.has(asin)) continue;
+        if (!ASIN_RE.test(asin) || hiddenAsins.has(asin) || seen.has(asin)) continue;
         seen.add(asin);
         if (r.fba_fee == null) continue;
         const val = round2(Number(r.fba_fee));

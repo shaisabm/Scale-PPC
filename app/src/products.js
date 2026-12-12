@@ -11,26 +11,51 @@
     [P[1].asin]: { packageDimensions: { length: 17.795, width: 8.07, height: 2.835 }, unitWeight: 4.5 },
     [P[2].asin]: { packageDimensions: { length: 7.87, width: 4.72, height: 2.83 }, unitWeight: 1.2 },
   };
-  const makeSampleProducts = () => P.map(p => ({
-    asin: p.asin,
-    sku: p.sku,
-    defaultSku: p.sku,
-    title: p.title,
-    price: p.price,
-    status: "Active",
-    hidden: false,
-    image: null,
-    hue: p.hue,
-    packageDimensions: SAMPLE_META[p.asin]?.packageDimensions || null,
-    unitWeight: SAMPLE_META[p.asin]?.unitWeight ?? null,
-    productionCost: p.cost || null,
-    freightCost: null,
-    productionTime: null,
-    freightTime: null,
-    stocks: { production: 0, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
-    carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null },
-    preferredSku: "",
-  }));
+  const SAMPLE_HIDDEN_KEY = "sp-sample-hidden-products";
+  let sampleHiddenState = null;
+  const readSampleHidden = () => {
+    if (sampleHiddenState !== null) return sampleHiddenState;
+    try {
+      const raw = JSON.parse(localStorage.getItem(SAMPLE_HIDDEN_KEY) || "[]");
+      if (Array.isArray(raw)) {
+        return (sampleHiddenState = new Set(raw.map(a => String(a || "").trim().toUpperCase()).filter(Boolean)));
+      }
+    } catch { /* Fall back to in-memory state when storage is unavailable. */ }
+    return (sampleHiddenState = new Set());
+  };
+  const writeSampleHidden = list => {
+    const next = new Set((list || []).filter(p => p.hidden).map(p => String(p.asin || "").trim().toUpperCase()).filter(Boolean));
+    sampleHiddenState = next;
+    try {
+      if (next.size) localStorage.setItem(SAMPLE_HIDDEN_KEY, JSON.stringify([...next]));
+      else localStorage.removeItem(SAMPLE_HIDDEN_KEY);
+    } catch { /* Keep in-memory state when storage is blocked. */ }
+  };
+  const isSampleHidden = asin => readSampleHidden().has(String(asin || "").trim().toUpperCase());
+
+  const makeSampleProducts = () => {
+    const hidden = readSampleHidden();
+    return P.map(p => ({
+      asin: p.asin,
+      sku: p.sku,
+      defaultSku: p.sku,
+      title: p.title,
+      price: p.price,
+      status: "Active",
+      hidden: hidden.has(p.asin),
+      image: null,
+      hue: p.hue,
+      packageDimensions: SAMPLE_META[p.asin]?.packageDimensions || null,
+      unitWeight: SAMPLE_META[p.asin]?.unitWeight ?? null,
+      productionCost: p.cost || null,
+      freightCost: null,
+      productionTime: null,
+      freightTime: null,
+      stocks: { production: 0, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+      carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null },
+      preferredSku: "",
+    }));
+  };
   let sampleProducts = makeSampleProducts();
 
   const DAYS_TO_DOUBLE_TIP = "Calculates how long it takes to double investment, assuming stock sells at the same rate as restock rate and factoring overall lead time. Lower number indicates better cashflow.\n\nExample: Product A has 100% ROI, 100 days lead time, doubling their investments every 100 days.\n\nProduct B has 50% ROI, 40 days lead time, doubling their investments every 80 days even with lower ROI.";
@@ -209,7 +234,7 @@
     _simPrice: null,
   });
 
-  const sampleRoiRows = () => P.map(p => normalizeRoiRow({
+  const sampleRoiRows = () => P.filter(p => !isSampleHidden(p.asin)).map(p => normalizeRoiRow({
     asin: p.asin,
     sku: p.sku,
     parent: "",
@@ -278,8 +303,9 @@
       freightLeadTime: null,
       note: "",
       landingCosts: [],
-    })),
+    })).filter(p => !isSampleHidden(p.asin)),
   });
+  const visibleProducts = products => (products || []).filter(p => !p.hidden);
 
   const toGridRow = item => ({
     ...item,
@@ -424,7 +450,7 @@
     },
     render(data) {
       const cols = SP.orderCols(productCols, productOrders.get(PRODUCT_ORDER_KEY));
-      const rows = (data?.products || []).map(toGridRow);
+      const rows = visibleProducts(data?.products).map(toGridRow);
       return `${SP.actions([{ icon: "refresh", label: "Refresh products", act: "refresh" }, { icon: "download", label: "Download as CSV", act: "pdcsv" }])}
         ${SP.note("Tip: You can customize <b>landing cost</b> for each <b>asin</b> based on a <b>start/end date</b> by clicking on <b>the arrow</b> on <b>the first column.</b>")}
         ${SP.grid({
@@ -472,7 +498,7 @@
       };
       const hasOtherInlineEditor = () => Boolean(document.querySelector('[data-grid="pd"] .pd-inline-in:not([data-committing="1"])'));
       const applyRows = products => {
-        grid.rows = (products || []).map(toGridRow);
+        grid.rows = visibleProducts(products).map(toGridRow);
         SP.refreshGrid("pd");
       };
       const flushDeferredSync = () => {
@@ -483,7 +509,7 @@
       };
       const syncRows = products => {
         if (hasOtherInlineEditor()) {
-          grid.rows = (products || []).map(toGridRow);
+          grid.rows = visibleProducts(products).map(toGridRow);
           deferredProducts = products;
           return;
         }
@@ -1053,7 +1079,7 @@
       transfer: sampleStock[i].transfer,
       awdToFba: 0,
       awd: 0,
-    }));
+    })).filter(r => !isSampleHidden(r.asin));
     return { sample: true, snapshotDate: null, syncedAt: null, rows };
   }
 
@@ -1186,7 +1212,7 @@
       return SP.api.get("/api/products?view=inventory-value");
     },
     render(data) {
-      const rows = (data?.rows || []).map(inventoryRowFrom);
+      const rows = (data?.rows || []).filter(r => !r.hidden).map(inventoryRowFrom);
       const statusHtml = data?.warning
         ? `<div class="zero-status" data-inv-status>${SP.esc(data.warning)}</div>`
         : SP.usesRealData() && !rows.length
@@ -1601,7 +1627,7 @@
             if (!root.isConnected) return;
             refreshGridKeepingDraft(() => {
               const currentRows = new Map([...prevRows, ...g.rows.map(r => [r.asin, r])]);
-              const nextRows = (res.rows || []).map(raw => mergeRefreshedRow(raw, currentRows.get(raw.asin), refreshStartOp));
+              const nextRows = (res.rows || []).filter(raw => !raw.hidden).map(raw => mergeRefreshedRow(raw, currentRows.get(raw.asin), refreshStartOp));
               const seenAsins = new Set(nextRows.map(r => r.asin));
               for (const [asin, prevRow] of currentRows) {
                 if (seenAsins.has(asin)) continue;
@@ -1717,7 +1743,7 @@
       ? SP.api.get("/api/products?view=roi").then(d => ({ ...d, sample: false }))
       : Promise.resolve({ products: sampleRoiRows(), sample: true })),
     render(data) {
-      const rows = (data?.products || []).map(item => (data?.sample ? item : normalizeRoiRow(item)));
+      const rows = (data?.products || []).filter(item => !item.hidden).map(item => (data?.sample ? item : normalizeRoiRow(item)));
       return `${SP.actions([
         { icon: "refresh", label: "Refresh products", act: "refresh" },
         { icon: "download", label: "Download as CSV", act: "roi-csv" },
@@ -1772,7 +1798,7 @@
         const simByAsin = preserveSim
           ? new Map(g.rows.filter(r => r._simPrice != null).map(r => [r.asin, r._simPrice]))
           : new Map();
-        g.rows = (products || []).map(item => {
+        g.rows = (products || []).filter(item => !item.hidden).map(item => {
           const row = normalizeRoiRow(item);
           if (simByAsin.has(row.asin)) {
             row._simPrice = simByAsin.get(row.asin);
@@ -2204,11 +2230,11 @@
           package: { length, width, height, weight },
           carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null },
         };
-      }),
+      }).filter(item => !isSampleHidden(item.asin)),
     };
   }
   function toPackageRows(products) {
-    return (products || []).map(item => {
+    return (products || []).filter(item => !item.hidden).map(item => {
       const pkg = item.package || {};
       const carton = item.carton || {};
       return {
@@ -2636,7 +2662,7 @@
         });
         try {
           return await Promise.race([
-            SP.api.post("/api/products", body, ac ? { signal: ac.signal } : undefined),
+            SP.api.post("/api/products?view=hide-show", body, ac ? { signal: ac.signal } : undefined),
             timeoutPromise,
           ]);
         } catch (err) {
@@ -2655,7 +2681,7 @@
         setBusy(true);
         showStatus("Loading products…");
         try {
-          const data = await SP.api.get("/api/products");
+          const data = await SP.api.get("/api/products?view=hide-show");
           if (!Array.isArray(data?.products)) throw new Error("Couldn't read the product list.");
           applyResponse(seq, () => {
             syncProducts(data.products.map(fromProductsApi), { focusAsin });
@@ -2805,6 +2831,7 @@
             dismissedBySave = true;
             modal.remove();
             sampleProducts = sampleProducts.map(item => (item.asin === p.asin ? mergeProductUpdate(item, payload) : item));
+            writeSampleHidden(sampleProducts);
             syncProducts(sampleProducts, { focusAsin: p.asin });
             SP.toast(`Saved ${p.asin}.`);
             return false;
@@ -2973,7 +3000,7 @@
           showStatus("Refreshing products…");
           try {
             const restart = e.shiftKey;
-            const res = await SP.api.post("/api/products", {
+            const res = await SP.api.post("/api/products?view=hide-show", {
               action: "refresh",
               ...(refreshCursor && !restart ? { cursor: refreshCursor } : {}),
               ...(restart ? { reset: true } : {}),
@@ -3008,6 +3035,7 @@
           if (!real) {
             const selected = new Set(sel);
             sampleProducts = sampleProducts.map(p => (selected.has(p.asin) ? { ...p, hidden } : p));
+            writeSampleHidden(sampleProducts);
             syncProducts(sampleProducts, { clearChecked: true });
             SP.toast(`${sel.length} product${sel.length > 1 ? "s" : ""} updated.`);
             return;

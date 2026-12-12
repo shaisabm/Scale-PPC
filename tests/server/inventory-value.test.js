@@ -1081,4 +1081,87 @@ describe("/api/products route and product-image fallback", () => {
       "https://m.media-amazon.com/images/I/blk._SL160_.jpg",
     ]);
   });
+
+  it("excludes hidden ASINs from rows, totals, and refresh lookups per profile", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0HIDEINV1', 'SKU-H1', 'Hidden Catalog', 20.00, 3.00, 5.00, 0, 20.00, '2026-12-07T01:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0SHOWINV1', 'SKU-S1', 'Visible Catalog', 20.00, 3.00, 5.00, 0, 20.00, '2026-12-07T01:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, total, synced_at)
+              VALUES (?, '2026-12-07', 'SKU-H1', 'B0HIDEINV1', 100, 100, '2026-12-07T14:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_inventory (profile_id, date, sku, asin, fulfillable, total, synced_at)
+              VALUES (?, '2026-12-07', 'SKU-S1', 'B0SHOWINV1', 10, 10, '2026-12-07T14:00:00Z')`,
+        args: [profileId],
+      },
+      // Manual stock-only hidden ASIN must be excluded as well.
+      {
+        sql: "INSERT INTO product_stock_locations (profile_id, asin, production, updated_at) VALUES (?, 'B0HIDEMAN1', 50, 't')",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0HIDEINV1', 1, 't')",
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0HIDEMAN1', 1, 't')",
+        args: [profileId],
+      },
+      // Same ASIN hidden in 111 remains visible in 999.
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES ('999', 'B0HIDEINV1', 'SKU-999', 'Other Profile Item', 20.00, 3.00, 5.00, 0, 20.00, '2026-12-07T01:00:00Z')`,
+      },
+    ], "write");
+
+    const adsSeen = [];
+    const ads = {
+      async request(_m, _p, { body }) {
+        adsSeen.push(...(body?.asins || []));
+        return { status: 200, data: { ProductMetadataList: [] } };
+      },
+    };
+    const before = await getInventoryValue(db, { profileId, today: "2026-12-07", ads, hasSpCreds: true });
+    expect(before.rows.map(r => r.asin)).toEqual(["B0SHOWINV1"]);
+    expect(before.totals).toMatchObject({ prod: null, avail: 10, totalStock: 10, incomingValue: null, inAmazonValue: 120, totalValue: 120 });
+    expect(adsSeen).toEqual(["B0SHOWINV1"]);
+
+    const spSeen = [];
+    adsSeen.length = 0;
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(_m, path) {
+        if (path.startsWith("/fba/inventory/")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path.startsWith("/catalog/")) {
+          spSeen.push(path.split("/").pop().split("?")[0]);
+          return { status: 200, data: { summaries: [{ itemName: "Item" }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+        }
+        return { status: 200, data: { payload: [] } };
+      },
+    };
+    const refreshed = await refreshInventoryValue(db, {
+      sp,
+      ads,
+      profileId,
+      today: "2026-12-07",
+      at: new Date(Date.now() + 20 * 60_000).toISOString(),
+    });
+    expect(refreshed.rows.map(r => r.asin)).toEqual(["B0SHOWINV1"]);
+    expect(spSeen).toEqual(["B0SHOWINV1"]);
+    expect(adsSeen).toEqual(["B0SHOWINV1"]);
+
+    const other = await getInventoryValue(db, { profileId: "999", today: "2026-12-07" });
+    expect(other.rows.map(r => r.asin)).toEqual(["B0HIDEINV1"]);
+  });
 });

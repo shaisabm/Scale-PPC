@@ -502,10 +502,16 @@ const SCHEMA = [
     PRIMARY KEY (profile_id, asin, sku)
   )`,
   // User-managed product metadata per child ASIN (short name, preferred SKU, lead times, note, flags).
+  // hidden is set on the Products > Hide/show page; the stock_* columns are units at each stage
+  // before Amazon's FBA stock (in production, inbound, at a 3PL and so on), entered there too.
   `CREATE TABLE IF NOT EXISTS product_settings (
     profile_id TEXT NOT NULL, asin TEXT NOT NULL, obsolete INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0,
     preferred_sku TEXT NOT NULL DEFAULT '', short_name TEXT NOT NULL DEFAULT '',
-    production_lead_time INTEGER, freight_lead_time INTEGER, note TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+    production_lead_time INTEGER, freight_lead_time INTEGER, note TEXT NOT NULL DEFAULT '',
+    stock_production INTEGER NOT NULL DEFAULT 0, stock_inbound INTEGER NOT NULL DEFAULT 0,
+    stock_inbound_3pl INTEGER NOT NULL DEFAULT 0, stock_inbound_awd INTEGER NOT NULL DEFAULT 0,
+    stock_3pl INTEGER NOT NULL DEFAULT 0, stock_3pl_fba INTEGER NOT NULL DEFAULT 0,
+    settings_version INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
     PRIMARY KEY (profile_id, asin)
   )`,
   // User-managed short names per parent ASIN, shared by its child ASINs.
@@ -703,6 +709,29 @@ export async function migrate(db) {
       const spMissing = ["image_url TEXT NOT NULL DEFAULT ''", "status TEXT NOT NULL DEFAULT ''", "status_updated_at TEXT NOT NULL DEFAULT ''"]
         .filter(c => !spProductCols.includes(c.split(" ")[0]));
       if (spMissing.length) await tx.batch(spMissing.map(c => `ALTER TABLE sp_products ADD COLUMN ${c}`));
+      // product_settings may predate some columns, or come from an earlier Hide/show build that kept
+      // lead times as production_time/freight_time and cartons in carton_* columns: add what's
+      // missing and carry those values over once, when the lead-time columns are first added.
+      const settingCols = await columns("product_settings");
+      const settingMissing = [
+        "obsolete INTEGER NOT NULL DEFAULT 0", "short_name TEXT NOT NULL DEFAULT ''",
+        "production_lead_time INTEGER", "freight_lead_time INTEGER", "note TEXT NOT NULL DEFAULT ''",
+        "stock_production INTEGER NOT NULL DEFAULT 0", "stock_inbound INTEGER NOT NULL DEFAULT 0",
+        "stock_inbound_3pl INTEGER NOT NULL DEFAULT 0", "stock_inbound_awd INTEGER NOT NULL DEFAULT 0",
+        "stock_3pl INTEGER NOT NULL DEFAULT 0", "stock_3pl_fba INTEGER NOT NULL DEFAULT 0",
+        "settings_version INTEGER NOT NULL DEFAULT 0",
+      ].filter(c => !settingCols.includes(c.split(" ")[0]));
+      if (settingMissing.length) {
+        await tx.batch(settingMissing.map(c => `ALTER TABLE product_settings ADD COLUMN ${c}`));
+        if (settingMissing.some(c => c.startsWith("production_lead_time")) && settingCols.includes("production_time")) {
+          await tx.execute("UPDATE product_settings SET production_lead_time = production_time, freight_lead_time = freight_time");
+        }
+        if (settingMissing.some(c => c.startsWith("production_lead_time")) && settingCols.includes("carton_length")) {
+          await tx.execute(`INSERT OR IGNORE INTO product_cartons (profile_id, asin, length_in, width_in, height_in, weight_lb, units_per_carton, updated_at)
+            SELECT profile_id, asin, carton_length, carton_width, carton_height, carton_weight, units_per_carton, updated_at FROM product_settings
+            WHERE COALESCE(carton_length, carton_width, carton_height, carton_weight, units_per_carton) IS NOT NULL`);
+        }
+      }
       const sets = await columns("mcp_change_sets");
       const setColumns = ["claimed_at TEXT", "approved_at TEXT", "approved_for TEXT", "claim_id TEXT"].filter(c => !sets.includes(c.split(" ")[0]));
       if (setColumns.length) await tx.batch(setColumns.map(c => `ALTER TABLE mcp_change_sets ADD COLUMN ${c}`));

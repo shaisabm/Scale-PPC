@@ -5,6 +5,7 @@ import { adsConfig } from "../config.js";
 import { getDb, migrate } from "../db.js";
 import { addDays, isoDate, json, todayIn } from "../http.js";
 import { costOn } from "../mcp/lib/products.js";
+import { parseCartonFields, parsePackageDimensions } from "./package.js";
 import { createSpClient, hasSpCredentials, spConfig } from "../spapi/client.js";
 import { catalogAsins, refreshCatalog, refreshInventory } from "../spapi/sync.js";
 
@@ -13,6 +14,11 @@ const MAX_ADS_IMAGE_HYDRATION_ATTEMPTS = 3;
 const ADS_HYDRATION_LEASE_MS = 15_000;
 const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 const hasAdsCreds = (env = process.env) => ["AMAZON_ADS_CLIENT_ID", "AMAZON_ADS_CLIENT_SECRET", "AMAZON_ADS_REFRESH_TOKEN"].every(k => env[k]);
+const formatSettingsVersion = (rev, ts) => {
+  const n = Number(rev || 0);
+  const stamp = String(ts || "");
+  return n === 0 && !stamp ? "" : `${n}:${stamp}`;
+};
 
 export class ProductInputError extends Error {
   constructor(message, status = 400) {
@@ -55,6 +61,53 @@ const parseLeadTime = (raw, label) => {
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 0 || n > 3650) throw new ProductInputError(`${label} must be a whole number between 0 and 3650 days.`);
   return n;
+};
+
+// Units at each stage before Amazon's FBA stock, edited on Products > Hide/show: [payload key, column].
+const STOCK_FIELDS = [
+  ["production", "stock_production", "Production"],
+  ["inbound", "stock_inbound", "Inbound"],
+  ["inboundTo3pl", "stock_inbound_3pl", "Inbound to 3PL"],
+  ["inboundToAwd", "stock_inbound_awd", "Inbound to AWD"],
+  ["tpl", "stock_3pl", "3PL"],
+  ["tplToFba", "stock_3pl_fba", "3PL to FBA"],
+];
+
+/** A partial stock edit: whole numbers of 0 or more for the stages it names (blank is 0). */
+const parseStocks = raw => {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new ProductInputError("Stock values must be an object.");
+  const known = new Set(STOCK_FIELDS.map(([key]) => key));
+  const badKey = Object.keys(raw).find(key => !known.has(key));
+  if (badKey !== undefined) throw new ProductInputError(`Unknown stock field: ${badKey}.`);
+  const out = {};
+  for (const [key, , label] of STOCK_FIELDS) {
+    if (!has(raw, key)) continue;
+    const v = typeof raw[key] === "string" ? raw[key].trim() : raw[key];
+    if (v === null || v === "") {
+      out[key] = 0;
+      continue;
+    }
+    // Text must be digits: Number() would round "1.00000000000000001" to a whole 1.
+    const n = typeof v === "number" ? v : typeof v === "string" && /^\+?\d+$/.test(v) ? Number(v) : NaN;
+    if (!Number.isSafeInteger(n) || n < 0) throw new ProductInputError(`${label} stock must be a whole number of 0 or more.`);
+    out[key] = n;
+  }
+  return out;
+};
+
+/** An mcp_change_log row for a change made on the Products pages. */
+const changeLogStmt = (profileId, asin, field, oldValue, newValue, at) => ({
+  sql: `INSERT INTO mcp_change_log (profile_id, changed_at, source, actor, tool, ad_product, entity_type, entity_id, entity_name, campaign_id, ad_group_id, field, old_value, new_value, details, change_set_id)
+        VALUES (?, ?, 'app', 'Seller Portal', 'products', '', 'product', ?, ?, '', '', ?, ?, ?, NULL, NULL)`,
+  args: [profileId, at, asin, asin, field, oldValue == null ? null : JSON.stringify(oldValue), newValue == null ? null : JSON.stringify(newValue)],
+});
+
+/** The catalog's unit package as `packageDimensions` (inches, or null) and `unitWeight` (pounds). */
+const unitPackage = raw => {
+  const pkg = parsePackageDimensions(raw);
+  const dims = pkg.length != null && pkg.width != null && pkg.height != null ? { length: pkg.length, width: pkg.width, height: pkg.height } : null;
+  return { packageDimensions: dims, unitWeight: pkg.weight };
 };
 
 const parseText = (raw, label, maxLen) => {
@@ -147,9 +200,9 @@ async function parentAsinFor(db, profileId, asin) {
  */
 export async function listProducts(db, profileId, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles") } = {}) {
   await migrate(db);
-  const [spRows, invRows, invSnapRows, salesRows, adsProdRows, productAdRows, adsDailyRows, costRows, settingRows, parentRows, spStatusRows] = await db.batch([
+  const [spRows, invRows, invSnapRows, salesRows, adsProdRows, productAdRows, adsDailyRows, costRows, settingRows, parentRows, spStatusRows, cartonRows] = await db.batch([
     {
-      sql: `SELECT asin, sku, parent_asin, title, price, image_url, status, status_updated_at, updated_at
+      sql: `SELECT asin, sku, parent_asin, title, price, image_url, status, status_updated_at, package, updated_at
             FROM sp_products WHERE profile_id = ? AND asin <> ''
             ORDER BY updated_at DESC, CASE WHEN sku = '' THEN 1 ELSE 0 END, sku ASC`,
       args: [profileId],
@@ -203,6 +256,10 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
       sql: "SELECT asin, status, updated_at FROM sp_product_statuses WHERE profile_id = ? AND asin <> '' AND status <> ''",
       args: [profileId],
     },
+    {
+      sql: "SELECT asin, length_in, width_in, height_in, weight_lb, units_per_carton, updated_at FROM product_cartons WHERE profile_id = ? AND asin <> ''",
+      args: [profileId],
+    },
   ], "read");
 
   const productsByAsin = new Map();
@@ -228,6 +285,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
         hasActiveAd: false,
         updatedAt: "",
         costs: [],
+        packageRaw: null,
       };
       productsByAsin.set(asin, entry);
     }
@@ -262,6 +320,7 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     if (!e.title && r.title) e.title = String(r.title);
     if (e.price == null && r.price != null && Number.isFinite(Number(r.price))) e.price = Number(r.price);
     if (r.image_url) e.spImages.push(String(r.image_url));
+    if (!e.packageRaw && r.package) e.packageRaw = r.package;
     applyStatus(e, r.status, r.status_updated_at || r.updated_at);
     if (String(r.sku || "").trim() && r.price != null) e.hasOffer = true;
     bumpUpdated(e, r.updated_at);
@@ -308,10 +367,19 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
     const e = ensure(r.asin);
     if (!e) continue;
     settingsMap.set(e.asin, r);
+    e.defaultSku ??= e.skus[0] || "";
     if (r.preferred_sku) addSku(e, r.preferred_sku);
     bumpUpdated(e, r.updated_at);
   }
   const parentMap = new Map(parentRows.rows.map(r => [String(r.parent_asin).trim().toUpperCase(), r]));
+  const cartonMap = new Map();
+  for (const r of cartonRows.rows) {
+    const e = ensure(r.asin);
+    if (!e) continue;
+    cartonMap.set(e.asin, r);
+    bumpUpdated(e, r.updated_at);
+  }
+  const numOrNull = v => (v != null ? Number(v) : null);
   for (const r of costRows.rows) {
     const e = ensure(r.asin);
     if (!e) continue;
@@ -348,6 +416,9 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
       price: e.price,
       title: e.title,
       preferredSku,
+      defaultSku: e.defaultSku ?? (e.skus[0] || ""),
+      // The stored override alone (preferredSku falls back to the first known SKU), for editors.
+      preferredSkuSetting: String(s?.preferred_sku || "").trim(),
       skus: preferredSku && !e.skus.includes(preferredSku) ? [preferredSku, ...e.skus] : e.skus,
       shortName: String(s?.short_name || ""),
       parentShortName: parentAsin ? String(parentSetting?.short_name || "") : "",
@@ -358,6 +429,22 @@ export async function listProducts(db, profileId, { today = todayIn(process.env.
       productionLeadTime: s?.production_lead_time != null ? Number(s.production_lead_time) : null,
       freightLeadTime: s?.freight_lead_time != null ? Number(s.freight_lead_time) : null,
       note: String(s?.note || ""),
+      hidden: Boolean(s?.hidden),
+      // When this product's settings, default cost or carton last changed; an editor sends it back as
+      // expectedVersion so a save made from an older view is refused.
+      settingsVersion: formatSettingsVersion(
+        s?.settings_version,
+        [s?.updated_at, defCost?.updated_at, cartonMap.get(e.asin)?.updated_at].map(v => String(v || "")).reduce((a, b) => (b > a ? b : a), ""),
+      ),
+      stocks: Object.fromEntries(STOCK_FIELDS.map(([key, col]) => [key, Number(s?.[col] ?? 0)])),
+      carton: {
+        length: numOrNull(cartonMap.get(e.asin)?.length_in),
+        width: numOrNull(cartonMap.get(e.asin)?.width_in),
+        height: numOrNull(cartonMap.get(e.asin)?.height_in),
+        weight: numOrNull(cartonMap.get(e.asin)?.weight_lb),
+        unitsPerCarton: numOrNull(cartonMap.get(e.asin)?.units_per_carton),
+      },
+      ...unitPackage(e.packageRaw),
       landingCosts: datedRaw.map(c => ({
         startDate: String(c.start_date),
         endDate: String(c.end_date || ""),
@@ -399,12 +486,37 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
   const productionLeadTime = parseLeadTime(input.productionLeadTime, "Production lead time");
   const freightLeadTime = parseLeadTime(input.freightLeadTime, "Freight lead time");
   const note = parseText(input.note, "Note", 1000);
+  if (has(input, "hidden") && typeof input.hidden !== "boolean") throw new ProductInputError("Hide must be true or false.");
+  const hidden = has(input, "hidden") ? input.hidden : undefined;
+  const stocks = parseStocks(input.stocks);
+  let carton;
+  if (has(input, "carton")) {
+    try {
+      carton = parseCartonFields(input.carton);
+    } catch (err) {
+      throw new ProductInputError(err.message);
+    }
+  }
+  const expectedVersion = has(input, "expectedVersion") ? String(input.expectedVersion ?? "") : undefined;
   const hasExpectedParent = has(input, "expectedParentAsin");
   const expectedParentAsin = hasExpectedParent ? String(input.expectedParentAsin || "").trim().toUpperCase() : "";
 
   let parentAsin = "";
   const tx = await db.transaction("write");
   try {
+    if (expectedVersion !== undefined) {
+      const { rows: [current] } = await tx.execute({
+        sql: `SELECT COALESCE((SELECT settings_version FROM product_settings WHERE profile_id = ? AND asin = ?), 0) AS rev,
+                     COALESCE(MAX(v), '') AS ts FROM (
+                SELECT updated_at AS v FROM product_settings WHERE profile_id = ? AND asin = ?
+                UNION ALL SELECT updated_at FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ''
+                UNION ALL SELECT updated_at FROM product_cartons WHERE profile_id = ? AND asin = ?)`,
+        args: [profileId, asin, profileId, asin, profileId, asin, profileId, asin],
+      });
+      if (formatSettingsVersion(current?.rev, current?.ts) !== expectedVersion) {
+        throw new ProductInputError("This product changed since the page loaded. Reload and try again.", 409);
+      }
+    }
     if (parentShortName !== undefined) {
       parentAsin = await parentAsinFor(tx, profileId, asin);
       if (hasExpectedParent && expectedParentAsin !== parentAsin) {
@@ -414,7 +526,12 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
         throw new ProductInputError("Parent short name can only be set when Amazon reports a parent ASIN for this product.");
       }
     }
-    const touchesSettings = [obsolete, preferredSku, shortName, productionLeadTime, freightLeadTime, note].some(v => v !== undefined);
+    // Changes are logged to mcp_change_log in this transaction, one entry per setting that changed.
+    const logs = [];
+    const logIfChanged = (field, oldValue, newValue) => {
+      if (JSON.stringify(oldValue) !== JSON.stringify(newValue)) logs.push(changeLogStmt(profileId, asin, field, oldValue, newValue, at));
+    };
+    const touchesSettings = [obsolete, hidden, preferredSku, shortName, productionLeadTime, freightLeadTime, note, stocks].some(v => v !== undefined);
     if (touchesSettings) {
       const existing = (await tx.execute({
         sql: "SELECT * FROM product_settings WHERE profile_id = ? AND asin = ?",
@@ -422,29 +539,56 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
       })).rows[0];
       const next = {
         obsolete: obsolete !== undefined ? (obsolete ? 1 : 0) : Number(existing?.obsolete || 0),
-        hidden: Number(existing?.hidden || 0),
+        hidden: hidden !== undefined ? (hidden ? 1 : 0) : Number(existing?.hidden || 0),
         preferredSku: preferredSku !== undefined ? preferredSku : String(existing?.preferred_sku || ""),
         shortName: shortName !== undefined ? shortName : String(existing?.short_name || ""),
         productionLeadTime: productionLeadTime !== undefined ? productionLeadTime : (existing?.production_lead_time ?? null),
         freightLeadTime: freightLeadTime !== undefined ? freightLeadTime : (existing?.freight_lead_time ?? null),
         note: note !== undefined ? note : String(existing?.note || ""),
+        stocks: Object.fromEntries(STOCK_FIELDS.map(([key, col]) => [key, stocks && has(stocks, key) ? stocks[key] : Number(existing?.[col] ?? 0)])),
       };
+      const prevStocks = Object.fromEntries(STOCK_FIELDS.map(([key, col]) => [key, Number(existing?.[col] ?? 0)]));
+      logIfChanged("hidden", Boolean(existing?.hidden), Boolean(next.hidden));
+      logIfChanged("obsolete", Boolean(existing?.obsolete), Boolean(next.obsolete));
+      logIfChanged("preferred_sku", String(existing?.preferred_sku || "") || null, next.preferredSku || null);
+      logIfChanged("short_name", String(existing?.short_name || "") || null, next.shortName || null);
+      logIfChanged("lead_times",
+        { production: existing?.production_lead_time ?? null, freight: existing?.freight_lead_time ?? null },
+        { production: next.productionLeadTime, freight: next.freightLeadTime });
+      logIfChanged("note", String(existing?.note || "") || null, next.note || null);
+      logIfChanged("stocks", prevStocks, next.stocks);
       await tx.execute({
-        sql: `INSERT INTO product_settings (profile_id, asin, obsolete, hidden, preferred_sku, short_name, production_lead_time, freight_lead_time, note, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        sql: `INSERT INTO product_settings (profile_id, asin, obsolete, hidden, preferred_sku, short_name, production_lead_time, freight_lead_time, note,
+                stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba, settings_version, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
               ON CONFLICT (profile_id, asin) DO UPDATE SET
                 obsolete = excluded.obsolete,
+                hidden = excluded.hidden,
+                stock_production = excluded.stock_production,
+                stock_inbound = excluded.stock_inbound,
+                stock_inbound_3pl = excluded.stock_inbound_3pl,
+                stock_inbound_awd = excluded.stock_inbound_awd,
+                stock_3pl = excluded.stock_3pl,
+                stock_3pl_fba = excluded.stock_3pl_fba,
                 preferred_sku = excluded.preferred_sku,
                 short_name = excluded.short_name,
                 production_lead_time = excluded.production_lead_time,
                 freight_lead_time = excluded.freight_lead_time,
                 note = excluded.note,
+                settings_version = product_settings.settings_version + 1,
                 updated_at = excluded.updated_at`,
-        args: [profileId, asin, next.obsolete, next.hidden, next.preferredSku, next.shortName, next.productionLeadTime, next.freightLeadTime, next.note, at],
+        args: [profileId, asin, next.obsolete, next.hidden, next.preferredSku, next.shortName, next.productionLeadTime, next.freightLeadTime, next.note,
+          ...STOCK_FIELDS.map(([key]) => next.stocks[key]), at],
       });
     }
 
     if (parentShortName !== undefined) {
+      const prevParent = (await tx.execute({
+        sql: "SELECT short_name FROM parent_product_settings WHERE profile_id = ? AND parent_asin = ?",
+        args: [profileId, parentAsin],
+      })).rows[0];
+      const prevName = String(prevParent?.short_name || "") || null;
+      if (prevName !== (parentShortName || null)) logs.push(changeLogStmt(profileId, parentAsin, "short_name", prevName, parentShortName || null, at));
       await tx.execute({
         sql: `INSERT INTO parent_product_settings (profile_id, parent_asin, short_name, updated_at)
               VALUES (?, ?, ?, ?)
@@ -454,6 +598,7 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
       });
     }
 
+    const touchesCostOrCarton = productionCost !== undefined || freightCost !== undefined || Boolean(carton && Object.keys(carton).length);
     if (productionCost !== undefined || freightCost !== undefined) {
       const def = (await tx.execute({
         sql: "SELECT production_cost, freight_cost FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ''",
@@ -461,6 +606,9 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
       })).rows[0];
       const nextProd = productionCost !== undefined ? productionCost : (def?.production_cost ?? null);
       const nextFreight = freightCost !== undefined ? freightCost : (def?.freight_cost ?? null);
+      logIfChanged("unit_costs",
+        { production_cost: def?.production_cost ?? null, freight_cost: def?.freight_cost ?? null },
+        { production_cost: nextProd, freight_cost: nextFreight });
       if (nextProd == null && nextFreight == null) {
         await tx.execute({
           sql: "DELETE FROM product_costs WHERE profile_id = ? AND asin = ? AND start_date = ''",
@@ -478,12 +626,85 @@ export async function updateProduct(db, profileId, input, { today = todayIn(proc
         });
       }
     }
+
+    // A carton edit names only the fields it changes; the rest keep their stored values.
+    if (carton && Object.keys(carton).length) {
+      const prev = (await tx.execute({
+        sql: "SELECT length_in, width_in, height_in, weight_lb, units_per_carton FROM product_cartons WHERE profile_id = ? AND asin = ?",
+        args: [profileId, asin],
+      })).rows[0];
+      const before = {
+        length: prev?.length_in ?? null, width: prev?.width_in ?? null, height: prev?.height_in ?? null,
+        weight: prev?.weight_lb ?? null, unitsPerCarton: prev?.units_per_carton ?? null,
+      };
+      const after = { ...before, ...carton };
+      logIfChanged("carton", before, after);
+      if (Object.values(after).every(v => v == null)) {
+        await tx.execute({ sql: "DELETE FROM product_cartons WHERE profile_id = ? AND asin = ?", args: [profileId, asin] });
+      } else {
+        await tx.execute({
+          sql: `INSERT INTO product_cartons (profile_id, asin, length_in, width_in, height_in, weight_lb, units_per_carton, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (profile_id, asin) DO UPDATE SET
+                  length_in = excluded.length_in, width_in = excluded.width_in, height_in = excluded.height_in,
+                  weight_lb = excluded.weight_lb, units_per_carton = excluded.units_per_carton, updated_at = excluded.updated_at`,
+          args: [profileId, asin, after.length, after.width, after.height, after.weight, after.unitsPerCarton, at],
+        });
+      }
+    }
+    // Advance monotonic settings_version even when cost/carton edits leave timestamps equal or delete rows.
+    if (!touchesSettings && touchesCostOrCarton) {
+      await tx.execute({
+        sql: `INSERT INTO product_settings (profile_id, asin, settings_version, updated_at) VALUES (?, ?, 1, ?)
+              ON CONFLICT (profile_id, asin) DO UPDATE SET settings_version = product_settings.settings_version + 1, updated_at = excluded.updated_at`,
+        args: [profileId, asin, at],
+      });
+    }
+    if (logs.length) await tx.batch(logs);
     await tx.commit();
   } finally {
     tx.close();
   }
 
   return refreshAfterMutation(db, profileId, asin, today);
+}
+
+/** Sets the Hide/show flag for one or more ASINs, logging each change. */
+export async function bulkSetProductHidden(db, profileId, input, { today = todayIn(process.env.AMAZON_ADS_TIME_ZONE || "America/Los_Angeles"), at = new Date().toISOString() } = {}) {
+  await migrate(db);
+  const { asins, hidden } = input || {};
+  if (!Array.isArray(asins) || !asins.length) throw new ProductInputError("Select at least one product.");
+  if (typeof hidden !== "boolean") throw new ProductInputError("Choose Yes or No first.");
+  const normalized = [...new Set(asins.map(normalizeAsin))];
+  const tx = await db.transaction("write");
+  try {
+    // Read in batches, so a large selection stays within SQLite's limit on bound values.
+    const prevByAsin = new Map();
+    for (let i = 0; i < normalized.length; i += 500) {
+      const part = normalized.slice(i, i + 500);
+      const existing = await tx.execute({
+        sql: `SELECT asin, hidden FROM product_settings WHERE profile_id = ? AND asin IN (${part.map(() => "?").join(", ")})`,
+        args: [profileId, ...part],
+      });
+      for (const r of existing.rows) prevByAsin.set(String(r.asin), Boolean(r.hidden));
+    }
+    const stmts = [];
+    for (const asin of normalized) {
+      stmts.push({
+        sql: `INSERT INTO product_settings (profile_id, asin, hidden, settings_version, updated_at) VALUES (?, ?, ?, 1, ?)
+              ON CONFLICT (profile_id, asin) DO UPDATE SET hidden = excluded.hidden, settings_version = product_settings.settings_version + 1, updated_at = excluded.updated_at`,
+        args: [profileId, asin, hidden ? 1 : 0, at],
+      });
+      const prev = prevByAsin.get(asin) ?? false;
+      if (prev !== hidden) stmts.push(changeLogStmt(profileId, asin, "hidden", prev, hidden, at));
+    }
+    await tx.batch(stmts);
+    await tx.commit();
+  } finally {
+    tx.close();
+  }
+  const state = await refreshAfterMutation(db, profileId, null, today);
+  return { ...state, updated: normalized.length };
 }
 
 /** Creates or updates a dated landing cost row in product_costs. */
@@ -805,6 +1026,7 @@ export async function handleProductsRoute(request, { db: getDatabase = () => mig
 
   try {
     if (body.action === "update") return json(await updateProduct(db, profileId, body, { today, at: new Date(now()).toISOString() }));
+    if (body.action === "bulkHide") return json(await bulkSetProductHidden(db, profileId, body, { today, at: new Date(now()).toISOString() }));
     if (body.action === "save-cost") return json(await saveLandingCost(db, profileId, body, { today, at: new Date(now()).toISOString() }));
     if (body.action === "delete-cost") return json(await deleteLandingCost(db, profileId, body, { today }));
     if (body.action === "refresh") {

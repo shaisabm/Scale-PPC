@@ -51,19 +51,24 @@
   // ---------- Server API ----------
   // JSON calls to this site's /api routes. A 401 sends the person to sign in, then back here.
   SP.signInPath = "/Identity/Login";
-  const apiCall = async (method, path, body) => {
+  const apiCall = async (method, path, body, opts = {}) => {
     const res = await fetch(path, {
       method,
       credentials: "same-origin",
       headers: body === undefined ? {} : { "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
+      ...(opts.signal ? { signal: opts.signal } : {}),
     });
-    const data = await res.json().catch(() => ({}));
+    // An empty or non-JSON body reads as {}; a cancelled request still fails as cancelled.
+    const data = await res.json().catch(err => {
+      if (opts.signal?.aborted) throw err;
+      return {};
+    });
     if (res.status === 401 && path !== "/api/login") location.assign(`${SP.signInPath}?next=${encodeURIComponent(location.pathname)}`);
     if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (HTTP ${res.status})`), { status: res.status });
     return data;
   };
-  SP.api = { get: path => apiCall("GET", path), post: (path, body = {}) => apiCall("POST", path, body), put: (path, body = {}) => apiCall("PUT", path, body), delete: path => apiCall("DELETE", path) };
+  SP.api = { get: (path, opts) => apiCall("GET", path, undefined, opts), post: (path, body = {}, opts) => apiCall("POST", path, body, opts), put: (path, body = {}, opts) => apiCall("PUT", path, body, opts), delete: (path, opts) => apiCall("DELETE", path, undefined, opts) };
 
   // ---------- Data source ----------
   // Production always shows the real account. Preview deployments and local development start on
@@ -291,12 +296,86 @@
     a.download = name; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
+  // Open dialogs, oldest first. Each makes everything behind it inert (older dialogs too) and keeps the
+  // list; one that closes while a newer dialog is open hands its list on, so the page only comes back
+  // once the last dialog closes.
+  const openModals = [];
   SP.modal = (title, body, onOk, okLabel = "Save") => {
     const m = document.createElement("div");
     m.className = "modal-wrap";
-    m.innerHTML = `<div class="modal" role="dialog" aria-label="${SP.esc(title)}"><div class="modal-head"><h3>${title}</h3><button class="note-x" data-close aria-label="Close">✕</button></div><div class="modal-body">${body}</div><div class="modal-foot"><button class="btn-outline" data-close>Cancel</button>${onOk ? `<button class="btn-dark" data-ok>${okLabel}</button>` : ""}</div></div>`;
+    m.innerHTML = `<div class="modal" role="dialog" tabindex="-1" aria-label="${SP.esc(title)}"><div class="modal-head"><h3>${title}</h3><button class="note-x" data-close aria-label="Close">✕</button></div><div class="modal-body">${body}</div><div class="modal-foot"><button class="btn-outline" data-close>Cancel</button>${onOk ? `<button class="btn-dark" data-ok>${okLabel}</button>` : ""}</div></div>`;
+    // The control that opened the dialog, which making the page inert takes focus from.
+    const opener = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
+    const entry = { modal: m, inerted: [] };
+    for (const el of [...document.body.children]) {
+      if (el instanceof HTMLElement && el.id !== "toast" && !el.hasAttribute("inert")) {
+        el.setAttribute("inert", "");
+        if ("inert" in el) el.inert = true;
+        entry.inerted.push(el);
+      }
+    }
+    openModals.push(entry);
+    let obs = null;
+    const uninert = el => {
+      if ("inert" in el) el.inert = false;
+      el.removeAttribute("inert");
+    };
+    const restoreInert = () => {
+      obs?.disconnect();
+      const at = openModals.indexOf(entry);
+      if (at < 0) return;
+      openModals.splice(at, 1);
+      const remaining = openModals[openModals.length - 1];
+      if (remaining) {
+        for (const el of entry.inerted) {
+          if (el === remaining.modal) uninert(el);
+          else if (!remaining.inerted.includes(el)) remaining.inerted.push(el);
+        }
+        if (!remaining.modal.contains(document.activeElement)) {
+          if (opener?.isConnected && !opener.closest("[inert]")) opener.focus();
+          else if (remaining.modal.isConnected) {
+            const dlg = remaining.modal.querySelector('[role="dialog"]');
+            if (dlg instanceof HTMLElement) dlg.focus();
+          }
+        }
+        return;
+      }
+      for (const el of entry.inerted) uninert(el);
+      if (opener?.isConnected && !opener.closest("[inert]")) opener.focus();
+    };
+    if (typeof MutationObserver === "function") {
+      obs = new MutationObserver(records => {
+        if (!m.isConnected) {
+          restoreInert();
+          return;
+        }
+        // What the page adds behind the newest dialog becomes inert with the rest; pop-ups, other
+        // dialogs and the toast, which open from or above it, don't.
+        if (openModals[openModals.length - 1] !== entry) return;
+        for (const record of records) {
+          for (const el of record.addedNodes) {
+            if (!(el instanceof HTMLElement) || el.parentNode !== document.body || el.id === "toast" || el.hasAttribute("inert")) continue;
+            if (el.matches(".modal-wrap, .popover, .om-wrap")) continue;
+            el.setAttribute("inert", "");
+            if ("inert" in el) el.inert = true;
+            entry.inerted.push(el);
+          }
+        }
+      });
+      obs.observe(document.body, { childList: true });
+    }
+    const origRemove = m.remove.bind(m);
+    m.remove = () => {
+      origRemove();
+      restoreInert();
+    };
     document.body.appendChild(m);
+    const focusable = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    const initialFocus = m.querySelector(".modal-body")?.querySelector(focusable)
+      || m.querySelector('.modal-foot [data-close], .modal-foot [data-ok], [data-close], [role="dialog"]');
+    if (initialFocus instanceof HTMLElement) initialFocus.focus();
     m.addEventListener("click", e => {
+      if (m.dataset.saving === "1") return;
       if (e.target === m || e.target.closest("[data-close]")) m.remove();
       else if (e.target.closest("[data-ok]")) { if (onOk(m) !== false) m.remove(); }
     });

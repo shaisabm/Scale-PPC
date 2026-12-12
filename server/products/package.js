@@ -261,6 +261,8 @@ export async function listProductPackages(db, { profileId }) {
 
 function parsePositiveMeasure(raw, label) {
   if (raw == null || raw === "") return null;
+  // Number() would read [12] as 12 and true as 1.
+  if (typeof raw !== "number" && typeof raw !== "string") throw new Error(`${label} must be greater than 0.`);
   const num = Number(raw);
   if (!Number.isFinite(num) || num <= 0) throw new Error(`${label} must be greater than 0.`);
   const rounded = round(num, 4);
@@ -272,6 +274,9 @@ function parsePositiveMeasure(raw, label) {
 
 function parseUnitsPerCarton(raw) {
   if (raw == null || raw === "") return null;
+  if (typeof raw !== "number" && typeof raw !== "string") throw new Error("Units per carton must be a whole number of 1 or more.");
+  // Text must be digits: Number() would round "1.00000000000000001" to a whole 1.
+  if (typeof raw === "string" && !/^\+?\d+$/.test(raw.trim())) throw new Error("Units per carton must be a whole number of 1 or more.");
   const num = Number(raw);
   if (!Number.isSafeInteger(num) || num < 1) throw new Error("Units per carton must be a whole number of 1 or more.");
   return num;
@@ -284,6 +289,21 @@ function isPlainObject(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Validates only the carton fields `carton` names, on the same terms as saveProductCarton, for an
+ * edit that changes some fields and keeps the rest (Products > Hide/show). Blank clears a field.
+ */
+export function parseCartonFields(carton) {
+  if (!isPlainObject(carton)) throw new Error("Carton details must be an object.");
+  const badKey = Object.keys(carton).find(key => !CARTON_FIELDS.has(key));
+  if (badKey !== undefined) throw new Error(`Unknown carton field: ${badKey}.`);
+  const labels = { length: "Carton length (inch)", width: "Carton width (inch)", height: "Carton height (inch)", weight: "Carton weight (lb)" };
+  const out = {};
+  for (const key of Object.keys(labels)) if (Object.hasOwn(carton, key)) out[key] = parsePositiveMeasure(carton[key], labels[key]);
+  if (Object.hasOwn(carton, "unitsPerCarton")) out.unitsPerCarton = parseUnitsPerCarton(carton.unitsPerCarton);
+  return out;
 }
 
 /**
@@ -310,21 +330,35 @@ export async function saveProductCarton(db, { profileId, asin, carton, now = () 
   const unitsPerCarton = parseUnitsPerCarton(input.unitsPerCarton);
   const at = typeof now === "function" ? now() : String(now);
 
-  if (length == null && width == null && height == null && weight == null && unitsPerCarton == null) {
-    await db.execute({ sql: "DELETE FROM product_cartons WHERE profile_id = ? AND asin = ?", args: [profileId, targetAsin] });
-  } else {
-    await db.execute({
-      sql: `INSERT INTO product_cartons (profile_id, asin, length_in, width_in, height_in, weight_lb, units_per_carton, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (profile_id, asin) DO UPDATE SET
-              length_in = excluded.length_in,
-              width_in = excluded.width_in,
-              height_in = excluded.height_in,
-              weight_lb = excluded.weight_lb,
-              units_per_carton = excluded.units_per_carton,
-              updated_at = excluded.updated_at`,
-      args: [profileId, targetAsin, length, width, height, weight, unitsPerCarton, at],
+  const tx = await db.transaction("write");
+  try {
+    if (length == null && width == null && height == null && weight == null && unitsPerCarton == null) {
+      await tx.execute({ sql: "DELETE FROM product_cartons WHERE profile_id = ? AND asin = ?", args: [profileId, targetAsin] });
+    } else {
+      await tx.execute({
+        sql: `INSERT INTO product_cartons (profile_id, asin, length_in, width_in, height_in, weight_lb, units_per_carton, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT (profile_id, asin) DO UPDATE SET
+                length_in = excluded.length_in,
+                width_in = excluded.width_in,
+                height_in = excluded.height_in,
+                weight_lb = excluded.weight_lb,
+                units_per_carton = excluded.units_per_carton,
+                updated_at = excluded.updated_at`,
+        args: [profileId, targetAsin, length, width, height, weight, unitsPerCarton, at],
+      });
+    }
+    await tx.execute({
+      sql: `INSERT INTO product_settings (profile_id, asin, settings_version, updated_at) VALUES (?, ?, 1, ?)
+            ON CONFLICT (profile_id, asin) DO UPDATE SET settings_version = product_settings.settings_version + 1, updated_at = excluded.updated_at`,
+      args: [profileId, targetAsin, at],
     });
+    await tx.commit();
+  } catch (err) {
+    await tx.rollback().catch(() => {});
+    throw err;
+  } finally {
+    tx.close();
   }
 
   return {

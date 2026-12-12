@@ -1,12 +1,39 @@
 /* Products section: details, inventory value, ROI, package, hide/show, custom COGS, bulk operations. */
 (() => {
   "use strict";
-  const SP = window.SP, { $, svg, ICON: I, money, pct, int, ctl } = SP;
+  const SP = window.SP, { $, $$, svg, ICON: I, money, pct, int, ctl } = SP;
   const dotted = v => `<span class="dotu">${v}</span>`;
   const P = SP.PRODUCTS;
   const thumbCol = { key: "p", label: "Product", muted: true, fmt: p => SP.thumb(p) };
   const blank = "<span class='dim'>..</span>";
   const ellipsis = "<span class='dim'>...</span>";
+
+  const SAMPLE_META = {
+    [P[0].asin]: { packageDimensions: { length: 17.874, width: 8.11, height: 2.874 }, unitWeight: 4.3439 },
+    [P[1].asin]: { packageDimensions: { length: 17.795, width: 8.07, height: 2.835 }, unitWeight: 4.5 },
+    [P[2].asin]: { packageDimensions: { length: 7.87, width: 4.72, height: 2.83 }, unitWeight: 1.2 },
+  };
+  const makeSampleProducts = () => P.map(p => ({
+    asin: p.asin,
+    sku: p.sku,
+    defaultSku: p.sku,
+    title: p.title,
+    price: p.price,
+    status: "Active",
+    hidden: false,
+    image: null,
+    hue: p.hue,
+    packageDimensions: SAMPLE_META[p.asin]?.packageDimensions || null,
+    unitWeight: SAMPLE_META[p.asin]?.unitWeight ?? null,
+    productionCost: p.cost || null,
+    freightCost: null,
+    productionTime: null,
+    freightTime: null,
+    stocks: { production: 0, inbound: 0, inboundTo3pl: 0, inboundToAwd: 0, tpl: 0, tplToFba: 0 },
+    carton: { length: null, width: null, height: null, weight: null, unitsPerCarton: null },
+    preferredSku: "",
+  }));
+  let sampleProducts = makeSampleProducts();
 
   // ---------- Product details ----------
   const PRODUCT_ORDER_KEY = "products-details";
@@ -1088,25 +1115,574 @@
   };
 
   // ---------- Hide/show ----------
+  const hsThumb = p => (p?.image
+    ? `<img class="zero-thumb" src="${SP.esc(p.image)}" alt="${SP.esc(p.title || p.asin)}" title="${SP.esc(p.title || p.asin)}" loading="lazy">`
+    : p?.hue != null
+      ? SP.thumb(p, "sm")
+      : `<span class="zero-product" title="${SP.esc(p?.asin || "")}" aria-label="Product image unavailable">▣</span>`);
+  // /api/products answers in the Products page's shape (shared with /Products): its preferred SKU
+  // (else first known SKU) is shown as the SKU, and lead times are productionLeadTime/freightLeadTime.
+  const fromProductsApi = p => ({
+    ...p,
+    sku: p.preferredSku || p.skus?.[0] || "",
+    defaultSku: "defaultSku" in p
+      ? (p.defaultSku || "")
+      : (p.preferredSkuSetting
+        ? ((p.skus || []).find(s => s !== p.preferredSkuSetting) || "")
+        : (p.preferredSku || p.skus?.[0] || "")),
+    // The modal edits the stored override, not the fallback the API also calls preferredSku.
+    preferredSku: p.preferredSkuSetting ?? "",
+    productionTime: p.productionLeadTime ?? null,
+    freightTime: p.freightLeadTime ?? null,
+  });
+  const toProductsApi = patch => {
+    const out = { ...patch };
+    if ("productionTime" in out) { out.productionLeadTime = out.productionTime; delete out.productionTime; }
+    if ("freightTime" in out) { out.freightLeadTime = out.freightTime; delete out.freightTime; }
+    return out;
+  };
+  // A write that committed but whose list reload failed.
+  const reloadErrorOf = res => res?.refreshFailed ? (res.refreshError || "Could not reload products.") : "";
+
+  const toHideShowRow = p => ({
+    _k: p.asin,
+    hide: p.hidden ? "Yes" : "No",
+    status: p.status || "Active",
+    p: { asin: p.asin, sku: p.sku || "", title: p.title || "", image: p.image || null, hue: p.hue, data: p },
+    price: p.price ?? null,
+    title: p.title || "",
+    asin: p.asin,
+    sku: p.sku || "",
+    action: "",
+  });
+  const hideShowCols = () => [
+    { key: "hide", label: "Hide" },
+    { key: "status", label: "Status", filterText: v => v || "Unavailable" },
+    { key: "p", label: "Product", muted: true, sort: false, filterable: false, fmt: hsThumb },
+    { key: "price", label: "Price", align: "r", numeric: true, fmt: v => (v == null ? "" : money(v)), filterText: v => (v == null ? "Unavailable" : money(v)) },
+    { key: "title", label: "Title", sort: false, w: 300, fmt: v => `<span class="clamp2 wide">${SP.esc(v || "")}</span>`, filterText: v => v || "Unavailable" },
+    { key: "asin", label: "ASIN", sort: false, filterText: v => v || "Unavailable" },
+    { key: "sku", label: "SKU", sort: false, filterText: v => v || "Unavailable" },
+    { key: "action", label: "Action", muted: true, sort: false, filterable: false, fmt: (_, r) => `<button type="button" class="ic-btn hs-edit-btn" data-edit-product="${SP.esc(r.asin)}" aria-label="${SP.esc(`Edit product ${r.asin}`)}" title="Edit product">${svg(I.editSquare)}</button>` },
+  ];
+  const csvSafe = value => {
+    const text = String(value ?? "");
+    return /^[\s\u00a0]*[=+\-@]|^[\t\r]/.test(text) ? `'${text}` : text;
+  };
+  const fmtDec = v => (v == null || v === "" ? "" : Number(v).toFixed(2));
+  const fmtNum = v => (v == null || v === "" ? "" : String(v));
+  const modalRow = (label, tip, inputHtml) => `<label class="prod-edit-row"><span class="prod-edit-lab">${label}${tip ? `<span class="prod-edit-info" title="${SP.esc(tip)}">${svg(I.info)}</span>` : ""}</span>${inputHtml}</label>`;
+  const numInput = (name, value, { step = "1", min = "0" } = {}) => `<input class="prod-edit-in" type="number" step="${step}" min="${min}" name="${name}" value="${SP.esc(value)}">`;
+  const readOptNumber = (form, name, label, { integer = false, defaultZero = false } = {}) => {
+    const el = $(`[name=${name}]`, form);
+    if (el.validity?.badInput) {
+      throw new Error(`${label} must be ${integer ? "a whole number of 0 or more" : "0 or more"}.`);
+    }
+    const raw = el.value.trim();
+    if (!raw) return defaultZero ? 0 : null;
+    if (integer && !/^\+?\d+$/.test(raw)) {
+      throw new Error(`${label} must be a whole number of 0 or more.`);
+    }
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0 || (integer && !Number.isSafeInteger(n))) {
+      throw new Error(`${label} must be ${integer ? "a whole number of 0 or more" : "0 or more"}.`);
+    }
+    return n;
+  };
+
   SP.pages["/Products/HideShow"] = {
     title: "Hide/show product",
     render() {
-      const rows = P.map(p => ({ _k: p.asin, hide: "No", status: "Active", p, price: p.price, title: p.title, asin: p.asin, sku: p.sku }));
-      return `<div class="frow tight"><div class="joined">${ctl.select("Hide product?", ["Yes", "No"], "short")}<button class="btn-dark sq" data-update>Update</button></div></div>
-        ${SP.grid({ id: "hs", check: true, cols: [{ key: "hide", label: "Hide", filter: true }, { key: "status", label: "Status", filter: true }, thumbCol, { key: "price", label: "Price", align: "r", filter: true, fmt: money }, { key: "title", label: "Title", filter: true, fmt: v => `<span class="clamp2 wide">${SP.esc(v)}</span>` }, { key: "asin", label: "ASIN", filter: true, sort: false }, { key: "sku", label: "SKU", filter: true, sort: false }], rows })}`;
+      const real = SP.usesRealData();
+      const rows = real ? [] : sampleProducts.map(toHideShowRow);
+      return `${SP.actions([{ icon: "refresh", label: "Refresh products", act: "refresh" }, { icon: "download", label: "Download as CSV", act: "hscsv" }])}
+        <div class="frow tight"><div class="joined">${ctl.select("Hide product?", ["Yes", "No"], "short")}<button type="button" class="btn-dark sq" data-update>Update</button></div></div>
+        <p class="muted" data-hs-status role="status"${real ? "" : " hidden"}>${real ? "Loading products…" : ""}</p>
+        <div class="hs-grid">${SP.grid({ id: "hs", check: true, columnFilters: new Map(), colWidths: new Map(), empty: "No products found.", cols: hideShowCols(), rows })}</div>`;
     },
     wire(root) {
-      root.addEventListener("click", e => {
-        if (!e.target.closest("[data-update]")) return;
-        const v = $("[data-select]", root).dataset.value, sel = SP.gridChecked("hs");
-        if (!v) return SP.toast("Choose Yes or No first.");
-        if (!sel.length) return SP.toast("Select at least one product.");
-        SP._grids.hs.rows.forEach(r => { if (sel.includes(r._k)) r.hide = v; });
-        SP._grids.hs.checked.clear(); SP.refreshGrid("hs");
-        SP.toast(`${sel.length} product${sel.length > 1 ? "s" : ""} updated.`);
+      const real = SP.usesRealData();
+      const grid = SP._grids.hs;
+      const statusEl = $("[data-hs-status]", root);
+      const refreshBtn = $("[data-act=refresh]", root);
+      const updateBtn = $("[data-update]", root);
+      let products = real ? [] : sampleProducts;
+      let busy = false;
+      let reloadRequired = false;
+      let opGen = 0;
+      let completedGen = 0;
+      // Where a refresh the time limit cut short left off; the next one resumes there.
+      let refreshCursor = null;
+
+      const setBusy = on => {
+        busy = on;
+        if (refreshBtn) refreshBtn.disabled = on;
+        if (updateBtn) updateBtn.disabled = on;
+      };
+      const focusAfterSave = asin => {
+        if (!root.isConnected) return;
+        const match = $$("[data-edit-product]", root).find(b => b.dataset.editProduct === asin);
+        (match || $('[data-gsearch="hs"]', root) || updateBtn || refreshBtn)?.focus();
+      };
+      const syncProducts = (nextList, { clearChecked = false, focusAsin = null } = {}) => {
+        products = nextList;
+        const byAsin = new Set(products.map(p => p.asin));
+        if (clearChecked) grid.checked.clear();
+        else for (const k of [...grid.checked]) if (!byAsin.has(k)) grid.checked.delete(k);
+        grid.rows = products.map(toHideShowRow);
+        SP.refreshGrid("hs");
+        if (focusAsin) focusAfterSave(focusAsin);
+      };
+      const applyResponse = (seq, onApply) => {
+        if (!root.isConnected || seq <= completedGen || seq !== opGen) return false;
+        completedGen = seq;
+        onApply();
+        return true;
+      };
+      const showStatus = (msg = "", isError = false) => {
+        if (!statusEl) return;
+        statusEl.textContent = msg;
+        statusEl.hidden = !msg;
+        statusEl.className = isError ? "zero-status" : "muted";
+      };
+      const mergeProductUpdate = (item, patch) => {
+        let nextSku = item.sku;
+        if ("preferredSku" in patch) {
+          nextSku = patch.preferredSku || item.defaultSku || "";
+        }
+        return {
+          ...item,
+          ...patch,
+          sku: nextSku,
+          ...(patch.stocks ? { stocks: { ...item.stocks, ...patch.stocks } } : {}),
+          ...(patch.carton ? { carton: { ...item.carton, ...patch.carton } } : {}),
+        };
+      };
+      const postWithTimeout = async (body, timeoutMessage) => {
+        const ac = typeof AbortController === "function" ? new AbortController() : null;
+        const waitMs = Number(SP.PRODUCTS_SAVE_TIMEOUT_MS) > 0 ? Number(SP.PRODUCTS_SAVE_TIMEOUT_MS) : 30_000;
+        let timeoutErr = null;
+        let timeoutId;
+        const timeoutPromise = new Promise((_, reject) => {
+          timeoutId = setTimeout(() => {
+            reloadRequired = true;
+            timeoutErr = Object.assign(new Error(timeoutMessage), { name: "SaveTimeoutError" });
+            reject(timeoutErr);
+            ac?.abort();
+          }, waitMs);
+        });
+        try {
+          return await Promise.race([
+            SP.api.post("/api/products", body, ac ? { signal: ac.signal } : undefined),
+            timeoutPromise,
+          ]);
+        } catch (err) {
+          throw timeoutErr || err;
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      };
+      const load = async ({ focusAsin = null, statusPrefix = "" } = {}) => {
+        if (!real) {
+          syncProducts(sampleProducts, { focusAsin });
+          showStatus("");
+          return;
+        }
+        const seq = ++opGen;
+        setBusy(true);
+        showStatus("Loading products…");
+        try {
+          const data = await SP.api.get("/api/products");
+          if (!Array.isArray(data?.products)) throw new Error("Couldn't read the product list.");
+          applyResponse(seq, () => {
+            syncProducts(data.products.map(fromProductsApi), { focusAsin });
+            showStatus("");
+          });
+        } catch (err) {
+          applyResponse(seq, () => showStatus(statusPrefix ? `${statusPrefix}${err.message}` : err.message, true));
+        } finally {
+          if (root.isConnected) setBusy(false);
+        }
+      };
+
+      const openEditModal = (p, trigger) => {
+        const d = p.packageDimensions;
+        const dimsLine = d ? `${d.length} x ${d.width} x ${d.height} inches` : "Unavailable";
+        const wtLine = p.unitWeight != null ? `${p.unitWeight} pounds` : "Unavailable";
+        const formId = `prod-edit-form-${SP.esc(p.asin)}`;
+        const initProdCost = fmtDec(p.productionCost);
+        const initFreightCost = fmtDec(p.freightCost);
+        const body = `<form id="${formId}" data-prod-edit-form>
+          <div class="prod-edit-summary">
+            <div class="prod-edit-thumb">${hsThumb(p)}</div>
+            <div class="prod-edit-meta">
+              <div class="prod-edit-title">${SP.esc(p.title || p.asin)}</div>
+              <div>ASIN: ${SP.esc(p.asin)}</div>
+              <div>Package Dimensions: ${SP.esc(dimsLine)}</div>
+              <div>Unit Weight: ${SP.esc(wtLine)}</div>
+            </div>
+          </div>
+          <p class="prod-edit-err" data-prod-edit-err role="alert" hidden></p>
+          <div class="prod-edit-cols">
+            <div class="prod-edit-col">
+              <section class="prod-edit-card">
+                <h4>Cost of Goods</h4>
+                ${modalRow("Production cost", "Unit manufacturing cost in USD.", numInput("productionCost", initProdCost, { step: "0.01" }))}
+                ${modalRow("Freight cost", "Per-unit freight cost in USD.", numInput("freightCost", initFreightCost, { step: "0.01" }))}
+              </section>
+              <section class="prod-edit-card">
+                <h4>Stocks</h4>
+                ${modalRow("Production", "Units currently in production.", numInput("stockProduction", String(p.stocks?.production ?? 0)))}
+                ${modalRow("Inbound", "Units currently inbound to Amazon FBA.", numInput("stockInbound", String(p.stocks?.inbound ?? 0)))}
+                ${modalRow("Inbound to 3PL", "Units in transit to a 3PL warehouse.", numInput("stockInboundTo3pl", String(p.stocks?.inboundTo3pl ?? 0)))}
+                ${modalRow("Inbound to AWD", "Units in transit to Amazon Warehousing & Distribution.", numInput("stockInboundToAwd", String(p.stocks?.inboundToAwd ?? 0)))}
+                ${modalRow("3PL", "Units stored at a 3PL warehouse.", numInput("stockTpl", String(p.stocks?.tpl ?? 0)))}
+                ${modalRow("3PL to FBA", "Units in transit from 3PL to Amazon FBA.", numInput("stockTplToFba", String(p.stocks?.tplToFba ?? 0)))}
+                ${modalRow("Discontinued / hide", "Hide discontinued or unwanted products.", `<span class="prod-edit-chk-wrap"><input type="checkbox" name="hidden" ${p.hidden ? "checked" : ""} aria-label="Discontinued / hide"></span>`)}
+              </section>
+              <section class="prod-edit-card">
+                <h4>Misc</h4>
+                ${modalRow("Preferred SKU", "", `<input class="prod-edit-in" type="text" name="preferredSku" value="${SP.esc(p.preferredSku || "")}">`)}
+              </section>
+            </div>
+            <div class="prod-edit-col">
+              <section class="prod-edit-card">
+                <h4>Lead time (days)</h4>
+                ${modalRow("Production time", "Manufacturing lead time in days.", numInput("productionTime", fmtNum(p.productionTime)))}
+                ${modalRow("Freight time", "Shipping transit time in days.", numInput("freightTime", fmtNum(p.freightTime)))}
+              </section>
+              <section class="prod-edit-card">
+                <h4>Carton details</h4>
+                ${modalRow("Length (Inch)", "Master carton length in inches.", numInput("cartonLength", fmtNum(p.carton?.length), { step: "any" }))}
+                ${modalRow("Width (Inch)", "Master carton width in inches.", numInput("cartonWidth", fmtNum(p.carton?.width), { step: "any" }))}
+                ${modalRow("Height (Inch)", "Master carton height in inches.", numInput("cartonHeight", fmtNum(p.carton?.height), { step: "any" }))}
+                ${modalRow("Weight (LB)", "Master carton weight in pounds.", numInput("cartonWeight", fmtNum(p.carton?.weight), { step: "any" }))}
+                ${modalRow("Units per carton", "Sellable units packed per carton.", numInput("unitsPerCarton", fmtNum(p.carton?.unitsPerCarton)))}
+              </section>
+            </div>
+          </div>
+        </form>`;
+
+        let saving = false;
+        let dismissedBySave = false;
+        let handledInClick = false;
+        const submitEdit = modal => {
+          if (saving || dismissedBySave || !modal.isConnected) return false;
+          const form = $("[data-prod-edit-form]", modal);
+          const errEl = $("[data-prod-edit-err]", modal);
+          errEl.hidden = true;
+          if (reloadRequired) {
+            errEl.textContent = "Previous save timed out with an unknown outcome. Reload the page before retrying.";
+            errEl.hidden = false;
+            return false;
+          }
+          if (real && busy) {
+            errEl.textContent = "Wait for the current update to finish before saving.";
+            errEl.hidden = false;
+            return false;
+          }
+          const payload = {};
+          try {
+            const prodCostEl = $("[name=productionCost]", form);
+            if (prodCostEl.validity?.badInput || prodCostEl.value.trim() !== initProdCost) {
+              const productionCost = readOptNumber(form, "productionCost", "Production cost");
+              if (productionCost !== (p.productionCost ?? null)) payload.productionCost = productionCost;
+            }
+            const freightCostEl = $("[name=freightCost]", form);
+            if (freightCostEl.validity?.badInput || freightCostEl.value.trim() !== initFreightCost) {
+              const freightCost = readOptNumber(form, "freightCost", "Freight cost");
+              if (freightCost !== (p.freightCost ?? null)) payload.freightCost = freightCost;
+            }
+            const productionTime = readOptNumber(form, "productionTime", "Production time", { integer: true });
+            if (productionTime !== (p.productionTime ?? null)) payload.productionTime = productionTime;
+            const freightTime = readOptNumber(form, "freightTime", "Freight time", { integer: true });
+            if (freightTime !== (p.freightTime ?? null)) payload.freightTime = freightTime;
+
+            const stockDefs = [
+              ["production", "stockProduction", "Production"],
+              ["inbound", "stockInbound", "Inbound"],
+              ["inboundTo3pl", "stockInboundTo3pl", "Inbound to 3PL"],
+              ["inboundToAwd", "stockInboundToAwd", "Inbound to AWD"],
+              ["tpl", "stockTpl", "3PL"],
+              ["tplToFba", "stockTplToFba", "3PL to FBA"],
+            ];
+            const changedStocks = {};
+            for (const [key, field, label] of stockDefs) {
+              const val = readOptNumber(form, field, label, { integer: true, defaultZero: true });
+              if (val !== Number(p.stocks?.[key] ?? 0)) changedStocks[key] = val;
+            }
+            if (Object.keys(changedStocks).length) payload.stocks = changedStocks;
+
+            const hidden = Boolean($("[name=hidden]", form).checked);
+            if (hidden !== Boolean(p.hidden)) payload.hidden = hidden;
+            const preferredSku = $("[name=preferredSku]", form).value.trim();
+            if (preferredSku !== String(p.preferredSku || "")) payload.preferredSku = preferredSku;
+
+            const cartonDefs = [
+              { key: "length", field: "cartonLength", label: "Length (Inch)", integer: false },
+              { key: "width", field: "cartonWidth", label: "Width (Inch)", integer: false },
+              { key: "height", field: "cartonHeight", label: "Height (Inch)", integer: false },
+              { key: "weight", field: "cartonWeight", label: "Weight (LB)", integer: false },
+              { key: "unitsPerCarton", field: "unitsPerCarton", label: "Units per carton", integer: true },
+            ];
+            const changedCarton = {};
+            for (const { key, field, label, integer } of cartonDefs) {
+              const val = readOptNumber(form, field, label, { integer });
+              // As the server requires (blank clears): sizes above 0, and at least 1 unit per carton.
+              if (val !== null && (integer ? val < 1 : val <= 0)) throw new Error(`${label} must be ${integer ? "a whole number of 1 or more" : "greater than 0"}.`);
+              if (val !== (p.carton?.[key] ?? null)) changedCarton[key] = val;
+            }
+            if (Object.keys(changedCarton).length) payload.carton = changedCarton;
+          } catch (err) {
+            errEl.textContent = err.message;
+            errEl.hidden = false;
+            return false;
+          }
+          if (!real) {
+            dismissedBySave = true;
+            modal.remove();
+            sampleProducts = sampleProducts.map(item => (item.asin === p.asin ? mergeProductUpdate(item, payload) : item));
+            syncProducts(sampleProducts, { focusAsin: p.asin });
+            SP.toast(`Saved ${p.asin}.`);
+            return false;
+          }
+          const okBtn = $("[data-ok]", modal);
+          const cancelBtns = $$("[data-close]", modal);
+          const formInputs = $$("input", form);
+          const setSaving = on => {
+            saving = on;
+            if (on) modal.dataset.saving = "1";
+            else delete modal.dataset.saving;
+            if (okBtn) {
+              okBtn.disabled = on || reloadRequired;
+              okBtn.textContent = on ? "Saving…" : (reloadRequired ? "Reload to retry" : "Save");
+            }
+            for (const b of cancelBtns) b.disabled = on;
+            for (const el of formInputs) el.disabled = on;
+            setBusy(on);
+          };
+          const seq = ++opGen;
+          setSaving(true);
+          postWithTimeout(
+            // expectedVersion: the server refuses this save if the product changed since this view was
+            // read, so a timed-out save that lands late can't overwrite a newer one.
+            { action: "update", asin: p.asin, expectedVersion: p.settingsVersion ?? "", ...toProductsApi(payload) },
+            "Save timed out; the server outcome is unknown. Reload the page before retrying.",
+          ).then(
+            res => {
+              setSaving(false);
+              dismissedBySave = true;
+              modal.remove();
+              if (res?.saved !== true) {
+                focusAfterSave(p.asin);
+                // Answered without a readable confirmation: show what the server has, without saving again.
+                if (root.isConnected) SP.toast(`Couldn't confirm the save for ${p.asin}; reloading list…`);
+                void load({ focusAsin: p.asin, statusPrefix: `Couldn't confirm the save for ${p.asin}, and couldn't reload the list: ` });
+                return;
+              }
+              const hasProducts = Array.isArray(res.products);
+              const hasProduct = Boolean(res.product && typeof res.product === "object" && !Array.isArray(res.product));
+              const optimisticList = products.map(item => (item.asin === p.asin ? mergeProductUpdate(item, payload) : item));
+              const nextList = hasProducts
+                ? res.products.map(fromProductsApi)
+                : (hasProduct ? products.map(item => (item.asin === p.asin ? fromProductsApi(res.product) : item)) : optimisticList);
+              if (!applyResponse(seq, () => syncProducts(nextList, { focusAsin: p.asin }))) {
+                focusAfterSave(p.asin);
+              }
+              const needsReload = !hasProducts && (Boolean(reloadErrorOf(res)) || (!hasProduct && ("products" in res || "product" in res)));
+              if (root.isConnected) SP.toast(needsReload ? `Saved ${p.asin}; reloading list…` : `Saved ${p.asin}.`);
+              if (needsReload) void load({ focusAsin: p.asin, statusPrefix: `Saved ${p.asin}, but couldn't refresh list: ` });
+            },
+            err => {
+              setSaving(false);
+              if (!modal.isConnected) return;
+              errEl.textContent = err.message;
+              errEl.hidden = false;
+              if (err.name === "SaveTimeoutError") {
+                (cancelBtns[cancelBtns.length - 1] || cancelBtns[0])?.focus();
+              }
+            },
+          );
+          return false;
+        };
+        const m = SP.modal(`Edit product ${p.asin}`, body, modal => {
+          handledInClick = true;
+          queueMicrotask(() => { handledInClick = false; });
+          return submitEdit(modal);
+        });
+        const okBtn = $("[data-ok]", m);
+        if (okBtn) {
+          okBtn.type = "submit";
+          okBtn.setAttribute("form", formId);
+          if (reloadRequired) {
+            okBtn.disabled = true;
+            okBtn.textContent = "Reload to retry";
+          }
+        }
+        if (reloadRequired) {
+          const errEl = $("[data-prod-edit-err]", m);
+          if (errEl) {
+            errEl.textContent = "Previous save timed out with an unknown outcome. Reload the page before retrying.";
+            errEl.hidden = false;
+          }
+        }
+        m.classList.add("prod-edit-modal");
+        const dialog = $('[role="dialog"]', m);
+        dialog.setAttribute("aria-modal", "true");
+        dialog.setAttribute("tabindex", "-1");
+        const restoreFocus = () => {
+          // A refresh while the dialog was open re-renders the grid and drops the original button.
+          if (trigger?.isConnected) trigger.focus();
+          else focusAfterSave(p.asin);
+        };
+        const handleKeydown = e => {
+          if (!m.isConnected || m.hasAttribute("inert")) return false;
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!saving) {
+              m.remove();
+              restoreFocus();
+            }
+            return true;
+          }
+          if (e.key !== "Tab") return false;
+          const focusable = $$("button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex='-1'])", m);
+          if (!focusable.length) {
+            e.preventDefault();
+            dialog.focus();
+            return true;
+          }
+          const first = focusable[0];
+          const last = focusable.at(-1);
+          const active = document.activeElement;
+          if (!m.contains(active) || (e.shiftKey && active === dialog)) {
+            e.preventDefault();
+            (e.shiftKey ? last : first).focus();
+            return true;
+          }
+          if ((!e.shiftKey && active === last) || (e.shiftKey && active === first)) {
+            e.preventDefault();
+            (e.shiftKey ? last : first).focus();
+            return true;
+          }
+          return true;
+        };
+        const onDocKeydown = e => {
+          if (!m.isConnected) { document.removeEventListener("keydown", onDocKeydown); return; }
+          if (!m.contains(e.target)) handleKeydown(e);
+        };
+        document.addEventListener("keydown", onDocKeydown);
+        const origCloseModal = m.remove;
+        m.remove = () => {
+          document.removeEventListener("keydown", onDocKeydown);
+          origCloseModal();
+        };
+        m.addEventListener("click", () => { if (!m.isConnected && !dismissedBySave) restoreFocus(); });
+        m.addEventListener("keydown", e => { handleKeydown(e); });
+        $("[data-prod-edit-form]", m).addEventListener("submit", e => {
+          e.preventDefault();
+          if (!handledInClick) submitEdit(m);
+        });
+        $("[name=productionCost]", m)?.focus();
+      };
+
+      root.addEventListener("click", async e => {
+        const editBtn = e.target.closest("[data-edit-product]");
+        if (editBtn) {
+          const item = products.find(p => p.asin === editBtn.dataset.editProduct);
+          if (item) openEditModal(item, editBtn);
+          return;
+        }
+        if (e.target.closest("[data-act='hscsv']")) {
+          const rows = SP.gridFilteredRows("hs");
+          SP.downloadCSV("hide-show-products.csv", [
+            ["Hide", "Status", "Price", "Title", "ASIN", "SKU"],
+            ...rows.map(r => [r.hide, r.status, r.price == null ? "" : Number(r.price).toFixed(2), csvSafe(r.title), csvSafe(r.asin), csvSafe(r.sku)]),
+          ]);
+          return;
+        }
+        if (e.target.closest("[data-act='refresh']")) {
+          if (!real) { SP.toast("Products refreshed."); return; }
+          if (busy) return;
+          const seq = ++opGen;
+          setBusy(true);
+          showStatus("Refreshing products…");
+          try {
+            const restart = e.shiftKey;
+            const res = await SP.api.post("/api/products", {
+              action: "refresh",
+              ...(refreshCursor && !restart ? { cursor: refreshCursor } : {}),
+              ...(restart ? { reset: true } : {}),
+            });
+            // Unreadable: keep the list and any pending resume cursor shown rather than clear them.
+            if (!Array.isArray(res?.products)) throw new Error("Refreshed, but couldn't read the product list. Reload the page to see it.");
+            refreshCursor = res.summary?.nextCursor || null;
+            if (refreshBtn) {
+              refreshBtn.title = refreshCursor ? `Partially refreshed. Click to resume from ${refreshCursor} (Shift+click to restart).` : "Refresh products";
+            }
+            applyResponse(seq, () => {
+              syncProducts(res.products.map(fromProductsApi));
+              showStatus(res.warnings?.length ? `Refreshed with notes: ${res.warnings.join("; ")}` : "", Boolean(res.warnings?.length));
+            });
+            if (root.isConnected) SP.toast("Products refreshed.");
+          } catch (err) {
+            applyResponse(seq, () => showStatus(err.message, true));
+            if (root.isConnected) SP.toast(err.message);
+          } finally {
+            setBusy(false);
+          }
+          return;
+        }
+        if (e.target.closest("[data-update]")) {
+          if (busy) return;
+          if (reloadRequired) return SP.toast("Previous save outcome is unknown. Reload the page before retrying.");
+          const v = $("[data-select]", root).dataset.value;
+          const sel = SP.gridChecked("hs");
+          if (!v) return SP.toast("Choose Yes or No first.");
+          if (!sel.length) return SP.toast("Select at least one product.");
+          const hidden = v === "Yes";
+          if (!real) {
+            const selected = new Set(sel);
+            sampleProducts = sampleProducts.map(p => (selected.has(p.asin) ? { ...p, hidden } : p));
+            syncProducts(sampleProducts, { clearChecked: true });
+            SP.toast(`${sel.length} product${sel.length > 1 ? "s" : ""} updated.`);
+            return;
+          }
+          const seq = ++opGen;
+          setBusy(true);
+          let reloadNeeded = false;
+          try {
+            const res = await postWithTimeout(
+              { action: "bulkHide", asins: sel, hidden },
+              "Update timed out; the server outcome is unknown. Reload the page before retrying.",
+            );
+            if (res?.saved !== true) {
+              // Answered without a readable confirmation: reload rather than assume it saved.
+              if (root.isConnected) SP.toast("Couldn't confirm the update; reloading list…");
+              reloadNeeded = true;
+            } else {
+              const hasProducts = Array.isArray(res.products);
+              const selected = new Set(sel);
+              const nextList = hasProducts ? res.products.map(fromProductsApi) : products.map(p => (selected.has(p.asin) ? { ...p, hidden } : p));
+              applyResponse(seq, () => syncProducts(nextList, { clearChecked: true }));
+              reloadNeeded = !hasProducts && (Boolean(reloadErrorOf(res)) || "products" in res);
+              if (root.isConnected) SP.toast(reloadNeeded ? "Updated; reloading list…" : `${sel.length} product${sel.length > 1 ? "s" : ""} updated.`);
+            }
+          } catch (err) {
+            if (err.name === "SaveTimeoutError") applyResponse(seq, () => showStatus(err.message, true));
+            if (root.isConnected) SP.toast(err.message);
+          } finally {
+            setBusy(false);
+          }
+          if (reloadNeeded) void load({ statusPrefix: "Couldn't reload the list after the update: " });
+        }
       });
+
+      load();
     },
   };
+  SP.pages["/Products/HideShow/Index"] = SP.pages["/Products/HideShow"];
 
   // ---------- Custom COGS ----------
   SP.pages["/Products/COGS"] = {

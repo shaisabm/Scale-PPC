@@ -463,11 +463,18 @@ export async function applyCatalogWrite(tx, { profileId, date, at, fetched }) {
   }
   if (snapDone || snapNewer) {
     // A newer partial fetch still updates catalog details (guarded per row by catalog_at / updated_at),
-    // while preserving today's done/newer snapshot and statuses.
+    // and a newer catalog 404 marks the ASIN Inactive while keeping today's done/newer snapshot unchanged.
     const productWritten = fetched.kind === "partial" && !snapNewer
       ? await writeCatalogDetails(tx, { profileId, asin, at, catalog: fetched.catalog })
       : false;
-    return { status: "preserved", productWritten, dayWritten: false, snapshotDone: snapDone };
+    let statusWritten = false;
+    if (!snapNewer && fetched.statusStmts?.length) {
+      for (const stmt of fetched.statusStmts) {
+        const r = await tx.execute(stmt);
+        if (r.rowsAffected > 0) statusWritten = true;
+      }
+    }
+    return { status: "preserved", productWritten, statusWritten, dayWritten: false, snapshotDone: snapDone };
   }
   const productWritten = fetched.kind === "partial" ? await writeCatalogDetails(tx, { profileId, asin, at, catalog: fetched.catalog }) : false;
   for (const stmt of fetched.statusStmts || []) await tx.execute(stmt);
@@ -510,7 +517,7 @@ async function commitCatalogDefault(db, { profileId, date, at, fetched }) {
   const tx = await db.transaction("write");
   try {
     const res = await applyCatalogWrite(tx, { profileId, date, at, fetched });
-    if (res.status === "committed" || res.productWritten) {
+    if (res.status === "committed" || res.productWritten || res.statusWritten) {
       if (res.productWritten) await tx.execute(roiRevisionStmt(profileId, at));
       await tx.commit();
     }
@@ -520,15 +527,23 @@ async function commitCatalogDefault(db, { profileId, date, at, fetched }) {
   }
 }
 
+const pickImageFromGroup = images => {
+  const main = images.filter(img => img?.link && img.variant === "MAIN");
+  const sized = main.slice().sort((a, b) => (Number(a.height) || 0) - (Number(b.height) || 0));
+  const pick = sized.find(img => Number(img.height) >= 75) || sized[0] || images.find(img => img?.link);
+  return String(pick?.link || "");
+};
+
 const mainImageOf = (data, marketplaceId) => {
   const groups = Array.isArray(data?.images) ? data.images : [];
   const preferred = marketplaceId ? groups.filter(g => g?.marketplaceId === marketplaceId) : [];
-  const ordered = preferred.length ? [...preferred, ...groups.filter(g => g?.marketplaceId !== marketplaceId)] : groups;
-  const all = ordered.flatMap(g => (Array.isArray(g?.images) ? g.images : []));
-  const main = all.filter(img => img?.link && img.variant === "MAIN");
-  const sized = main.slice().sort((a, b) => (Number(a.height) || 0) - (Number(b.height) || 0));
-  const pick = sized.find(img => Number(img.height) >= 75) || sized[0] || all.find(img => img?.link);
-  return String(pick?.link || "");
+  const other = marketplaceId ? groups.filter(g => g?.marketplaceId !== marketplaceId) : groups;
+  for (const subset of [preferred, other]) {
+    if (!subset.length) continue;
+    const link = pickImageFromGroup(subset.flatMap(g => (Array.isArray(g?.images) ? g.images : [])));
+    if (link) return link;
+  }
+  return "";
 };
 
 /**

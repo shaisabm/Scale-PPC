@@ -337,6 +337,76 @@ describe("Selling Partner sync limits and recovery", () => {
     expect((await db.execute("SELECT rank FROM sp_bsr WHERE profile_id = '111' AND date = '2026-12-10' AND asin = 'B0RANK0001'")).rows).toEqual([]);
   });
 
+  it("prefers the requested marketplace's MAIN image over smaller images in other marketplaces", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const sp = {
+      marketplaceId: "ATVPDKIKX0DER",
+      async request(method, path) {
+        if (path.startsWith("/catalog/")) {
+          const fallbackOnly = path.includes("B0FALLBK01");
+          return {
+            status: 200,
+            data: {
+              summaries: [{ itemName: "Rope" }],
+              images: [
+                {
+                  marketplaceId: "A1F83G8C2ARO7P",
+                  images: [{ variant: "MAIN", height: 100, link: "https://m.media-amazon.com/images/I/uk-100.jpg" }],
+                },
+                {
+                  marketplaceId: "ATVPDKIKX0DER",
+                  images: fallbackOnly ? [] : [{ variant: "MAIN", height: 500, link: "https://m.media-amazon.com/images/I/us-500.jpg" }],
+                },
+              ],
+              salesRanks: [],
+              relationships: [],
+              attributes: {},
+            },
+          };
+        }
+        return { status: 404, data: {} };
+      },
+    };
+    await refreshCatalog(db, sp, "111", "2026-12-11", ["B0USMAIN01", "B0FALLBK01"], "2026-12-11T10:00:00Z");
+    const { rows } = await db.execute("SELECT asin, image_url FROM sp_products WHERE profile_id = '111' ORDER BY asin");
+    expect(rows.map(r => [r.asin, r.image_url])).toEqual([
+      ["B0FALLBK01", "https://m.media-amazon.com/images/I/uk-100.jpg"],
+      ["B0USMAIN01", "https://m.media-amazon.com/images/I/us-500.jpg"],
+    ]);
+  });
+
+  it("marks an Active ASIN Inactive when a later same-day catalog lookup returns 404 while preserving the done snapshot", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    const sp = {
+      marketplaceId: "M",
+      async request(method, path) {
+        if (path.startsWith("/catalog/")) {
+          return { status: 200, data: { summaries: [{ itemName: "Active Item" }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+        }
+        if (path.startsWith("/products/pricing")) {
+          return { status: 200, data: { payload: [{ ASIN: "B0DELIST01", status: "Success", Product: { Offers: [{ BuyingPrice: { ListingPrice: { Amount: 19.99 } }, FulfillmentChannel: "AMAZON", SellerSKU: "SKU-DEL" }] } }] } };
+        }
+        return { status: 200, data: { payload: { FeesEstimateResult: { FeesEstimate: { FeeDetailList: [] } } } } };
+      },
+    };
+    await refreshCatalog(db, sp, "111", "2026-12-11", ["B0DELIST01"], "2026-12-11T10:00:00Z");
+    const sp404 = {
+      marketplaceId: "M",
+      async request(method, path) {
+        return path.startsWith("/catalog/") ? { status: 404, data: {} } : sp.request(method, path);
+      },
+    };
+    const res = await refreshCatalog(db, sp404, "111", "2026-12-11", ["B0DELIST01"], "2026-12-11T11:00:00Z");
+    expect(res).toEqual({ errors: ["B0DELIST01: catalog HTTP 404"], complete: true });
+
+    const prodRow = (await db.execute("SELECT status, status_updated_at FROM sp_products WHERE profile_id = '111' AND asin = 'B0DELIST01' AND sku = 'SKU-DEL'")).rows[0];
+    expect([prodRow.status, prodRow.status_updated_at]).toEqual(["Inactive", "2026-12-11T11:00:00Z"]);
+    const statusRow = (await db.execute("SELECT status, updated_at FROM sp_product_statuses WHERE profile_id = '111' AND asin = 'B0DELIST01'")).rows[0];
+    expect([statusRow.status, statusRow.updated_at]).toEqual(["Inactive", "2026-12-11T11:00:00Z"]);
+    const snapRow = (await db.execute("SELECT status, synced_at FROM sp_catalog_snapshots WHERE profile_id = '111' AND date = '2026-12-11' AND asin = 'B0DELIST01'")).rows[0];
+    expect([snapRow.status, snapRow.synced_at]).toEqual(["done", "2026-12-11T10:00:00Z"]);
+  });
+
   it("stores each catalog product as it goes, so a run stopped by its time limit or a throttle carries on next time", async () => {
     const db = await migrate(createClient({ url: ":memory:" }));
     const asins = ["B0A0000001", "B0A0000002", "B0A0000003"];

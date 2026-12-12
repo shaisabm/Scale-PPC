@@ -1,5 +1,6 @@
 import { migrate } from "../db.js";
 import { addDays, isoDate, todayIn } from "../http.js";
+import { HIDDEN_ASINS_SQL, toHiddenAsinSet } from "../products/hidden.js";
 import { roiRevisionStmt } from "../spapi/sync.js";
 import { normalizeProductSet, productList } from "./zero-sales.js";
 
@@ -97,9 +98,18 @@ export async function refreshProducts(db, ads, profileId, at = new Date().toISOS
       ...existing.filter(a => notThisPass(updatedByAsin)(a) && notThisPass(attemptedByAsin)(a)),
     ];
   let updated = 0;
-  for (let i = 0; i < asins.length; i += PAGE) {
+  for (let idx = 0; idx < asins.length;) {
     deadline.throwIfAborted();
-    const pageAsins = asins.slice(i, i + PAGE);
+    if (idx > 0 && excludeAsins != null) {
+      const latestHidden = toHiddenAsinSet((await db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] })).rows);
+      for (const a of latestHidden) excluded.add(a);
+    }
+    const pageAsins = [];
+    while (idx < asins.length && pageAsins.length < PAGE) {
+      const candidate = asins[idx++];
+      if (!excluded.has(candidate)) pageAsins.push(candidate);
+    }
+    if (!pageAsins.length) break;
     const { status, data } = await ads.request("POST", "/product/metadata", {
       profileId,
       signal: deadline,

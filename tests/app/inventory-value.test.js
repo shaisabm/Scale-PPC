@@ -937,6 +937,23 @@ describe("/Products/InventoryValue", () => {
       await vi.waitFor(() => expect(document.querySelector('[data-act="refresh"]').disabled).toBe(false));
       expect(gridRows().map(r => r.dataset.k)).toEqual(["B0INVSHW02"]);
       expect(sumRow().children[15].textContent).toBe("10");
+
+      // Hiding the last remaining row with a stored snapshot shows the Hide/show guidance instead of missing snapshots.
+      document.querySelector('[data-inv-edit="B0INVSHW02"]').click();
+      const hideLast = document.querySelector(".prod-edit-modal");
+      hideLast.querySelector('[name="hidden"]').checked = true;
+      hideLast.querySelector("[data-ok]").click();
+      await vi.waitFor(() => expect(updatePosts).toHaveLength(3));
+      updatePosts[2].resolve(json({ saved: true, products: [], product: null }));
+      await vi.waitFor(() => expect(gridRows()).toHaveLength(0));
+
+      // Re-open on a store where all stored inventory is already hidden on initial GET.
+      vi.stubGlobal("fetch", vi.fn(async () => json({ snapshotDate: "2026-12-07", rows: [], hiddenAsins: ["B0INVHID01"] })));
+      openApp("/Products/InventoryValue", { env: "production" });
+      await vi.waitFor(() => expect(document.querySelector("[data-inv-status]").hidden).toBe(false));
+      const statusHtml = document.querySelector("[data-inv-status]").innerHTML;
+      expect(statusHtml).toContain("/Products/HideShow");
+      expect(statusHtml).not.toContain("No products or inventory snapshots stored yet");
     });
   });
 });

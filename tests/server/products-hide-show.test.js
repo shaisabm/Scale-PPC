@@ -896,5 +896,32 @@ describe("Products settings and collector follow-ups", () => {
       await bulkSetProductHidden(db, PROFILE, { asins: ["B0CARTLOC1"], hidden: false }, { today: "2026-12-10", at: "2026-12-12T01:00:00Z" });
       expect((await productOf(db, "B0CARTLOC1")).stocks.production).toBe(20);
     });
+
+    it("excludes ASINs hidden between paginated Ads metadata requests", async () => {
+      const db = await memDb();
+      const extraAsins = Array.from({ length: 301 }, (_, i) => `B0PAG${String(i).padStart(5, "0")}`);
+      const targetHide = extraAsins[300];
+      const pages = [];
+      const ads = {
+        async request(_m, _p, { body }) {
+          pages.push([...body.asins]);
+          if (pages.length === 1) {
+            await db.execute({
+              sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, ?, 1, '2026-12-12T00:00:00Z')",
+              args: [PROFILE, targetHide],
+            });
+          }
+          return { status: 200, data: { ProductMetadataList: [] } };
+        },
+      };
+
+      await refreshProducts(db, ads, PROFILE, "2026-12-12T01:00:00Z", {
+        extraAsins,
+        extraOnly: true,
+        excludeAsins: [],
+      });
+      expect(pages).toHaveLength(1);
+      expect(pages[0]).not.toContain(targetHide);
+    });
   });
 });

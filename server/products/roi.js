@@ -1,7 +1,7 @@
 import { ADS_KNOWN_ASINS_SQL, adsKnownAsinArgs, imageSource, refreshProducts } from "../ads/products.js";
 import { migrate } from "../db.js";
 import { addDays, todayIn } from "../http.js";
-import { HIDDEN_ASINS_SQL, toHiddenAsinSet } from "./hidden.js";
+import { HIDDEN_ASINS_SQL, isAsinHidden, toHiddenAsinSet } from "./hidden.js";
 import { costOn } from "../mcp/lib/products.js";
 import { DeadlineReached, applyCatalogWrite, inventorySyncedOn, isNewerTimestamp, knownAsins, refreshCatalog, refreshInventory, roiRevisionStmt } from "../spapi/sync.js";
 
@@ -742,14 +742,14 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
   const saveExpectedFeeIfAllowed = async (tx, asin, rawFee) => {
     const feeVal = round2(Number(rawFee));
     if (feeVal == null || !Number.isFinite(feeVal)) return false;
-    const [settingRes, hiddenRes] = await Promise.all([
+    const [settingRes, hidden] = await Promise.all([
       tx.execute({
         sql: "SELECT manual_rev FROM product_roi_settings WHERE profile_id = ? AND asin = ?",
         args: [profileId, asin],
       }),
-      tx.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] }),
+      isAsinHidden(tx, profileId, asin),
     ]);
-    if (toHiddenAsinSet(hiddenRes.rows).has(asin)) return false;
+    if (hidden) return false;
     const existingSetting = settingRes.rows[0];
     const cutoffRev = claim.cutoffs && Object.hasOwn(claim.cutoffs, asin) ? claim.cutoffs[asin] : claim.startedRev;
     if (Number(existingSetting?.manual_rev || 0) > cutoffRev) return false;
@@ -793,6 +793,7 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
   const cat = await refreshCatalog(db, sp, profileId, today, claim.targetAsins, at, {
     timeUp,
     stepTimeUp: timeUp,
+    shouldSkip: asin => isAsinHidden(db, profileId, asin),
     async commitWrite(_db, _stmts, _meta, fetched) {
       // Verify generation ownership and scoped freshness inside one write transaction, commit
       // catalog rows (and confirmed expected fee when requested), and bump rev together.
@@ -851,10 +852,17 @@ async function refreshRoiCatalog(db, sp, profileId, today, at, {
       const { state, changed: stateChanged } = pruneTargetState(parseTargetState(row.target_asins), hiddenSet);
       const persisted = state?.todo;
       const coveredSet = new Set(claim.targetAsins);
+      const allSet = new Set(state?.all || []);
+      const newlyVisible = state ? asins.filter(a => !hiddenSet.has(a) && !allSet.has(a) && !coveredSet.has(a)) : [];
+      if (newlyVisible.length) {
+        state.all = [...new Set([...state.all, ...newlyVisible])].sort();
+        state.todo = [...new Set([...state.todo, ...newlyVisible])].sort();
+        state.retry = [...new Set([...state.retry, ...newlyVisible])].sort();
+      }
       const lastDone = String(row.last_asin || "");
-      // Failed fetches keep the generation open for the next run to try again.
-      if (!persisted || persisted.some(t => !coveredSet.has(t) && t > lastDone) || state.retry.length) {
-        if (state && stateChanged) {
+      // Failed fetches or ASINs unhidden mid-run keep the generation open for the next run to try again.
+      if (!persisted || newlyVisible.length || persisted.some(t => !coveredSet.has(t) && t > lastDone) || state.retry.length) {
+        if (state && (stateChanged || newlyVisible.length)) {
           await tx.execute({
             sql: "UPDATE product_roi_refresh SET target_asins = ? WHERE profile_id = ? AND kind = ? AND generation = ? AND status = 'partial'",
             args: [serializeTargetState(state), profileId, kind, claim.generation],

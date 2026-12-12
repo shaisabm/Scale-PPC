@@ -5,7 +5,7 @@ import { requireUser } from "../auth.js";
 import { getDb, migrate } from "../db.js";
 import { addDays, json, todayIn } from "../http.js";
 import { round } from "../mcp/lib/metrics.js";
-import { HIDDEN_ASINS_SQL, toHiddenAsinSet } from "./hidden.js";
+import { HIDDEN_ASINS_SQL, isAsinHidden, toHiddenAsinSet } from "./hidden.js";
 import { STOCK_STAGE_MAP, hasNonZeroSettingStocks, resolveSyncedStocks, writeStockLocationsTx } from "./stock-sync.js";
 import { createSpClient, hasSpCredentials, spConfig } from "../spapi/client.js";
 import { catalogRemaining, knownAsins, refreshCatalog, refreshInventory } from "../spapi/sync.js";
@@ -158,7 +158,7 @@ async function readInventoryState(db, { profileId, today }) {
     { sql: "SELECT asin, title, image_url FROM ads_products WHERE profile_id = ?", args: [profileId] },
     { sql: "SELECT * FROM product_stock_locations WHERE profile_id = ?", args: [profileId] },
     {
-      sql: `SELECT asin, hidden, stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba, updated_at
+      sql: `SELECT asin, hidden, stock_production, stock_inbound, stock_inbound_3pl, stock_inbound_awd, stock_3pl, stock_3pl_fba, stocks_updated_at, updated_at
             FROM product_settings WHERE profile_id = ?`,
       args: [profileId],
     },
@@ -422,7 +422,10 @@ export async function refreshInventoryValue(db, { sp, ads, profileId, adsProfile
         const due = await catalogRemaining(db, profileId, today, asins);
         const dueSet = new Set(due);
         const orderedAsins = [...due, ...asins.filter(a => !dueSet.has(a))];
-        const { errors: catErrors, complete } = await refreshCatalog(db, sp, profileId, today, orderedAsins, at, { timeUp });
+        const { errors: catErrors, complete } = await refreshCatalog(db, sp, profileId, today, orderedAsins, at, {
+          timeUp,
+          shouldSkip: asin => isAsinHidden(db, profileId, asin),
+        });
         errors.push(...catErrors);
         if (!complete && timeUp()) errors.push("Catalog refresh reached the time limit; remaining products can be refreshed again.");
       } catch (err) {

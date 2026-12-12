@@ -2491,4 +2491,74 @@ describe("ROI retry bookkeeping, fee amounts, prices and freshness", () => {
     expect(feeResult.products.map(p => [p.asin, p.expFee])).toEqual([["B0UNHIDE01", 6.4]]);
     expect((await db.execute({ sql: "SELECT * FROM product_roi_settings WHERE profile_id = ? AND asin = 'B0MIDHIDE2'", args: [profileId] })).rows).toEqual([]);
   });
+
+  it("skips dispatch for ASINs hidden mid-catalog loop, reopens completion when hidden ASINs are unhidden, and queries single-ASIN visibility", async () => {
+    const profileId = stubEnv();
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0AAA11111', 'S-1', 'First Visible', 25, 3.75, 5.10, 0, 25, '2026-12-10T10:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0BBB22222', 'S-2', 'Hidden Mid Catalog', 25, 3.75, 5.10, 0, 25, '2026-12-10T10:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: `INSERT INTO sp_products (profile_id, asin, sku, title, price, referral_fee, fba_fee, other_fees, fees_price, updated_at)
+              VALUES (?, 'B0CCC33333', 'S-3', 'Unhidden Mid Run', 25, 3.75, 5.10, 0, 25, '2026-12-10T10:00:00Z')`,
+        args: [profileId],
+      },
+      {
+        sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0CCC33333', 1, '2026-12-10T11:00:00Z')",
+        args: [profileId],
+      },
+    ], "write");
+
+    const origExec = db.execute.bind(db);
+    const fullHiddenCalls = [];
+    const txOrig = db.transaction.bind(db);
+    vi.spyOn(db, "transaction").mockImplementation(async mode => {
+      const tx = await txOrig(mode);
+      const tExec = tx.execute.bind(tx);
+      tx.execute = async stmt => {
+        const sql = String(stmt?.sql ?? stmt);
+        if (sql === "SELECT asin FROM product_settings WHERE profile_id = ? AND hidden = 1") fullHiddenCalls.push(sql);
+        return tExec(stmt);
+      };
+      return tx;
+    });
+
+    const spSeen = [];
+    const sp = {
+      marketplaceId: MARKETPLACE,
+      async request(_m, path) {
+        if (path.startsWith("/fba/inventory")) return { status: 200, data: { payload: { inventorySummaries: [] } } };
+        if (path.startsWith("/catalog/")) {
+          const asin = path.split("/").pop().split("?")[0];
+          spSeen.push(asin);
+          if (asin === "B0AAA11111") {
+            await origExec({ sql: "INSERT OR REPLACE INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0BBB22222', 1, '2026-12-11T12:00:00Z')", args: [profileId] });
+            await origExec({ sql: "UPDATE product_settings SET hidden = 0 WHERE profile_id = ? AND asin = 'B0CCC33333'", args: [profileId] });
+          }
+          return { status: 200, data: { summaries: [{ itemName: `Item ${asin}` }], images: [], salesRanks: [], relationships: [], attributes: {} } };
+        }
+        if (path.startsWith("/products/pricing")) return offer(25, "SKU");
+        return feeEstimate(6.2);
+      },
+    };
+
+    const first = await updateExpectedFulfillmentFees(db, { profileId, sp, now: () => NOW });
+    expect(spSeen).toEqual(["B0AAA11111"]);
+    expect(first.complete).toBe(false);
+    // Only claim + completion read the full hidden list (never once per saved fee write).
+    expect(fullHiddenCalls).toHaveLength(2);
+
+    const second = await updateExpectedFulfillmentFees(db, { profileId, sp, now: () => NOW + 1000 });
+    expect(second.complete).toBe(true);
+    expect(spSeen).toEqual(["B0AAA11111", "B0CCC33333"]);
+    expect(second.products.map(p => p.asin)).toEqual(["B0AAA11111", "B0CCC33333"]);
+  });
 });

@@ -253,8 +253,13 @@
     _simPrice: null,
   });
 
+  const effectiveDatedCost = (landingCosts, todayIso) => (landingCosts || [])
+    .filter(c => c.startDate && c.startDate <= todayIso && (!c.endDate || c.endDate >= todayIso))
+    .sort((a, b) => b.startDate.localeCompare(a.startDate))[0] || null;
+
   const sampleRoiRows = () => sampleProducts.filter(p => !isSampleHidden(p.asin)).map((sp, i) => {
     const ref = P.find(x => x.asin === sp.asin) || P[i] || sp;
+    const effCost = effectiveDatedCost(sp.landingCosts, SP.iso(SP.today));
     return normalizeRoiRow({
       asin: sp.asin,
       sku: sp.sku,
@@ -262,8 +267,9 @@
       title: sp.title,
       image: null,
       price: sp.price,
-      cost: sp.productionCost ?? null,
-      freight: sp.freightCost ?? null,
+      cost: effCost ? (effCost.productionCost ?? null) : (sp.productionCost ?? null),
+      freight: effCost ? (effCost.freightCost ?? null) : (sp.freightCost ?? null),
+      costStartDate: effCost ? effCost.startDate : "",
       expFee: sp.expFee ?? null,
       fee: ref.fee ? ref.fee : null,
       referral: round2(sp.price * 0.15),
@@ -811,9 +817,6 @@
   const PRODUCT_SEARCH_FIELDS = ["status", "obsoleteDisplay", "asin", "parentAsin", "title", "preferredSku", "shortName", "parentShortName", "note"];
 
   const fmtDashDate = iso => (/^\d{4}-\d{2}-\d{2}$/.test(iso || "") ? SP.dash(new Date(`${iso}T12:00:00`)) : "");
-  const effectiveDatedCost = (landingCosts, todayIso) => (landingCosts || [])
-    .filter(c => c.startDate && c.startDate <= todayIso && (!c.endDate || c.endDate >= todayIso))
-    .sort((a, b) => b.startDate.localeCompare(a.startDate))[0] || null;
 
   const sampleProductsData = () => ({
     updatedAt: null,
@@ -1714,6 +1717,10 @@
     ];
   }
 
+  const invEmptyStatusHtml = (payload, hasHidden = Boolean(payload?.hiddenAsins?.length)) => (payload?.snapshotDate && hasHidden
+    ? `All stored inventory products are currently hidden. Open <a href="/Products/HideShow">Hide/show products</a> to restore them.`
+    : "No products or inventory snapshots stored yet. Click <b>Refresh products</b> to pull live SP-API inventory and catalog data.");
+
   SP.pages["/Products/InventoryValue"] = {
     title: "Inventory value",
     load() {
@@ -1725,7 +1732,7 @@
       const statusHtml = data?.warning
         ? `<div class="zero-status" data-inv-status>${SP.esc(data.warning)}</div>`
         : SP.usesRealData() && !rows.length
-          ? `<div class="zero-status" data-inv-status>No products or inventory snapshots stored yet. Click <b>Refresh products</b> to pull live SP-API inventory and catalog data.</div>`
+          ? `<div class="zero-status" data-inv-status>${invEmptyStatusHtml(data)}</div>`
           : `<div data-inv-status hidden></div>`;
       return `${SP.actions([{ icon: "refresh", label: "Refresh products", act: "refresh" }, { icon: "download", label: "Download as CSV", act: "invcsv" }])}
         ${SP.note("Tip: You can change the Price to simulate the projected inventory value based on the new price. Don't worry! The selling price will not be saved to database.")}
@@ -1748,12 +1755,16 @@
       const g = SP._grids.inv;
       let editing = null;
       let refreshing = false;
+      let lastSnapshotDate = data?.snapshotDate || null;
       g.cols = invCols(() => editing);
       SP.refreshGrid("inv");
 
       const statusEl = $("[data-inv-status]", root);
       const metaEl = $(".meta", root);
+      const hiddenAsins = new Set();
+      const confirmedHiddenOp = new Map();
       const paintStatus = payload => {
+        if (payload && "snapshotDate" in payload) lastSnapshotDate = payload.snapshotDate || null;
         if (!statusEl) return;
         if (payload?.warning) {
           statusEl.hidden = false;
@@ -1762,14 +1773,16 @@
         } else if (SP.usesRealData() && !g.rows.length) {
           statusEl.hidden = false;
           statusEl.className = "zero-status";
-          statusEl.innerHTML = "No products or inventory snapshots stored yet. Click <b>Refresh products</b> to pull live SP-API inventory and catalog data.";
+          statusEl.innerHTML = invEmptyStatusHtml(
+            { ...payload, snapshotDate: payload?.snapshotDate ?? lastSnapshotDate },
+            Boolean(hiddenAsins.size || payload?.hiddenAsins?.length),
+          );
         } else {
           statusEl.hidden = true;
           statusEl.textContent = "";
         }
         if (metaEl) metaEl.textContent = invMetaText(payload);
       };
-      paintStatus(data);
 
       const focusActiveInput = () => {
         const input = $("[data-inv-input]", root);
@@ -1811,8 +1824,6 @@
       const saveChains = new Map();
       const priceOverrides = new Map();
       const invEditCache = new Map();
-      const hiddenAsins = new Set();
-      const confirmedHiddenOp = new Map();
       const syncHiddenAsins = (payload, opCutoff = Infinity) => {
         const serverHidden = Array.isArray(payload?.hiddenAsins)
           ? new Set(payload.hiddenAsins.filter(Boolean))
@@ -1837,6 +1848,7 @@
         }
       };
       syncHiddenAsins(data);
+      paintStatus(data);
 
       // A row the server no longer returns, kept or recreated here for counts saved since: no stock but
       // those counts. A rollback that leaves it empty removes it.
@@ -2203,6 +2215,7 @@
                 refreshGridKeepingDraft(() => {
                   g.rows = g.rows.filter(r => r.asin !== targetAsin);
                 });
+                paintStatus({ snapshotDate: lastSnapshotDate, hiddenAsins: [...hiddenAsins] });
                 focusInvRow(targetAsin);
                 SP.toast(`Saved ${targetAsin}.`);
                 return;
@@ -2421,9 +2434,14 @@
       let nextLocalSeq = 0;
       let appliedLocalSeq = 0;
       const roiEditCache = new Map();
-      const roiHiddenAtSeq = new Map();
+      const roiHiddenAt = new Map();
       const roiPendingEdits = new Map();
       const hiddenDrafts = new Map();
+      const isRoiEntrySuperseded = (entry, localSeq, snapRev) => {
+        if (!entry) return true;
+        if (entry.rev != null && typeof snapRev === "number") return snapRev >= entry.rev;
+        return localSeq >= entry.seq;
+      };
       const openSimInput = (td, row, val = row.price ?? "", { select = true, start = null, end = null } = {}) => {
         if (!td || !row) return false;
         td.innerHTML = `<input class="cellin" type="number" step="0.01" min="0" data-sim-input="${SP.esc(row._k)}" value="${SP.esc(val)}" aria-label="Simulate selling price for ${SP.esc(row.sku || row.asin)}">`;
@@ -2446,7 +2464,7 @@
           }
         }
       };
-      const syncFromServer = (products, { preserveSim = true, localSeq = Infinity } = {}) => {
+      const syncFromServer = (products, { preserveSim = true, localSeq = Infinity, snapRev = null } = {}) => {
         if (!preserveSim) hiddenDrafts.clear();
         const activeEl = document.activeElement;
         const activeDraft = preserveSim && activeEl instanceof HTMLInputElement && root.contains(activeEl) && activeEl.dataset.simInput
@@ -2456,11 +2474,20 @@
         const simByAsin = preserveSim
           ? new Map(g.rows.filter(r => r._simPrice != null).map(r => [r.asin, r._simPrice]))
           : new Map();
-        g.rows = (products || []).filter(item => !item.hidden && (roiHiddenAtSeq.get(item.asin) || 0) <= localSeq).map(item => {
+        g.rows = (products || []).filter(item => {
+          if (item.hidden) return false;
+          const hiddenEntry = roiHiddenAt.get(item.asin);
+          if (!hiddenEntry) return true;
+          if (isRoiEntrySuperseded(hiddenEntry, localSeq, snapRev)) {
+            roiHiddenAt.delete(item.asin);
+            return true;
+          }
+          return false;
+        }).map(item => {
           const row = normalizeRoiRow(item);
           const pendingEdit = roiPendingEdits.get(row.asin);
           if (pendingEdit) {
-            if (pendingEdit.seq <= localSeq) {
+            if (isRoiEntrySuperseded(pendingEdit, localSeq, snapRev)) {
               roiPendingEdits.delete(row.asin);
             } else {
               let edited = false;
@@ -2483,11 +2510,12 @@
       };
       const applySnapshot = (localSeq, res, { preserveSim = true } = {}) => {
         const nextAsOf = typeof res?.asOf === "string" ? res.asOf : "";
-        if (typeof res?.rev === "number") {
-          if (res.rev < appliedRev) return false;
-          if (res.rev === appliedRev && appliedAsOf && nextAsOf && nextAsOf < appliedAsOf) return false;
+        const snapRev = typeof res?.rev === "number" ? res.rev : null;
+        if (snapRev != null) {
+          if (snapRev < appliedRev) return false;
+          if (snapRev === appliedRev && appliedAsOf && nextAsOf && nextAsOf < appliedAsOf) return false;
           if (nextAsOf && (!appliedAsOf || nextAsOf > appliedAsOf)) appliedAsOf = nextAsOf;
-          appliedRev = res.rev;
+          appliedRev = snapRev;
         } else if (localSeq < appliedLocalSeq) {
           return false;
         } else if (nextAsOf && (!appliedAsOf || nextAsOf > appliedAsOf)) {
@@ -2495,7 +2523,7 @@
         }
         if (localSeq > appliedLocalSeq) appliedLocalSeq = localSeq;
         if (!Array.isArray(res?.products)) return Boolean(res?.reloadRequired);
-        syncFromServer(res.products, { preserveSim, localSeq });
+        syncFromServer(res.products, { preserveSim, localSeq, snapRev });
         return true;
       };
 
@@ -2758,12 +2786,7 @@
           product: initialProd,
           trigger,
           real: SP.usesRealData(),
-          loadProduct: async () => {
-        while (pendingPkgUpdates.get(targetAsin)) {
-          await pendingPkgUpdates.get(targetAsin).tail.catch(() => {});
-        }
-        return fetchSingleProductForModal(targetAsin);
-      },
+          loadProduct: () => fetchSingleProductForModal(targetAsin),
           onSampleSave: payload => {
             const updated = applySampleProductUpdate(targetAsin, payload);
             appliedLocalSeq = ++nextLocalSeq;
@@ -2788,24 +2811,42 @@
               ...toProductsApi(payload),
             }).then(res => ({ res, seq }));
           },
-          onSaved: ({ res }, payload, current) => {
+          onSaved: async ({ res, seq }, payload, current) => {
+            const hasRev = typeof res?.rev === "number";
+            if ((hasRev && res.rev < appliedRev) || (!hasRev && seq < appliedLocalSeq)) {
+              if (!hasRev && seq < appliedLocalSeq) {
+                const reloadSeq = ++nextLocalSeq;
+                await SP.api.get("/api/products?view=roi")
+                  .then(d => { if (root.isConnected) applySnapshot(reloadSeq, d, { preserveSim: true }); })
+                  .catch(() => {});
+              }
+              focusRoiBtn(targetAsin);
+              if (root.isConnected) SP.toast("Saved on server; kept newer changes.");
+              return;
+            }
             const completeSeq = ++nextLocalSeq;
             if (completeSeq > appliedLocalSeq) appliedLocalSeq = completeSeq;
+            const completeRev = hasRev ? res.rev : null;
+            const reconcileRoi = () => {
+              const reloadSeq = ++nextLocalSeq;
+              return SP.api.get("/api/products?view=roi")
+                .then(d => { if (root.isConnected) applySnapshot(reloadSeq, d, { preserveSim: true }); })
+                .catch(() => {});
+            };
             if (payload.hidden || res?.product?.hidden || (res && "product" in res && !res.product && !res.refreshFailed)) {
-              roiHiddenAtSeq.set(targetAsin, completeSeq);
+              roiHiddenAt.set(targetAsin, { seq: completeSeq, rev: completeRev });
               roiPendingEdits.delete(targetAsin);
               roiEditCache.delete(targetAsin);
               g.rows = g.rows.filter(x => x.asin !== targetAsin);
               SP.refreshGrid("roi");
               focusRoiBtn(targetAsin);
               SP.toast(`Saved ${targetAsin}.`);
+              if (hasRev || res?.refreshFailed) await reconcileRoi();
               return;
             }
             if (payload.hidden === false || res?.product?.hidden === false) {
-              roiHiddenAtSeq.delete(targetAsin);
+              roiHiddenAt.delete(targetAsin);
             }
-            const hasRev = typeof res?.rev === "number";
-            if (hasRev && res.rev > appliedRev) appliedRev = res.rev;
             const savedProd = res?.product ? fromProductsApi(res.product) : mergeProductUpdate(current, payload);
             roiEditCache.set(targetAsin, savedProd);
             applyLocalEdit(targetAsin, row => {
@@ -2837,11 +2878,10 @@
                 if ("freightCost" in payload) row.freight = payload.freightCost;
                 if ("preferredSku" in payload) row.sku = savedProd.sku || row.sku;
               }
-              if (hasRev) {
-                roiPendingEdits.delete(targetAsin);
-              } else if ("productionCost" in payload || "freightCost" in payload || "preferredSku" in payload || res?.product) {
+              if ("productionCost" in payload || "freightCost" in payload || "preferredSku" in payload || hasRev || res?.product) {
                 roiPendingEdits.set(targetAsin, {
                   seq: completeSeq,
+                  rev: completeRev,
                   cost: row.cost,
                   freight: row.freight,
                   costStartDate: row.costStartDate || "",
@@ -2852,6 +2892,7 @@
             SP.refreshGrid("roi");
             focusRoiBtn(targetAsin);
             SP.toast(`Saved ${targetAsin}.`);
+            if (hasRev || res?.refreshFailed) await reconcileRoi();
           },
           focusAfterSave: focusRoiBtn,
         });
@@ -3122,7 +3163,12 @@
       const target = SP._grids.pkg?.rows.find(r => r.asin === asin);
       if (target) {
         if (committed) applyCartonToRow(target, committed);
-        if (savedProd.sku && target.p) target.p.sku = savedProd.sku;
+        if (Object.hasOwn(body, "preferredSku") && target.p) {
+          const skuList = Array.isArray(savedProd.skus) && savedProd.skus.length
+            ? [...new Set(savedProd.skus.map(s => String(s || "").trim()).filter(Boolean))].sort().join(", ")
+            : savedProd.sku;
+          if (skuList) target.p.sku = skuList;
+        }
       }
       if (SP._grids.pkg) SP.refreshGrid("pkg");
       return { res, seq, hidden: false, savedProd };
@@ -3178,7 +3224,7 @@
             const target = SP._grids.pkg.rows.find(r => r.asin === targetAsin);
             if (target && updated) {
               applyCartonToRow(target, updated.carton);
-              if (updated.sku && target.p) target.p.sku = updated.sku;
+              if (Object.hasOwn(payload, "preferredSku") && updated.sku && target.p) target.p.sku = updated.sku;
             }
           }
           SP.refreshGrid("pkg");

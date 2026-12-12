@@ -5,7 +5,7 @@ import { adsConfig } from "../config.js";
 import { getDb, migrate } from "../db.js";
 import { addDays, isoDate, json, todayIn } from "../http.js";
 import { costOn } from "../mcp/lib/products.js";
-import { HIDDEN_ASINS_SQL, toHiddenAsinSet } from "./hidden.js";
+import { HIDDEN_ASINS_SQL, isAsinHidden, toHiddenAsinSet } from "./hidden.js";
 import { parseCartonFields, parsePackageDimensions } from "./package.js";
 import { STOCK_STAGE_MAP, cmpTsDesc, nextStockSyncState, resolveSyncedStocks, writeStockLocationsTx } from "./stock-sync.js";
 import { createSpClient, hasSpCredentials, spConfig } from "../spapi/client.js";
@@ -927,10 +927,13 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
   const warnings = [];
   const summary = { inventoryCount: 0, catalogErrors: 0, metadataUpdated: 0, nextCursor: null };
   const startFrom = reset ? "" : String(cursor || "").trim().toUpperCase();
-  const hiddenAsins = includeHidden
+  let hiddenAsins = includeHidden
     ? new Set()
     : toHiddenAsinSet((await db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] })).rows);
-  const visibleCatalogAsins = async () => {
+  const visibleCatalogAsins = async (refreshHidden = false) => {
+    if (refreshHidden && !includeHidden) {
+      hiddenAsins = toHiddenAsinSet((await db.execute({ sql: HIDDEN_ASINS_SQL, args: [profileId] })).rows);
+    }
     const all = await catalogAsins(db, profileId, profileId);
     return hiddenAsins.size ? all.filter(a => !hiddenAsins.has(a)) : all;
   };
@@ -959,6 +962,7 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
         let stoppedAt = null;
         const cat = await refreshCatalog(db, sp, profileId, today, asins, at, {
           timeUp: () => now() + 2000 >= deadline,
+          shouldSkip: includeHidden ? null : asin => isAsinHidden(db, profileId, asin),
           onIncomplete: a => { stoppedAt = a; },
         });
         const realErrors = cat.errors.filter(e => !e.includes("catalog HTTP 404"));
@@ -978,7 +982,7 @@ export async function refreshProductCatalog(db, { profileId, sp, ads, timeZone =
       warnings.push("Ads metadata refresh skipped at the time limit.");
     } else {
       try {
-        const asins = await visibleCatalogAsins();
+        const asins = await visibleCatalogAsins(true);
         summary.metadataUpdated = await refreshProducts(db, ads, profileId, at, {
           timeoutMs: Math.min(8000, remainingMs),
           extraAsins: asins,

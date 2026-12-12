@@ -1271,4 +1271,27 @@ describe("/api/products route and product-image fallback", () => {
     visSpy.mockRestore();
     expect(out2.rows.map(r => r.asin)).toEqual(["B0SHOWOK01"]);
   });
+
+  it("uses stocks_updated_at consistently in readInventoryState and preserves explicit zero clears over stale locations", async () => {
+    const db = await migrate(createClient({ url: ":memory:" }));
+    await db.batch([
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0TSDIFF01', 'S-1', 'Stock TS Item', 20, '2026-12-10T01:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO product_stock_locations (profile_id, asin, production, updated_at) VALUES (?, 'B0TSDIFF01', 20, '2026-12-10T11:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO product_settings (profile_id, asin, stock_production, stocks_updated_at, updated_at) VALUES (?, 'B0TSDIFF01', 10, '2026-12-10T10:00:00Z', '2026-12-10T12:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, updated_at) VALUES (?, 'B0CLRSTK02', 'S-2', 'Cleared Stock Item', 20, '2026-12-10T01:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO product_stock_locations (profile_id, asin, production, updated_at) VALUES (?, 'B0CLRSTK02', 20, '2026-12-10T11:00:00Z')", args: [profileId] },
+      { sql: "INSERT INTO product_settings (profile_id, asin, stock_production, stocks_updated_at, updated_at) VALUES (?, 'B0CLRSTK02', 0, '2026-12-10T13:00:00Z', '2026-12-10T13:00:00Z')", args: [profileId] },
+    ], "write");
+
+    const inv = await getInventoryValue(db, { profileId, today: "2026-12-10" });
+    const prods = await listProducts(db, profileId, { today: "2026-12-10" });
+    expect(inv.rows.find(r => r.asin === "B0TSDIFF01").prod).toBe(20);
+    expect(prods.products.find(p => p.asin === "B0TSDIFF01").stocks.production).toBe(20);
+
+    // Explicit clear (all zeros with stocks_updated_at newer than product_stock_locations) must not revert to 20.
+    expect(inv.rows.find(r => r.asin === "B0CLRSTK02").prod).toBe(0);
+    expect(prods.products.find(p => p.asin === "B0CLRSTK02").stocks.production).toBe(0);
+    await updateProduct(db, profileId, { asin: "B0CLRSTK02", note: "Unrelated note" }, { at: "2026-12-10T14:00:00Z" });
+    expect((await listProducts(db, profileId, { today: "2026-12-10" })).products.find(p => p.asin === "B0CLRSTK02").stocks.production).toBe(0);
+  });
 });

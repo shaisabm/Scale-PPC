@@ -468,9 +468,14 @@ describe("/Products (Product details) page", () => {
     await flush();
     expect(document.querySelector('[data-pd-edit="parentShortName"][data-asin="DEMO1002BB"]').textContent).toBe("Weighted Rope Series");
 
-    document.querySelector('#subnav a[href="/Products/ROI"]').click();
+    history.pushState(null, "", "/Products/ROI");
+    const sw = document.querySelector(".data-switch input");
+    sw.checked = false;
+    sw.dispatchEvent(new Event("change"));
     await waitForSelector('[data-grid="roi"]');
-    document.querySelector('#subnav a[href="/Products"]').click();
+    expect(document.querySelector('[data-grid="roi"]')).not.toBeNull();
+    history.pushState(null, "", "/Products");
+    sw.dispatchEvent(new Event("change"));
     await waitForSelector('[data-grid="pd"]');
     expect(document.querySelector('[data-pd-edit="parentShortName"][data-asin="DEMO1001AA"]').textContent).toBe("Weighted Rope Series");
     expect(document.querySelector('[data-pd-edit="parentShortName"][data-asin="DEMO1002BB"]').textContent).toBe("Weighted Rope Series");

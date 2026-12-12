@@ -992,26 +992,41 @@ describe("/Products/ROI", () => {
   });
 
   it("prevents an older Refresh or Update Expected Fees snapshot from reverting costs saved via the ROI modal", async () => {
-    const initialRow = {
+    const rowA = {
       asin: "B0ROICST01", sku: "SKU-C1", parent: "", title: "Cost Concurrent Item", image: null,
       price: 25, cost: 4, freight: 1, costStartDate: "", expFee: null, fee: 6, referral: 3.75, feesPrice: 25, referralRate: 0.15, otherFees: 0, daysToDouble: null,
     };
+    const rowB = {
+      asin: "B0ROICST02", sku: "SKU-C2", parent: "", title: "Other ROI Item", image: null,
+      price: 25, cost: 3, freight: 1, costStartDate: "", expFee: null, fee: 6, referral: 3.75, feesPrice: 25, referralRate: 0.15, otherFees: 0, daysToDouble: null,
+    };
+    let serverRev = 1;
+    let serverRows = [{ ...rowA }, { ...rowB }];
     const bulkQueue = [];
-    let nextRev = 2;
+    const reconcileQueue = [];
+    const updateQueue = [];
+    let deferUpdate = false;
+    let deferReconcile = false;
     let returnRev = true;
     stubNavigation();
     vi.stubGlobal("fetch", vi.fn(async (url, init = {}) => {
       const m = init.method || "GET";
       if (m === "GET" && String(url).includes("asin=B0ROICST01")) {
+        const cur = serverRows.find(r => r.asin === "B0ROICST01");
         return new Response(JSON.stringify({
           product: {
             asin: "B0ROICST01", title: "Cost Concurrent Item", preferredSku: "SKU-C1", skus: ["SKU-C1"],
-            productionCost: 4, freightCost: 1, hidden: false, settingsVersion: "1:2026-12-10",
+            productionCost: cur.cost, freightCost: cur.freight, hidden: false, settingsVersion: `${serverRev}:2026-12-10`,
           },
         }), { status: 200, headers: { "Content-Type": "application/json" } });
       }
       if (m === "GET") {
-        return new Response(JSON.stringify({ rev: 1, asOf: "2026-12-11", products: [initialRow] }), { status: 200, headers: { "Content-Type": "application/json" } });
+        if (deferReconcile) {
+          return await new Promise(resolve => {
+            reconcileQueue.push(() => resolve(new Response(JSON.stringify({ rev: serverRev, asOf: "2026-12-11", products: serverRows }), { status: 200, headers: { "Content-Type": "application/json" } })));
+          });
+        }
+        return new Response(JSON.stringify({ rev: serverRev, asOf: "2026-12-11", products: serverRows }), { status: 200, headers: { "Content-Type": "application/json" } });
       }
       const body = JSON.parse(init.body);
       if (body.action === "refresh" || body.action === "updateExpectedFees") {
@@ -1019,23 +1034,32 @@ describe("/Products/ROI", () => {
           bulkQueue.push(payload => resolve(new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } })));
         });
       }
+      if (deferUpdate) {
+        return await new Promise(resolve => {
+          updateQueue.push(payload => resolve(new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } })));
+        });
+      }
+      if (returnRev) {
+        serverRev += 1;
+        serverRows = serverRows.map(r => (r.asin === body.asin ? { ...r, cost: body.productionCost ?? r.cost, freight: body.freightCost ?? r.freight } : r));
+      }
       return new Response(JSON.stringify({
         saved: true,
-        ...(returnRev ? { rev: nextRev } : {}),
+        ...(returnRev ? { rev: serverRev } : {}),
         product: {
           asin: "B0ROICST01",
           preferredSku: "SKU-C1",
-          productionCost: body.productionCost ?? 4,
-          freightCost: body.freightCost ?? 1,
+          productionCost: body.productionCost ?? serverRows[0].cost,
+          freightCost: body.freightCost ?? serverRows[0].freight,
           landingCosts: [],
           hidden: false,
-          settingsVersion: "2:2026-12-11",
+          settingsVersion: `${serverRev}:2026-12-11`,
         },
       }), { status: 200, headers: { "Content-Type": "application/json" } });
     }));
 
     openApp("/Products/ROI", { env: "production", realData: true });
-    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
 
     // Case 1: Refresh starts before modal save commits (older rev 1), save gets bumped rev 2, stale Refresh must not overwrite $12.00.
     document.querySelector('[data-act="refresh"]').click();
@@ -1049,7 +1073,7 @@ describe("/Products/ROI", () => {
     await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
     expect(rowByAsin("B0ROICST01").children[5].textContent).toBe("$12.00");
 
-    bulkQueue.shift()({ ok: true, rev: 1, refreshed: 1, complete: true, errors: [], asOf: "2026-12-11", products: [initialRow] });
+    bulkQueue.shift()({ ok: true, rev: 1, refreshed: 1, complete: true, errors: [], asOf: "2026-12-11", products: [rowA, rowB] });
     await vi.waitFor(() => expect(document.querySelector('[data-act="refresh"]').disabled).toBe(false));
     expect(rowByAsin("B0ROICST01").children[5].textContent).toBe("$12.00");
 
@@ -1069,10 +1093,110 @@ describe("/Products/ROI", () => {
     expect(rowByAsin("B0ROICST01").children[5].textContent).toBe("$14.00");
     expect(rowByAsin("B0ROICST01").children[6].textContent).toBe("$3.00");
 
-    bulkQueue.shift()({ ok: true, rev: 3, updatedCount: 1, complete: true, errors: [], asOf: "2026-12-11", products: [{ ...initialRow, expFee: 6.5 }] });
+    bulkQueue.shift()({ ok: true, rev: 10, updatedCount: 1, complete: true, errors: [], asOf: "2026-12-11", products: [{ ...rowA, expFee: 6.5 }, { ...rowB, expFee: 7.25 }] });
     await vi.waitFor(() => expect(document.querySelector('[data-act="fee"]').disabled).toBe(false));
     expect(rowByAsin("B0ROICST01").children[5].textContent).toBe("$14.00");
     expect(rowByAsin("B0ROICST01").children[6].textContent).toBe("$3.00");
     expect(rowByAsin("B0ROICST01").children[7].textContent).toBe("$6.50");
+
+    // Case 3: Partial modal save (rev 12) must NOT advance appliedRev past 10 before reconcile GET finishes,
+    // so an overlapping fee update at rev 11 updating B0ROICST02's expFee still applies (preserving simulated price).
+    returnRev = true;
+    serverRev = 10;
+    serverRows = [{ ...rowA, cost: 14, freight: 3 }, { ...rowB, expFee: 7.25 }];
+    rowByAsin("B0ROICST02").querySelector('[data-sim-price="B0ROICST02"]').click();
+    const simB = document.querySelector('[data-sim-input="B0ROICST02"]');
+    simB.value = "30.00";
+    simB.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+
+    document.querySelector('[data-act="fee"]').click();
+    await vi.waitFor(() => expect(bulkQueue).toHaveLength(1));
+
+    deferReconcile = true;
+    serverRev = 11;
+    rowByAsin("B0ROICST01").querySelector('[data-edit-product="B0ROICST01"]').click();
+    const modal3 = document.querySelector(".prod-edit-modal");
+    await vi.waitFor(() => expect(modal3.querySelector('[name="productionCost"]').value).toBe("14.00"));
+    modal3.querySelector('[name="productionCost"]').value = "16.00";
+    modal3.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+    await vi.waitFor(() => expect(reconcileQueue).toHaveLength(1));
+    expect(rowByAsin("B0ROICST01").children[5].textContent).toBe("$16.00");
+
+    bulkQueue.shift()({
+      ok: true,
+      rev: 11,
+      updatedCount: 1,
+      complete: true,
+      errors: [],
+      asOf: "2026-12-11",
+      products: [{ ...rowA, cost: 14, freight: 3 }, { ...rowB, expFee: 8.5 }],
+    });
+    await vi.waitFor(() => expect(document.querySelector('[data-act="fee"]').disabled).toBe(false));
+    expect(rowByAsin("B0ROICST02").children[7].textContent).toBe("$8.50");
+    expect(rowByAsin("B0ROICST02").children[4].textContent).toBe("$30.00");
+    expect(rowByAsin("B0ROICST01").children[5].textContent).toBe("$16.00");
+
+    serverRows = [{ ...rowA, cost: 16, freight: 3 }, { ...rowB, expFee: 8.5 }];
+    reconcileQueue.shift()();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(rowByAsin("B0ROICST02").children[4].textContent).toBe("$30.00");
+
+    // Case 4: Delayed modal result (rev 11) finishing after a newer Refresh (rev 13, active dated cost $5.00) must not overwrite $5.00.
+    deferReconcile = false;
+    deferUpdate = true;
+    rowByAsin("B0ROICST01").querySelector('[data-edit-product="B0ROICST01"]').click();
+    const modal4 = document.querySelector(".prod-edit-modal");
+    await vi.waitFor(() => expect(modal4.querySelector('[name="productionCost"]').value).toBe("16.00"));
+    modal4.querySelector('[name="productionCost"]').value = "9.00";
+    modal4.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(updateQueue).toHaveLength(1));
+
+    document.querySelector('[data-act="refresh"]').click();
+    await vi.waitFor(() => expect(bulkQueue).toHaveLength(1));
+    bulkQueue.shift()({
+      ok: true,
+      rev: 13,
+      refreshed: 1,
+      complete: true,
+      errors: [],
+      asOf: "2026-12-11",
+      products: [{ ...rowA, cost: 5, freight: null, costStartDate: "2026-12-01" }, { ...rowB, expFee: 8.5 }],
+    });
+    await vi.waitFor(() => expect(rowByAsin("B0ROICST01").children[5].textContent).toBe("$5.00"));
+
+    updateQueue.shift()({
+      saved: true,
+      rev: 11,
+      product: { asin: "B0ROICST01", productionCost: 9, freightCost: 3, landingCosts: [], hidden: false },
+    });
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+    expect(rowByAsin("B0ROICST01").children[5].textContent).toBe("$5.00");
+    expect(rowByAsin("B0ROICST01").children[6].textContent).toBe("Add cost");
+  });
+
+  it("uses active dated landing costs saved on sample Products when opening sample ROI", async () => {
+    stubNavigation();
+    stubFetch({});
+    openApp("/Products", { env: "preview", realData: false });
+    await vi.waitFor(() => expect(document.querySelector('[data-grid="pd"] tbody tr[data-k="DEMO1001AA"]')).not.toBeNull());
+
+    document.querySelector('[data-gdet="DEMO1001AA"]').click();
+    document.querySelector('[data-pd-add-cost="DEMO1001AA"]').click();
+    const lcModal = document.querySelector(".pd-edit-modal");
+    lcModal.querySelector('[name="startDate"]').value = "2020-01-01";
+    lcModal.querySelector('[name="productionCost"]').value = "8.00";
+    lcModal.querySelector('[name="freightCost"]').value = "";
+    lcModal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".pd-edit-modal")).toBeNull());
+
+    history.pushState(null, "", "/Products/ROI");
+    const sw = document.querySelector(".data-switch input");
+    sw.checked = false;
+    sw.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => expect(rows()).toHaveLength(3));
+    expect(rowByAsin("DEMO1001AA").children[5].textContent).toBe("$8.00");
+    expect(rowByAsin("DEMO1001AA").children[6].textContent).toBe("Add cost");
   });
 });

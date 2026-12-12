@@ -482,6 +482,15 @@ describe("/Products/Package", () => {
       package: { length: 3, width: 8, height: 18, weight: 4 },
       carton: { length: 10, width: 8, height: 6, weight: 12, unitsPerCarton: 4 },
     };
+    const keptProduct = {
+      asin: "B0PKGSHW02",
+      parent: null,
+      title: "Visible Package Product",
+      sku: "PKG-SHW",
+      image: null,
+      package: { length: 2, width: 5, height: 10, weight: 2 },
+      carton: { length: 12, width: 10, height: 8, weight: 15, unitsPerCarton: 8 },
+    };
     let failDetailGet = true;
     let listGets = 0;
     let resolveDelayedListGet;
@@ -517,7 +526,7 @@ describe("/Products/Package", () => {
           return new Response(JSON.stringify({ products: [product] }), { status: 200, headers: { "Content-Type": "application/json" } });
         }
         return await new Promise(resolve => {
-          resolveDelayedListGet = () => resolve(new Response(JSON.stringify({ products: [product] }), { status: 200, headers: { "Content-Type": "application/json" } }));
+          resolveDelayedListGet = () => resolve(new Response(JSON.stringify({ products: [product, keptProduct] }), { status: 200, headers: { "Content-Type": "application/json" } }));
         });
       }
       const body = JSON.parse(init.body);
@@ -568,7 +577,60 @@ describe("/Products/Package", () => {
     deferredHide();
     await vi.waitFor(() => expect(document.querySelector("#toast").textContent).toBe("Saved B0PKGRTY01."));
     resolveDelayedListGet();
-    await vi.waitFor(() => expect(document.querySelector('[data-grid="pkg"]')).not.toBeNull());
-    expect(rows()).toHaveLength(0);
+    await vi.waitFor(() => expect(rows().map(r => r.dataset.k)).toEqual(["B0PKGSHW02"]));
+  });
+
+  it("preserves multi-SKU Package comma list across carton-only modal saves", async () => {
+    stubNavigation();
+    const multiSku = {
+      asin: "B0MULTISKU",
+      parent: null,
+      title: "Multi SKU Item",
+      sku: "SKU-A, SKU-B",
+      image: null,
+      package: { length: 3, width: 6, height: 12, weight: 2 },
+      carton: { length: 10, width: 8, height: 6, weight: 12, unitsPerCarton: 4 },
+    };
+    stubFetch({
+      "GET /api/products": { products: [multiSku] },
+      "POST /api/products": init => {
+        const body = JSON.parse(init.body);
+        return {
+          saved: true,
+          product: {
+            asin: "B0MULTISKU",
+            preferredSku: "SKU-A",
+            preferredSkuSetting: "",
+            skus: ["SKU-A", "SKU-B"],
+            carton: { ...multiSku.carton, ...body.carton },
+            hidden: false,
+            settingsVersion: "2:2026-12-10",
+          },
+        };
+      },
+    });
+    openApp("/Products/Package", { env: "production" });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+
+    document.querySelector('[data-pkg-edit="B0MULTISKU"]').click();
+    const modal = document.querySelector(".prod-edit-modal");
+    modal.querySelector('[name="cartonLength"]').value = "16";
+    modal.querySelector("[data-ok]").click();
+    await vi.waitFor(() => expect(document.querySelector(".prod-edit-modal")).toBeNull());
+
+    let blob = null;
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(b => { blob = b; return "blob:multi"; });
+    URL.revokeObjectURL = vi.fn();
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      document.querySelector('[data-act="pkgcsv"]').click();
+      const text = await blob.text();
+      expect(text.split("\n")[1]).toBe(',B0MULTISKU,"SKU-A, SKU-B",Multi SKU Item,3,6,12,2,16,8,6,12,4');
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
   });
 });

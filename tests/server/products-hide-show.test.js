@@ -706,7 +706,8 @@ describe("Products settings and collector follow-ups", () => {
         { sql: "INSERT INTO sp_products (profile_id, asin, sku, title, price, status, updated_at) VALUES (?, 'B0VISHYD01', 'S2', 'Visible', 10, 'Active', '2026-12-10T01:00:00Z')", args: [PROFILE] },
         { sql: "INSERT INTO ads_daily (profile_id, date, ad_product, campaign_id, ad_group_id, asin, impressions, clicks, cost, orders, units, sales) VALUES (?, '2026-12-09', 'SP', 'c1', 'ag1', 'B0HIDHYD01', 10, 1, 1, 0, 0, 0)", args: [PROFILE] },
         { sql: "INSERT INTO ads_product_ads (profile_id, ad_product, ad_id, campaign_id, ad_group_id, asin, sku, state, synced_at) VALUES (?, 'SP', 'ad-hid', 'c1', 'ag1', 'B0HIDHYD01', 'S1', 'enabled', '2026-12-10T01:00:00Z')", args: [PROFILE] },
-        { sql: "INSERT INTO ads_search_product_history (profile_id, ad_product, campaign_id, ad_group_id, asins, valid_from, valid_to, observed_at) VALUES (?, 'SB', 'c2', 'ag2', 'B0HIDHYD01,B0HIDHYD02', '2026-12-01', '2026-12-09', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO ads_search_product_history (profile_id, ad_product, campaign_id, ad_group_id, asins, valid_from, valid_to, observed_at) VALUES (?, 'SB', 'c2', 'ag2', 'B0HIDHYD01,B0SBONLY01', '2026-12-01', '2026-12-09', '2026-12-10T01:00:00Z')", args: [PROFILE] },
+        { sql: "INSERT INTO ads_sd_product_ads (profile_id, ad_id, campaign_id, ad_group_id, asin, state, synced_at) VALUES (?, 'sd-1', 'c3', 'ag3', 'B0SDONLY01', 'enabled', '2026-12-10T01:00:00Z')", args: [PROFILE] },
         { sql: "INSERT INTO product_settings (profile_id, asin, hidden, updated_at) VALUES (?, 'B0HIDHYD01', 1, '2026-12-10T02:00:00Z')", args: [PROFILE] },
       ], "write");
 
@@ -727,7 +728,11 @@ describe("Products settings and collector follow-ups", () => {
       const createAds = () => ({
         async request(_m, _path, { body }) {
           adsSeen.push(...(body?.asins || []));
-          return { status: 200, data: { ProductMetadataList: [] } };
+          const meta = [];
+          if ((body?.asins || []).includes("B0SDONLY01")) {
+            meta.push({ asin: "B0SDONLY01", title: "SD Only Listing", imageUrl: "https://m.media-amazon.com/images/I/sd.jpg" });
+          }
+          return { status: 200, data: { ProductMetadataList: meta } };
         },
       });
       const auth = { cookie: `${SESSION_COOKIE}=${createSessionToken("test-secret")}`, origin: "https://app.test", "content-type": "application/json" };
@@ -743,7 +748,7 @@ describe("Products settings and collector follow-ups", () => {
       expect(spSeen).toEqual(["B0VISHYD01"]);
       expect(adsSeen).toEqual(["B0VISHYD01"]);
 
-      // POST /api/products refresh also skips B0HIDHYD01 and returns only visible products.
+      // POST /api/products refresh preserves Ads-only discovery (B0SDONLY01, B0SBONLY01) while excluding hidden B0HIDHYD01.
       spSeen.length = 0;
       adsSeen.length = 0;
       const refreshRes = await handleProductsRoute(new Request("https://app.test/api/products", {
@@ -752,18 +757,18 @@ describe("Products settings and collector follow-ups", () => {
         body: JSON.stringify({ action: "refresh" }),
       }), { db: async () => db, createSp, createAds });
       expect(refreshRes.status).toBe(200);
-      expect((await refreshRes.json()).products.map(p => p.asin)).toEqual(["B0VISHYD01"]);
+      expect((await refreshRes.json()).products.map(p => p.asin).sort()).toEqual(["B0SDONLY01", "B0VISHYD01"]);
       expect(spSeen).toEqual(["B0VISHYD01"]);
-      expect(adsSeen).toEqual(["B0VISHYD01"]);
+      expect(adsSeen.sort()).toEqual(["B0SBONLY01", "B0SDONLY01", "B0VISHYD01"]);
 
-      // GET /api/products?view=hide-show includes B0HIDHYD01.
+      // GET /api/products?view=hide-show includes B0HIDHYD01 as well as newly discovered Ads-only listings.
       const hsRes = await handleProductsRoute(new Request("https://app.test/api/products?view=hide-show", { headers: auth }), {
         db: async () => db,
         createSp,
         createAds,
       });
       expect(hsRes.status).toBe(200);
-      expect((await hsRes.json()).products.map(p => p.asin).sort()).toEqual(["B0HIDHYD01", "B0VISHYD01"]);
+      expect((await hsRes.json()).products.map(p => p.asin).sort()).toEqual(["B0HIDHYD01", "B0SDONLY01", "B0VISHYD01"]);
     });
   });
 });
